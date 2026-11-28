@@ -105,6 +105,24 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
+pub fn is_portable_install_dir(exe_dir: &Path) -> bool {
+    exe_dir.join("portable.flag").is_file()
+        || exe_dir.join("portable.txt").is_file()
+        || exe_dir.join("data").is_dir()
+}
+
+pub fn is_portable_mode() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return is_portable_install_dir(dir);
+            }
+        }
+    }
+    false
+}
+
 pub fn current_platform_label() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -116,7 +134,11 @@ pub fn current_platform_label() -> &'static str {
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        "Windows x64 (.exe)"
+        if is_portable_mode() {
+            "Windows x64 Portable (.zip)"
+        } else {
+            "Windows x64 (.exe)"
+        }
     }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -139,7 +161,11 @@ fn asset_suffix_candidates() -> &'static [&'static str] {
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        &["x64-setup.exe", ".exe"]
+        if is_portable_mode() {
+            &["x64-portable.zip", "-portable.zip"]
+        } else {
+            &["x64-setup.exe", ".exe"]
+        }
     }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -151,8 +177,11 @@ fn asset_suffix_candidates() -> &'static [&'static str] {
     }
 }
 
-fn select_matching_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
-    for suffix in asset_suffix_candidates() {
+fn select_matching_asset_with_suffixes<'a>(
+    assets: &'a [GhAsset],
+    suffixes: &[&str],
+) -> Option<&'a GhAsset> {
+    for suffix in suffixes {
         if let Some(found) = assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with(suffix))
@@ -161,6 +190,10 @@ fn select_matching_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
         }
     }
     None
+}
+
+fn select_matching_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    select_matching_asset_with_suffixes(assets, asset_suffix_candidates())
 }
 
 /// Query GitHub Releases for the latest published release and compare against `CARGO_PKG_VERSION`.
@@ -744,6 +777,23 @@ fn is_packaged_windows_exe(exe_path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_portable_staged_root(staged_dir: &Path) -> Result<PathBuf, String> {
+    if staged_dir.join("media-shack.exe").is_file() {
+        return Ok(staged_dir.to_path_buf());
+    }
+    let child_dirs: Vec<PathBuf> = std::fs::read_dir(staged_dir)
+        .map_err(|e| format!("Failed inspecting extracted portable update: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    if child_dirs.len() == 1 && child_dirs[0].join("media-shack.exe").is_file() {
+        return Ok(child_dirs[0].clone());
+    }
+    Err("Downloaded portable archive does not contain media-shack.exe.".to_string())
+}
+
+#[cfg(target_os = "windows")]
 fn prepare_windows_self_update<F>(
     updates_dir: &Path,
     installer_path: &Path,
@@ -775,6 +825,23 @@ where
             });
         }
     };
+
+    let is_zip_archive = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false);
+
+    if is_zip_archive {
+        return prepare_windows_portable_self_update(
+            updates_dir,
+            installer_path,
+            &cur_exe,
+            downloaded,
+            total_bytes,
+            on_progress,
+        );
+    }
 
     on_progress(UpdateDownloadProgress {
         downloaded_bytes: downloaded,
@@ -834,6 +901,146 @@ Remove-Item -Path $selfScript -Force
     })
 }
 
+#[cfg(target_os = "windows")]
+fn prepare_windows_portable_self_update<F>(
+    updates_dir: &Path,
+    zip_path: &Path,
+    cur_exe: &Path,
+    downloaded: u64,
+    total_bytes: Option<u64>,
+    on_progress: &mut F,
+) -> Result<UpdateDownloadResult, String>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const DETACHED_PROCESS: u32 = 0x00000008;
+
+    let install_dir = cur_exe
+        .parent()
+        .ok_or_else(|| "Could not determine portable installation directory.".to_string())?;
+
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: Some(100.0),
+        status: "preparing".to_string(),
+    });
+
+    let uid = Uuid::new_v4().to_string();
+    let staged_dir = updates_dir.join(format!("staged-portable-{uid}"));
+    if staged_dir.exists() {
+        let _ = std::fs::remove_dir_all(&staged_dir);
+    }
+    std::fs::create_dir_all(&staged_dir)
+        .map_err(|e| format!("Failed creating portable staging directory: {e}"))?;
+
+    let expand_cmd = format!(
+        "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+        ps_single_quote(&zip_path.to_string_lossy()),
+        ps_single_quote(&staged_dir.to_string_lossy())
+    );
+    let expand_out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &expand_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed running Expand-Archive: {e}"))?;
+    if !expand_out.status.success() {
+        let _ = std::fs::remove_dir_all(&staged_dir);
+        return Err(format!(
+            "Failed extracting portable update archive: {}",
+            String::from_utf8_lossy(&expand_out.stderr).trim()
+        ));
+    }
+
+    let staged_root = match resolve_portable_staged_root(&staged_dir) {
+        Ok(root) => root,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged_dir);
+            return Err(e);
+        }
+    };
+
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: Some(100.0),
+        status: "installing".to_string(),
+    });
+
+    let script_path = updates_dir.join(format!("apply-portable-update-{uid}.ps1"));
+    let pid = std::process::id();
+    let ps_staged_dir = ps_single_quote(&staged_dir.to_string_lossy());
+    let ps_staged_root = ps_single_quote(&staged_root.to_string_lossy());
+    let ps_install_dir = ps_single_quote(&install_dir.to_string_lossy());
+    let ps_zip = ps_single_quote(&zip_path.to_string_lossy());
+    let ps_exe = ps_single_quote(&cur_exe.to_string_lossy());
+    let ps_script = ps_single_quote(&script_path.to_string_lossy());
+
+    let ps_body = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$oldPid = {pid}
+for ($i = 0; $i -lt 120; $i++) {{
+  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 250
+}}
+Start-Sleep -Milliseconds 250
+$stagedDir = {ps_staged_dir}
+$stagedRoot = {ps_staged_root}
+$installDir = {ps_install_dir}
+$zipFile = {ps_zip}
+$exePath = {ps_exe}
+$selfScript = {ps_script}
+
+Get-ChildItem -LiteralPath $stagedRoot -Force | ForEach-Object {{
+  if ($_.Name -ieq 'data') {{ return }}
+  $dest = Join-Path $installDir $_.Name
+  if ($_.PSIsContainer) {{
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force
+  }} else {{
+    Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+  }}
+}}
+
+Get-ChildItem -LiteralPath $installDir -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.FullName -notlike (Join-Path $installDir 'data\*') }} |
+  ForEach-Object {{ Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }}
+
+if (Test-Path $exePath) {{
+  Start-Process -FilePath $exePath
+}}
+Remove-Item -LiteralPath $stagedDir -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+"#
+    );
+
+    std::fs::write(&script_path, ps_body)
+        .map_err(|e| format!("Failed writing portable updater script: {e}"))?;
+
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+        .arg(&script_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("Failed launching portable updater helper: {e}"))?;
+
+    Ok(UpdateDownloadResult {
+        downloaded_path: zip_path.to_string_lossy().to_string(),
+        launched: true,
+        self_updating: true,
+        requires_restart: true,
+        message: "Closing app, updating portable files (preserving data), and relaunching…"
+            .to_string(),
+        platform_os: std::env::consts::OS.to_string(),
+    })
+}
+
 fn launch_installer(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -845,9 +1052,21 @@ fn launch_installer(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new(path)
-            .spawn()
-            .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        let is_zip = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("zip"))
+            .unwrap_or(false);
+        if is_zip {
+            std::process::Command::new("explorer")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("Failed to open portable archive: {e}"))?;
+        } else {
+            std::process::Command::new(path)
+                .spawn()
+                .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        }
         return Ok(());
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -951,5 +1170,56 @@ mod tests {
         assert_eq!(ps_single_quote("C:\\Media'Shack"), "'C:\\Media''Shack'");
         assert!(!is_packaged_windows_exe(Path::new("C:\\repo\\src-tauri\\target\\debug\\media-shack.exe")));
         assert!(is_packaged_windows_exe(Path::new("C:\\Users\\test\\AppData\\Local\\Media Shack\\media-shack.exe")));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_portable_detection_and_staging_lookup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(!is_portable_install_dir(tmp.path()));
+
+        std::fs::write(tmp.path().join("portable.flag"), "portable=true\n").unwrap();
+        assert!(is_portable_install_dir(tmp.path()));
+
+        let flat = tempfile::TempDir::new().unwrap();
+        std::fs::write(flat.path().join("media-shack.exe"), b"").unwrap();
+        assert_eq!(resolve_portable_staged_root(flat.path()).unwrap(), flat.path());
+
+        let nested = tempfile::TempDir::new().unwrap();
+        let inner = nested.path().join("Media-Shack_0.3.10_x64-portable");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("media-shack.exe"), b"").unwrap();
+        assert_eq!(resolve_portable_staged_root(nested.path()).unwrap(), inner);
+
+        let empty = tempfile::TempDir::new().unwrap();
+        assert!(resolve_portable_staged_root(empty.path()).is_err());
+    }
+
+    #[test]
+    fn selects_portable_zip_or_nsis_exe_by_suffix() {
+        let assets = vec![
+            GhAsset {
+                name: "Media Shack_0.3.10_x64-setup.exe".to_string(),
+                browser_download_url: "https://github.com/linwe2012/media-shack/releases/download/v0.3.10/setup.exe".to_string(),
+                size: 100,
+            },
+            GhAsset {
+                name: "Media-Shack_0.3.10_x64-portable.zip".to_string(),
+                browser_download_url: "https://github.com/linwe2012/media-shack/releases/download/v0.3.10/portable.zip".to_string(),
+                size: 200,
+            },
+        ];
+        assert_eq!(
+            select_matching_asset_with_suffixes(&assets, &["x64-portable.zip", "-portable.zip"])
+                .unwrap()
+                .name,
+            "Media-Shack_0.3.10_x64-portable.zip"
+        );
+        assert_eq!(
+            select_matching_asset_with_suffixes(&assets, &["x64-setup.exe", ".exe"])
+                .unwrap()
+                .name,
+            "Media Shack_0.3.10_x64-setup.exe"
+        );
     }
 }

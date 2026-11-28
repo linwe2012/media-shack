@@ -27,7 +27,9 @@ jobs:
           - name: windows-x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
-            bundle_glob: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            bundle_glob: |
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/portable/*.zip
 
     runs-on: ${{ matrix.os }}
 
@@ -91,6 +93,51 @@ jobs:
       - name: Build native Tauri bundle
         run: cargo tauri build --target ${{ matrix.rust_target }} --config src-tauri/tauri.bundle.json --ci
 
+      - name: Package Windows portable zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = '${{ matrix.rust_target }}'
+          cargo build --release --manifest-path src-tauri/Cargo.toml --target $target --bin video-recover
+          if ($LASTEXITCODE -ne 0) { throw "video-recover release build failed" }
+
+          $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $relDir = "src-tauri/target/$target/release"
+          $stage = "$env:RUNNER_TEMP/portable-stage"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
+
+          Copy-Item "$relDir/media-shack.exe" "$stage/media-shack.exe" -Force
+          Copy-Item "$relDir/video-recover.exe" "$stage/video-recover.exe" -Force
+          Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
+          Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
+          if (Test-Path "workers/ml_worker.py") {
+            Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
+          }
+
+          Set-Content -Path "$stage/portable.flag" -Value "portable=true`ndata_dir=.\data`n" -Encoding UTF8
+          Set-Content -Path "$stage/PORTABLE_README.txt" -Value @"
+          Media Shack (Portable Edition v$ver)
+          ====================================
+
+          - Executable: media-shack.exe
+          - CLI Recovery Tool: video-recover.exe
+          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe, workers\ml_worker.py
+          - Persistent Data & Cache: .\data\ (created on first launch; preserved on update)
+
+          Updating:
+            Use Settings -> Software Updates -> Download, Install & Relaunch inside the app,
+            or extract a newer portable zip over this folder (your .\data\ folder is preserved).
+          "@ -Encoding UTF8
+
+          $outDir = "$relDir/bundle/portable"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = "$outDir/Media-Shack_${ver}_x64-portable.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Write-Host "Packaged portable archive: $zipPath"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -115,3 +162,4 @@ jobs:
           files: |
             artifacts/**/*.dmg
             artifacts/**/*.exe
+            artifacts/**/*.zip
