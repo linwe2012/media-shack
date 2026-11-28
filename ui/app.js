@@ -4992,7 +4992,7 @@
     }
 
     const pendingEditStatuses = ["listed", "queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
-    const subView = getActiveEncodeSubView(q);
+    const subView = activeEncodeSubView(q);
     const activeSet = subView === "queue" ? queueCheckedIds : checkedJobIds;
     const checkedWait = jobs.filter((j) => activeSet.has(j.id) && pendingEditStatuses.includes(j.status)).length;
     const waitCount = subView === "queue"
@@ -7592,7 +7592,7 @@
     const q = activeQueue();
     if (!q) return;
     const pendingStatuses = ["listed", "queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
-    const subView = getActiveEncodeSubView(q);
+    const subView = activeEncodeSubView(q);
     const qJobs = activeQueueJobs();
     const activeSet = subView === "queue" ? queueCheckedIds : checkedJobIds;
     const checkedWaiting = qJobs.filter((j) => activeSet.has(j.id) && pendingStatuses.includes(j.status)).map((j) => j.id);
