@@ -5500,3 +5500,66 @@ body.os-windows .window-controls-slot:empty {
 .stats-bar-fill.is-warn {
   background: var(--warn, #f59e0b);
 }
+
+.dual-progress-card {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dual-progress-card.in-queue-page {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-bottom: 10px;
+}
+
+.dual-prog-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.dual-prog-bars {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.dual-prog-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dual-prog-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.dual-prog-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.dual-prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-solid, #3b82f6);
+  transition: width 160ms ease;
+}
+
+.dual-prog-fill.is-total {
+  background: var(--ok, #10b981);
+}

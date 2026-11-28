@@ -1098,36 +1098,159 @@
     }
   }
 
+  function computeDualProgressMetrics(q, jobs, prog) {
+    const batchJobs = (jobs || []).filter(isQueuedJob);
+    if (batchJobs.length === 0) return null;
+
+    const doneJobs = batchJobs.filter((j) => ["completed", "below_savings_target"].includes(j.status));
+    const completedJobs = batchJobs.filter((j) => j.status === "completed");
+    const waitingJobs = batchJobs.filter((j) => ["queued", "ready", "probing"].includes(j.status));
+    const failedCount = batchJobs.filter((j) => ["failed", "interrupted", "needs_attention", "canceled"].includes(j.status)).length;
+    const activeJob = (prog && batchJobs.find((j) => j.id === prog.job_id))
+      || batchJobs.find((j) => ["encoding", "verifying", "publishing"].includes(j.status))
+      || null;
+    const liveProg = activeJob && prog && prog.job_id === activeJob.id ? prog : null;
+
+    let curPct = 0;
+    let curTitle = "";
+    let curStat = "";
+    if (activeJob) {
+      if (["verifying", "publishing"].includes(activeJob.status)) {
+        curPct = 99;
+        curTitle = `${jobFileName(activeJob)} (${statusLabel(activeJob.status)})`;
+        curStat = "99%";
+      } else {
+        const dur = liveProg?.duration_secs || activeJob.probe?.format?.duration_secs || 0;
+        const outTime = liveProg?.out_time_secs || 0;
+        curPct = dur > 0 ? Math.min(100, (outTime / dur) * 100) : 0;
+        const parts = [`${curPct.toFixed(1)}%`];
+        if (liveProg?.speed) parts.push(`${liveProg.speed.toFixed(2)}x`);
+        if (liveProg?.eta_secs) parts.push(`ETA ${fmtDuration(liveProg.eta_secs)}`);
+        curTitle = jobFileName(activeJob);
+        curStat = parts.join(" · ");
+      }
+    } else if (waitingJobs.length > 0) {
+      curPct = 0;
+      curTitle = `${q?.is_paused ? "Paused · Next" : "Next"}: ${jobFileName(waitingJobs[0])}`;
+      curStat = "Waiting";
+    } else {
+      curPct = 100;
+      curTitle = failedCount > 0 ? `Finished (${failedCount} need review)` : "All queued videos finished";
+      curStat = "100%";
+    }
+
+    const totalBytes = batchJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
+    const doneBytes = doneJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
+    const activeFracBytes = activeJob ? (activeJob.input_bytes || 0) * (curPct / 100) : 0;
+    const totPct = totalBytes > 0
+      ? Math.min(100, ((doneBytes + activeFracBytes) / totalBytes) * 100)
+      : (batchJobs.length > 0 ? (doneJobs.length / batchJobs.length) * 100 : 0);
+    const totTitle = `${doneJobs.length} / ${batchJobs.length} videos · ${fmtBytes(doneBytes + activeFracBytes)} / ${fmtBytes(totalBytes)}`;
+    const totStat = `${totPct.toFixed(1)}%`;
+
+    let summaryText = "";
+    if (completedJobs.length > 0) {
+      const sumIn = completedJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
+      const sumOut = completedJobs.reduce((s, j) => s + (j.output_bytes || 0), 0);
+      if (sumIn > 0 && sumOut > 0) {
+        const saved = Math.max(0, sumIn - sumOut);
+        const pctSaved = Math.round((saved / sumIn) * 100);
+        const keptCount = completedJobs.filter((j) => j.cleanup_outcome !== "trashed").length;
+        summaryText = `${fmtBytes(sumIn)} → ${fmtBytes(sumOut)} (${pctSaved}% smaller · ${fmtBytes(saved)} saved) · ${keptCount} kept`;
+      }
+    }
+
+    return {
+      activeJob,
+      completedJobs,
+      curPct,
+      curTitle,
+      curStat,
+      totPct,
+      totTitle,
+      totStat,
+      summaryText,
+    };
+  }
+
+  function buildDualProgressCardHtml(q, jobs, prog, opts = {}) {
+    const m = computeDualProgressMetrics(q, jobs, prog);
+    if (!m) return "";
+    const inQueuePage = Boolean(opts.inQueuePage);
+    return `
+      <div class="dual-progress-card ${inQueuePage ? "in-queue-page" : ""}" data-dual-prog-card>
+        <div class="dual-prog-header">
+          <div class="inline-row" style="gap:8px;min-width:0;flex-wrap:wrap;">
+            <strong>${m.activeJob ? "Encoding Queue Active" : m.completedJobs.length > 0 ? "Queue Progress" : "Queue Ready"}</strong>
+            ${m.summaryText ? `<span class="muted tabular-nums" data-dual-summary>${escapeHtml(m.summaryText)}</span>` : ""}
+          </div>
+          <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+            ${m.activeJob && !inQueuePage ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-live>Live</button>` : ""}
+            ${m.completedJobs.length > 0 ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-show>Show Output</button><button type="button" class="btn btn-sm btn-primary" data-dual-review>Review Originals…</button>` : ""}
+          </div>
+        </div>
+        <div class="dual-prog-bars">
+          <div class="dual-prog-item">
+            <div class="dual-prog-row">
+              <span class="truncate" style="min-width:0;" title="${escapeHtml(m.curTitle)}"><strong>Current Video:</strong> <span data-dual-cur-title>${escapeHtml(m.curTitle)}</span></span>
+              <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-cur-stat>${escapeHtml(m.curStat)}</span>
+            </div>
+            <div class="dual-prog-track"><div class="dual-prog-fill" data-dual-cur-fill style="width:${m.curPct.toFixed(1)}%"></div></div>
+          </div>
+          <div class="dual-prog-item">
+            <div class="dual-prog-row">
+              <span class="truncate" style="min-width:0;"><strong>Total Progress:</strong> <span data-dual-tot-title>${escapeHtml(m.totTitle)}</span></span>
+              <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-tot-stat>${escapeHtml(m.totStat)}</span>
+            </div>
+            <div class="dual-prog-track"><div class="dual-prog-fill is-total" data-dual-tot-fill style="width:${m.totPct.toFixed(1)}%"></div></div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function wireDualProgressCardActions(rootEl, q, jobs, prog) {
+    if (!rootEl) return;
+    const m = computeDualProgressMetrics(q, jobs, prog);
+    if (!m) return;
+    rootEl.querySelector("[data-dual-live]")?.addEventListener("click", () => {
+      if (m.activeJob) openLivePreviewModal(m.activeJob.id);
+    });
+    rootEl.querySelector("[data-dual-show]")?.addEventListener("click", () => {
+      if (m.completedJobs.length > 0) invoke("reveal_output", { path: m.completedJobs[0].destination_path });
+    });
+    rootEl.querySelector("[data-dual-review]")?.addEventListener("click", () => openReviewOriginalsModal(q.id));
+  }
+
+  function updateDualProgressBarsDom(q, jobs, prog) {
+    const m = computeDualProgressMetrics(q, jobs, prog);
+    if (!m) return;
+    document.querySelectorAll("[data-dual-prog-card]").forEach((card) => {
+      const cTitle = card.querySelector("[data-dual-cur-title]");
+      const cStat = card.querySelector("[data-dual-cur-stat]");
+      const cFill = card.querySelector("[data-dual-cur-fill]");
+      const tTitle = card.querySelector("[data-dual-tot-title]");
+      const tStat = card.querySelector("[data-dual-tot-stat]");
+      const tFill = card.querySelector("[data-dual-tot-fill]");
+      if (cTitle) cTitle.textContent = m.curTitle;
+      if (cStat) cStat.textContent = m.curStat;
+      if (cFill) cFill.style.width = `${m.curPct.toFixed(1)}%`;
+      if (tTitle) tTitle.textContent = m.totTitle;
+      if (tStat) tStat.textContent = m.totStat;
+      if (tFill) tFill.style.width = `${m.totPct.toFixed(1)}%`;
+    });
+  }
+
   function renderBanners(q, jobs) {
     const area = $("banner-area");
     area.innerHTML = "";
-    const ms = snapshot.morning_summary;
-    const activeSummary = ms && ms.queue_id === q.id ? ms : null;
-    const completed = jobs.filter((j) => j.status === "completed");
-
-    if (activeSummary && completed.length > 0 && activeSummary.total_input_bytes > 0) {
-      const savedBytes = Math.max(0, activeSummary.total_input_bytes - activeSummary.total_output_bytes);
-      const pct = Math.round((1 - activeSummary.total_output_bytes / activeSummary.total_input_bytes) * 100);
-      const b = document.createElement("div");
-      b.className = "banner-card ok";
-      b.innerHTML = `
-        <div>
-          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            <strong>${fmtBytes(activeSummary.total_input_bytes)} input → ${fmtBytes(activeSummary.total_output_bytes)} output</strong>
-            <span class="badge badge-ok">${pct}% smaller · ${fmtBytes(savedBytes)} saved</span>
-          </div>
-          <div class="muted tabular-nums" style="font-size:12px;margin-top:2px;">
-            ${activeSummary.completed_count} verified · ${activeSummary.kept_count} originals kept · ${activeSummary.trashed_count} moved to Trash
-          </div>
-        </div>
-        <div class="inline-row">
-          <button type="button" id="bn-show-output" class="btn btn-sm btn-secondary">Show Output</button>
-          <button type="button" id="bn-review-originals" class="btn btn-sm btn-primary">Review Originals…</button>
-        </div>
-      `;
-      b.querySelector("#bn-show-output").onclick = () => invoke("reveal_output", { path: completed[0].destination_path });
-      b.querySelector("#bn-review-originals").onclick = () => openReviewOriginalsModal(q.id);
-      area.appendChild(b);
+    const activeProg = snapshot?.active_progress && snapshot.active_progress.queue_id === q.id
+      ? snapshot.active_progress
+      : null;
+    const dualHtml = buildDualProgressCardHtml(q, jobs, activeProg, { inQueuePage: false });
+    if (dualHtml) {
+      area.innerHTML = dualHtml;
+      wireDualProgressCardActions(area, q, jobs, activeProg);
     }
 
     const otherRunning = snapshot.queues.find((oq) =>
@@ -3443,6 +3566,10 @@
 
   function updateEncodeProgressDom(progress) {
     if (!progress?.job_id) return;
+    const aq = activeQueue();
+    if (aq && progress.queue_id === aq.id) {
+      updateDualProgressBarsDom(aq, activeQueueJobs(), progress);
+    }
     const row = encodeRowNodes.get(progress.job_id);
     if (!row) return;
     const job = encodeJobsById.get(progress.job_id);
@@ -3453,6 +3580,10 @@
   }
 
   function updateQueuePageProgressDom(progress) {
+    const aq = activeQueue();
+    if (aq && progress?.queue_id === aq.id) {
+      updateDualProgressBarsDom(aq, activeQueueJobs(), progress);
+    }
     updateQueueTelemetryDom(progress);
     if (!progress?.job_id) return;
     const row = queuePageNodes.get(progress.job_id);
@@ -3616,6 +3747,8 @@
         </label>
       </div>
 
+      ${buildDualProgressCardHtml(q, tabJobs, activeProg, { inQueuePage: true })}
+
       ${isEncodingNow ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(isEncodingNow, activeProg, liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`}
 
       ${visible.length === 0 ? `
@@ -3648,6 +3781,8 @@
         }
       });
     }
+
+    wireDualProgressCardActions(el, q, tabJobs, activeProg);
 
     el.querySelector("#qp-back-videos")?.addEventListener("click", () => {
       setActiveEncodeSubView(q, "list");
