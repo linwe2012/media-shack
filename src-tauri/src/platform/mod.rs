@@ -24,16 +24,16 @@ pub struct VolumeStats {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    acquire_instance_lock, apply_process_priority, atomic_publish_no_replace,
-    check_trash_support, destination_capabilities, disk_space_for_path,
+    acquire_instance_lock, apply_process_group_priority, apply_process_priority,
+    atomic_publish_no_replace, check_trash_support, destination_capabilities, disk_space_for_path,
     move_to_recoverable_trash_verified, run_supervisor_entrypoint, spawn_supervised_ffmpeg,
     InstanceLock, PowerAssertion, SupervisedChild,
 };
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    acquire_instance_lock, apply_process_priority, atomic_publish_no_replace,
-    check_trash_support, destination_capabilities, disk_space_for_path,
+    acquire_instance_lock, apply_process_group_priority, apply_process_priority,
+    atomic_publish_no_replace, check_trash_support, destination_capabilities, disk_space_for_path,
     move_to_recoverable_trash_verified, run_supervisor_entrypoint, spawn_supervised_ffmpeg,
     InstanceLock, PowerAssertion, SupervisedChild,
 };

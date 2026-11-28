@@ -439,6 +439,13 @@ pub fn update_queue_settings(
     q.cleanup_policy = patch.cleanup_policy;
     q.full_decode_verify = patch.full_decode_verify;
     state.scheduler.db.upsert_queue(&q)?;
+    if let Ok(guard) = state.scheduler.active_encode_pid.lock() {
+        if let Some((ref active_qid, pid)) = *guard {
+            if active_qid == &q.id {
+                let _ = crate::platform::apply_process_group_priority(pid, q.priority);
+            }
+        }
+    }
     state.scheduler.emit_snapshot_changed();
     Ok(q)
 }

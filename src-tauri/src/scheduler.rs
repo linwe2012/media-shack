@@ -11,7 +11,9 @@ use crate::platform::{
     PublishOutcome,
 };
 use crate::preview::PreviewManager;
-use crate::runner::{run_ffmpeg_attempt, EncodeRunOutcome, PreviewPacketBuffer, RunEncodeParams};
+use crate::runner::{
+    run_ffmpeg_attempt_with_pid, EncodeRunOutcome, PreviewPacketBuffer, RunEncodeParams,
+};
 use crate::tools::discover_and_probe;
 use crate::verify::verify_staged_output;
 use chrono::Utc;
@@ -34,6 +36,7 @@ pub struct Scheduler {
     pub active_progress: Arc<Mutex<Option<JobProgressEvent>>>,
     pub active_speed_history: Arc<Mutex<Vec<SpeedSample>>>,
     pub active_cancel_flag: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
+    pub active_encode_pid: Arc<Mutex<Option<(String, u32)>>>,
     pub blocked_volumes: Arc<Mutex<HashMap<String, String>>>,
     pub cleanup_lock: Arc<Mutex<()>>,
     pub pending_sample: Arc<Mutex<Option<PendingSampleRequest>>>,
@@ -58,6 +61,7 @@ impl Scheduler {
             active_progress: Arc::new(Mutex::new(None)),
             active_speed_history: Arc::new(Mutex::new(Vec::new())),
             active_cancel_flag: Arc::new(Mutex::new(None)),
+            active_encode_pid: Arc::new(Mutex::new(None)),
             blocked_volumes: Arc::new(Mutex::new(HashMap::new())),
             cleanup_lock: Arc::new(Mutex::new(())),
             pending_sample: Arc::new(Mutex::new(None)),
@@ -711,7 +715,7 @@ impl Scheduler {
         let sink_arc = self.event_sink.clone();
         let preview_pipe_dir = self.previews.preview_dir.clone();
 
-        let outcome = run_ffmpeg_attempt(RunEncodeParams {
+        let outcome = run_ffmpeg_attempt_with_pid(RunEncodeParams {
             ffmpeg_path: &ffmpeg_path,
             job: &job,
             attempt_id: &attempt_id,
@@ -755,7 +759,7 @@ impl Scheduler {
                     }
                 }
             }),
-        });
+        }, Some(&self.active_encode_pid));
 
         self.previews.clear_active_encode_source();
         if let Ok(mut cf) = self.active_cancel_flag.lock() {

@@ -130,6 +130,23 @@ pub fn apply_process_priority(pid: u32, priority: ProcessPriority) -> Result<(),
     Ok(())
 }
 
+pub fn apply_process_group_priority(pgid_or_pid: u32, priority: ProcessPriority) -> Result<(), String> {
+    let nice_val: libc::c_int = match priority {
+        ProcessPriority::Background => 10,
+        ProcessPriority::BelowNormal => 5,
+        ProcessPriority::Normal => 0,
+    };
+    let rc_grp = unsafe { libc::setpriority(libc::PRIO_PGRP, pgid_or_pid as libc::id_t, nice_val) };
+    let rc_proc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pgid_or_pid as libc::id_t, nice_val) };
+    if rc_grp != 0 && rc_proc != 0 {
+        return Err(format!(
+            "setpriority(pgid={pgid_or_pid}, nice={nice_val}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 pub struct SupervisedChild {
     pub child: Child,
     pub stdin: Option<ChildStdin>,

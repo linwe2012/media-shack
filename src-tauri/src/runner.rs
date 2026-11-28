@@ -160,6 +160,13 @@ pub struct RunEncodeParams<'a> {
 }
 
 pub fn run_ffmpeg_attempt(params: RunEncodeParams<'_>) -> EncodeRunOutcome {
+    run_ffmpeg_attempt_with_pid(params, None)
+}
+
+pub fn run_ffmpeg_attempt_with_pid(
+    params: RunEncodeParams<'_>,
+    active_encode_pid: Option<&Arc<Mutex<Option<(String, u32)>>>>,
+) -> EncodeRunOutcome {
     if let Err(e) = std::fs::create_dir_all(params.staging_dir) {
         return EncodeRunOutcome::Failed {
             exit_code: None,
@@ -299,6 +306,11 @@ pub fn run_ffmpeg_attempt(params: RunEncodeParams<'_>) -> EncodeRunOutcome {
             };
         }
     };
+    if let Some(slot) = active_encode_pid {
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((params.job.queue_id.clone(), supervised.pid()));
+        }
+    }
 
     let mut stdin_opt = supervised.stdin.take();
     let stdout = supervised.stdout.take();
@@ -493,6 +505,11 @@ pub fn run_ffmpeg_attempt(params: RunEncodeParams<'_>) -> EncodeRunOutcome {
         std::thread::sleep(Duration::from_millis(120));
     };
 
+    if let Some(slot) = active_encode_pid {
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+    }
     drop(stdin_opt);
     let _saw_end = stdout_handle.join().unwrap_or(false);
     let _ = stderr_handle.join();

@@ -128,6 +128,10 @@ pub fn apply_process_priority(pid: u32, priority: ProcessPriority) -> Result<(),
     Ok(())
 }
 
+pub fn apply_process_group_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
+    apply_process_priority(pid, priority)
+}
+
 pub struct SupervisedChild {
     pub child: Child,
     pub stdin: Option<ChildStdin>,

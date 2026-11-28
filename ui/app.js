@@ -3015,6 +3015,14 @@
           <button type="button" class="pill-filter-btn ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Completed (${completedList.length})</button>
           <button type="button" class="pill-filter-btn ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Failed / Interrupted (${failedList.length})</button>
         </div>
+        <label class="inline-row muted" style="font-size:12px;gap:6px;" title="OS CPU scheduling priority for this queue's FFmpeg encodes">
+          <span>CPU Priority:</span>
+          <select id="qp-sel-priority" class="compact-sel">
+            <option value="background" ${q.priority === "background" ? "selected" : ""}>Background (Low)</option>
+            <option value="below_normal" ${q.priority === "below_normal" ? "selected" : ""}>Quiet / Below Normal</option>
+            <option value="normal" ${q.priority === "normal" ? "selected" : ""}>Normal (Full Speed)</option>
+          </select>
+        </label>
       </div>
 
       ${isEncodingNow ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(isEncodingNow, activeProg, liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`}
@@ -3062,6 +3070,12 @@
     });
     el.querySelectorAll("[data-qp-flt]").forEach((b) => {
       b.onclick = () => { queuePageFilter = b.getAttribute("data-qp-flt"); renderTabQueueView(q, tabJobs); };
+    });
+    el.querySelector("#qp-sel-priority")?.addEventListener("change", async (e) => {
+      const nextPrio = e.target.value;
+      await patchActiveQueueSettings((p) => { p.priority = nextPrio; });
+      const labels = { background: "Background (Low)", below_normal: "Quiet / Below Normal", normal: "Normal (Full Speed)" };
+      showToast(`Queue CPU priority set to ${labels[nextPrio] || nextPrio}.`, "info");
     });
     el.querySelector("#qp-resume")?.addEventListener("click", async () => {
       try {
