@@ -766,6 +766,36 @@ open -n "$TARGET" >/dev/null 2>&1 || open "$TARGET" >/dev/null 2>&1 || true
 }
 
 #[cfg(target_os = "windows")]
+fn spawn_detached_powershell(script_path: &Path, log_path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script_path)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+
+    if let Ok(lf) = File::create(log_path) {
+        if let Ok(lf_err) = lf.try_clone() {
+            cmd.stdout(std::process::Stdio::from(lf))
+                .stderr(std::process::Stdio::from(lf_err));
+        } else {
+            cmd.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        }
+    } else {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching Windows updater helper: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -878,18 +908,8 @@ Remove-Item -Path $selfScript -Force
     std::fs::write(&script_path, ps_body)
         .map_err(|e| format!("Failed writing Windows updater script: {e}"))?;
 
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    const DETACHED_PROCESS: u32 = 0x00000008;
-    std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-        .arg(&script_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .map_err(|e| format!("Failed launching Windows updater helper: {e}"))?;
+    let log_file = updates_dir.join("self-update.log");
+    spawn_detached_powershell(&script_path, &log_file)?;
 
     Ok(UpdateDownloadResult {
         downloaded_path: installer_path.to_string_lossy().to_string(),
@@ -915,7 +935,6 @@ where
 {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    const DETACHED_PROCESS: u32 = 0x00000008;
 
     let install_dir = cur_exe
         .parent()
@@ -979,13 +998,13 @@ where
     let ps_script = ps_single_quote(&script_path.to_string_lossy());
 
     let ps_body = format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
+        r#"$ErrorActionPreference = 'Continue'
 $oldPid = {pid}
 for ($i = 0; $i -lt 120; $i++) {{
   if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
   Start-Sleep -Milliseconds 250
 }}
-Start-Sleep -Milliseconds 250
+Start-Sleep -Milliseconds 300
 $stagedDir = {ps_staged_dir}
 $stagedRoot = {ps_staged_root}
 $installDir = {ps_install_dir}
@@ -996,11 +1015,19 @@ $selfScript = {ps_script}
 Get-ChildItem -LiteralPath $stagedRoot -Force | ForEach-Object {{
   if ($_.Name -ieq 'data') {{ return }}
   $dest = Join-Path $installDir $_.Name
-  if ($_.PSIsContainer) {{
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force
-  }} else {{
-    Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+  for ($try = 0; $try -lt 20; $try++) {{
+    try {{
+      if ($_.PSIsContainer) {{
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force -ErrorAction Stop
+      }} else {{
+        Copy-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
+      }}
+      break
+    }} catch {{
+      if ($try -eq 19) {{ Write-Error $_ }}
+      Start-Sleep -Milliseconds 250
+    }}
   }}
 }}
 
@@ -1020,15 +1047,8 @@ Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
     std::fs::write(&script_path, ps_body)
         .map_err(|e| format!("Failed writing portable updater script: {e}"))?;
 
-    std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-        .arg(&script_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .map_err(|e| format!("Failed launching portable updater helper: {e}"))?;
+    let log_file = updates_dir.join("self-update.log");
+    spawn_detached_powershell(&script_path, &log_file)?;
 
     Ok(UpdateDownloadResult {
         downloaded_path: zip_path.to_string_lossy().to_string(),
