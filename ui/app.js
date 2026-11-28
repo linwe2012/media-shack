@@ -3095,6 +3095,7 @@
     el.querySelector("#qp-sel-same-err")?.addEventListener("click", () => {
       sameIssueExpandable.forEach((x) => queueCheckedIds.add(x.id));
       renderTabQueueView(q, tabJobs);
+      renderSidebar();
     });
     el.querySelector("#qp-batch-resolve")?.addEventListener("click", () => {
       openBatchResolveModal(checkedRecoverable.map((x) => x.id));
@@ -3146,6 +3147,7 @@
       if (e.target.checked) removableVisible.forEach((j) => queueCheckedIds.add(j.id));
       else removableVisible.forEach((j) => queueCheckedIds.delete(j.id));
       renderTabQueueView(q, tabJobs);
+      renderSidebar();
     });
 
     queuePageNodes = new Map();
@@ -3227,6 +3229,7 @@
         if (ev.target.checked) queueCheckedIds.add(j.id);
         else queueCheckedIds.delete(j.id);
         renderTabQueueView(q, tabJobs);
+        renderSidebar();
       });
       tr.querySelector(".qp-mv-up")?.addEventListener("click", async () => {
         const ids = (snapshot.jobs || []).filter((x) => x.queue_id === j.queue_id).map((x) => x.id);
@@ -4259,10 +4262,22 @@
       selProf.appendChild(opt);
     }
 
-    const checkedWait = jobs.filter((j) => checkedJobIds.has(j.id) && ["queued", "ready", "needs_attention", "interrupted", "failed", "canceled"].includes(j.status)).length;
-    const waitCount = jobs.filter((j) => ["queued", "ready", "needs_attention", "interrupted", "failed", "canceled"].includes(j.status)).length;
-    $("btn-apply-waiting").textContent = checkedWait > 0 ? `Apply to ${checkedWait} selected` : `Apply to ${waitCount} waiting`;
-    $("btn-apply-waiting").disabled = waitCount === 0;
+    const pendingEditStatuses = ["listed", "queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
+    const subView = getActiveEncodeSubView(q);
+    const activeSet = subView === "queue" ? queueCheckedIds : checkedJobIds;
+    const checkedWait = jobs.filter((j) => activeSet.has(j.id) && pendingEditStatuses.includes(j.status)).length;
+    const waitCount = subView === "queue"
+      ? jobs.filter((j) => j.status !== "listed" && pendingEditStatuses.includes(j.status)).length
+      : jobs.filter((j) => pendingEditStatuses.includes(j.status)).length;
+    $("btn-apply-waiting").textContent = checkedWait > 0
+      ? `Apply to ${checkedWait} selected`
+      : `Apply to ${waitCount} ${subView === "queue" ? "queued" : "waiting"}`;
+    $("btn-apply-waiting").disabled = checkedWait === 0 && waitCount === 0;
+    if ($("lbl-apply-waiting-hint")) {
+      $("lbl-apply-waiting-hint").textContent = checkedWait > 0
+        ? `${checkedWait} selected in ${subView === "queue" ? "Queue" : "Video List"}`
+        : "Applies to new drops · batch-update";
+    }
 
     const r = q.recipe;
     $("sel-family").value = r.family;
@@ -4371,9 +4386,42 @@
     }
     schedulePreflightPreview(q, outCfg);
 
+    const keepOrigLater = isReplace
+      ? (outCfg.replace_behavior || "auto_delete_original") === "keep_for_comparison"
+      : q.cleanup_policy !== "trash_after_each_file";
+    if ($("chk-keep-original-later")) $("chk-keep-original-later").checked = keepOrigLater;
+    if ($("lbl-keep-original-sub")) {
+      $("lbl-keep-original-sub").textContent = isReplace
+        ? (keepOrigLater ? "Stages replacement so you can compare before swapping" : "Auto-replaces & removes original after verify")
+        : (keepOrigLater ? "Keeps source files so you can compare & delete or revert later" : "Auto-moves verified originals to Trash");
+    }
+
     $("sel-cleanup-policy").value = q.cleanup_policy;
     $("chk-min-savings").checked = q.min_savings_enabled;
     $("inp-min-savings-pct").value = q.min_savings_pct;
+    if ($("inp-min-savings-mb") && document.activeElement !== $("inp-min-savings-mb")) {
+      $("inp-min-savings-mb").value = q.min_savings_mb || 0;
+    }
+    document.querySelectorAll("[data-savings-preset]").forEach((btn) => {
+      const [pVal, mVal] = (btn.getAttribute("data-savings-preset") || "").split(":").map(Number);
+      btn.classList.toggle(
+        "active",
+        Boolean(q.min_savings_enabled) && Number(q.min_savings_pct) === pVal && Number(q.min_savings_mb || 0) === mVal
+      );
+    });
+    const completedAll = jobs.filter((j) => j.status === "completed");
+    const completedKept = completedAll.filter((j) => j.cleanup_outcome !== "trashed");
+    const recoverableJobs = jobs.filter((j) => isPublishRecoverableJob(j));
+    if ($("btn-side-review-originals")) {
+      $("btn-side-review-originals").textContent = completedKept.length > 0
+        ? `Choose / Delete Originals (${completedKept.length})…`
+        : `Review Originals (${completedAll.length})…`;
+      $("btn-side-review-originals").disabled = completedAll.length === 0;
+    }
+    if ($("btn-side-resolve-staged")) {
+      $("btn-side-resolve-staged").classList.toggle("hidden", recoverableJobs.length === 0);
+      $("btn-side-resolve-staged").textContent = `Compare Staged (${recoverableJobs.length})…`;
+    }
     $("sel-priority").value = q.priority;
     $("sel-error-policy").value = q.error_policy;
     $("chk-recursive").checked = q.recursive_import;
@@ -5145,7 +5193,7 @@
     const patch = {
       recipe: { ...q.recipe }, priority: q.priority, recursive_import: q.recursive_import, destination_root: q.destination_root,
       output_config: { ...defaultOutputConfig(), ...(q.output_config || {}) },
-      keep_awake: q.keep_awake, error_policy: q.error_policy, min_savings_enabled: q.min_savings_enabled, min_savings_pct: q.min_savings_pct,
+      keep_awake: q.keep_awake, error_policy: q.error_policy, min_savings_enabled: q.min_savings_enabled, min_savings_pct: q.min_savings_pct, min_savings_mb: q.min_savings_mb || 0,
       cleanup_policy: q.cleanup_policy, full_decode_verify: q.full_decode_verify,
     };
     mutator(patch);
@@ -5294,52 +5342,107 @@
     } catch (err) {
       return showToast(String(err), "warn");
     }
+    const qObj = (snapshot.queues || []).find((x) => x.id === queueId);
     const selectedIds = new Set();
     let isRunning = false;
-    const isRowSelectable = (c) => c.eligible && c.cleanup_outcome !== "trashed" && !isProtectedSource(c.source_path);
-    const selectableIds = candidates.filter(isRowSelectable).map((c) => c.job_id);
+    let ruleMinPct = qObj && qObj.min_savings_enabled ? Number(qObj.min_savings_pct ?? 5) : 5;
+    let ruleMinMb = qObj && qObj.min_savings_enabled ? Number(qObj.min_savings_mb ?? 50) : 50;
+
+    const isRowDeletable = (c) => c.eligible && c.cleanup_outcome !== "trashed" && !isProtectedSource(c.source_path);
+    const isRowRevertable = (c) => c.cleanup_outcome !== "trashed" && c.source_path !== c.output_path;
+    const isRowSelectable = (c) => isRowDeletable(c) || isRowRevertable(c);
+    const candStats = (c) => {
+      const savedBytes = Number(c.input_bytes || 0) - Number(c.output_bytes || 0);
+      const savedPct = c.input_bytes > 0 ? (savedBytes / c.input_bytes) * 100 : 0;
+      const savedMb = savedBytes / 1048576;
+      const passes = savedBytes > 0 && savedPct >= ruleMinPct && savedMb >= ruleMinMb;
+      return { savedBytes, savedPct, savedMb, passes };
+    };
 
     const draw = () => {
       const wrap = document.createElement("div");
+      const selectableIds = candidates.filter(isRowSelectable).map((c) => c.job_id);
+      const winnerIds = candidates.filter((c) => isRowDeletable(c) && candStats(c).passes).map((c) => c.job_id);
+      const underIds = candidates.filter((c) => isRowRevertable(c) && !candStats(c).passes).map((c) => c.job_id);
+
       const selectedCands = candidates.filter((c) => selectedIds.has(c.job_id));
-      const totalSelectedBytes = selectedCands.reduce((acc, c) => acc + c.input_bytes, 0);
-      const nonTrashCount = selectedCands.filter((c) => !c.trash_supported).length;
+      const selectedDeletable = selectedCands.filter(isRowDeletable);
+      const selectedRevertable = selectedCands.filter(isRowRevertable);
+      const totalDeleteOrigBytes = selectedDeletable.reduce((acc, c) => acc + c.input_bytes, 0);
+      const totalRevertOutBytes = selectedRevertable.reduce((acc, c) => acc + c.output_bytes, 0);
+      const nonTrashCount = selectedDeletable.filter((c) => !c.trash_supported).length;
+
       wrap.innerHTML = `
         <div class="inline-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
-          <p style="font-size:12px;margin:0;">Select verified originals to delete. Recoverable OS Trash is used where supported; network / exFAT volumes delete permanently only on your confirmation.</p>
+          <p style="font-size:12px;margin:0;">Choose which completed files keep the new encode (delete original) or switch back to the original (remove encoded file).</p>
           <div class="inline-row" style="gap:6px;">
-            <button type="button" id="rev-select-all" class="btn btn-sm btn-secondary" ${isRunning || selectableIds.length === 0 ? "disabled" : ""}>Select All (${selectableIds.length})</button>
+            <button type="button" id="rev-select-all" class="btn btn-sm btn-secondary" ${isRunning || selectableIds.length === 0 ? "disabled" : ""}>All (${selectableIds.length})</button>
             <button type="button" id="rev-clear-all" class="btn btn-sm btn-ghost" ${isRunning || selectedIds.size === 0 ? "disabled" : ""}>Clear</button>
+          </div>
+        </div>
+        <div class="resolve-card" style="margin-bottom:8px;">
+          <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div class="inline-row" style="gap:6px;flex-wrap:wrap;font-size:12px;">
+              <strong>Batch Selection Rule:</strong>
+              <span>Keep new if saved ≥</span>
+              <input id="rev-rule-pct" type="number" min="0" max="95" step="1" value="${ruleMinPct}" class="pct-inline-inp" ${isRunning ? "disabled" : ""} />%
+              <span>AND ≥</span>
+              <input id="rev-rule-mb" type="number" min="0" max="50000" step="1" value="${ruleMinMb}" class="pct-inline-inp" style="width:56px;" ${isRunning ? "disabled" : ""} /> MB
+            </div>
+            <div class="out-preset-chips">
+              <button type="button" class="out-chip-btn ${ruleMinPct === 5 && ruleMinMb === 50 ? "active" : ""}" data-rev-preset="5:50" ${isRunning ? "disabled" : ""}>5% &amp; 50 MB</button>
+              <button type="button" class="out-chip-btn ${ruleMinPct === 5 && ruleMinMb === 5 ? "active" : ""}" data-rev-preset="5:5" ${isRunning ? "disabled" : ""}>5% &amp; 5 MB</button>
+              <button type="button" class="out-chip-btn ${ruleMinPct === 0 && ruleMinMb === 0 ? "active" : ""}" data-rev-preset="0:0" ${isRunning ? "disabled" : ""}>Larger only (&gt; 0%)</button>
+            </div>
+          </div>
+          <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;">
+            <span class="muted">${winnerIds.length} pass (keep new) · ${underIds.length} underperform or grew larger (revert to original)</span>
+            <div class="inline-row" style="gap:6px;">
+              <button type="button" id="rev-sel-winners" class="btn btn-sm btn-secondary" ${isRunning || winnerIds.length === 0 ? "disabled" : ""}>Select Winners (${winnerIds.length})</button>
+              <button type="button" id="rev-sel-under" class="btn btn-sm btn-secondary" ${isRunning || underIds.length === 0 ? "disabled" : ""}>Select Underperformers (${underIds.length})</button>
+            </div>
           </div>
         </div>
         <div id="rev-progress-card" class="resolve-card hidden" style="margin-bottom:8px;">
           <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-            <strong id="rev-prog-title">Deleting originals…</strong>
+            <strong id="rev-prog-title">Processing…</strong>
             <span id="rev-prog-pct" class="muted tabular-nums">0%</span>
           </div>
           <div style="height:6px;border-radius:999px;background:var(--surface-2);overflow:hidden;margin:6px 0;">
-            <div id="rev-prog-fill" style="height:100%;width:0%;background:var(--err);transition:width .15s ease;"></div>
+            <div id="rev-prog-fill" style="height:100%;width:0%;background:var(--accent);transition:width .15s ease;"></div>
           </div>
           <div id="rev-prog-detail" class="muted truncate" style="font-size:11px;">Preparing…</div>
         </div>`;
 
       const tbl = document.createElement("table");
       tbl.className = "table-simple";
-      tbl.innerHTML = `<thead><tr><th>Delete</th><th>Source</th><th>Original → Output</th><th>Status</th></tr></thead><tbody></tbody>`;
+      tbl.innerHTML = `<thead><tr><th>Pick</th><th>Source</th><th>Original → Output</th><th>Savings &amp; Rule</th><th>Status</th></tr></thead><tbody></tbody>`;
       const tbody = tbl.querySelector("tbody");
       for (const c of candidates) {
         const prot = isProtectedSource(c.source_path);
         const canSelect = isRowSelectable(c) && !isRunning;
+        const st = candStats(c);
         const tr = document.createElement("tr");
         let statusHtml = "";
-        if (prot) statusHtml = "Protected ★ Locked";
-        else if (c.cleanup_outcome === "trashed") statusHtml = "Deleted / Trashed";
+        if (c.cleanup_outcome === "trashed") statusHtml = "Original Deleted / Trashed";
+        else if (prot) statusHtml = "Protected ★ (revertable)";
         else if (!c.eligible) statusHtml = escapeHtml(c.ineligibility_reason || "Ineligible");
         else if (!c.trash_supported) statusHtml = `${escapeHtml(c.codec_label)} · <span style="color:var(--warn);">Direct delete (no OS Trash)</span>`;
         else statusHtml = `${escapeHtml(c.codec_label)} · OS Trash`;
+
+        let savingsHtml = "";
+        if (st.savedBytes <= 0) {
+          savingsHtml = `<span style="color:var(--err);font-weight:600;">+${fmtBytes(Math.abs(st.savedBytes))} larger</span> · <span class="badge badge-warn">Revert</span>`;
+        } else if (st.passes) {
+          savingsHtml = `<span style="color:var(--ok);font-weight:600;">-${fmtBytes(st.savedBytes)} (${st.savedPct.toFixed(1)}%)</span> · <span class="badge badge-ok">Keep New</span>`;
+        } else {
+          savingsHtml = `<span style="color:var(--warn);font-weight:600;">-${fmtBytes(st.savedBytes)} (${st.savedPct.toFixed(1)}%)</span> · <span class="badge badge-warn">&lt; Rule</span>`;
+        }
+
         tr.innerHTML = `<td><input type="checkbox" ${selectedIds.has(c.job_id) ? "checked" : ""} ${canSelect ? "" : "disabled"}/></td>
-          <td class="mono truncate" style="max-width:210px;" title="${escapeHtml(c.source_path)}">${escapeHtml(c.source_path)}</td>
+          <td class="mono truncate" style="max-width:220px;" title="${escapeHtml(c.source_path)}">${escapeHtml(c.source_path)}</td>
           <td class="tabular-nums">${fmtBytes(c.input_bytes)} → ${fmtBytes(c.output_bytes)}</td>
+          <td class="tabular-nums">${savingsHtml}</td>
           <td>${statusHtml}</td>`;
         tr.querySelector("input").addEventListener("change", (e) => {
           if (e.target.checked) selectedIds.add(c.job_id);
@@ -5349,66 +5452,121 @@
         tbody.appendChild(tr);
       }
       wrap.appendChild(tbl);
+
       const actionLabel = nonTrashCount > 0
-        ? `Delete ${selectedIds.size} selected (${fmtBytes(totalSelectedBytes)}; ${nonTrashCount} permanent)`
-        : `Move ${selectedIds.size} selected (${fmtBytes(totalSelectedBytes)}) to Trash`;
-      openModalEl("Review Originals", wrap, [
-        { label: "Keep remaining & Close", cls: "btn btn-primary", disabled: isRunning, onClick: closeModal },
+        ? `Delete ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)}; ${nonTrashCount} perm)`
+        : `Trash ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)})`;
+
+      const runWithProgress = async (titlePrefix, fn) => {
+        if (isRunning) return;
+        isRunning = true;
+        wrap.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
+        const pCard = wrap.querySelector("#rev-progress-card");
+        const pTitle = wrap.querySelector("#rev-prog-title");
+        const pPct = wrap.querySelector("#rev-prog-pct");
+        const pFill = wrap.querySelector("#rev-prog-fill");
+        const pDet = wrap.querySelector("#rev-prog-detail");
+        if (pTitle) pTitle.textContent = titlePrefix;
+        pCard?.classList.remove("hidden");
+        let unlisten = null;
+        try {
+          unlisten = await event.listen("review_originals_progress", (ev) => {
+            const p = ev.payload || {};
+            const tot = Math.max(1, p.total || selectedIds.size);
+            const done = Math.min(tot, p.done || 0);
+            const pct = Math.round((done / tot) * 100);
+            if (pTitle) pTitle.textContent = `${titlePrefix} ${done} / ${tot}… (${p.succeeded || 0} done${p.failed ? `, ${p.failed} failed` : ""})`;
+            if (pPct) pPct.textContent = `${pct}%`;
+            if (pFill) pFill.style.width = `${pct}%`;
+            if (pDet) pDet.textContent = p.current_file ? `Working on ${p.current_file}…` : "";
+          });
+          await fn();
+        } catch (err) {
+          isRunning = false;
+          showToast(String(err), "warn");
+          draw();
+        } finally {
+          if (unlisten) unlisten();
+        }
+      };
+
+      openModalEl("Review Originals & Savings", wrap, [
+        { label: "Keep remaining & Close", cls: "btn", disabled: isRunning, onClick: closeModal },
+        {
+          label: `Switch ${selectedRevertable.length} → Keep Original (${fmtBytes(totalRevertOutBytes)})`,
+          cls: "btn btn-secondary",
+          disabled: isRunning || selectedRevertable.length === 0,
+          onClick: async () => {
+            const passingCount = selectedRevertable.filter((c) => candStats(c).passes).length;
+            const warnExtra = passingCount > 0 ? `\n\nNote: ${passingCount} selected file(s) actually met your savings rule.` : "";
+            const ok = window.confirm(
+              `Delete ${selectedRevertable.length} encoded output file(s) (${fmtBytes(totalRevertOutBytes)}) and keep the original source files instead?${warnExtra}`
+            );
+            if (!ok) return;
+            await runWithProgress("Switching back to original", async () => {
+              const res = await invoke("revert_jobs_to_original", { jobIds: selectedRevertable.map((c) => c.job_id) });
+              const errs = (res || []).filter((r) => r[1] && r[1].Err).map((r) => r[1].Err);
+              const okCnt = (res || []).length - errs.length;
+              await refreshSnapshot();
+              if (errs.length > 0) showToast(`Reverted ${okCnt}/${res.length}: ${errs[0]}`, "warn");
+              else showToast(`Kept original & removed ${okCnt} encoded output(s).`, "success");
+              openReviewOriginalsModal(queueId);
+            });
+          },
+        },
         {
           label: actionLabel,
           cls: "btn btn-danger",
-          disabled: isRunning || selectedIds.size === 0,
+          disabled: isRunning || selectedDeletable.length === 0,
           onClick: async () => {
-            if (isRunning) return;
             if (nonTrashCount > 0) {
               const ok = window.confirm(
                 `${nonTrashCount} selected original(s) are on a network or non-Trash volume and will be PERMANENTLY deleted after verifying the encoded outputs. Continue?`
               );
               if (!ok) return;
             }
-            isRunning = true;
-            wrap.querySelectorAll("button, input").forEach((el) => { el.disabled = true; });
-            const pCard = wrap.querySelector("#rev-progress-card");
-            const pTitle = wrap.querySelector("#rev-prog-title");
-            const pPct = wrap.querySelector("#rev-prog-pct");
-            const pFill = wrap.querySelector("#rev-prog-fill");
-            const pDet = wrap.querySelector("#rev-prog-detail");
-            pCard?.classList.remove("hidden");
-            let unlisten = null;
-            try {
-              unlisten = await event.listen("review_originals_progress", (ev) => {
-                const p = ev.payload || {};
-                const tot = Math.max(1, p.total || selectedIds.size);
-                const done = Math.min(tot, p.done || 0);
-                const pct = Math.round((done / tot) * 100);
-                if (pTitle) pTitle.textContent = `Deleting ${done} / ${tot}… (${p.succeeded || 0} done${p.failed ? `, ${p.failed} failed` : ""})`;
-                if (pPct) pPct.textContent = `${pct}%`;
-                if (pFill) pFill.style.width = `${pct}%`;
-                if (pDet) pDet.textContent = p.current_file ? `Working on ${p.current_file}…` : "";
-              });
+            await runWithProgress("Deleting originals", async () => {
               const res = await invoke("trash_selected_originals", {
-                jobIds: Array.from(selectedIds),
+                jobIds: selectedDeletable.map((c) => c.job_id),
                 allowPermanentDelete: nonTrashCount > 0,
               });
               const errs = (res || []).filter((r) => r[1] && r[1].Err).map((r) => r[1].Err);
               const okCnt = (res || []).length - errs.length;
               await refreshSnapshot();
-              if (errs.length > 0) {
-                showToast(`Deleted ${okCnt}/${res.length} original(s): ${errs[0]}`, "warn");
-              } else {
-                showToast(`Deleted ${okCnt} verified original(s).`, "success");
-              }
+              if (errs.length > 0) showToast(`Deleted ${okCnt}/${res.length} original(s): ${errs[0]}`, "warn");
+              else showToast(`Deleted ${okCnt} verified original(s).`, "success");
               openReviewOriginalsModal(queueId);
-            } catch (err) {
-              isRunning = false;
-              showToast(String(err), "warn");
-              draw();
-            } finally {
-              if (unlisten) unlisten();
-            }
+            });
           },
         },
-      ]);
+      ], { wide: true });
+
+      wrap.querySelector("#rev-rule-pct")?.addEventListener("change", (e) => {
+        ruleMinPct = Math.max(0, Math.min(95, Number(e.target.value) || 0));
+        draw();
+      });
+      wrap.querySelector("#rev-rule-mb")?.addEventListener("change", (e) => {
+        ruleMinMb = Math.max(0, Number(e.target.value) || 0);
+        draw();
+      });
+      wrap.querySelectorAll("[data-rev-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const [pVal, mVal] = (btn.getAttribute("data-rev-preset") || "5:50").split(":").map(Number);
+          ruleMinPct = pVal;
+          ruleMinMb = mVal;
+          draw();
+        });
+      });
+      wrap.querySelector("#rev-sel-winners")?.addEventListener("click", () => {
+        selectedIds.clear();
+        winnerIds.forEach((id) => selectedIds.add(id));
+        draw();
+      });
+      wrap.querySelector("#rev-sel-under")?.addEventListener("click", () => {
+        selectedIds.clear();
+        underIds.forEach((id) => selectedIds.add(id));
+        draw();
+      });
       wrap.querySelector("#rev-select-all")?.addEventListener("click", () => {
         selectableIds.forEach((id) => selectedIds.add(id));
         draw();
@@ -6690,10 +6848,31 @@
 
   $("sel-profile").onchange = (e) => { if (e.target.value) invoke("select_profile_for_queue", { queueId: activeQueue().id, profileId: e.target.value }); };
   $("btn-profile-menu").onclick = openProfilesModal;
-  $("btn-apply-waiting").onclick = () => {
+  $("btn-apply-waiting").onclick = async () => {
     const q = activeQueue();
-    const checkedWaiting = activeQueueJobs().filter((j) => checkedJobIds.has(j.id) && ["listed", "queued", "ready", "needs_attention", "interrupted", "failed", "canceled"].includes(j.status)).map((j) => j.id);
-    invoke("apply_queue_settings_to_waiting", { queueId: q.id, jobIds: checkedWaiting.length > 0 ? checkedWaiting : null });
+    if (!q) return;
+    const pendingStatuses = ["listed", "queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
+    const subView = getActiveEncodeSubView(q);
+    const qJobs = activeQueueJobs();
+    const activeSet = subView === "queue" ? queueCheckedIds : checkedJobIds;
+    const checkedWaiting = qJobs.filter((j) => activeSet.has(j.id) && pendingStatuses.includes(j.status)).map((j) => j.id);
+    const fallbackQueued = subView === "queue"
+      ? qJobs.filter((j) => j.status !== "listed" && pendingStatuses.includes(j.status)).map((j) => j.id)
+      : null;
+    const targetIds = checkedWaiting.length > 0 ? checkedWaiting : fallbackQueued;
+    const btn = $("btn-apply-waiting");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Applying…";
+    try {
+      const updated = await invoke("apply_queue_settings_to_waiting", { queueId: q.id, jobIds: targetIds });
+      showToast(`Applied queue settings to ${updated} item(s).`, "success");
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      btn.textContent = prevText;
+      renderSidebar();
+    }
   };
 
   $("rng-crf").oninput = (e) => { $("inp-crf").value = e.target.value; };
@@ -6773,9 +6952,39 @@
       invoke("set_volume_reserve", { volumeId: vol.volume_id, mountHint: vol.mount_point, reserveBytes: Math.round((Number(val) || 0) * 1024 ** 3) });
     });
   };
+  $("chk-keep-original-later")?.addEventListener("change", (e) => {
+    const keep = Boolean(e.target.checked);
+    patchActiveQueueSettings((p) => {
+      const mode = p.output_config?.mode || "template_folder";
+      if (mode === "replace_original") {
+        p.output_config = { ...(p.output_config || defaultOutputConfig()), replace_behavior: keep ? "keep_for_comparison" : "auto_delete_original" };
+      } else {
+        p.cleanup_policy = keep ? "review_after_completion" : "trash_after_each_file";
+      }
+    });
+  });
   $("sel-cleanup-policy").onchange = (e) => patchActiveQueueSettings((p) => { p.cleanup_policy = e.target.value; });
   $("chk-min-savings").onchange = (e) => patchActiveQueueSettings((p) => { p.min_savings_enabled = e.target.checked; });
   $("inp-min-savings-pct").onchange = (e) => patchActiveQueueSettings((p) => { p.min_savings_pct = Number(e.target.value); });
+  $("inp-min-savings-mb")?.addEventListener("change", (e) => patchActiveQueueSettings((p) => { p.min_savings_mb = Math.max(0, Number(e.target.value) || 0); }));
+  document.querySelectorAll("[data-savings-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const [pVal, mVal] = (btn.getAttribute("data-savings-preset") || "5:50").split(":").map(Number);
+      patchActiveQueueSettings((p) => {
+        p.min_savings_enabled = true;
+        p.min_savings_pct = pVal;
+        p.min_savings_mb = mVal;
+      });
+    });
+  });
+  $("btn-side-review-originals")?.addEventListener("click", () => {
+    const q = activeQueue();
+    if (q) openReviewOriginalsModal(q.id);
+  });
+  $("btn-side-resolve-staged")?.addEventListener("click", () => {
+    const ids = activeQueueJobs().filter((j) => isPublishRecoverableJob(j)).map((j) => j.id);
+    if (ids.length > 0) openBatchResolveModal(ids);
+  });
   $("sel-priority").onchange = (e) => patchActiveQueueSettings((p) => { p.priority = e.target.value; });
   $("sel-error-policy").onchange = (e) => patchActiveQueueSettings((p) => { p.error_policy = e.target.value; });
   $("chk-recursive").onchange = (e) => patchActiveQueueSettings((p) => { p.recursive_import = e.target.checked; });

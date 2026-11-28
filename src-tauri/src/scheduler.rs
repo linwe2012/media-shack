@@ -914,15 +914,26 @@ impl Scheduler {
             let max_allowed_bps = 10_000u128.saturating_sub(threshold_bps);
             let lhs = (report.output_bytes as u128) * 10_000u128;
             let rhs = (job.input_bytes as u128) * max_allowed_bps;
-            if lhs > rhs {
+            let pct_failed = lhs > rhs;
+            let min_saved_bytes = (job.min_savings_mb.max(0.0) * 1_048_576.0).round() as u64;
+            let actual_saved_bytes = job.input_bytes.saturating_sub(report.output_bytes);
+            let mb_failed = min_saved_bytes > 0 && actual_saved_bytes < min_saved_bytes;
+            if pct_failed || mb_failed {
                 let _ = std::fs::remove_file(partial_path);
                 let _ = std::fs::remove_dir_all(staging_dir);
                 job.status = JobStatus::BelowSavingsTarget;
                 job.output_bytes = Some(report.output_bytes);
-                job.status_reason = Some(format!(
-                    "Below savings target ({:.1}% required) · original kept",
-                    job.min_savings_pct
-                ));
+                job.status_reason = Some(if job.min_savings_mb > 0.0 {
+                    format!(
+                        "Below savings target ({:.1}% & {:.0} MB required) · original kept",
+                        job.min_savings_pct, job.min_savings_mb
+                    )
+                } else {
+                    format!(
+                        "Below savings target ({:.1}% required) · original kept",
+                        job.min_savings_pct
+                    )
+                });
                 job.cleanup_outcome = CleanupOutcome::Kept;
                 job.diagnostics = Some(diagnostics.to_string());
                 job.updated_at = Utc::now().timestamp();

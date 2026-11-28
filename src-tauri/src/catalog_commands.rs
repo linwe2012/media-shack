@@ -911,6 +911,7 @@ pub fn transcode_enqueue_from_catalog(
             full_decode_verified: false,
             min_savings_enabled: q.min_savings_enabled,
             min_savings_pct: q.min_savings_pct,
+            min_savings_mb: q.min_savings_mb,
             tool_versions: None,
             current_attempt_id: None,
             created_at: now,

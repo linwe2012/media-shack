@@ -621,6 +621,32 @@ impl Database {
             )
             .map_err(|e| format!("Schema reconcile job output_mode failed: {e}"))?;
         }
+        let has_queue_min_mb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('queues') WHERE name = 'min_savings_mb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_queue_min_mb == 0 {
+            conn.execute_batch(
+                "ALTER TABLE queues ADD COLUMN min_savings_mb REAL NOT NULL DEFAULT 0.0;",
+            )
+            .map_err(|e| format!("Schema reconcile queue min_savings_mb failed: {e}"))?;
+        }
+        let has_job_min_mb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'min_savings_mb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_job_min_mb == 0 {
+            conn.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN min_savings_mb REAL NOT NULL DEFAULT 0.0;",
+            )
+            .map_err(|e| format!("Schema reconcile job min_savings_mb failed: {e}"))?;
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS repair_sessions (
                  queue_id TEXT PRIMARY KEY REFERENCES queues(id) ON DELETE CASCADE,
@@ -862,7 +888,8 @@ impl Database {
                         priority, recursive_import, destination_root, keep_awake,
                         error_policy, min_savings_enabled, min_savings_pct,
                         cleanup_policy, full_decode_verify, is_running, is_paused,
-                        pause_after_current, waiting_reason, tab_type, output_config_json
+                        pause_after_current, waiting_reason, tab_type, output_config_json,
+                        min_savings_mb
                  FROM queues ORDER BY tab_order ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -898,6 +925,7 @@ impl Database {
                         .unwrap_or(ErrorPolicy::Continue),
                     min_savings_enabled: r.get::<_, i64>(11)? != 0,
                     min_savings_pct: r.get(12)?,
+                    min_savings_mb: r.get::<_, Option<f64>>(21)?.unwrap_or(0.0),
                     cleanup_policy: serde_json::from_str(&format!("\"{clean_s}\""))
                         .unwrap_or(CleanupPolicy::KeepOriginals),
                     full_decode_verify: r.get::<_, i64>(14)? != 0,
@@ -939,10 +967,10 @@ impl Database {
             "INSERT INTO queues (
                 id, name, tab_order, tab_type, profile_id, profile_name, recipe_json,
                 priority, recursive_import, destination_root, output_config_json, keep_awake,
-                error_policy, min_savings_enabled, min_savings_pct,
+                error_policy, min_savings_enabled, min_savings_pct, min_savings_mb,
                 cleanup_policy, full_decode_verify, is_running, is_paused,
                 pause_after_current, waiting_reason
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 tab_order = excluded.tab_order,
@@ -958,6 +986,7 @@ impl Database {
                 error_policy = excluded.error_policy,
                 min_savings_enabled = excluded.min_savings_enabled,
                 min_savings_pct = excluded.min_savings_pct,
+                min_savings_mb = excluded.min_savings_mb,
                 cleanup_policy = excluded.cleanup_policy,
                 full_decode_verify = excluded.full_decode_verify,
                 is_running = excluded.is_running,
@@ -980,6 +1009,7 @@ impl Database {
                 err_s,
                 q.min_savings_enabled as i64,
                 q.min_savings_pct,
+                q.min_savings_mb,
                 clean_s,
                 q.full_decode_verify as i64,
                 q.is_running as i64,
@@ -1071,7 +1101,8 @@ impl Database {
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb
                  FROM jobs WHERE queue_id = ?1 ORDER BY position ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -1103,7 +1134,8 @@ impl Database {
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb
                  FROM jobs ORDER BY queue_id ASC, position ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -1135,7 +1167,8 @@ impl Database {
                         (SELECT pi.staged_size FROM publish_intents pi
                          WHERE pi.job_id = jobs.id
                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
-                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb
                  FROM jobs WHERE id = ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -1159,6 +1192,7 @@ impl Database {
                 let rep_beh_s: Option<String> = r.get(35)?;
                 let staged_raw: Option<String> = r.get(36)?;
                 let staged_sz_raw: Option<i64> = r.get(37)?;
+                let min_savings_mb: f64 = r.get::<_, Option<f64>>(38)?.unwrap_or(0.0);
                 let staged_fs_len = staged_raw
                     .as_deref()
                     .and_then(|p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()));
@@ -1212,6 +1246,7 @@ impl Database {
                     full_decode_verified: r.get::<_, i64>(25)? != 0,
                     min_savings_enabled: r.get::<_, i64>(26)? != 0,
                     min_savings_pct: r.get(27)?,
+                    min_savings_mb,
                     tool_versions: r.get(28)?,
                     current_attempt_id: r.get(29)?,
                     created_at: r.get(30)?,
@@ -1265,14 +1300,14 @@ impl Database {
                 probe_json, plan_json, input_bytes, output_bytes, error_stage,
                 error_message, diagnostics, cleanup_policy, cleanup_outcome,
                 cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                min_savings_pct, tool_versions, current_attempt_id, created_at,
+                min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, created_at,
                 updated_at, completed_at, output_fingerprint_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36
+                ?33, ?34, ?35, ?36, ?37
             )
             ON CONFLICT(id) DO UPDATE SET
                 queue_id = excluded.queue_id,
@@ -1304,6 +1339,7 @@ impl Database {
                 full_decode_verified = excluded.full_decode_verified,
                 min_savings_enabled = excluded.min_savings_enabled,
                 min_savings_pct = excluded.min_savings_pct,
+                min_savings_mb = excluded.min_savings_mb,
                 tool_versions = excluded.tool_versions,
                 current_attempt_id = excluded.current_attempt_id,
                 updated_at = excluded.updated_at,
@@ -1340,6 +1376,7 @@ impl Database {
                 j.full_decode_verified as i64,
                 j.min_savings_enabled as i64,
                 j.min_savings_pct,
+                j.min_savings_mb,
                 j.tool_versions,
                 j.current_attempt_id,
                 j.created_at,

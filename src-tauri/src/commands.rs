@@ -92,6 +92,7 @@ pub fn create_queue_tab(
         error_policy: ErrorPolicy::Continue,
         min_savings_enabled: false,
         min_savings_pct: 15.0,
+        min_savings_mb: 0.0,
         cleanup_policy: CleanupPolicy::KeepOriginals,
         full_decode_verify: false,
         is_running: false,
@@ -406,6 +407,8 @@ pub struct QueueSettingsPatch {
     pub error_policy: ErrorPolicy,
     pub min_savings_enabled: bool,
     pub min_savings_pct: f64,
+    #[serde(default)]
+    pub min_savings_mb: f64,
     pub cleanup_policy: CleanupPolicy,
     pub full_decode_verify: bool,
 }
@@ -435,7 +438,8 @@ pub fn update_queue_settings(
     q.keep_awake = patch.keep_awake;
     q.error_policy = patch.error_policy;
     q.min_savings_enabled = patch.min_savings_enabled;
-    q.min_savings_pct = patch.min_savings_pct.clamp(1.0, 95.0);
+    q.min_savings_pct = patch.min_savings_pct.clamp(0.0, 95.0);
+    q.min_savings_mb = patch.min_savings_mb.max(0.0).min(100_000.0);
     q.cleanup_policy = patch.cleanup_policy;
     q.full_decode_verify = patch.full_decode_verify;
     state.scheduler.db.upsert_queue(&q)?;
@@ -451,79 +455,86 @@ pub fn update_queue_settings(
 }
 
 #[tauri::command]
-pub fn apply_queue_settings_to_waiting(
+pub async fn apply_queue_settings_to_waiting(
     state: State<'_, AppState>,
     queue_id: String,
     job_ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    apply_output_regex_to_stem("check", &q.output_config)?;
-    let ffprobe_opt = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
-    let all_jobs = state.scheduler.db.list_all_jobs()?;
-    let mut reserved: HashSet<String> = all_jobs
-        .iter()
-        .map(|j| j.destination_path.to_ascii_lowercase())
-        .collect();
+    let sched = state.scheduler.clone();
+    tokio::task::spawn_blocking(move || {
+        let q = sched
+            .db
+            .get_queue(&queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        apply_output_regex_to_stem("check", &q.output_config)?;
+        let ffprobe_opt = sched
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+        let all_jobs = sched.db.list_all_jobs()?;
+        let mut reserved: HashSet<String> = all_jobs
+            .iter()
+            .map(|j| j.destination_path.to_ascii_lowercase())
+            .collect();
 
-    let id_filter: Option<HashSet<String>> = job_ids.map(|v| v.into_iter().collect());
-    let mut updated = 0usize;
+        let id_filter: Option<HashSet<String>> = job_ids.map(|v| v.into_iter().collect());
+        let mut updated = 0usize;
 
-    for mut job in state.scheduler.db.list_jobs_for_queue(&queue_id)? {
-        if !job.status.is_pending_editable() {
-            continue;
-        }
-        if let Some(ref set) = id_filter {
-            if !set.contains(&job.id) {
+        for mut job in sched.db.list_jobs_for_queue(&queue_id)? {
+            if !job.status.is_pending_editable() {
                 continue;
             }
-        }
-        reserved.remove(&job.destination_path.to_ascii_lowercase());
-        job.recipe = q.recipe.clone();
-        job.output_mode = q.output_config.mode;
-        job.replace_behavior = q.output_config.replace_behavior;
-        job.min_savings_enabled = q.min_savings_enabled;
-        job.min_savings_pct = q.min_savings_pct;
-        // Applying settings requires fresh cleanup consent if policy changed
-        job.cleanup_policy = q.cleanup_policy;
-        job.consent_id = None;
-
-        let dest_root = q
-            .destination_root
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                derive_destination_root_from_job(
-                    Path::new(&job.destination_path),
-                    Path::new(&job.source_rel_path),
-                )
-            });
-        let new_dest = resolve_destination_path_with_config(
-            Path::new(&job.source_path),
-            Path::new(&job.source_rel_path),
-            &dest_root,
-            &job.recipe,
-            &q.output_config,
-            &mut reserved,
-        )?;
-        job.destination_path = new_dest.to_string_lossy().to_string();
-        if let Some(dp) = Path::new(&job.destination_path).parent() {
-            if let Ok(vs) = disk_space_for_path(dp) {
-                job.dest_volume_id = Some(vs.volume_id);
+            if let Some(ref set) = id_filter {
+                if !set.contains(&job.id) {
+                    continue;
+                }
             }
-        }
+            reserved.remove(&job.destination_path.to_ascii_lowercase());
+            job.recipe = q.recipe.clone();
+            job.output_mode = q.output_config.mode;
+            job.replace_behavior = q.output_config.replace_behavior;
+            job.min_savings_enabled = q.min_savings_enabled;
+            job.min_savings_pct = q.min_savings_pct;
+            job.min_savings_mb = q.min_savings_mb;
+            // Applying settings requires fresh cleanup consent if policy changed
+            job.cleanup_policy = q.cleanup_policy;
+            job.consent_id = None;
 
-        // Fresh preflight
-        if let Some(ref fp_bin) = ffprobe_opt {
-            match probe_file(fp_bin, Path::new(&job.source_path)) {
+            let dest_root = q
+                .destination_root
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    derive_destination_root_from_job(
+                        Path::new(&job.destination_path),
+                        Path::new(&job.source_rel_path),
+                    )
+                });
+            let new_dest = resolve_destination_path_with_config(
+                Path::new(&job.source_path),
+                Path::new(&job.source_rel_path),
+                &dest_root,
+                &job.recipe,
+                &q.output_config,
+                &mut reserved,
+            )?;
+            job.destination_path = new_dest.to_string_lossy().to_string();
+            if let Some(dp) = Path::new(&job.destination_path).parent() {
+                if let Ok(vs) = disk_space_for_path(dp) {
+                    job.dest_volume_id = Some(vs.volume_id);
+                }
+            }
+
+            // Recompute stream plan using cached probe when available (avoids stalling network shares)
+            let probe_res = if let Some(cached) = job.probe.clone() {
+                Ok(cached)
+            } else if let Some(ref fp_bin) = ffprobe_opt {
+                probe_file(fp_bin, Path::new(&job.source_path))
+            } else {
+                Err("ffprobe not available".to_string())
+            };
+            match probe_res {
                 Ok(probe) => {
                     let plan = build_track_plan(
                         Path::new(&job.source_path),
@@ -537,9 +548,12 @@ pub fn apply_queue_settings_to_waiting(
                                 job.error_stage.as_deref(),
                                 Some("probe" | "planning" | "preflight") | None
                             ));
+                    let was_queued = job.status == JobStatus::Queued;
                     job.status = if plan.is_ready {
                         if was_listed {
                             JobStatus::Listed
+                        } else if was_queued {
+                            JobStatus::Queued
                         } else {
                             JobStatus::Ready
                         }
@@ -550,21 +564,25 @@ pub fn apply_queue_settings_to_waiting(
                     job.plan = Some(plan);
                 }
                 Err(e) => {
-                    job.status = JobStatus::NeedsAttention;
-                    job.error_stage = Some("preflight".to_string());
-                    job.error_message = Some(e);
+                    if ffprobe_opt.is_some() {
+                        job.status = JobStatus::NeedsAttention;
+                        job.error_stage = Some("preflight".to_string());
+                        job.error_message = Some(e);
+                    }
                 }
             }
+
+            sched.previews.mark_sample_stale_if_matching(&job.id);
+            job.updated_at = Utc::now().timestamp();
+            sched.db.upsert_job(&job)?;
+            updated += 1;
         }
 
-        state.scheduler.previews.mark_sample_stale_if_matching(&job.id);
-        job.updated_at = Utc::now().timestamp();
-        state.scheduler.db.upsert_job(&job)?;
-        updated += 1;
-    }
-
-    state.scheduler.emit_snapshot_changed();
-    Ok(updated)
+        sched.emit_snapshot_changed();
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("apply_queue_settings_to_waiting task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -623,6 +641,7 @@ pub fn save_profile_from_queue(
         error_policy: q.error_policy,
         min_savings_enabled: q.min_savings_enabled,
         min_savings_pct: q.min_savings_pct,
+        min_savings_mb: q.min_savings_mb,
         cleanup_policy: q.cleanup_policy,
         full_decode_verify: q.full_decode_verify,
         created_at: existing.as_ref().map(|p| p.created_at).unwrap_or(now),
@@ -725,6 +744,7 @@ pub fn select_profile_for_queue(
     q.error_policy = profile.error_policy;
     q.min_savings_enabled = profile.min_savings_enabled;
     q.min_savings_pct = profile.min_savings_pct;
+    q.min_savings_mb = profile.min_savings_mb;
     q.cleanup_policy = profile.cleanup_policy;
     q.full_decode_verify = profile.full_decode_verify;
     state.scheduler.db.upsert_queue(&q)?;
@@ -936,6 +956,7 @@ pub fn commit_staged_import(
             full_decode_verified: false,
             min_savings_enabled: queue.min_savings_enabled,
             min_savings_pct: queue.min_savings_pct,
+            min_savings_mb: queue.min_savings_mb,
             tool_versions: None,
             current_attempt_id: None,
             created_at: now,
@@ -2400,6 +2421,7 @@ pub fn forward_resources_to_tab(
             error_policy: ErrorPolicy::Continue,
             min_savings_enabled: from_q.min_savings_enabled,
             min_savings_pct: from_q.min_savings_pct,
+            min_savings_mb: from_q.min_savings_mb,
             cleanup_policy: CleanupPolicy::KeepOriginals,
             full_decode_verify: false,
             is_running: false,
@@ -2571,6 +2593,7 @@ pub fn forward_resources_to_tab(
             full_decode_verified: dest_tab.full_decode_verify,
             min_savings_enabled: dest_tab.min_savings_enabled,
             min_savings_pct: dest_tab.min_savings_pct,
+            min_savings_mb: dest_tab.min_savings_mb,
             tool_versions: None,
             current_attempt_id: None,
             created_at: now,
@@ -4644,4 +4667,102 @@ pub async fn batch_resolve_staged_publish(
     })
     .await
     .map_err(|e| format!("batch_resolve_staged_publish task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn revert_jobs_to_original(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    job_ids: Vec<String>,
+) -> Result<Vec<(String, Result<String, String>)>, String> {
+    let sched = state.scheduler.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = sched.cleanup_lock.lock();
+        let total = job_ids.len();
+        let mut results = Vec::with_capacity(total);
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, jid) in job_ids.into_iter().enumerate() {
+            let Some(mut job) = sched.db.get_job(&jid)? else {
+                failed += 1;
+                results.push((jid, Err("Job record not found.".to_string())));
+                continue;
+            };
+            let current_file = Path::new(&job.source_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| job.source_rel_path.clone());
+            let _ = app.emit(
+                "review_originals_progress",
+                serde_json::json!({
+                    "total": total,
+                    "done": idx,
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "current_file": current_file,
+                }),
+            );
+
+            let res: Result<String, String> = (|| {
+                if job.cleanup_outcome == CleanupOutcome::Trashed {
+                    return Err("Original was already deleted/trashed; cannot switch back.".to_string());
+                }
+                let src_p = Path::new(&job.source_path);
+                let dst_p = Path::new(&job.destination_path);
+                if !src_p.is_file() {
+                    return Err("Original source file is missing on disk; keeping encoded file safely.".to_string());
+                }
+                if src_p == dst_p {
+                    return Err("Original and destination paths are identical; refusing to remove file.".to_string());
+                }
+                if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
+                    if sc == dc {
+                        return Err("Original and destination resolve to the same file; keeping file safely.".to_string());
+                    }
+                }
+                if dst_p.is_file() {
+                    if let (Ok(sfp), Ok(dfp)) = (
+                        crate::platform::capture_file_identity(src_p),
+                        crate::platform::capture_file_identity(dst_p),
+                    ) {
+                        if sfp.file_id == dfp.file_id && sfp.volume_id == dfp.volume_id {
+                            return Err("Original and encoded file share the same file identity (hardlink/alias); keeping file safely.".to_string());
+                        }
+                    }
+                    std::fs::remove_file(dst_p).map_err(|e| {
+                        format!("Failed removing encoded output {}: {e}", dst_p.display())
+                    })?;
+                }
+                job.status = JobStatus::BelowSavingsTarget;
+                job.cleanup_outcome = CleanupOutcome::Declined;
+                job.cleanup_error = None;
+                job.status_reason = Some("Switched back to original · encoded output removed".to_string());
+                job.updated_at = Utc::now().timestamp();
+                sched.db.upsert_job(&job)?;
+                Ok("Kept original & removed encoded output".to_string())
+            })();
+
+            if res.is_ok() {
+                succeeded += 1;
+            } else {
+                failed += 1;
+            }
+            results.push((jid, res));
+            sched.emit_snapshot_changed();
+            let _ = app.emit(
+                "review_originals_progress",
+                serde_json::json!({
+                    "total": total,
+                    "done": idx + 1,
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "current_file": current_file,
+                }),
+            );
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("revert_jobs_to_original task failed: {e}"))?
 }

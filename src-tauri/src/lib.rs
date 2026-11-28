@@ -196,6 +196,7 @@ pub fn run() {
             commands::recheck_volumes,
             commands::get_cleanup_candidates,
             commands::trash_selected_originals,
+            commands::revert_jobs_to_original,
             commands::request_sample_preview,
             commands::get_comparison_frame,
             commands::start_live_preview,

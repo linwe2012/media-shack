@@ -352,6 +352,8 @@ pub struct Profile {
     pub error_policy: ErrorPolicy,
     pub min_savings_enabled: bool,
     pub min_savings_pct: f64,
+    #[serde(default)]
+    pub min_savings_mb: f64,
     pub cleanup_policy: CleanupPolicy,
     pub full_decode_verify: bool,
     pub created_at: i64,
@@ -394,6 +396,8 @@ pub struct QueueTab {
     pub error_policy: ErrorPolicy,
     pub min_savings_enabled: bool,
     pub min_savings_pct: f64,
+    #[serde(default)]
+    pub min_savings_mb: f64,
     pub cleanup_policy: CleanupPolicy,
     pub full_decode_verify: bool,
     pub is_running: bool,
@@ -739,6 +743,8 @@ pub struct JobRecord {
     pub full_decode_verified: bool,
     pub min_savings_enabled: bool,
     pub min_savings_pct: f64,
+    #[serde(default)]
+    pub min_savings_mb: f64,
     pub tool_versions: Option<String>,
     pub current_attempt_id: Option<String>,
     pub created_at: i64,

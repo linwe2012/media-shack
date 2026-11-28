@@ -476,7 +476,7 @@
                 </div>
                 <select id="sel-profile" class="full-input"></select>
                 <div class="setup-row-between">
-                  <span class="muted" style="font-size:11px;">Applies to new drops</span>
+                  <span id="lbl-apply-waiting-hint" class="muted" style="font-size:11px;">Applies to new drops</span>
                   <button id="btn-apply-waiting" class="accent-pill-btn" type="button">Apply to 0 waiting</button>
                 </div>
               </div>
@@ -607,10 +607,10 @@
               </div>
 
               <div class="setup-card">
-                <span class="setup-kicker">Output &amp; Storage</span>
+                <span class="setup-kicker">Encoded File Location &amp; Storage</span>
 
                 <div class="field-block">
-                  <span class="field-label">Output Mode</span>
+                  <span class="field-label">Where to Put Encoded Files</span>
                   <div class="seg-grid-2" id="seg-output-mode">
                     <button type="button" data-out-mode="template_folder" class="seg-btn active">Save to Folder</button>
                     <button type="button" data-out-mode="replace_original" class="seg-btn">Replace Original</button>
@@ -686,25 +686,48 @@
                   </div>
                   <div class="disk-bar-track"><div id="disk-bar-fill" class="disk-bar-fill" style="width:0%"></div></div>
                 </div>
+              </div>
 
-                <div class="hairline-h"></div>
+              <div class="setup-card">
+                <div class="setup-card-head">
+                  <span class="setup-kicker">Originals &amp; Decide Later</span>
+                </div>
+
+                <label class="check-row-card" style="cursor:pointer;">
+                  <div class="min-w-0">
+                    <div class="check-title">Keep original to choose later</div>
+                    <div id="lbl-keep-original-sub" class="check-sub">Keeps source files so you can compare &amp; delete or revert later</div>
+                  </div>
+                  <input type="checkbox" id="chk-keep-original-later" class="switch-chk" checked />
+                </label>
 
                 <div id="wrap-cleanup-policy" class="field-block">
-                  <label class="field-label" for="sel-cleanup-policy">Original Files Policy</label>
+                  <label class="field-label" for="sel-cleanup-policy">After Encoding Policy</label>
                   <select id="sel-cleanup-policy" class="full-input">
                     <option value="keep_originals">Keep originals (default)</option>
-                    <option value="review_after_completion">Review after completion</option>
-                    <option value="trash_after_each_file">Move verified originals to Trash</option>
+                    <option value="review_after_completion">Keep &amp; prompt to review later</option>
+                    <option value="trash_after_each_file">Auto-delete / Trash after verify</option>
                   </select>
                 </div>
 
-                <label class="check-row-card">
-                  <div class="min-w-0">
-                    <div class="check-title">Minimum savings guardrail</div>
-                    <div class="check-sub">Discard encode if &lt; <input id="inp-min-savings-pct" type="number" min="1" max="95" step="1" value="15" class="pct-inline-inp" />% smaller</div>
+                <div class="sidebar-panel-stack" style="gap:6px;">
+                  <label class="check-row-card" style="cursor:pointer;">
+                    <div class="min-w-0">
+                      <div class="check-title">Minimum savings guardrail</div>
+                      <div class="check-sub">Keep original if &lt; <input id="inp-min-savings-pct" type="number" min="0" max="95" step="1" value="5" class="pct-inline-inp" />% or &lt; <input id="inp-min-savings-mb" type="number" min="0" max="50000" step="1" value="50" class="pct-inline-inp" style="width:48px;" /> MB</div>
+                    </div>
+                    <input type="checkbox" id="chk-min-savings" class="switch-chk" />
+                  </label>
+                  <div class="out-preset-chips">
+                    <button type="button" class="out-chip-btn" data-savings-preset="5:50" title="Require at least 5% AND 50 MB saved">Preset: 5% &amp; 50 MB</button>
+                    <button type="button" class="out-chip-btn" data-savings-preset="5:5" title="Require at least 5% AND 5 MB saved">Preset: 5% &amp; 5 MB</button>
                   </div>
-                  <input type="checkbox" id="chk-min-savings" class="switch-chk" />
-                </label>
+                </div>
+
+                <div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-top:2px;">
+                  <button type="button" id="btn-side-review-originals" class="btn btn-sm btn-secondary" style="flex:1;">Choose / Delete Originals…</button>
+                  <button type="button" id="btn-side-resolve-staged" class="btn btn-sm btn-primary hidden" style="flex:1;">Compare Staged…</button>
+                </div>
               </div>
 
               <div class="setup-card" style="padding:0;overflow:hidden;">
