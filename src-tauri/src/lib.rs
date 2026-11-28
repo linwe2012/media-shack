@@ -151,6 +151,7 @@ pub fn run() {
 
             if let Some(main_window) = app.get_webview_window("main") {
                 let _ = main_window.create_overlay_titlebar();
+                clamp_window_to_work_area(&main_window);
             }
 
             Ok(())
@@ -318,6 +319,28 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Media Shack");
+}
+
+fn clamp_window_to_work_area(window: &tauri::WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let work = monitor.work_area();
+    let max_w = ((work.size.width as f64) * 0.92).round().max(640.0) as u32;
+    let max_h = ((work.size.height as f64) * 0.92).round().max(480.0) as u32;
+    if let Ok(cur) = window.outer_size() {
+        let clamped_w = cur.width.min(max_w);
+        let clamped_h = cur.height.min(max_h);
+        if clamped_w < cur.width || clamped_h < cur.height {
+            let _ = window.set_size(tauri::PhysicalSize::new(clamped_w, clamped_h));
+            let _ = window.center();
+        }
+    }
 }
 
 fn resolve_app_data_dir(app: &tauri::App) -> PathBuf {
