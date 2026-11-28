@@ -17,9 +17,188 @@ use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{ipc::Response, Emitter, State};
 use uuid::Uuid;
+
+static ACTIVE_PROBE_JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn active_probe_set() -> &'static Mutex<HashSet<String>> {
+    ACTIVE_PROBE_JOBS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn enqueue_background_probes(
+    app: tauri::AppHandle,
+    sched: Arc<Scheduler>,
+    candidates: Vec<JobRecord>,
+    initial_delay_ms: u64,
+) -> usize {
+    let mut by_queue: HashMap<String, Vec<String>> = HashMap::new();
+    let mut newly_added_ids: Vec<String> = Vec::new();
+    {
+        let Ok(mut set) = active_probe_set().lock() else {
+            return 0;
+        };
+        for j in candidates {
+            if j.probe.is_none()
+                && j.error_message.is_none()
+                && matches!(
+                    j.status,
+                    JobStatus::Listed | JobStatus::Ready | JobStatus::Queued | JobStatus::Probing
+                )
+                && set.insert(j.id.clone())
+            {
+                newly_added_ids.push(j.id.clone());
+                by_queue.entry(j.queue_id.clone()).or_default().push(j.id);
+            }
+        }
+    }
+
+    let count = newly_added_ids.len();
+    if count == 0 {
+        return 0;
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        struct ProbeCleanupGuard(Vec<String>);
+        impl Drop for ProbeCleanupGuard {
+            fn drop(&mut self) {
+                if let Ok(mut set) = active_probe_set().lock() {
+                    for id in &self.0 {
+                        set.remove(id);
+                    }
+                }
+            }
+        }
+        let _cleanup = ProbeCleanupGuard(newly_added_ids);
+
+        if initial_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(initial_delay_ms));
+        }
+
+        let fp_opt = sched
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+
+        for (qid, ids) in by_queue {
+            let queue_jobs = sched.db.list_jobs_for_queue(&qid).unwrap_or_default();
+            let already_probed = queue_jobs
+                .iter()
+                .filter(|j| j.probe.is_some() || j.error_message.is_some())
+                .count();
+            let grand_total = already_probed + ids.len();
+            let mut last_prog_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+
+            for (idx, jid) in ids.iter().enumerate() {
+                let done_overall = already_probed + idx;
+                let Ok(Some(mut job)) = sched.db.get_job(jid) else {
+                    continue;
+                };
+                if job.probe.is_some() || job.error_message.is_some() {
+                    if let Ok(mut set) = active_probe_set().lock() {
+                        set.remove(jid);
+                    }
+                    continue;
+                }
+                let src = PathBuf::from(&job.source_path);
+                let fname = src
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| job.source_rel_path.clone());
+
+                if idx == 0 || last_prog_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                    let _ = app.emit(
+                        "probe_stats_progress",
+                        ProbeStatsProgress {
+                            queue_id: qid.clone(),
+                            done: done_overall,
+                            total: grand_total,
+                            current_file: fname.clone(),
+                        },
+                    );
+                    last_prog_emit = std::time::Instant::now();
+                }
+
+                if let Some(ref fp_bin) = fp_opt {
+                    match probe_file(fp_bin, &src) {
+                        Ok(pr) => {
+                            let pl = build_track_plan(
+                                &src,
+                                &pr,
+                                &job.recipe,
+                                &job.compat_overrides,
+                            );
+                            if !pl.is_ready {
+                                job.status = JobStatus::NeedsAttention;
+                                job.error_stage = Some("planning".to_string());
+                                job.error_message = pl.issues.first().map(|i| i.summary.clone());
+                            } else {
+                                if !matches!(job.status, JobStatus::Queued | JobStatus::Ready) {
+                                    job.status = JobStatus::Listed;
+                                }
+                                job.error_stage = None;
+                                job.error_message = None;
+                            }
+                            job.probe = Some(pr);
+                            job.plan = Some(pl);
+                            job.status_reason = None;
+                        }
+                        Err(err) => {
+                            job.status = JobStatus::NeedsAttention;
+                            job.status_reason = None;
+                            job.error_stage = Some("probe".to_string());
+                            job.error_message = Some(err);
+                        }
+                    }
+                } else {
+                    job.status = JobStatus::NeedsAttention;
+                    job.status_reason = None;
+                    job.error_stage = Some("probe".to_string());
+                    job.error_message = Some("ffprobe not configured yet.".to_string());
+                }
+                job.updated_at = Utc::now().timestamp();
+                let _ = sched.db.upsert_job(&job);
+                if let Ok(mut set) = active_probe_set().lock() {
+                    set.remove(jid);
+                }
+                let _ = app.emit(
+                    "job_stats_updated",
+                    serde_json::json!({ "job": job }),
+                );
+            }
+
+            let _ = app.emit(
+                "probe_stats_progress",
+                ProbeStatsProgress {
+                    queue_id: qid,
+                    done: grand_total,
+                    total: grand_total,
+                    current_file: String::new(),
+                },
+            );
+            sched.emit_snapshot_changed();
+            sched.wake_scheduler();
+        }
+    });
+
+    count
+}
+
+pub fn resume_pending_probes_on_startup(app: tauri::AppHandle, sched: Arc<Scheduler>) {
+    if let Ok(all_jobs) = sched.db.list_all_jobs() {
+        enqueue_background_probes(app, sched, all_jobs, 500);
+    }
+}
+
+#[tauri::command]
+pub fn resume_pending_probes(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    let all_jobs = state.scheduler.db.list_all_jobs()?;
+    Ok(enqueue_background_probes(app, state.scheduler.clone(), all_jobs, 0))
+}
 
 pub struct AppState {
     pub scheduler: Arc<Scheduler>,
@@ -992,96 +1171,7 @@ pub fn commit_staged_import(
     state.scheduler.emit_snapshot_changed();
 
     // Asynchronously probe any files that were loaded fast without stats yet
-    let pending_stats_ids: Vec<String> = added
-        .iter()
-        .filter(|j| j.probe.is_none() && j.error_message.is_none())
-        .map(|j| j.id.clone())
-        .collect();
-    if !pending_stats_ids.is_empty() {
-        let sched = state.scheduler.clone();
-        let fp_opt = sched
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
-        let app_bg = app.clone();
-        let qid_bg = queue_id.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let total = pending_stats_ids.len();
-            for (idx, jid) in pending_stats_ids.iter().enumerate() {
-                let Ok(Some(mut job)) = sched.db.get_job(jid) else {
-                    continue;
-                };
-                let src = PathBuf::from(&job.source_path);
-                let fname = src
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| job.source_rel_path.clone());
-                let _ = app_bg.emit(
-                    "probe_stats_progress",
-                    ProbeStatsProgress {
-                        queue_id: qid_bg.clone(),
-                        done: idx,
-                        total,
-                        current_file: fname.clone(),
-                    },
-                );
-                if let Some(ref fp_bin) = fp_opt {
-                    match probe_file(fp_bin, &src) {
-                        Ok(pr) => {
-                            let pl = build_track_plan(
-                                &src,
-                                &pr,
-                                &job.recipe,
-                                &job.compat_overrides,
-                            );
-                            job.status = if pl.is_ready {
-                                JobStatus::Listed
-                            } else {
-                                JobStatus::NeedsAttention
-                            };
-                            if !pl.is_ready {
-                                job.error_stage = Some("planning".to_string());
-                                job.error_message = pl.issues.first().map(|i| i.summary.clone());
-                            } else {
-                                job.error_stage = None;
-                                job.error_message = None;
-                            }
-                            job.probe = Some(pr);
-                            job.plan = Some(pl);
-                            job.status_reason = None;
-                        }
-                        Err(err) => {
-                            job.status = JobStatus::NeedsAttention;
-                            job.status_reason = None;
-                            job.error_stage = Some("probe".to_string());
-                            job.error_message = Some(err);
-                        }
-                    }
-                } else {
-                    job.status = JobStatus::NeedsAttention;
-                    job.status_reason = None;
-                    job.error_stage = Some("probe".to_string());
-                    job.error_message = Some("ffprobe not configured yet.".to_string());
-                }
-                job.updated_at = Utc::now().timestamp();
-                let _ = sched.db.upsert_job(&job);
-                if (idx + 1) % 3 == 0 || idx + 1 == total {
-                    sched.emit_snapshot_changed();
-                }
-            }
-            let _ = app_bg.emit(
-                "probe_stats_progress",
-                ProbeStatsProgress {
-                    queue_id: qid_bg,
-                    done: total,
-                    total,
-                    current_file: String::new(),
-                },
-            );
-            sched.wake_scheduler();
-        });
-    }
+    enqueue_background_probes(app, state.scheduler.clone(), added.clone(), 0);
 
     Ok(added)
 }

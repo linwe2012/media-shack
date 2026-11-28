@@ -140,6 +140,7 @@ pub fn run() {
                 let _ = app_handle.emit(name, payload);
             });
             scheduler.start_background_loop();
+            commands::resume_pending_probes_on_startup(app.handle().clone(), scheduler.clone());
 
             app.manage(AppState {
                 scheduler,
@@ -179,6 +180,7 @@ pub fn run() {
             commands::start_import_scan,
             commands::cancel_import_scan,
             commands::commit_staged_import,
+            commands::resume_pending_probes,
             commands::update_pending_job,
             commands::reorder_jobs,
             commands::remove_pending_jobs,

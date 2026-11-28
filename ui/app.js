@@ -159,9 +159,32 @@
   const expandedJobIds = new Set();
   const checkedJobIds = new Set();
   const queueCheckedIds = new Set();
-  const encodeSubViewByTab = new Map(); // queue_id -> "list" | "queue"
+  const encodeSubViewByTab = new Map(); // queue_id -> "list" | "stats" | "queue"
+  let exploreViewMode = "list"; // "list" | "stats"
   let queuePageFilter = "all"; // "all" | "active" | "completed" | "failed"
   let queuePageNodes = new Map();
+
+  const ENCODE_COL_DEFAULTS = { chk: 34, file: 280, codec: 82, res: 98, duration: 84, size: 92, bitrate: 98, target: 165, status: 160, actions: 108 };
+  const QUEUE_COL_DEFAULTS = { chk: 34, rank: 76, video: 280, recipe: 185, source: 92, compression: 195, status: 165, actions: 140 };
+  const loadColWidths = (key, defs) => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") return { ...defs, ...parsed };
+      }
+    } catch (_) {}
+    return { ...defs };
+  };
+  const saveColWidths = (key, widths) => {
+    try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
+  };
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v1", ENCODE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v1", QUEUE_COL_DEFAULTS);
+  let isTableHeaderInteracting = false;
+  let isColResizing = false;
+  let deferredFullRender = false;
+  let suppressSortClickUntil = 0;
 
   function activeEncodeSubView(q) {
     return (q && encodeSubViewByTab.get(q.id)) || "list";
@@ -169,7 +192,8 @@
 
   function setActiveEncodeSubView(q, subView) {
     if (!q) return;
-    encodeSubViewByTab.set(q.id, subView === "queue" ? "queue" : "list");
+    const next = ["queue", "stats"].includes(subView) ? subView : "list";
+    encodeSubViewByTab.set(q.id, next);
   }
   let queueJobsById = new Map();
   const storyboardCache = new Map(); // job_id -> array of data/blob URLs
@@ -229,7 +253,10 @@
   }
 
   function jobVideoInfo(j) {
-    const isPendingStats = !j.probe && j.status_reason === "Computing media stats…";
+    const isPendingStats = !j.probe && !j.error_message && (
+      j.status_reason === "Computing media stats…" ||
+      ["listed", "ready", "queued", "probing"].includes(j.status)
+    );
     const v = j.probe?.streams?.find((s) => s.codec_type === "video" && !s.disposition?.attached_pic);
     const dur = j.probe?.format?.duration_secs || 0;
     const br = j.probe?.format?.bit_rate || v?.bit_rate || (dur > 0 ? Math.round((j.input_bytes * 8) / dur) : 0);
@@ -362,28 +389,73 @@
     }
   }
 
-  async function refreshSnapshot() {
-    snapshot = await invoke("get_snapshot");
-    const ap = snapshot.active_progress;
-    const srvHist = snapshot.active_speed_history || [];
-    if (ap?.job_id) {
-      if (liveSpeedJobId !== ap.job_id || srvHist.length >= liveSpeedHistory.length) {
-        liveSpeedJobId = ap.job_id;
-        liveSpeedHistory = srvHist.slice();
-      }
-    } else {
-      liveSpeedJobId = null;
-      liveSpeedHistory = [];
-    }
-    rebuildSourceLookups();
-    const jobs = activeQueueJobs();
-    if (!selectedJobId || !jobs.some((j) => j.id === selectedJobId)) {
-      selectedJobId = jobs[0]?.id || null;
-    }
+  let snapshotInFlight = false;
+  let snapshotPending = false;
+  let snapshotDebounceTimer = null;
+  let didStartupProbeResume = false;
+
+  function scheduleRefreshSnapshot(delayMs = 180) {
+    if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer);
+    snapshotDebounceTimer = setTimeout(() => {
+      snapshotDebounceTimer = null;
+      refreshSnapshot();
+    }, delayMs);
+  }
+
+  function flushDeferredRender() {
+    if (!deferredFullRender || isTableHeaderInteracting || isColResizing) return;
+    deferredFullRender = false;
     renderAll();
-    const q = activeQueue();
-    if (q && activeMode(q) === "organize") {
-      loadOrganizeOverview(q.id, true);
+  }
+
+  async function refreshSnapshot() {
+    if (snapshotInFlight) {
+      snapshotPending = true;
+      return;
+    }
+    snapshotInFlight = true;
+    try {
+      snapshot = await invoke("get_snapshot");
+      const ap = snapshot.active_progress;
+      const srvHist = snapshot.active_speed_history || [];
+      if (ap?.job_id) {
+        if (liveSpeedJobId !== ap.job_id || srvHist.length >= liveSpeedHistory.length) {
+          liveSpeedJobId = ap.job_id;
+          liveSpeedHistory = srvHist.slice();
+        }
+      } else {
+        liveSpeedJobId = null;
+        liveSpeedHistory = [];
+      }
+      rebuildSourceLookups();
+      const jobs = activeQueueJobs();
+      if (!selectedJobId || !jobs.some((j) => j.id === selectedJobId)) {
+        selectedJobId = jobs[0]?.id || null;
+      }
+      if (!didStartupProbeResume && (snapshot.jobs || []).some((j) => !j.probe && !j.error_message)) {
+        didStartupProbeResume = true;
+        invoke("resume_pending_probes").catch(() => {});
+      }
+      if (isTableHeaderInteracting || isColResizing) {
+        deferredFullRender = true;
+        renderTabs();
+        renderQueueBadges();
+        renderActionBar();
+        renderLineageBar();
+      } else {
+        deferredFullRender = false;
+        renderAll();
+      }
+      const q = activeQueue();
+      if (q && activeMode(q) === "organize" && !isTableHeaderInteracting && !isColResizing) {
+        loadOrganizeOverview(q.id, true);
+      }
+    } finally {
+      snapshotInFlight = false;
+      if (snapshotPending) {
+        snapshotPending = false;
+        scheduleRefreshSnapshot(120);
+      }
     }
   }
 
@@ -631,6 +703,13 @@
       const inTabQueue = activeEncodeSubView(q) === "queue";
 
       const viewQueueBtn = $("btn-view-encode-queue");
+      const viewStatsBtn = $("btn-view-encode-stats");
+      const subViewNow = activeEncodeSubView(q);
+      if (viewStatsBtn) {
+        viewStatsBtn.classList.toggle("hidden", jobs.length === 0);
+        viewStatsBtn.classList.toggle("active", subViewNow === "stats");
+        viewStatsBtn.textContent = subViewNow === "stats" ? "← Video List" : "Stats & Graphs";
+      }
       if (viewQueueBtn) {
         viewQueueBtn.classList.toggle("hidden", jobs.length === 0 && tabQueued.length === 0);
         viewQueueBtn.classList.toggle("active", inTabQueue);
@@ -661,7 +740,7 @@
         cancelBtn.classList.remove("hidden");
       }
 
-      startBtn.classList.toggle("hidden", inTabQueue);
+      startBtn.classList.toggle("hidden", inTabQueue || subViewNow === "stats");
       startBtn.disabled = selectedReadyCount === 0;
       startBtn.textContent = selectedReadyCount > 0
         ? `Add ${selectedReadyCount} to Queue`
@@ -670,6 +749,8 @@
           : "Select Videos to Queue";
     } else {
       startBtn.classList.remove("hidden");
+      $("btn-view-encode-stats")?.classList.add("hidden");
+      $("btn-view-encode-stats")?.classList.remove("active");
       const prevViewBtn = $("btn-view-encode-queue");
       if (prevViewBtn) {
         prevViewBtn.classList.add("hidden");
@@ -718,12 +799,45 @@
   }
 
   const statsProgressByQueue = new Map(); // queueId -> { done, total, current_file }
+  function renderStatsProgressBanner(q, jobs) {
+    const banner = $("stats-progress-banner");
+    if (!banner) return;
+    if (!q || !jobs || jobs.length === 0) {
+      banner.classList.add("hidden");
+      return;
+    }
+    const pendingJobs = jobs.filter((j) => !j.probe && !j.error_message && (
+      j.status_reason === "Computing media stats…" ||
+      ["listed", "ready", "queued", "probing"].includes(j.status)
+    ));
+    const sp = statsProgressByQueue.get(q.id);
+    const total = Math.max(jobs.length, sp?.total || 0);
+    const done = Math.max(0, total - pendingJobs.length);
+    if (pendingJobs.length === 0 && !(sp && sp.done < sp.total)) {
+      banner.classList.add("hidden");
+      return;
+    }
+    const showDone = sp && sp.total >= total ? Math.max(done, sp.done) : done;
+    const pct = total > 0 ? Math.min(100, Math.round((showDone / total) * 100)) : 0;
+    const rem = Math.max(0, total - showDone);
+    banner.classList.remove("hidden");
+    const tEl = $("stats-prog-title");
+    const fEl = $("stats-prog-file");
+    const pEl = $("stats-prog-pct");
+    const fillEl = $("stats-prog-fill");
+    if (tEl) tEl.textContent = `Computing media stats: ${showDone} / ${total} done (${rem} remaining)`;
+    if (fEl) fEl.textContent = sp?.current_file ? `· ${sp.current_file}` : "";
+    if (pEl) pEl.textContent = `${pct}%`;
+    if (fillEl) fillEl.style.width = `${Math.max(2, pct)}%`;
+  }
+
   function renderLineageBar() {
     const q = activeQueue();
     const bar = $("resource-lineage-bar");
     const jobs = activeQueueJobs();
     if (!q || jobs.length === 0) {
       bar.classList.add("hidden");
+      renderStatsProgressBanner(null, []);
       return;
     }
     bar.classList.remove("hidden");
@@ -738,6 +852,7 @@
       ? `Analyzing stats ${sp.done}/${sp.total}… · `
       : "";
     $("resource-lineage-meta").textContent = `${statsLabel}${(MODE_META[activeMode(q)] || MODE_META.encode).fullLabel} · ${jobs.length} items · ${fmtBytes(totalBytes)}`;
+    renderStatsProgressBanner(q, jobs);
   }
 
   function renderWorkspace() {
@@ -779,14 +894,17 @@
     } else {
       views.encode.classList.remove("hidden");
       const listView = $("tab-encode-list-view");
+      const statsView = $("tab-encode-stats-view");
       const queueView = $("tab-encode-queue-view");
-      if (activeEncodeSubView(q) === "queue") {
-        listView?.classList.add("hidden");
-        queueView?.classList.remove("hidden");
+      const subView = activeEncodeSubView(q);
+      listView?.classList.toggle("hidden", subView !== "list");
+      statsView?.classList.toggle("hidden", subView !== "stats");
+      queueView?.classList.toggle("hidden", subView !== "queue");
+      if (subView === "queue") {
         renderTabQueueView(q, jobs);
+      } else if (subView === "stats") {
+        renderStatsGraphView(statsView, q, jobs, { mode: "encode" });
       } else {
-        queueView?.classList.add("hidden");
-        listView?.classList.remove("hidden");
         renderBanners(q, jobs);
         renderQueueList(q, jobs);
       }
@@ -849,17 +967,29 @@
             ["repair", `Repair (${counts.repair})`],
           ].map(([k, lbl]) => `<button type="button" data-exp-flt="${k}" class="pill-filter-btn ${exploreFilterMode === k ? "active" : ""}">${lbl}</button>`).join("")}
         </div>
-        <label class="inline-row muted" style="font-size:12px;">
-          <span>Sort:</span>
-          <select id="sel-explore-sort" class="compact-sel">
-            <option value="largest" ${sortMode !== "bitrate" ? "selected" : ""}>Largest First (Reclaim Max GB)</option>
-            <option value="bitrate" ${sortMode === "bitrate" ? "selected" : ""}>Highest Bitrate First</option>
-          </select>
-        </label>
+        <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+          <div class="btn-segmented-group" role="group" aria-label="Explore display mode">
+            <button type="button" data-exp-view="list" class="btn btn-sm ${exploreViewMode !== "stats" ? "btn-primary" : "btn-secondary"}">List</button>
+            <button type="button" data-exp-view="stats" class="btn btn-sm ${exploreViewMode === "stats" ? "btn-primary" : "btn-secondary"}">Stats &amp; Graphs</button>
+          </div>
+          <label class="inline-row muted" style="font-size:12px;">
+            <span>Sort:</span>
+            <select id="sel-explore-sort" class="compact-sel">
+              <option value="largest" ${sortMode !== "bitrate" ? "selected" : ""}>Largest First (Reclaim Max GB)</option>
+              <option value="bitrate" ${sortMode === "bitrate" ? "selected" : ""}>Highest Bitrate First</option>
+            </select>
+          </label>
+        </div>
       </div>
       <div id="explore-rows-list" class="sidebar-panel-stack"></div>
     `;
 
+    el.querySelectorAll("[data-exp-view]").forEach((b) => {
+      b.onclick = () => {
+        exploreViewMode = b.getAttribute("data-exp-view") || "list";
+        renderExploreView(q, jobs);
+      };
+    });
     el.querySelectorAll("[data-exp-flt]").forEach((b) => {
       b.onclick = () => {
         exploreFilterMode = b.getAttribute("data-exp-flt");
@@ -872,6 +1002,10 @@
     };
 
     const list = el.querySelector("#explore-rows-list");
+    if (exploreViewMode === "stats") {
+      renderStatsGraphView(list, q, visible, { mode: "explore" });
+      return;
+    }
     for (const j of visible) {
       const dec = jobDecision(j);
       const info = jobVideoInfo(j);
@@ -2036,6 +2170,458 @@
     }
   }
 
+  let statsRedrawTimer = null;
+  function scheduleStatsViewRedraw() {
+    if (statsRedrawTimer) return;
+    statsRedrawTimer = setTimeout(() => {
+      statsRedrawTimer = null;
+      const q = activeQueue();
+      if (!q) return;
+      const jobs = activeQueueJobs();
+      if (activeMode(q) === "encode" && activeEncodeSubView(q) === "stats") {
+        renderStatsGraphView($("tab-encode-stats-view"), q, jobs, { mode: "encode" });
+      } else if (activeMode(q) === "explore" && exploreViewMode === "stats") {
+        const list = document.querySelector("#explore-rows-list");
+        if (list) renderStatsGraphView(list, q, jobs, { mode: "explore" });
+      }
+    }, 650);
+  }
+
+  function initResizableTable(tbl, colKeys, widthsMap, defaultsMap, storageKey, onUpdate) {
+    if (!tbl) return;
+    const colgroup = document.createElement("colgroup");
+    colKeys.forEach((key) => {
+      const col = document.createElement("col");
+      col.dataset.colKey = key;
+      const w = Math.max(key === "chk" ? 34 : 56, Number(widthsMap[key] || defaultsMap[key] || 110));
+      col.style.width = `${w}px`;
+      colgroup.appendChild(col);
+    });
+    tbl.insertBefore(colgroup, tbl.firstChild);
+
+    const thead = tbl.tHead;
+    if (thead) {
+      thead.addEventListener("mouseenter", () => { isTableHeaderInteracting = true; });
+      thead.addEventListener("mouseleave", () => {
+        if (!isColResizing) {
+          isTableHeaderInteracting = false;
+          flushDeferredRender();
+        }
+      });
+    }
+
+    tbl.querySelectorAll(".col-resize-handle[data-resize-col]").forEach((handle) => {
+      handle.addEventListener("dblclick", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const next = { ...defaultsMap };
+        onUpdate(next);
+        saveColWidths(storageKey, next);
+        colKeys.forEach((k) => {
+          const col = colgroup.querySelector(`col[data-col-key="${k}"]`);
+          if (col) col.style.width = `${next[k]}px`;
+        });
+      });
+
+      handle.addEventListener("mousedown", (ev) => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const key = handle.getAttribute("data-resize-col");
+        const col = colgroup.querySelector(`col[data-col-key="${key}"]`);
+        const th = handle.closest("th");
+        if (!col || !th) return;
+        const startX = ev.clientX;
+        const startWidth = th.getBoundingClientRect().width || Number(widthsMap[key] || defaultsMap[key] || 120);
+        isColResizing = true;
+        isTableHeaderInteracting = true;
+        handle.classList.add("active");
+        document.body.style.cursor = "col-resize";
+
+        const onMove = (mv) => {
+          const nextW = Math.max(60, Math.min(820, Math.round(startWidth + (mv.clientX - startX))));
+          col.style.width = `${nextW}px`;
+          widthsMap[key] = nextW;
+        };
+        const onUp = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          isColResizing = false;
+          suppressSortClickUntil = Date.now() + 240;
+          handle.classList.remove("active");
+          document.body.style.cursor = "";
+          const next = { ...widthsMap };
+          onUpdate(next);
+          saveColWidths(storageKey, next);
+          if (!tbl.tHead?.matches(":hover")) {
+            isTableHeaderInteracting = false;
+            flushDeferredRender();
+          }
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+    });
+  }
+
+  function renderJobStatusBadgeHtml(j, info) {
+    const listKnownOut = knownJobOutputBytes(j);
+    const isChecked = checkedJobIds.has(j.id);
+    if (j.status === "completed" && listKnownOut > 0) {
+      return `<span class="badge badge-ok">Done ${fmtRatio(j.input_bytes, listKnownOut)} · ${fmtBytes(listKnownOut)}</span>`;
+    }
+    if (["verifying", "publishing"].includes(j.status)) {
+      return `<span class="badge badge-active">${escapeHtml(statusLabel(j.status))}</span>`;
+    }
+    if (info.isPendingStats) {
+      return `<span class="badge">Computing stats…</span>`;
+    }
+    if (["ready", "queued"].includes(j.status)) {
+      return `<span class="badge badge-active">In Queue</span>`;
+    }
+    if (j.status === "listed" || (j.status === "canceled" && j.status_reason === "Not selected")) {
+      return isChecked ? `<span class="badge badge-active">Selected</span>` : `<span class="badge">Ready</span>`;
+    }
+    if (listKnownOut > 0) {
+      return `<span class="badge ${statusBadgeClass(j.status)}">${escapeHtml(statusLabel(j.status))} · ${fmtRatio(j.input_bytes, listKnownOut)} · ${fmtBytes(listKnownOut)}</span>`;
+    }
+    return `<span class="badge ${statusBadgeClass(j.status)}">${escapeHtml(statusLabel(j.status))}</span>`;
+  }
+
+  function patchSingleEncodeRowStats(updatedJob) {
+    if (!updatedJob || !snapshot) return;
+    const idx = (snapshot.jobs || []).findIndex((j) => j.id === updatedJob.id);
+    if (idx >= 0) snapshot.jobs[idx] = updatedJob;
+    else snapshot.jobs.push(updatedJob);
+    if (encodeJobsById.has(updatedJob.id)) encodeJobsById.set(updatedJob.id, updatedJob);
+    const aIdx = renderedEncodeAllJobs.findIndex((j) => j.id === updatedJob.id);
+    if (aIdx >= 0) renderedEncodeAllJobs[aIdx] = updatedJob;
+    const rIdx = renderedEncodeJobs.findIndex((j) => j.id === updatedJob.id);
+    if (rIdx >= 0) renderedEncodeJobs[rIdx] = updatedJob;
+
+    const q = activeQueue();
+    if (!q || q.id !== updatedJob.queue_id) return;
+    const qJobs = activeQueueJobs();
+    renderStatsProgressBanner(q, qJobs);
+    scheduleStatsViewRedraw();
+
+    const tr = encodeRowNodes.get(updatedJob.id);
+    if (tr) {
+      const info = jobVideoInfo(updatedJob);
+      const codecBadgeClass = isModernCodec(info.codec) ? "badge-warn" : "";
+      const cCell = tr.querySelector('[data-col="codec"]');
+      if (cCell) cCell.innerHTML = `<span class="badge ${codecBadgeClass}">${escapeHtml(info.codec)}</span>`;
+      const rCell = tr.querySelector('[data-col="res"]');
+      if (rCell) {
+        rCell.textContent = info.res;
+        rCell.title = info.res;
+      }
+      const dCell = tr.querySelector('[data-col="duration"]');
+      if (dCell) dCell.textContent = info.dur > 0 ? fmtDuration(info.dur) : "—";
+      const bCell = tr.querySelector('[data-col="bitrate"]');
+      if (bCell) bCell.textContent = info.mbps > 0 ? `${info.mbps} Mbps` : "—";
+      const sCell = tr.querySelector('[data-col="status"]');
+      const activeProg = snapshot.active_progress;
+      const prog = activeProg && activeProg.job_id === updatedJob.id ? activeProg : null;
+      if (sCell && !prog) sCell.innerHTML = renderJobStatusBadgeHtml(updatedJob, info);
+      const chk = tr.querySelector(".job-chk");
+      if (chk) chk.disabled = !isEncodeSelectableJob(updatedJob);
+    }
+
+    const alreadyHevc = qJobs.filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec));
+    const skipBtn = $("btn-triage-skip-hevc");
+    if (skipBtn) {
+      skipBtn.classList.toggle("hidden", alreadyHevc.length === 0);
+      if (alreadyHevc.length > 0) skipBtn.textContent = `Remove ${alreadyHevc.length} HEVC/AV1`;
+    }
+    if (activeMode(q) === "encode" && activeEncodeSubView(q) === "list") {
+      const selectedReadyCount = qJobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j) && j.plan?.is_ready).length;
+      const selectedProbingCount = qJobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j) && !j.plan).length;
+      const startBtn = $("btn-start-queue");
+      if (startBtn) {
+        startBtn.disabled = selectedReadyCount === 0;
+        startBtn.textContent = selectedReadyCount > 0
+          ? `Add ${selectedReadyCount} to Queue`
+          : selectedProbingCount > 0
+            ? `Waiting Stats (${selectedProbingCount})…`
+            : "Select Videos to Queue";
+      }
+    }
+  }
+
+  function renderStatsGraphView(container, q, jobs, opts = {}) {
+    if (!container) return;
+    const totalFiles = jobs.length;
+    const totalBytes = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+    const probedJobs = jobs.filter((j) => Boolean(j.probe));
+    const infos = jobs.map((j) => ({ job: j, info: jobVideoInfo(j), canon: canonicalCodecLabel(j) || "PENDING" }));
+    const totalDur = infos.reduce((a, x) => a + (x.info.dur || 0), 0);
+    const avgBrMbps = totalDur > 0 ? +(((totalBytes * 8) / totalDur) / 1_000_000).toFixed(1) : 0;
+
+    const modernItems = infos.filter((x) => x.job.probe && isModernCodec(x.info.codec));
+    const modernBytes = modernItems.reduce((a, x) => a + (x.job.input_bytes || 0), 0);
+    const reencodeItems = infos.filter((x) => x.job.probe && !isModernCodec(x.info.codec));
+    const reencodeBytes = reencodeItems.reduce((a, x) => a + (x.job.input_bytes || 0), 0);
+
+    // 1. Format / Codec distribution
+    const codecMap = new Map();
+    for (const x of infos) {
+      const key = x.job.probe ? (x.canon || x.info.codec || "OTHER") : "Computing stats…";
+      const cur = codecMap.get(key) || { label: key, count: 0, bytes: 0, isModern: x.job.probe && isModernCodec(x.info.codec), pending: !x.job.probe };
+      cur.count += 1;
+      cur.bytes += x.job.input_bytes || 0;
+      codecMap.set(key, cur);
+    }
+    const codecBuckets = Array.from(codecMap.values()).sort((a, b) => b.bytes - a.bytes);
+    const maxCodecBytes = Math.max(1, ...codecBuckets.map((b) => b.bytes));
+
+    // 2. Size distribution histogram
+    const MB = 1024 * 1024;
+    const GB = 1024 * MB;
+    const sizeDefs = [
+      { label: "< 100 MB", min: 0, max: 100 * MB },
+      { label: "100 – 500 MB", min: 100 * MB, max: 500 * MB },
+      { label: "500 MB – 1 GB", min: 500 * MB, max: 1 * GB },
+      { label: "1 – 2 GB", min: 1 * GB, max: 2 * GB },
+      { label: "2 – 5 GB", min: 2 * GB, max: 5 * GB },
+      { label: "5+ GB", min: 5 * GB, max: Infinity },
+    ];
+    const sizeBuckets = sizeDefs.map((d) => {
+      const items = jobs.filter((j) => (j.input_bytes || 0) >= d.min && (j.input_bytes || 0) < d.max);
+      return { label: d.label, count: items.length, bytes: items.reduce((a, j) => a + (j.input_bytes || 0), 0) };
+    });
+    const maxSizeBytes = Math.max(1, ...sizeBuckets.map((b) => b.bytes));
+
+    // 3. Resolution breakdown
+    const resMap = new Map([
+      ["4K (2160p+)", { label: "4K (2160p+)", count: 0, bytes: 0 }],
+      ["1440p", { label: "1440p", count: 0, bytes: 0 }],
+      ["1080p", { label: "1080p", count: 0, bytes: 0 }],
+      ["720p", { label: "720p", count: 0, bytes: 0 }],
+      ["SD (< 720p)", { label: "SD (< 720p)", count: 0, bytes: 0 }],
+      ["Unknown / Pending", { label: "Unknown / Pending", count: 0, bytes: 0 }],
+    ]);
+    for (const x of infos) {
+      const h = x.info.v?.height || 0;
+      const w = x.info.v?.width || 0;
+      const effH = (h || w) ? Math.max(Math.min(w, h), Math.round(Math.max(w, h) * 9 / 16)) : 0;
+      const key = effH >= 2000 ? "4K (2160p+)" : effH >= 1350 ? "1440p" : effH >= 1000 ? "1080p" : effH >= 680 ? "720p" : effH > 0 ? "SD (< 720p)" : "Unknown / Pending";
+      const cur = resMap.get(key);
+      cur.count += 1;
+      cur.bytes += x.job.input_bytes || 0;
+    }
+    const resBuckets = Array.from(resMap.values()).filter((b) => b.count > 0);
+    const maxResBytes = Math.max(1, ...resBuckets.map((b) => b.bytes));
+
+    // 4. Bitrate breakdown
+    const brDefs = [
+      { label: "> 20 Mbps (Very High)", match: (m) => m > 20 },
+      { label: "10 – 20 Mbps (High)", match: (m) => m >= 10 && m <= 20 },
+      { label: "4 – 10 Mbps (Medium)", match: (m) => m >= 4 && m < 10 },
+      { label: "< 4 Mbps (Compact)", match: (m) => m > 0 && m < 4 },
+      { label: "Unknown / Pending", match: (m) => !m || m <= 0 },
+    ];
+    const brBuckets = brDefs.map((d) => {
+      const items = infos.filter((x) => d.match(x.info.mbps));
+      return { label: d.label, count: items.length, bytes: items.reduce((a, x) => a + (x.job.input_bytes || 0), 0) };
+    }).filter((b) => b.count > 0);
+    const maxBrBytes = Math.max(1, ...brBuckets.map((b) => b.bytes));
+
+    const topLargest = [...infos].sort((a, b) => (b.job.input_bytes || 0) - (a.job.input_bytes || 0)).slice(0, 8);
+    const maxTopBytes = Math.max(1, topLargest[0]?.job?.input_bytes || 1);
+
+    container.innerHTML = `
+      <div class="stats-graph-wrap">
+        <div class="summary-hero-card">
+          <div>
+            <strong style="font-size:14px;">Collection Distribution &amp; Media Statistics · ${escapeHtml(q.name)}</strong>
+            <div class="muted" style="font-size:12px;margin-top:3px;">${probedJobs.length} / ${totalFiles} probed · Click any encoding format bar to filter &amp; inspect those files in Video List.</div>
+          </div>
+          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+            ${reencodeItems.length > 0 ? `<button type="button" id="st-sel-nonmodern" class="btn btn-sm btn-primary">Filter Non-HEVC/AV1 (${reencodeItems.length})</button>` : ""}
+            <button type="button" id="st-back-list" class="btn btn-sm btn-secondary">Back to List</button>
+          </div>
+        </div>
+
+        <div class="stats-kpi-grid">
+          <div class="stats-kpi-card">
+            <span class="stats-kpi-label">Total Collection</span>
+            <span class="stats-kpi-val">${fmtBytes(totalBytes)}</span>
+            <span class="stats-kpi-sub">${totalFiles} file(s) · ${fmtDuration(totalDur)}</span>
+          </div>
+          <div class="stats-kpi-card">
+            <span class="stats-kpi-label">Re-encodable (H.264 / Legacy)</span>
+            <span class="stats-kpi-val" style="color:var(--accent-text);">${fmtBytes(reencodeBytes)}</span>
+            <span class="stats-kpi-sub">${reencodeItems.length} file(s) · ${totalBytes > 0 ? Math.round((reencodeBytes / totalBytes) * 100) : 0}% of size</span>
+          </div>
+          <div class="stats-kpi-card">
+            <span class="stats-kpi-label">Already HEVC / AV1</span>
+            <span class="stats-kpi-val" style="color:var(--ok);">${fmtBytes(modernBytes)}</span>
+            <span class="stats-kpi-sub">${modernItems.length} file(s) · ${totalBytes > 0 ? Math.round((modernBytes / totalBytes) * 100) : 0}% of size</span>
+          </div>
+          <div class="stats-kpi-card">
+            <span class="stats-kpi-label">Weighted Avg Bitrate</span>
+            <span class="stats-kpi-val">${avgBrMbps > 0 ? `${avgBrMbps} Mbps` : "—"}</span>
+            <span class="stats-kpi-sub">${probedJobs.length}/${totalFiles} media stats loaded</span>
+          </div>
+        </div>
+
+        <div class="stats-chart-grid">
+          <section class="stats-chart-card">
+            <div class="inline-row" style="justify-content:space-between;">
+              <strong>Encoding Format Distribution</strong>
+              <span class="muted" style="font-size:11px;">By total size · Click to filter</span>
+            </div>
+            <div class="stats-bar-list">
+              ${codecBuckets.map((b) => {
+                const wPct = Math.max(2, Math.round((b.bytes / maxCodecBytes) * 100));
+                const sharePct = totalBytes > 0 ? ((b.bytes / totalBytes) * 100).toFixed(1) : "0.0";
+                const fillCls = b.isModern ? "is-ok" : b.pending ? "is-warn" : "";
+                return `
+                  <div class="stats-bar-row ${!b.pending ? "is-clickable" : ""}" ${!b.pending ? `data-st-codec="${escapeHtml(b.label)}"` : ""}>
+                    <div class="stats-bar-head">
+                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count} file${b.count === 1 ? "" : "s"})</span></span>
+                      <span class="tabular-nums"><strong>${fmtBytes(b.bytes)}</strong> <span class="muted">(${sharePct}%)</span></span>
+                    </div>
+                    <div class="stats-bar-track"><div class="stats-bar-fill ${fillCls}" style="width:${wPct}%"></div></div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </section>
+
+          <section class="stats-chart-card">
+            <div class="inline-row" style="justify-content:space-between;">
+              <strong>File Size Distribution</strong>
+              <span class="muted" style="font-size:11px;">Count &amp; storage per bucket</span>
+            </div>
+            <div class="stats-bar-list">
+              ${sizeBuckets.map((b) => {
+                const wPct = b.bytes > 0 ? Math.max(2, Math.round((b.bytes / maxSizeBytes) * 100)) : 0;
+                const sharePct = totalBytes > 0 ? ((b.bytes / totalBytes) * 100).toFixed(1) : "0.0";
+                return `
+                  <div class="stats-bar-row">
+                    <div class="stats-bar-head">
+                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count} file${b.count === 1 ? "" : "s"})</span></span>
+                      <span class="tabular-nums"><strong>${fmtBytes(b.bytes)}</strong> <span class="muted">(${sharePct}%)</span></span>
+                    </div>
+                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </section>
+
+          <section class="stats-chart-card">
+            <div class="inline-row" style="justify-content:space-between;">
+              <strong>Resolution Tiers</strong>
+              <span class="muted" style="font-size:11px;">Storage by height</span>
+            </div>
+            <div class="stats-bar-list">
+              ${resBuckets.map((b) => {
+                const wPct = Math.max(2, Math.round((b.bytes / maxResBytes) * 100));
+                return `
+                  <div class="stats-bar-row">
+                    <div class="stats-bar-head">
+                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
+                      <span class="tabular-nums">${fmtBytes(b.bytes)}</span>
+                    </div>
+                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </section>
+
+          <section class="stats-chart-card">
+            <div class="inline-row" style="justify-content:space-between;">
+              <strong>Bitrate Distribution</strong>
+              <span class="muted" style="font-size:11px;">Best targets for savings are &gt;10 Mbps</span>
+            </div>
+            <div class="stats-bar-list">
+              ${brBuckets.map((b) => {
+                const wPct = Math.max(2, Math.round((b.bytes / maxBrBytes) * 100));
+                return `
+                  <div class="stats-bar-row">
+                    <div class="stats-bar-head">
+                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
+                      <span class="tabular-nums">${fmtBytes(b.bytes)}</span>
+                    </div>
+                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </section>
+        </div>
+
+        <section class="stats-chart-card">
+          <div class="inline-row" style="justify-content:space-between;">
+            <strong>Top ${topLargest.length} Largest Files</strong>
+            <span class="muted" style="font-size:11px;">Click a row to inspect in sidebar</span>
+          </div>
+          <div class="stats-bar-list">
+            ${topLargest.map((x, idx) => {
+              const wPct = Math.max(2, Math.round(((x.job.input_bytes || 0) / maxTopBytes) * 100));
+              return `
+                <div class="stats-bar-row is-clickable" data-st-job="${escapeHtml(x.job.id)}">
+                  <div class="stats-bar-head">
+                    <span class="truncate" style="min-width:0;flex:1;">#${idx + 1} <strong>${escapeHtml(jobFileName(x.job))}</strong> <span class="badge">${escapeHtml(x.info.codec)}</span> <span class="muted">${escapeHtml(x.info.res)}${x.info.mbps > 0 ? ` · ${x.info.mbps} Mbps` : ""}</span></span>
+                    <span class="tabular-nums" style="flex-shrink:0;"><strong>${fmtBytes(x.job.input_bytes)}</strong></span>
+                  </div>
+                  <div class="stats-bar-track"><div class="stats-bar-fill ${isModernCodec(x.info.codec) ? "is-ok" : ""}" style="width:${wPct}%"></div></div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </section>
+      </div>
+    `;
+
+    container.querySelector("#st-back-list")?.addEventListener("click", () => {
+      if (opts.mode === "explore") {
+        exploreViewMode = "list";
+        renderExploreView(q, jobs);
+      } else {
+        setActiveEncodeSubView(q, "list");
+        renderWorkspace();
+        renderActionBar();
+      }
+    });
+    container.querySelector("#st-sel-nonmodern")?.addEventListener("click", async () => {
+      if (activeMode(q) !== "encode") {
+        await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
+      }
+      resetAllEncodeFilters();
+      encodeFilters.codec = "non_modern";
+      setActiveEncodeSubView(q, "list");
+      renderWorkspace();
+      renderActionBar();
+    });
+    container.querySelectorAll("[data-st-codec]").forEach((row) => {
+      row.addEventListener("click", async () => {
+        const codecName = row.getAttribute("data-st-codec");
+        if (!codecName) return;
+        if (activeMode(q) !== "encode") {
+          await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
+        }
+        resetAllEncodeFilters();
+        encodeFilters.selectedCodecs.add(codecName);
+        setActiveEncodeSubView(q, "list");
+        renderWorkspace();
+        renderActionBar();
+      });
+    });
+    container.querySelectorAll("[data-st-job]").forEach((row) => {
+      row.addEventListener("click", () => {
+        selectedJobId = row.getAttribute("data-st-job");
+        sidebarMode = "job";
+        sidebarOpen = true;
+        renderSidebar();
+      });
+    });
+  }
+
   function renderQueueList(q, allJobs) {
     const searchMatcher = compileEncodeSearchMatcher();
     let jobs = sortEncodeJobs(allJobs.filter((j) => encodeFilterColumnMatch(j, searchMatcher)));
@@ -2106,25 +2692,26 @@
               ${funnelSvg}
             </button>
           </span>
+          <span class="col-resize-handle" data-resize-col="${key}" title="Drag to resize · Double-click to reset widths"></span>
         </th>
       `;
     };
 
     const tbl = document.createElement("table");
-    tbl.className = "transcode-table";
+    tbl.className = "transcode-table tc-fixed";
     tbl.innerHTML = `
       <thead>
         <tr>
           <th style="width:34px;"><input type="checkbox" id="tc-chk-master" ${allVisibleChecked ? "checked" : ""} ${selectableVisible.length === 0 ? "disabled" : ""} title="Toggle all visible selectable files" /></th>
           ${colHdr("file", "File", false, Boolean(encodeFilters.search.trim()))}
-          ${colHdr("codec", "Codec", false, encodeFilters.codec !== "all")}
+          ${colHdr("codec", "Codec", false, encodeFilters.codec !== "all" || encodeFilters.selectedCodecs.size > 0)}
           ${colHdr("res", "Resolution", false, encodeFilters.resHeight > 0)}
           ${colHdr("duration", "Duration", false, encodeFilters.durSecs > 0)}
           ${colHdr("size", "Size", true, encodeFilters.minMb > 0)}
           ${colHdr("bitrate", "Bitrate", true, encodeFilters.minMbps > 0)}
           ${colHdr("target", "Target Recipe", false, encodeFilters.target !== "all")}
           ${colHdr("status", "Status", false, encodeFilters.status !== "all")}
-          <th style="text-align:right;">Actions</th>
+          <th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>
         </tr>
       </thead>
       <tbody></tbody>
@@ -2174,6 +2761,7 @@
 
     tbl.querySelectorAll("[data-col-sort]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (Date.now() < suppressSortClickUntil) return;
         const col = btn.getAttribute("data-col-sort");
         const numFirst = ["res", "duration", "size", "bitrate"].includes(col);
         if (encodeSort.col !== col) {
@@ -2240,29 +2828,29 @@
       tr.className = "tc-row" + (isSel ? " selected" : "") + (canChk && !isChecked ? " tc-unchecked" : "");
       tr.innerHTML = `
         <td><input type="checkbox" class="job-chk" ${isChecked ? "checked" : ""} ${canChk ? "" : "disabled"} /></td>
-        <td class="min-w-0" style="max-width:290px;">
-          <div class="inline-row" style="gap:6px;">
-            <button type="button" class="job-chevron ${isExp ? "open" : ""}" aria-expanded="${isExp}" title="Toggle stream tracks">
+        <td data-col="file" class="min-w-0">
+          <div class="inline-row" style="gap:6px;min-width:0;">
+            <button type="button" class="job-chevron ${isExp ? "open" : ""}" aria-expanded="${isExp}" title="Toggle stream tracks" style="flex-shrink:0;">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
             </button>
             ${jobStatusIconHtml(j.status)}
-            <div class="min-w-0" style="flex:1;">
-              <div class="inline-row" style="gap:5px;">
+            <div class="min-w-0" style="flex:1;overflow:hidden;">
+              <div class="inline-row" style="gap:5px;min-width:0;">
                 <span class="job-name truncate" title="${escapeHtml(j.source_path)}">${escapeHtml(jobFileName(j))}</span>
-                ${shared ? `<span class="badge badge-warn">${escapeHtml(shared)}</span>` : ""}
+                ${shared ? `<span class="badge badge-warn" style="flex-shrink:0;">${escapeHtml(shared)}</span>` : ""}
               </div>
-              <div class="mono muted truncate" style="font-size:10.5px;">${escapeHtml(j.source_rel_path)}</div>
+              <div class="mono muted truncate" style="font-size:10.5px;" title="${escapeHtml(j.source_rel_path)}">${escapeHtml(j.source_rel_path)}</div>
             </div>
           </div>
         </td>
-        <td><span class="badge ${codecBadgeClass}">${escapeHtml(info.codec)}</span></td>
-        <td class="tabular-nums muted">${escapeHtml(info.res)}</td>
-        <td class="tabular-nums muted">${info.dur > 0 ? fmtDuration(info.dur) : "—"}</td>
-        <td class="tabular-nums" style="text-align:right;font-weight:600;">${fmtBytes(j.input_bytes)}</td>
-        <td class="tabular-nums muted" style="text-align:right;">${info.mbps > 0 ? `${info.mbps} Mbps` : "—"}</td>
-        <td class="muted">${escapeHtml(targetDesc)}</td>
-        <td data-status-cell>${statusHtml}</td>
-        <td style="text-align:right;"><div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:3px;"></div></td>
+        <td data-col="codec"><span class="badge ${codecBadgeClass}">${escapeHtml(info.codec)}</span></td>
+        <td data-col="res" class="tabular-nums muted" title="${escapeHtml(info.res)}">${escapeHtml(info.res)}</td>
+        <td data-col="duration" class="tabular-nums muted">${info.dur > 0 ? fmtDuration(info.dur) : "—"}</td>
+        <td data-col="size" class="tabular-nums" style="text-align:right;font-weight:600;">${fmtBytes(j.input_bytes)}</td>
+        <td data-col="bitrate" class="tabular-nums muted" style="text-align:right;">${info.mbps > 0 ? `${info.mbps} Mbps` : "—"}</td>
+        <td data-col="target" class="muted" title="${escapeHtml(targetDesc)}">${escapeHtml(targetDesc)}</td>
+        <td data-col="status" data-status-cell>${statusHtml}</td>
+        <td data-col="actions" style="text-align:right;"><div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:3px;"></div></td>
       `;
 
       const acts = tr.querySelector(".row-actions-slot");
@@ -2371,6 +2959,9 @@
     });
 
     rowsEl.appendChild(tbl);
+    initResizableTable(tbl, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "target", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v1", (next) => {
+      encodeColWidths = next;
+    });
   }
 
   function syncEncodeSelectionUi() {
@@ -3124,18 +3715,18 @@
     if (!wrap) return;
 
     const tbl = document.createElement("table");
-    tbl.className = "transcode-table";
+    tbl.className = "transcode-table tc-fixed";
     tbl.innerHTML = `
       <thead>
         <tr>
           <th style="width:34px;"><input type="checkbox" id="qp-chk-master" ${allChecked ? "checked" : ""} ${removableVisible.length === 0 ? "disabled" : ""} /></th>
-          <th style="width:76px;">#</th>
-          <th>Video &amp; Tab</th>
-          <th>Target Recipe</th>
-          <th style="text-align:right;">Source</th>
-          <th>Compression &amp; Output</th>
-          <th>Queue Status</th>
-          <th style="text-align:right;">Actions</th>
+          <th class="col-th" style="width:76px;">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>
+          <th class="col-th">Video &amp; Tab<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
+          <th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>
+          <th class="col-th" style="text-align:right;">Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>
+          <th class="col-th">Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>
+          <th class="col-th">Queue Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>
+          <th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
         </tr>
       </thead>
       <tbody></tbody>
@@ -3285,6 +3876,9 @@
     });
 
     wrap.appendChild(tbl);
+    initResizableTable(tbl, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v1", (next) => {
+      queueColWidths = next;
+    });
   }
 
   function renderExpandedMediaHtml(j) {
@@ -5452,6 +6046,9 @@
         tbody.appendChild(tr);
       }
       wrap.appendChild(tbl);
+    initResizableTable(tbl, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v1", (next) => {
+      queueColWidths = next;
+    });
 
       const actionLabel = nonTrashCount > 0
         ? `Delete ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)}; ${nonTrashCount} perm)`
@@ -6749,6 +7346,14 @@
     }
   };
 
+  $("btn-view-encode-stats")?.addEventListener("click", () => {
+    const q = activeQueue();
+    if (!q) return;
+    setActiveEncodeSubView(q, activeEncodeSubView(q) === "stats" ? "list" : "stats");
+    renderWorkspace();
+    renderActionBar();
+  });
+
   $("btn-view-encode-queue")?.addEventListener("click", () => {
     const q = activeQueue();
     if (!q) return;
@@ -7088,9 +7693,18 @@
     if (!p || !p.queue_id) return;
     if (p.done >= p.total) statsProgressByQueue.delete(p.queue_id);
     else statsProgressByQueue.set(p.queue_id, p);
+    const aq = activeQueue();
+    if (aq && aq.id === p.queue_id) {
+      renderStatsProgressBanner(aq, activeQueueJobs());
+    }
     renderLineageBar();
   });
-  event.listen("snapshot_changed", refreshSnapshot);
+  event.listen("job_stats_updated", (e) => {
+    const updatedJob = e.payload?.job;
+    if (!updatedJob || !snapshot) return;
+    patchSingleEncodeRowStats(updatedJob);
+  });
+  event.listen("snapshot_changed", () => scheduleRefreshSnapshot(180));
   event.listen("job_progress", (e) => {
     if (!snapshot) return;
     snapshot.active_progress = e.payload;
