@@ -3856,7 +3856,27 @@ pub async fn download_and_install_update(
             .db
             .list_queues()?
             .iter()
-            .any(|q| q.is_running && !q.is_paused);
+            .filter(|q| q.is_running && !q.is_paused)
+            .any(|q| {
+                state
+                    .scheduler
+                    .db
+                    .list_jobs_for_queue(&q.id)
+                    .map(|jobs| {
+                        jobs.iter().any(|j| {
+                            matches!(
+                                j.status,
+                                crate::models::JobStatus::Queued
+                                    | crate::models::JobStatus::Probing
+                                    | crate::models::JobStatus::Ready
+                                    | crate::models::JobStatus::Encoding
+                                    | crate::models::JobStatus::Verifying
+                                    | crate::models::JobStatus::Publishing
+                            )
+                        })
+                    })
+                    .unwrap_or(false)
+            });
         if (has_active || any_running) && force_quit_active != Some(true) {
             return Err(
                 "An encode or active queue is currently running. Pause or finish it before installing the update."
