@@ -655,6 +655,96 @@ pub fn update_queue_settings(
     Ok(q)
 }
 
+fn apply_queue_config_to_job(
+    q: &QueueTab,
+    job: &mut JobRecord,
+    reserved: &mut HashSet<String>,
+    ffprobe_opt: Option<&PathBuf>,
+    force_ready_on_ok: bool,
+) -> Result<(), String> {
+    reserved.remove(&job.destination_path.to_ascii_lowercase());
+    job.recipe = q.recipe.clone();
+    job.output_mode = q.output_config.mode;
+    job.replace_behavior = q.output_config.replace_behavior;
+    job.min_savings_enabled = q.min_savings_enabled;
+    job.min_savings_pct = q.min_savings_pct;
+    job.min_savings_mb = q.min_savings_mb;
+    // Applying settings requires fresh cleanup consent if policy changed
+    job.cleanup_policy = q.cleanup_policy;
+    job.consent_id = None;
+
+    let dest_root = q
+        .destination_root
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            derive_destination_root_from_job(
+                Path::new(&job.destination_path),
+                Path::new(&job.source_rel_path),
+            )
+        });
+    let new_dest = resolve_destination_path_with_config(
+        Path::new(&job.source_path),
+        Path::new(&job.source_rel_path),
+        &dest_root,
+        &job.recipe,
+        &q.output_config,
+        reserved,
+    )?;
+    job.destination_path = new_dest.to_string_lossy().to_string();
+    if let Some(dp) = Path::new(&job.destination_path).parent() {
+        if let Ok(vs) = disk_space_for_path(dp) {
+            job.dest_volume_id = Some(vs.volume_id);
+        }
+    }
+
+    // Recompute stream plan using cached probe when available (avoids stalling network shares)
+    let probe_res = if let Some(cached) = job.probe.clone() {
+        Ok(cached)
+    } else if let Some(fp_bin) = ffprobe_opt {
+        probe_file(fp_bin, Path::new(&job.source_path))
+    } else {
+        Err("ffprobe not available".to_string())
+    };
+    match probe_res {
+        Ok(probe) => {
+            let plan = build_track_plan(
+                Path::new(&job.source_path),
+                &probe,
+                &job.recipe,
+                &job.compat_overrides,
+            );
+            if plan.is_ready {
+                let was_queued = job.status == JobStatus::Queued;
+                job.status = if force_ready_on_ok {
+                    JobStatus::Ready
+                } else if was_queued {
+                    JobStatus::Queued
+                } else {
+                    JobStatus::Ready
+                };
+                job.status_reason = None;
+                job.error_stage = None;
+                job.error_message = None;
+            } else {
+                job.status = JobStatus::NeedsAttention;
+                job.error_stage = Some("planning".to_string());
+                job.error_message = plan.blocking_reason.clone();
+            }
+            job.probe = Some(probe);
+            job.plan = Some(plan);
+        }
+        Err(e) => {
+            if ffprobe_opt.is_some() {
+                job.status = JobStatus::NeedsAttention;
+                job.error_stage = Some("preflight".to_string());
+                job.error_message = Some(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn apply_queue_settings_to_waiting(
     state: State<'_, AppState>,
@@ -683,7 +773,7 @@ pub async fn apply_queue_settings_to_waiting(
         let mut updated = 0usize;
 
         for mut job in sched.db.list_jobs_for_queue(&queue_id)? {
-            if !job.status.is_pending_editable() {
+            if job.status == JobStatus::Listed || !job.status.is_pending_editable() {
                 continue;
             }
             if let Some(ref set) = id_filter {
@@ -691,88 +781,7 @@ pub async fn apply_queue_settings_to_waiting(
                     continue;
                 }
             }
-            reserved.remove(&job.destination_path.to_ascii_lowercase());
-            job.recipe = q.recipe.clone();
-            job.output_mode = q.output_config.mode;
-            job.replace_behavior = q.output_config.replace_behavior;
-            job.min_savings_enabled = q.min_savings_enabled;
-            job.min_savings_pct = q.min_savings_pct;
-            job.min_savings_mb = q.min_savings_mb;
-            // Applying settings requires fresh cleanup consent if policy changed
-            job.cleanup_policy = q.cleanup_policy;
-            job.consent_id = None;
-
-            let dest_root = q
-                .destination_root
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    derive_destination_root_from_job(
-                        Path::new(&job.destination_path),
-                        Path::new(&job.source_rel_path),
-                    )
-                });
-            let new_dest = resolve_destination_path_with_config(
-                Path::new(&job.source_path),
-                Path::new(&job.source_rel_path),
-                &dest_root,
-                &job.recipe,
-                &q.output_config,
-                &mut reserved,
-            )?;
-            job.destination_path = new_dest.to_string_lossy().to_string();
-            if let Some(dp) = Path::new(&job.destination_path).parent() {
-                if let Ok(vs) = disk_space_for_path(dp) {
-                    job.dest_volume_id = Some(vs.volume_id);
-                }
-            }
-
-            // Recompute stream plan using cached probe when available (avoids stalling network shares)
-            let probe_res = if let Some(cached) = job.probe.clone() {
-                Ok(cached)
-            } else if let Some(ref fp_bin) = ffprobe_opt {
-                probe_file(fp_bin, Path::new(&job.source_path))
-            } else {
-                Err("ffprobe not available".to_string())
-            };
-            match probe_res {
-                Ok(probe) => {
-                    let plan = build_track_plan(
-                        Path::new(&job.source_path),
-                        &probe,
-                        &job.recipe,
-                        &job.compat_overrides,
-                    );
-                    let was_listed = job.status == JobStatus::Listed
-                        || (job.status == JobStatus::NeedsAttention
-                            && matches!(
-                                job.error_stage.as_deref(),
-                                Some("probe" | "planning" | "preflight") | None
-                            ));
-                    let was_queued = job.status == JobStatus::Queued;
-                    job.status = if plan.is_ready {
-                        if was_listed {
-                            JobStatus::Listed
-                        } else if was_queued {
-                            JobStatus::Queued
-                        } else {
-                            JobStatus::Ready
-                        }
-                    } else {
-                        JobStatus::NeedsAttention
-                    };
-                    job.probe = Some(probe);
-                    job.plan = Some(plan);
-                }
-                Err(e) => {
-                    if ffprobe_opt.is_some() {
-                        job.status = JobStatus::NeedsAttention;
-                        job.error_stage = Some("preflight".to_string());
-                        job.error_message = Some(e);
-                    }
-                }
-            }
-
+            apply_queue_config_to_job(&q, &mut job, &mut reserved, ffprobe_opt.as_ref(), false)?;
             sched.previews.mark_sample_stale_if_matching(&job.id);
             job.updated_at = Utc::now().timestamp();
             sched.db.upsert_job(&job)?;
@@ -1502,44 +1511,69 @@ pub fn enqueue_jobs(
         }
     }
 
-    let candidate_ids: Vec<String> = job_ids
+    apply_output_regex_to_stem("check", &q.output_config)?;
+    let ffprobe_opt = state
+        .scheduler
+        .tool_status
+        .lock()
+        .ok()
+        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let all_jobs = state.scheduler.db.list_all_jobs()?;
+    let mut reserved: HashSet<String> = all_jobs
         .iter()
-        .filter(|jid| {
-            jobs.iter().any(|j| {
-                &j.id == *jid
-                    && matches!(
-                        j.status,
-                        JobStatus::Listed
-                            | JobStatus::Canceled
-                            | JobStatus::Failed
-                            | JobStatus::Interrupted
-                            | JobStatus::BelowSavingsTarget
-                    )
-                    && j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
-            })
-        })
-        .cloned()
+        .map(|j| j.destination_path.to_ascii_lowercase())
         .collect();
 
+    // Always snapshot the tab's CURRENT Queue Setup settings onto each selected item as it enters the Queue.
+    let mut staged_candidates: Vec<JobRecord> = Vec::new();
+    let mut blocked_reasons: Vec<String> = Vec::new();
+    for jid in &job_ids {
+        let Some(existing) = jobs.iter().find(|j| &j.id == jid) else {
+            continue;
+        };
+        if !matches!(
+            existing.status,
+            JobStatus::Listed
+                | JobStatus::Canceled
+                | JobStatus::Failed
+                | JobStatus::Interrupted
+                | JobStatus::BelowSavingsTarget
+                | JobStatus::NeedsAttention
+        ) {
+            continue;
+        }
+        let mut updated = existing.clone();
+        apply_queue_config_to_job(&q, &mut updated, &mut reserved, ffprobe_opt.as_ref(), true)?;
+        if updated.status == JobStatus::Ready && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
+            staged_candidates.push(updated);
+        } else if let Some(reason) = updated.error_message.or_else(|| updated.plan.as_ref().and_then(|p| p.blocking_reason.clone())) {
+            blocked_reasons.push(reason);
+        }
+    }
+
+    let candidate_ids: Vec<String> = staged_candidates.iter().map(|j| j.id.clone()).collect();
     if candidate_ids.is_empty()
         && !jobs
             .iter()
             .any(|j| sel_set.contains(&j.id) && matches!(j.status, JobStatus::Ready | JobStatus::Queued))
     {
-        return Err("No checked ready videos could be added to the Queue.".to_string());
+        return Err(blocked_reasons.into_iter().next().unwrap_or_else(|| {
+            "No checked ready videos could be added to the Queue.".to_string()
+        }));
     }
 
     // Check TrashAfterEachFile batch consent BEFORE moving Listed items into the Queue so
     // dismissing the prompt leaves them unselected in the Video List.
     if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed != Some(true) {
-        let mut unconsented: Vec<JobRecord> = jobs
+        let mut unconsented: Vec<JobRecord> = staged_candidates
             .iter()
-            .filter(|j| {
-                (candidate_ids.contains(&j.id)
-                    || matches!(j.status, JobStatus::Ready | JobStatus::Queued))
-                    && j.consent_id.is_none()
-            })
+            .filter(|j| j.consent_id.is_none())
             .cloned()
+            .chain(
+                jobs.iter()
+                    .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none())
+                    .cloned(),
+            )
             .collect();
         if !unconsented.is_empty() {
             // Preserve selection order
@@ -1564,28 +1598,29 @@ pub fn enqueue_jobs(
     let mut next_pos = state.scheduler.db.next_job_position(&queue_id)?;
     let now = Utc::now().timestamp();
 
-    let preflight_targets: Vec<&JobRecord> = jobs
+    let preflight_targets: Vec<&JobRecord> = staged_candidates
         .iter()
-        .filter(|j| candidate_ids.contains(&j.id) || matches!(j.status, JobStatus::Ready | JobStatus::Queued))
+        .chain(jobs.iter().filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued)))
         .collect();
     validate_preflight_before_run(&q, &preflight_targets)?;
 
     // Preserve explicit selection order when appending to Queue
-    for jid in &candidate_ids {
-        let Some(j) = jobs.iter_mut().find(|x| &x.id == jid) else {
-            continue;
-        };
-        j.status = JobStatus::Ready;
-        j.status_reason = None;
-        j.error_stage = None;
-        j.error_message = None;
-        j.output_bytes = None;
-        j.output_fingerprint = None;
-        j.consent_id = None;
-        j.position = next_pos;
+    for mut updated in staged_candidates {
+        updated.status = JobStatus::Ready;
+        updated.status_reason = None;
+        updated.error_stage = None;
+        updated.error_message = None;
+        updated.output_bytes = None;
+        updated.output_fingerprint = None;
+        updated.consent_id = None;
+        updated.position = next_pos;
         next_pos += 1;
-        j.updated_at = now;
-        state.scheduler.db.upsert_job(j)?;
+        updated.updated_at = now;
+        state.scheduler.previews.mark_sample_stale_if_matching(&updated.id);
+        state.scheduler.db.upsert_job(&updated)?;
+        if let Some(slot) = jobs.iter_mut().find(|x| x.id == updated.id) {
+            *slot = updated;
+        }
     }
 
     if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true) {

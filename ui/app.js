@@ -169,7 +169,7 @@
   let queuePageFilter = "all"; // "all" | "active" | "completed" | "failed"
   let queuePageNodes = new Map();
 
-  const ENCODE_COL_DEFAULTS = { chk: 34, file: 280, codec: 82, res: 98, duration: 84, size: 92, bitrate: 98, target: 165, status: 160, actions: 108 };
+  const ENCODE_COL_DEFAULTS = { chk: 34, file: 315, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 165, actions: 112 };
   const QUEUE_COL_DEFAULTS = { chk: 34, rank: 76, video: 280, recipe: 185, source: 92, compression: 195, status: 165, actions: 140 };
   const loadColWidths = (key, defs) => {
     try {
@@ -1571,9 +1571,6 @@
       }
     }
 
-    const targetKind = j.recipe.family === "remux" ? "remux" : String(j.recipe.codec || "").toLowerCase();
-    if (encodeFilters.target !== "all" && targetKind !== encodeFilters.target) return false;
-
     if (encodeFilters.status === "listed" && !(!isQueuedJob(j) && j.status === "listed")) return false;
     if (encodeFilters.status === "selected" && !(isEncodeSelectableJob(j) && checkedJobIds.has(j.id))) return false;
     if (encodeFilters.status === "ready" && !["queued", "ready"].includes(j.status)) return false;
@@ -1698,9 +1695,6 @@
     }
     if (encodeFilters.minMbps > 0) {
       chips.push({ key: "minMbps", col: "bitrate", label: `Bitrate: ${formatBitrateFilterLabel(encodeFilters.bitrateOp, encodeFilters.minMbps)}` });
-    }
-    if (encodeFilters.target !== "all") {
-      chips.push({ key: "target", col: "target", label: `Target: ${encodeFilters.target.toUpperCase()}` });
     }
     if (encodeFilters.status !== "all") {
       const m = { listed: "Not Yet Queued", selected: "Checked", ready: "In Queue", completed: "Completed", needs_attention: "Needs Attention", failed: "Failed / Interrupted" };
@@ -2990,7 +2984,6 @@
           ${colHdr("duration", "Duration", false, encodeFilters.durSecs > 0)}
           ${colHdr("size", "Size", true, encodeFilters.minMb > 0)}
           ${colHdr("bitrate", "Bitrate", true, encodeFilters.minMbps > 0)}
-          ${colHdr("target", "Target Recipe", false, encodeFilters.target !== "all")}
           ${colHdr("status", "Status", false, encodeFilters.status !== "all")}
           <th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>
         </tr>
@@ -3078,10 +3071,6 @@
       const shared = sharedQueueName(j);
       const info = jobVideoInfo(j);
 
-      const targetDesc = j.recipe.family === "remux"
-        ? `Remux · ${j.recipe.container.toUpperCase()}`
-        : `${j.recipe.codec.toUpperCase()} CRF ${j.recipe.crf} · ${j.recipe.container.toUpperCase()}`;
-
       let statusHtml = "";
       const listKnownOut = knownJobOutputBytes(j);
       if (j.status === "completed" && listKnownOut > 0) {
@@ -3129,7 +3118,6 @@
         <td data-col="duration" class="tabular-nums muted">${info.dur > 0 ? fmtDuration(info.dur) : "—"}</td>
         <td data-col="size" class="tabular-nums" style="text-align:right;font-weight:600;">${fmtBytes(j.input_bytes)}</td>
         <td data-col="bitrate" class="tabular-nums muted" style="text-align:right;">${info.mbps > 0 ? `${info.mbps} Mbps` : "—"}</td>
-        <td data-col="target" class="muted" title="${escapeHtml(targetDesc)}">${escapeHtml(targetDesc)}</td>
         <td data-col="status" data-status-cell>${statusHtml}</td>
         <td data-col="actions" style="text-align:right;"><div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:3px;"></div></td>
       `;
@@ -3197,7 +3185,7 @@
           : [];
         const canMkv = j.plan?.issues?.some((iss) => iss.can_use_mkv);
         errTr.innerHTML = `
-          <td colspan="10">
+          <td colspan="9">
             <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <span style="font-size:11.5px;color:var(--warn);"><strong>${escapeHtml(j.error_message)}</strong></span>
               <div class="inline-row" style="gap:6px;">
@@ -3234,13 +3222,13 @@
       if (isExp) {
         const detTr = document.createElement("tr");
         detTr.className = "tc-subrow";
-        detTr.innerHTML = `<td colspan="10">${renderExpandedMediaHtml(j)}</td>`;
+        detTr.innerHTML = `<td colspan="9">${renderExpandedMediaHtml(j)}</td>`;
         tbody.appendChild(detTr);
       }
     });
 
     rowsEl.appendChild(tbl);
-    initResizableTable(tbl, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "target", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v1", (next) => {
+    initResizableTable(tbl, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v1", (next) => {
       encodeColWidths = next;
     });
   }
@@ -5254,21 +5242,25 @@
       selProf.appendChild(opt);
     }
 
-    const pendingEditStatuses = ["listed", "queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
+    const pendingEditStatuses = ["queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
     const subView = activeEncodeSubView(q);
-    const activeSet = subView === "queue" ? queueCheckedIds : checkedJobIds;
-    const checkedWait = jobs.filter((j) => activeSet.has(j.id) && pendingEditStatuses.includes(j.status)).length;
-    const waitCount = subView === "queue"
-      ? jobs.filter((j) => j.status !== "listed" && pendingEditStatuses.includes(j.status)).length
-      : jobs.filter((j) => pendingEditStatuses.includes(j.status)).length;
-    $("btn-apply-waiting").textContent = checkedWait > 0
-      ? `Apply to ${checkedWait} selected`
-      : `Apply to ${waitCount} ${subView === "queue" ? "queued" : "waiting"}`;
-    $("btn-apply-waiting").disabled = checkedWait === 0 && waitCount === 0;
+    const queuedWaitJobs = jobs.filter((j) => j.status !== "listed" && pendingEditStatuses.includes(j.status));
+    const checkedQueuedWait = queuedWaitJobs.filter((j) => queueCheckedIds.has(j.id)).length;
+    const showApplyForQueue = subView === "queue" && queuedWaitJobs.length > 0;
+    const btnApply = $("btn-apply-waiting");
+    if (btnApply) {
+      btnApply.classList.toggle("hidden", !showApplyForQueue);
+      btnApply.disabled = !showApplyForQueue;
+      if (showApplyForQueue) {
+        btnApply.textContent = checkedQueuedWait > 0
+          ? `Apply to ${checkedQueuedWait} selected in queue`
+          : `Apply to ${queuedWaitJobs.length} in queue`;
+      }
+    }
     if ($("lbl-apply-waiting-hint")) {
-      $("lbl-apply-waiting-hint").textContent = checkedWait > 0
-        ? `${checkedWait} selected in ${subView === "queue" ? "Queue" : "Video List"}`
-        : "Applies to new drops · batch-update";
+      $("lbl-apply-waiting-hint").textContent = showApplyForQueue
+        ? "Updates already-queued waiting items"
+        : "Used automatically when adding to Queue";
     }
 
     const r = q.recipe;
@@ -7887,23 +7879,19 @@
   $("btn-profile-menu").onclick = openProfilesModal;
   $("btn-apply-waiting").onclick = async () => {
     const q = activeQueue();
-    if (!q) return;
-    const pendingStatuses = ["listed", "queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
-    const subView = activeEncodeSubView(q);
-    const qJobs = activeQueueJobs();
-    const activeSet = subView === "queue" ? queueCheckedIds : checkedJobIds;
-    const checkedWaiting = qJobs.filter((j) => activeSet.has(j.id) && pendingStatuses.includes(j.status)).map((j) => j.id);
-    const fallbackQueued = subView === "queue"
-      ? qJobs.filter((j) => j.status !== "listed" && pendingStatuses.includes(j.status)).map((j) => j.id)
-      : null;
-    const targetIds = checkedWaiting.length > 0 ? checkedWaiting : fallbackQueued;
+    if (!q || activeEncodeSubView(q) !== "queue") return;
+    const pendingStatuses = ["queued", "ready", "needs_attention", "interrupted", "failed", "canceled"];
+    const qJobs = activeQueueJobs().filter((j) => j.status !== "listed" && pendingStatuses.includes(j.status));
+    const checkedQueued = qJobs.filter((j) => queueCheckedIds.has(j.id)).map((j) => j.id);
+    const targetIds = checkedQueued.length > 0 ? checkedQueued : qJobs.map((j) => j.id);
+    if (targetIds.length === 0) return;
     const btn = $("btn-apply-waiting");
     const prevText = btn.textContent;
     btn.disabled = true;
     btn.textContent = "Applying…";
     try {
       const updated = await invoke("apply_queue_settings_to_waiting", { queueId: q.id, jobIds: targetIds });
-      showToast(`Applied queue settings to ${updated} item(s).`, "success");
+      showToast(`Updated target recipe on ${updated} queued item${updated === 1 ? "" : "s"}.`, "success");
     } catch (err) {
       showToast(String(err), "warn");
     } finally {
