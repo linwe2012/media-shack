@@ -46,7 +46,7 @@
 
 <table bind:this={table} class="transcode-table tc-fixed">
   <thead><tr>
-    <th style="width:34px;"><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+    <th style="width:36px;"><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
     <th class="col-th" style="width:76px;">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th">Video &amp; Tab<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>

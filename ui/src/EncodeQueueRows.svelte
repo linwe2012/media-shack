@@ -172,7 +172,7 @@
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact}>
   <thead>
     <tr>
-      <th style="width:34px;"><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+      <th style="width:36px;"><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
       {#each columns.filter(([key]) => compact || key !== 'target') as [key, label] (key)}
         <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
           <span class="col-th-inner">

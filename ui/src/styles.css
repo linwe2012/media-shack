@@ -3693,6 +3693,14 @@ input[type="radio"] {
   white-space: nowrap;
 }
 
+.transcode-table.tc-fixed thead th:has(> input[type="checkbox"]),
+.transcode-table.tc-fixed tbody tr.tc-row > td:has(> input[type="checkbox"]) {
+  padding-inline: 6px;
+  text-align: center;
+  text-overflow: clip;
+  overflow: visible;
+}
+
 .transcode-table.tc-fixed td .badge {
   max-width: 100%;
   overflow: hidden;

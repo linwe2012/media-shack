@@ -224,8 +224,8 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 34, file: 300, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 185, actions: 185 };
-  const QUEUE_COL_DEFAULTS = { chk: 34, rank: 76, video: 270, recipe: 180, source: 92, compression: 205, status: 175, actions: 195 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, file: 300, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 185, actions: 185 };
+  const QUEUE_COL_DEFAULTS = { chk: 36, rank: 76, video: 270, recipe: 180, source: 92, compression: 205, status: 175, actions: 195 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -2336,7 +2336,7 @@ export function startApp() {
       const avail = wrap ? Math.floor(wrap.clientWidth) : 0;
       const raw: Record<string, number> = {};
       for (const k of colKeys) {
-        raw[k] = k === "chk" ? 34 : Math.max(56, Number(widthsMap[k] || defaultsMap[k] || 110));
+        raw[k] = k === "chk" ? 36 : Math.max(56, Number(widthsMap[k] || defaultsMap[k] || 110));
       }
       if (avail <= 240) {
         colKeys.forEach((k) => {
