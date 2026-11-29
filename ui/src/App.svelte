@@ -3,6 +3,7 @@
   import { startApp } from './app';
   import { startPlatform } from './platform';
   import ResourceTabs from './chrome/ResourceTabs.svelte';
+  import BrandIcon from './chrome/BrandIcon.svelte';
   import SettingsIcon from './chrome/SettingsIcon.svelte';
   import Overlays from './chrome/Overlays.svelte';
   import ExploreWorkspace from './explore/ExploreWorkspace.svelte';
@@ -11,7 +12,6 @@
   import QueueSetup from './setup/QueueSetup.svelte';
   import { chromeState } from './chrome/chrome.svelte';
   import { MODES, WORKSPACE_MODES } from './chrome/modes';
-  import brandIcon from '../icons/media-shack.svg?url&no-inline';
 
   const actions = $derived(chromeState.actions);
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
@@ -27,11 +27,9 @@
     <!-- Unified Chrome-Style Top Header (First-Class Resource Tabs) -->
     <header id="chrome-header" class="chrome-header" data-tauri-drag-region>
       <div class="chrome-strip" data-tauri-drag-region>
-        <button id="open-icon-modal-btn" class="brand-icon-btn" type="button" title="Media Shack — Inspect &amp; Export App Icon SVG">
-          <div id="header-icon-slot" class="brand-icon-slot">
-            <img src={brandIcon} alt="" width="24" height="24" />
-          </div>
-        </button>
+        <div class="brand-icon-wrap" aria-hidden="true" data-tauri-drag-region>
+          <BrandIcon size={22} />
+        </div>
 
         <ResourceTabs />
 
@@ -541,7 +539,6 @@
       <span id="lbl-catalog-footer" class="muted truncate"></span>
       <div class="status-bar-right">
         <span id="lbl-scheduler-status" class="muted">{chromeState.footer.schedulerStatus}</span>
-        <button id="footer-icon-btn" class="btn-link" type="button" style="font-size:11px;color:var(--muted);">App Icon SVG</button>
         <button id="btn-tools-status" class="tool-pill" type="button" title="Inspect or locate FFmpeg and ffprobe">
           <span class="dot" class:ok={chromeState.footer.toolsTone === "ok"} class:err={chromeState.footer.toolsTone === "err"} id="tool-dot"></span>
           <span id="tool-label">{chromeState.footer.toolsLabel}</span>

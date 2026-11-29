@@ -5716,10 +5716,6 @@ export function startApp() {
     ]);
   }
 
-  function openIconShowcaseModal() {
-    openModalEl("Media Shack — App Icon", { kind: "icon" }, [{ label: "Done", cls: "btn btn-primary", onClick: closeModal }]);
-  }
-
   // Import & Staging Flow
   async function startImportFlow(paths: string[]) {
     const q = activeQueue();
@@ -6804,8 +6800,6 @@ export function startApp() {
   // =========================================================================
   // 7. EVENT LISTENERS & BACKEND SUBSCRIPTIONS
   // =========================================================================
-  $<HTMLButtonElement>("open-icon-modal-btn").onclick = openIconShowcaseModal;
-  $<HTMLButtonElement>("footer-icon-btn").onclick = openIconShowcaseModal;
   $<HTMLButtonElement>("btn-tools-status").onclick = openToolsModal;
   $<HTMLButtonElement>("btn-new-queue").onclick = async () => {
     await invoke("create_queue_tab", { name: null, tabType: "explore" });
