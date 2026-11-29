@@ -127,6 +127,7 @@ export function startApp() {
   let liveSpeedJobId: string | null = null;
   let liveSpeedHistory: SpeedSample[] = [];
   let telemetryChartMetric = "speed"; // "speed" | "ratio" | "compare"
+  let telemetryChartExpanded = false;
   let lastPreflightReport: PreflightReport | null = null;
   let lastPreflightKey = "";
   let preflightTimer: ReturnType<typeof setTimeout> | null = null;
@@ -225,7 +226,7 @@ export function startApp() {
   let queuePageAllJobs: JobRecord[] = [];
 
   const ENCODE_COL_DEFAULTS = { chk: 36, file: 300, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 185, actions: 185 };
-  const QUEUE_COL_DEFAULTS = { chk: 36, rank: 76, video: 270, recipe: 180, source: 92, compression: 205, status: 175, actions: 195 };
+  const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -247,7 +248,7 @@ export function startApp() {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
   let encodeColWidths = loadColWidths("ms_encode_col_widths_v1", ENCODE_COL_DEFAULTS);
-  let queueColWidths = loadColWidths("ms_queue_col_widths_v1", QUEUE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v2", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -305,7 +306,8 @@ export function startApp() {
   function fmtRatio(inp: number, out: number): string {
     if (!out || out <= 0) return "—";
     const pct = Math.round((1 - out / inp) * 100);
-    return `${(inp / out).toFixed(2)}:1 · ${pct}% smaller`;
+    const delta = pct >= 0 ? `${pct}% smaller` : `+${Math.abs(pct)}% larger`;
+    return `${(inp / out).toFixed(2)}:1 · ${delta}`;
   }
 
   function fmtEncodeTime(job: JobRecord): string {
@@ -770,7 +772,7 @@ export function startApp() {
         renderWorkspace();
         renderActionBar();
       };
-      actions.pauseLabel = activeJob ? (q.pause_after_current ? "Pause scheduled" : "Pause after file") : "";
+      actions.pauseLabel = !actions.queueActive && activeJob ? (q.pause_after_current ? "Pause scheduled" : "Pause after file") : "";
       actions.startHidden = actions.queueActive || actions.statsActive;
       Object.assign(actions, updateEncodeStartControl(jobs));
     } else if (mode === "explore") {
@@ -1060,10 +1062,13 @@ export function startApp() {
       const sumIn = completedJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
       const sumOut = completedJobs.reduce((s, j) => s + (j.output_bytes || 0), 0);
       if (sumIn > 0 && sumOut > 0) {
-        const saved = Math.max(0, sumIn - sumOut);
-        const pctSaved = Math.round((saved / sumIn) * 100);
+        const delta = sumIn - sumOut;
+        const pctSaved = Math.round((delta / sumIn) * 100);
+        const deltaLabel = delta >= 0
+          ? `${pctSaved}% smaller · ${fmtBytes(delta)} saved`
+          : `+${Math.abs(pctSaved)}% larger · +${fmtBytes(Math.abs(delta))}`;
         const keptCount = completedJobs.filter((j) => j.cleanup_outcome !== "trashed").length;
-        summaryText = `${fmtBytes(sumIn)} → ${fmtBytes(sumOut)} (${pctSaved}% smaller · ${fmtBytes(saved)} saved) · ${keptCount} kept`;
+        summaryText = `${fmtBytes(sumIn)} → ${fmtBytes(sumOut)} (${deltaLabel}) · ${keptCount} kept`;
       }
     }
 
@@ -1097,13 +1102,14 @@ export function startApp() {
           </div>
         </div>
         <div class="dual-prog-bars">
+          ${inQueuePage && m.activeJob ? "" : `
           <div class="dual-prog-item">
             <div class="dual-prog-row">
               <span class="truncate" style="min-width:0;" title="${escapeHtml(m.curTitle)}"><strong>Current Video:</strong> <span data-dual-cur-title>${escapeHtml(m.curTitle)}</span></span>
               <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-cur-stat>${escapeHtml(m.curStat)}</span>
             </div>
             <div class="dual-prog-track"><div class="dual-prog-fill" data-dual-cur-fill style="width:${m.curPct.toFixed(1)}%"></div></div>
-          </div>
+          </div>`}
           <div class="dual-prog-item">
             <div class="dual-prog-row">
               <span class="truncate" style="min-width:0;"><strong>Total Progress:</strong> <span data-dual-tot-title>${escapeHtml(m.totTitle)}</span></span>
@@ -3246,8 +3252,9 @@ export function startApp() {
         : "";
       return {
         label: fmtRatio(job.input_bytes, knownOut),
-        detail: `${saved !== null ? `(${saved >= 0 ? `-${saved}%` : `+${Math.abs(saved)}%`}) · ` : ""}Out ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}${speedStr}` : ""}`,
+        detail: `Out ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}${speedStr}` : ""}`,
         kind: "done",
+        warn: saved !== null && saved < 0,
       };
     }
     if (prog?.job_id === job.id) {
@@ -3256,9 +3263,10 @@ export function startApp() {
       const estimate = ratio && job.input_bytes > 0 ? Math.round(job.input_bytes / ratio) : null;
       const suffix = estimate ? ` → ~${fmtBytes(estimate)}` : "";
       return {
-        label: ratio ? `${ratio.toFixed(2)}:1 (${saved >= 0 ? `-${saved}%` : `+${Math.abs(saved)}%`})` : "Estimating…",
+        label: ratio ? `${ratio.toFixed(2)}:1 · ${saved >= 0 ? `${saved}% smaller` : `+${Math.abs(saved)}% larger`}` : "Estimating…",
         detail: `Now ${prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B"}${suffix} · ETA ${prog.eta_secs ? fmtDuration(prog.eta_secs) : "—"}`,
         kind: "live",
+        warn: saved !== null && saved < 0,
       };
     }
     if (knownOut > 0) {
@@ -3266,8 +3274,9 @@ export function startApp() {
       const saved = ratio ? Math.round((1 - 1 / ratio) * 100) : null;
       return {
         label: fmtRatio(job.input_bytes, knownOut),
-        detail: `${saved !== null ? `(${saved >= 0 ? `-${saved}%` : `+${Math.abs(saved)}%`}) · ` : ""}${job.staged_path ? "Staged" : "Out"} ${fmtBytes(knownOut)}`,
+        detail: `${job.staged_path ? "Staged" : "Out"} ${fmtBytes(knownOut)}`,
         kind: "known",
+        warn: saved !== null && saved < 0,
       };
     }
     if (["encoding", "verifying", "publishing"].includes(job.status)) return { label: "Starting…", detail: "", kind: "starting" };
@@ -3537,9 +3546,13 @@ export function startApp() {
     const avgRatio = ratioPts.length ? ratioPts.reduce((s, x) => s + x.est_final_ratio, 0) / ratioPts.length : curRatio;
     const peakRatio = ratioPts.length ? Math.max(...ratioPts.map((x) => x.est_final_ratio)) : curRatio;
 
+    const ratioIsLarger = savedPct !== null && savedPct < 0;
     const ratioMain = ratio ? `${ratio.toFixed(2)}:1` : "Estimating…";
+    const ratioDeltaText = savedPct !== null
+      ? (savedPct >= 0 ? `${savedPct}% smaller` : `+${Math.abs(savedPct)}% larger`)
+      : "";
     const ratioSub = ratio
-      ? `${savedPct}% smaller · Est. ${fmtBytes(estFinalBytes)}${dur > 0 && outTime / dur < 0.10 ? " (early)" : ""}`
+      ? `${ratioDeltaText} · Est. ${fmtBytes(estFinalBytes)}${dur > 0 && outTime / dur < 0.10 ? " (early)" : ""}`
       : (outTime > 0 ? "Waiting for ≥2s output data" : `Source: ${fmtBytes(job.input_bytes)}`);
 
     const outMain = bytesOut > 0 ? fmtBytes(bytesOut) : "0 B";
@@ -3556,13 +3569,13 @@ export function startApp() {
     const progSub = `${fmtDuration(outTime)} / ${dur > 0 ? fmtDuration(dur) : "—"} · ETA ${p?.eta_secs ? fmtDuration(p.eta_secs) : "—"}`;
     const elapsedText = `Elapsed ${p ? fmtDuration(p.elapsed_secs) : "—"}`;
 
-    let chartTitle = "Encode Speed Over Time (realtime multiplier)";
-    let chartLegend = `● Current ${curSpeed ? curSpeed.toFixed(2) + "x" : "—"} · Peak ${peakSpeed ? peakSpeed.toFixed(2) + "x" : "—"} · Avg ${avgSpeed ? avgSpeed.toFixed(2) + "x" : "—"}`;
+    let chartTitle = "Encode Speed Over Time";
+    let chartLegend = "";
     let chartBody = "";
 
     if (telemetryChartMetric === "ratio") {
       chartTitle = "Compression Ratio Over Time & File Distribution";
-      chartLegend = `● Current ${curRatio ? curRatio.toFixed(2) + ":1" : "—"} · Peak ${peakRatio ? peakRatio.toFixed(2) + ":1" : "—"} · Avg ${avgRatio ? avgRatio.toFixed(2) + ":1" : "—"}`;
+      chartLegend = `Peak ${peakRatio ? peakRatio.toFixed(2) + ":1" : "—"} · Avg ${avgRatio ? avgRatio.toFixed(2) + ":1" : "—"}`;
       chartBody = renderSingleMetricChartSvg(pts, {
         getVal: (x) => x.est_final_ratio,
         emptyText: "Collecting compression ratio samples… curve renders once 2+ progress ticks arrive.",
@@ -3576,7 +3589,7 @@ export function startApp() {
         minScaleFloor: 1.5,
       }) + renderCompressionDistributionHtml(job, curRatio);
     } else if (telemetryChartMetric === "compare") {
-      chartTitle = "Encode Speed vs. Compression Ratio Over Time";
+      chartTitle = "Speed vs. Compression Ratio";
       chartLegend = `<span style="color:var(--accent-text, #3b82f6);">━ Speed ${curSpeed ? curSpeed.toFixed(2) + "x" : "—"}</span> · <span style="color:var(--ok, #10b981);">┅ Ratio ${curRatio ? curRatio.toFixed(2) + ":1" : "—"}</span>`;
       chartBody = renderCompareSpeedRatioSvg(pts);
     } else {
@@ -3597,6 +3610,7 @@ export function startApp() {
     return {
       pct,
       elapsedText,
+      ratioIsLarger,
       ratioMain,
       ratioSub,
       outMain,
@@ -3616,6 +3630,7 @@ export function startApp() {
     const s = state || {
       pct: 0,
       elapsedText: "Elapsed —",
+      ratioIsLarger: false,
       ratioMain: "Estimating…",
       ratioSub: "",
       outMain: "0 B",
@@ -3636,24 +3651,22 @@ export function startApp() {
             <strong class="truncate" style="font-size:13px;" title="${escapeHtml(job.source_path)}">${escapeHtml(jobFileName(job))}</strong>
             <span class="muted tabular-nums" style="font-size:11.5px;" data-tel-elapsed>${escapeHtml(s.elapsedText)}</span>
           </div>
-          <div class="progress-track" style="width:200px;height:6px;max-width:100%;">
-            <div class="progress-fill" data-tel-head-fill style="width:${s.pct.toFixed(1)}%"></div>
-          </div>
+          <button type="button" class="btn btn-sm btn-ghost qp-chart-toggle" data-tel-toggle-chart aria-expanded="${telemetryChartExpanded ? "true" : "false"}">${telemetryChartExpanded ? "Hide Chart ▴" : "Live Chart ▾"}</button>
         </div>
 
         <div class="qp-tel-grid">
-          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to view Compression Ratio Over Time & File Distribution">
-            <div class="qp-tel-label">Est. Compression Ratio <span class="qp-tel-click-hint">Chart</span></div>
-            <div class="qp-tel-value" data-tel-ratio-main>${escapeHtml(s.ratioMain)}</div>
-            <div class="qp-tel-sub" data-tel-ratio-sub title="${escapeHtml(s.ratioSub)}">${escapeHtml(s.ratioSub)}</div>
+          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to inspect Compression Ratio chart & file distribution">
+            <div class="qp-tel-label">Est. Compression Ratio</div>
+            <div class="qp-tel-value ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-main>${escapeHtml(s.ratioMain)}</div>
+            <div class="qp-tel-sub ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-sub title="${escapeHtml(s.ratioSub)}">${escapeHtml(s.ratioSub)}</div>
           </button>
           <div class="qp-tel-kpi">
             <div class="qp-tel-label">Current Output Size</div>
             <div class="qp-tel-value" data-tel-out-main>${escapeHtml(s.outMain)}</div>
             <div class="qp-tel-sub" data-tel-out-sub title="${escapeHtml(s.outSub)}">${escapeHtml(s.outSub)}</div>
           </div>
-          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartMetric === "speed" ? "is-active" : ""}" data-tel-metric="speed" title="Click to view Encode Speed Over Time">
-            <div class="qp-tel-label">Encode Speed <span class="qp-tel-click-hint">Chart</span></div>
+          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "speed" ? "is-active" : ""}" data-tel-metric="speed" title="Click to inspect Encode Speed chart">
+            <div class="qp-tel-label">Encode Speed</div>
             <div class="qp-tel-value" data-tel-speed-main>${escapeHtml(s.speedMain)}</div>
             <div class="qp-tel-sub" data-tel-speed-sub>${escapeHtml(s.speedSub)}</div>
           </button>
@@ -3664,7 +3677,7 @@ export function startApp() {
           </div>
         </div>
 
-        <div class="qp-chart-box">
+        <div class="qp-chart-box ${telemetryChartExpanded ? "" : "hidden"}" data-tel-chart-box>
           <div class="qp-chart-head">
             <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
               <strong data-tel-chart-title>${escapeHtml(s.chartTitle)}</strong>
@@ -3706,14 +3719,25 @@ export function startApp() {
     };
     setText("[data-tel-status]", statusLabel(job.status));
     setText("[data-tel-elapsed]", s.elapsedText);
-    const fill = queryHtml(card, "[data-tel-head-fill]");
-    if (fill) fill.style.width = `${s.pct.toFixed(1)}%`;
 
-    setText("[data-tel-ratio-main]", s.ratioMain);
+    const toggleBtn = queryHtml(card, "[data-tel-toggle-chart]");
+    if (toggleBtn) {
+      const label = telemetryChartExpanded ? "Hide Chart ▴" : "Live Chart ▾";
+      if (toggleBtn.textContent !== label) toggleBtn.textContent = label;
+      toggleBtn.setAttribute("aria-expanded", telemetryChartExpanded ? "true" : "false");
+    }
+    queryHtml(card, "[data-tel-chart-box]")?.classList.toggle("hidden", !telemetryChartExpanded);
+
+    const ratioMainEl = queryHtml(card, "[data-tel-ratio-main]");
+    if (ratioMainEl) {
+      if (ratioMainEl.textContent !== s.ratioMain) ratioMainEl.textContent = s.ratioMain;
+      ratioMainEl.classList.toggle("is-warn", Boolean(s.ratioIsLarger));
+    }
     const ratioSubEl = queryHtml(card, "[data-tel-ratio-sub]");
     if (ratioSubEl) {
       if (ratioSubEl.textContent !== s.ratioSub) ratioSubEl.textContent = s.ratioSub;
       if (ratioSubEl.title !== s.ratioSub) ratioSubEl.title = s.ratioSub;
+      ratioSubEl.classList.toggle("is-warn", Boolean(s.ratioIsLarger));
     }
     setText("[data-tel-out-main]", s.outMain);
     const outSubEl = queryHtml(card, "[data-tel-out-sub]");
@@ -3727,7 +3751,7 @@ export function startApp() {
     setText("[data-tel-prog-sub]", s.progSub);
 
     queryHtmlAll(card, ".qp-tel-kpi-btn[data-tel-metric]").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.getAttribute("data-tel-metric") === telemetryChartMetric);
+      btn.classList.toggle("is-active", telemetryChartExpanded && btn.getAttribute("data-tel-metric") === telemetryChartMetric);
     });
     queryHtmlAll(card, ".qp-metric-btn[data-tel-metric]").forEach((btn) => {
       btn.classList.toggle("active", btn.getAttribute("data-tel-metric") === telemetryChartMetric);
@@ -3856,8 +3880,8 @@ export function startApp() {
       const info = jobVideoInfo(job);
       const isBusy = ["probing", "encoding", "verifying", "publishing"].includes(job.status);
       const active = progress?.job_id === job.id ? progress : null;
-      let status = job.status === "completed" && job.output_bytes
-        ? `Done ${fmtRatio(job.input_bytes, job.output_bytes)} · ${fmtBytes(job.output_bytes)}${fmtEncodeTime(job) ? ` · ${fmtEncodeTime(job)}` : ""}`
+      let status = job.status === "completed"
+        ? "Done"
         : active ? "Encoding"
           : ["encoding", "verifying", "publishing", "probing"].includes(job.status) ? statusLabel(job.status)
             : ["ready", "queued"].includes(job.status) ? (q.is_paused ? "Paused" : "Queued") : statusLabel(job.status);
@@ -3868,23 +3892,33 @@ export function startApp() {
       }
 
       const actions: QueuePageRow['actions'] = [];
+      const overflowActions: QueuePageRow['actions'] = [];
       if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Open live preview", className: "btn btn-sm btn-secondary" });
       if (job.status === "completed") {
-        actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
-        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
+        actions.push({ id: "show", label: "Show", title: "Show output in Finder", className: "btn btn-sm btn-secondary" });
+        overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
         if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
-          actions.push({ id: "replace-orig", label: "Replace Orig", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
+          overflowActions.push({ id: "replace-orig", label: "Replace Original…", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
         }
-      } else if (job.status === "below_savings_target") {
-        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
+        overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
+      } else {
+        if (job.status === "below_savings_target") {
+          actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
+        }
+        if (isPublishRecoverableJob(job)) {
+          if (job.staged_path || job.error_stage === "confirm_replace") overflowActions.push({ id: "compare", label: "Compare Staged", title: "Compare staged output", className: "btn btn-sm btn-secondary" });
+          actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
+        } else if (["failed", "interrupted", "canceled", "needs_attention"].includes(job.status)) {
+          actions.push({ id: "retry", label: "Retry", title: "Retry this job", className: "btn btn-sm btn-secondary" });
+        }
+        if (!isBusy) {
+          if (actions.length >= 1) {
+            overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
+          } else {
+            actions.push({ id: "remove", label: "Remove", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
+          }
+        }
       }
-      if (isPublishRecoverableJob(job)) {
-        if (job.staged_path || job.error_stage === "confirm_replace") actions.push({ id: "compare", label: "Compare", title: "Compare staged output", className: "btn btn-sm btn-secondary" });
-        actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
-      } else if (["failed", "interrupted", "canceled", "needs_attention"].includes(job.status)) {
-        actions.push({ id: "retry", label: "Retry", title: "Retry this job", className: "btn btn-sm btn-secondary" });
-      }
-      if (!isBusy) actions.push({ id: "remove", label: "Remove", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
 
       const waiting = waitIndex.get(job.id);
       const recoverable = isPublishRecoverableJob(job);
@@ -3898,7 +3932,7 @@ export function startApp() {
         destinationPath: job.destination_path, destinationName: job.destination_path.split(/[/\\]/).pop() || "",
         sourceSize: fmtBytes(job.input_bytes), status, statusClass,
         progress: active ? buildProgressSummary(active, true) : null,
-        compression: buildQueueCompressionView(job, active), actions,
+        compression: buildQueueCompressionView(job, active), actions, overflowActions,
         error: ["failed", "needs_attention"].includes(job.status) && job.error_message ? { message: job.error_message, recoverable, sameCount } : null,
       };
     });
@@ -3968,18 +4002,12 @@ export function startApp() {
           <div class="muted" style="font-size:12px;margin-top:3px;">Showing queued &amp; active jobs for this tab. Removing an item takes it off the Queue while keeping it in this tab's Video List.</div>
         </div>
         <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-          <button type="button" id="qp-back-videos" class="btn btn-sm btn-secondary">← Back to Video List</button>
           ${isEncodingNow ? `<button type="button" id="qp-live" class="btn btn-sm btn-secondary"><span class="dot pulse"></span> Live Preview</button>` : ""}
           ${isEncodingNow ? `<button type="button" id="qp-pause" class="btn btn-sm btn-warn-outline">Pause After File</button>` : ""}
           ${isEncodingNow ? `<button type="button" id="qp-cancel" class="btn btn-sm btn-danger-outline">Cancel Current</button>` : ""}
           ${(!isEncodingNow && hasPausedWaiting) ? `<button type="button" id="qp-resume" class="btn btn-sm btn-primary">Resume Queue</button>` : ""}
-          ${sameIssueExpandable.length > 0 ? `<button type="button" id="qp-sel-same-err" class="btn btn-sm btn-secondary">Select +${sameIssueExpandable.length} Same Error</button>` : ""}
-          ${checkedRecoverable.length > 0
-            ? `<button type="button" id="qp-batch-resolve" class="btn btn-sm btn-primary">Batch Resolve (${checkedRecoverable.length})…</button>`
-            : (allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : "")}
+          ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
           ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-secondary">Retry Failed (${retryableIds.length})</button>` : ""}
-          ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-primary" title="Re-queue checked items using the current Queue Setup">Re-queue Checked (${checkedRequeueable.length})</button>` : ""}
-          ${checkedRemovable.length > 0 ? `<button type="button" id="qp-remove-checked" class="btn btn-sm btn-danger-outline">Remove ${checkedRemovable.length} from Queue</button>` : ""}
           ${finishedIds.length > 0 ? `<button type="button" id="qp-clear-finished" class="btn btn-sm btn-ghost">Clear Finished (${finishedIds.length})</button>` : ""}
         </div>
       </div>
@@ -4005,6 +4033,18 @@ export function startApp() {
 
       ${isEncodingNow ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(isEncodingNow, activeProg, liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`}
 
+      ${checkedRemovable.length > 0 ? `
+        <div class="qp-selection-bar">
+          <span class="tabular-nums" style="font-size:12px;font-weight:600;">${checkedRemovable.length} selected</span>
+          <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+            ${sameIssueExpandable.length > 0 ? `<button type="button" id="qp-sel-same-err" class="btn btn-sm btn-secondary">Select +${sameIssueExpandable.length} Same Error</button>` : ""}
+            ${checkedRecoverable.length > 0 ? `<button type="button" id="qp-batch-resolve" class="btn btn-sm btn-primary">Batch Resolve (${checkedRecoverable.length})…</button>` : ""}
+            ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-secondary" title="Re-queue checked items using the current Queue Setup">Re-queue Checked (${checkedRequeueable.length})</button>` : ""}
+            <button type="button" id="qp-remove-checked" class="btn btn-sm btn-danger-outline">Remove ${checkedRemovable.length} from Queue</button>
+          </div>
+        </div>
+      ` : ""}
+
       ${visible.length === 0 ? `
         <div class="queue-empty-box">
           <strong>${allQueued.length === 0 ? "This tab's Queue is empty" : "No queued items match this filter"}</strong>
@@ -4017,11 +4057,21 @@ export function startApp() {
     if (!el.dataset.telBound) {
       el.dataset.telBound = "1";
       el.addEventListener("click", (ev) => {
-        const btn = asElement(ev.target)?.closest("[data-tel-metric]");
-        if (!btn) return;
-        const nextMetric = btn.getAttribute("data-tel-metric");
-        if (!nextMetric || !["speed", "ratio", "compare"].includes(nextMetric)) return;
-        telemetryChartMetric = nextMetric;
+        const toggleBtn = asElement(ev.target)?.closest("[data-tel-toggle-chart]");
+        const metricBtn = asElement(ev.target)?.closest("[data-tel-metric]");
+        if (!toggleBtn && !metricBtn) return;
+        if (toggleBtn) {
+          telemetryChartExpanded = !telemetryChartExpanded;
+        } else if (metricBtn) {
+          const nextMetric = metricBtn.getAttribute("data-tel-metric");
+          if (!nextMetric || !["speed", "ratio", "compare"].includes(nextMetric)) return;
+          if (metricBtn.classList.contains("qp-tel-kpi-btn") && telemetryChartExpanded && telemetryChartMetric === nextMetric) {
+            telemetryChartExpanded = false;
+          } else {
+            telemetryChartMetric = nextMetric;
+            telemetryChartExpanded = true;
+          }
+        }
         const aq = activeQueue();
         const aProg = snapshot?.active_progress && aq && snapshot.active_progress.queue_id === aq.id
           ? snapshot.active_progress
@@ -4179,7 +4229,7 @@ export function startApp() {
     if (!queuePageRowsController) {
       queuePageRowsController = mount(QueuePageRows, { renderer: undefined, target: wrap, props });
       const table = queuePageRowsController.getTable();
-      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v1", (next) => { queueColWidths = next; });
+      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v2", (next) => { queueColWidths = next; });
     } else {
       const table = queuePageRowsController.getTable();
       if (table) wrap.appendChild(table);

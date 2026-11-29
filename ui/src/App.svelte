@@ -498,6 +498,7 @@
         </main>
 
         <!-- Smart Contextual Right Sidebar -->
+        <div id="side-panel-resizer" class="resizer-v" data-target="side-panel" data-side="right" title="Drag to resize panel"></div>
         <aside id="side-panel" class="side-panel" aria-label="Contextual Inspector">
           <div class="sidebar-switcher-wrap">
             <div class="sidebar-switcher">

@@ -1,3 +1,5 @@
+export type QueuePageAction = { id: string; label: string; title: string; className: string };
+
 export type QueuePageRow = {
   id: string;
   rank: number;
@@ -17,8 +19,9 @@ export type QueuePageRow = {
   status: string;
   statusClass: string;
   progress: { percent: number; summary: string } | null;
-  compression: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'starting' | 'empty' };
-  actions: { id: string; label: string; title: string; className: string }[];
+  compression: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'starting' | 'empty'; warn?: boolean };
+  actions: QueuePageAction[];
+  overflowActions?: QueuePageAction[];
   error: { message: string; recoverable: boolean; sameCount: number } | null;
 };
 

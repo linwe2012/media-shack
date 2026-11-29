@@ -13,6 +13,7 @@
   let rows: QueuePageRow[] = $state.raw(untrack(() => props.rows));
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
+  let openMenuRowId = $state<string | null>(null);
   let master: HTMLInputElement;
   let table: HTMLTableElement;
   const progressById = new SvelteMap<string, NonNullable<QueuePageRow['progress']>>();
@@ -32,6 +33,7 @@
       }
       for (const id of progressById.keys()) if (!ids.has(id)) progressById.delete(id);
       for (const id of compressionById.keys()) if (!ids.has(id)) compressionById.delete(id);
+      if (openMenuRowId && !ids.has(openMenuRowId)) openMenuRowId = null;
     });
   }
 
@@ -42,17 +44,30 @@
   }
 
   export function getTable(): HTMLTableElement | null { return table || null; }
+
+  function handleWindowClick(event: MouseEvent): void {
+    if (!openMenuRowId) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.qp-row-menu-wrap')) return;
+    openMenuRowId = null;
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && openMenuRowId) openMenuRowId = null;
+  }
 </script>
+
+<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
 <table bind:this={table} class="transcode-table tc-fixed">
   <thead><tr>
-    <th style="width:36px;"><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
-    <th class="col-th" style="width:76px;">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>
-    <th class="col-th">Video &amp; Tab<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
+    <th class="col-chk"><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+    <th class="col-th">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>
+    <th class="col-th">Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th" style="text-align:right;">Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th">Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>
-    <th class="col-th">Queue Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>
+    <th class="col-th">Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
   </tr></thead>
   {#each rows as row (row.id)}
@@ -60,28 +75,42 @@
     {@const compression = compressionById.get(row.id) ?? row.compression}
     <tbody>
       <tr class="tc-row" hidden={!row.visible} data-job-id={row.id}>
-        <td><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
+        <td class="col-chk"><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
         <td class="tabular-nums"><div class="inline-row" style="gap:3px;"><span class="muted" style="min-width:18px;">{row.rank}</span>
           {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" style="padding:0 4px;" onclick={() => props.onAction(row.id, 'move-up')}>↑</button>{/if}
           {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" style="padding:0 4px;" onclick={() => props.onAction(row.id, 'move-down')}>↓</button>{/if}
         </div></td>
-        <td class="min-w-0" style="max-width:300px;"><div class="inline-row" style="gap:6px;">
-          <span class="job-status-icon" class:running={['encoding','verifying','publishing'].includes(row.status)} class:done={row.status === 'completed'} class:failed={['failed','needs_attention'].includes(row.status)} class:paused={['interrupted','canceled'].includes(row.status)}>{row.status === 'completed' ? '✓' : ['failed','needs_attention'].includes(row.status) ? '!' : ['encoding','verifying','publishing'].includes(row.status) ? '◌' : '◷'}</span>
-          <div class="min-w-0" style="flex:1;"><div class="inline-row" style="gap:6px;flex-wrap:wrap;"><strong class="truncate" title={row.sourcePath}>{row.name}</strong>{#if row.queueName}<span class="badge">{row.queueName}</span>{/if}</div>
-            <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div></div>
+        <td class="min-w-0"><div class="inline-row" style="gap:6px;">
+          <span class="job-status-icon" class:running={['encoding','verifying','publishing'].includes(row.status)} class:done={row.status === 'completed' || row.statusClass === 'ok'} class:failed={['failed','needs_attention'].includes(row.status) || row.statusClass === 'err'} class:paused={['interrupted','canceled'].includes(row.status) || row.statusClass === 'warn'}>{row.statusClass === 'ok' ? '✓' : row.statusClass === 'err' ? '!' : row.statusClass === 'active' && progress ? '◌' : '◷'}</span>
+          <div class="min-w-0" style="flex:1;">
+            <div class="truncate"><strong title={row.sourcePath}>{row.name}</strong></div>
+            <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
+          </div>
         </div></td>
-        <td class="min-w-0" style="max-width:220px;"><div>{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>
+        <td class="min-w-0"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>
         <td class="tabular-nums" style="text-align:right;font-weight:600;">{row.sourceSize}</td>
         <td data-q-ratio-cell><div class="tabular-nums">
-          <div style:font-weight="600" style:color={compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined}>{compression.label}</div>
-          {#if compression.detail}<div class="mono muted" style="font-size:10.5px;">{compression.detail}</div>{/if}
+          <div class="truncate" style:font-weight="600" style:color={compression.warn ? 'var(--warn, #f59e0b)' : compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={compression.label}>{compression.label}</div>
+          {#if compression.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={compression.detail}>{compression.detail}</div>{/if}
         </div></td>
         <td data-q-status-cell>
-          {#if progress}<div class="tabular-nums" style:min-width="210px;"><div style="font-size:11px;font-weight:600;color:var(--accent-text);">{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
-          {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'}>{row.status}</span>{/if}
+          {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
+          {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
         </td>
-        <td style="text-align:right;"><div class="inline-row" style="justify-content:flex-end;gap:4px;">
+        <td class="col-actions" style="text-align:right;"><div class="inline-row" style="justify-content:flex-end;gap:4px;">
           {#each row.actions as action (action.id)}<button type="button" class={action.className} title={action.title} onclick={() => props.onAction(row.id, action.id)}>{action.label}</button>{/each}
+          {#if row.overflowActions && row.overflowActions.length > 0}
+            <div class="qp-row-menu-wrap">
+              <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); openMenuRowId = openMenuRowId === row.id ? null : row.id; }}>⋯</button>
+              {#if openMenuRowId === row.id}
+                <div class="qp-row-menu" role="menu">
+                  {#each row.overflowActions as action (action.id)}
+                    <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); openMenuRowId = null; props.onAction(row.id, action.id); }}>{action.label}</button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
         </div></td>
       </tr>
       {#if row.error}<tr class="tc-subrow"><td colspan="8"><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style="font-size:11.5px;color:var(--warn);"><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
