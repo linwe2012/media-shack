@@ -28,7 +28,7 @@
     <header id="chrome-header" class="chrome-header" data-tauri-drag-region>
       <div class="chrome-strip" data-tauri-drag-region>
         <div class="brand-icon-wrap" aria-hidden="true" data-tauri-drag-region>
-          <BrandIcon size={22} />
+          <BrandIcon size={25} />
         </div>
 
         <ResourceTabs />
