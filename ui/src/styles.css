@@ -6984,6 +6984,52 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   box-shadow: 0 0 0 3px var(--focus);
 }
 
+/* Crisp, High-Visibility Active Pills on Segmented Controls (Mode, Codec, Container, Tier, Effort, Sidebar, Settings) */
+:root,
+:root[data-theme="light"] {
+  --seg-track-bg: #E7E7E4;
+  --seg-active-bg: #FFFFFF;
+  --seg-active-border: rgba(24, 24, 27, 0.14);
+  --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(24, 24, 27, 0.06);
+}
+
+:root[data-theme="dark"] {
+  --seg-track-bg: #121213;
+  --seg-active-bg: #36363A;
+  --seg-active-border: rgba(255, 255, 255, 0.18);
+  --seg-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="high-contrast"]) {
+    --seg-track-bg: #121213;
+    --seg-active-bg: #36363A;
+    --seg-active-border: rgba(255, 255, 255, 0.18);
+    --seg-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+}
+
+:root:not([data-theme="high-contrast"]) .seg-grid-2,
+:root:not([data-theme="high-contrast"]) .seg-grid-4,
+:root:not([data-theme="high-contrast"]) .mode-switcher,
+:root:not([data-theme="high-contrast"]) .sidebar-switcher {
+  background: var(--seg-track-bg);
+}
+
+:root:not([data-theme="high-contrast"]) .seg-btn:not(.active):hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: color-mix(in srgb, var(--text) 86%, transparent);
+}
+
+:root:not([data-theme="high-contrast"]) .seg-btn.active,
+:root:not([data-theme="high-contrast"]) .tab-mode-btn.active,
+:root:not([data-theme="high-contrast"]) .sidebar-tab-btn.active {
+  background: var(--seg-active-bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--seg-active-border), var(--seg-active-shadow);
+}
+
 
 
 
