@@ -158,6 +158,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
+            commands::get_ui_filters,
+            commands::save_ui_filters,
             commands::locate_ffmpeg_tools,
             commands::recheck_tools,
             commands::create_queue_tab,

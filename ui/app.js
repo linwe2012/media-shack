@@ -67,6 +67,11 @@
   let exploreFilterMode = "all"; // "all" | "unreviewed" | "compress" | "protected" | "repair"
   let sortMode = "manual"; // "manual" | "largest" | "bitrate" (Explore)
   let encodeSort = { col: null, dir: "desc" }; // Transcode table column sort
+  let persistedTabFilters = {};
+  let filtersHydratedFromDb = false;
+  let appliedFilterTabId = null;
+  let lastSavedFilterSigByTab = new Map();
+  let saveTabFiltersTimer = null;
   let liveSpeedJobId = null;
   let liveSpeedHistory = [];
   let telemetryChartMetric = "speed"; // "speed" | "ratio" | "compare"
@@ -436,6 +441,14 @@
         didStartupProbeResume = true;
         invoke("resume_pending_probes").catch(() => {});
       }
+      if (!filtersHydratedFromDb && snapshot.ui_filters && typeof snapshot.ui_filters === "object") {
+        filtersHydratedFromDb = true;
+        if (snapshot.ui_filters.tabs && typeof snapshot.ui_filters.tabs === "object") {
+          persistedTabFilters = { ...snapshot.ui_filters.tabs };
+        }
+      }
+      const qBeforeRender = activeQueue();
+      if (qBeforeRender) applySavedTabFilters(qBeforeRender.id);
       if (isTableHeaderInteracting || isColResizing) {
         deferredFullRender = true;
         renderTabs();
@@ -884,6 +897,7 @@
   function renderWorkspace() {
     const q = activeQueue();
     if (!q) return;
+    applySavedTabFilters(q.id);
     const mode = activeMode(q);
     const jobs = activeQueueJobs();
 
@@ -1019,11 +1033,13 @@
     el.querySelectorAll("[data-exp-flt]").forEach((b) => {
       b.onclick = () => {
         exploreFilterMode = b.getAttribute("data-exp-flt");
+        persistActiveTabFiltersIfChanged(q);
         renderExploreView(q, jobs);
       };
     });
     el.querySelector("#sel-explore-sort").onchange = (e) => {
       sortMode = e.target.value;
+      persistActiveTabFiltersIfChanged(q);
       renderExploreView(q, jobs);
     };
 
@@ -1340,6 +1356,89 @@
       activeColPopover.remove();
       activeColPopover = null;
     }
+  }
+
+  function serializeActiveTabFilters() {
+    return {
+      filters: {
+        search: encodeFilters.search || "",
+        searchMode: encodeFilters.searchMode || "name",
+        searchInvert: Boolean(encodeFilters.searchInvert),
+        codec: encodeFilters.codec || "all",
+        selectedCodecs: Array.from(encodeFilters.selectedCodecs || []),
+        resOp: encodeFilters.resOp || "ge",
+        resHeight: Number(encodeFilters.resHeight) || 0,
+        durOp: encodeFilters.durOp || "ge",
+        durSecs: Number(encodeFilters.durSecs) || 0,
+        durUnit: encodeFilters.durUnit || "m",
+        sizeOp: encodeFilters.sizeOp || "ge",
+        minMb: Number(encodeFilters.minMb) || 0,
+        sizeUnit: encodeFilters.sizeUnit || "GB",
+        bitrateOp: encodeFilters.bitrateOp || "ge",
+        minMbps: Number(encodeFilters.minMbps) || 0,
+        target: encodeFilters.target || "all",
+        status: encodeFilters.status || "all",
+      },
+      sort: { col: encodeSort.col || null, dir: encodeSort.dir || "desc" },
+      queuePageFilter: queuePageFilter || "all",
+      exploreFilterMode: exploreFilterMode || "all",
+      sortMode: sortMode || "manual",
+    };
+  }
+
+  function applySavedTabFilters(queueId) {
+    if (!queueId || appliedFilterTabId === queueId) return;
+    appliedFilterTabId = queueId;
+    const saved = persistedTabFilters[queueId] || null;
+    resetAllEncodeFilters();
+    encodeSort = { col: null, dir: "desc" };
+    queuePageFilter = "all";
+    exploreFilterMode = "all";
+    sortMode = "manual";
+    if (saved && typeof saved === "object") {
+      const f = saved.filters || {};
+      encodeFilters.search = String(f.search || "");
+      encodeFilters.searchMode = f.searchMode || "name";
+      encodeFilters.searchInvert = Boolean(f.searchInvert);
+      encodeFilters.codec = f.codec || "all";
+      encodeFilters.selectedCodecs = new Set(Array.isArray(f.selectedCodecs) ? f.selectedCodecs : []);
+      encodeFilters.resOp = f.resOp || "ge";
+      encodeFilters.resHeight = Number(f.resHeight) || 0;
+      encodeFilters.durOp = f.durOp || "ge";
+      encodeFilters.durSecs = Number(f.durSecs) || 0;
+      encodeFilters.durUnit = f.durUnit || "m";
+      encodeFilters.sizeOp = f.sizeOp || "ge";
+      encodeFilters.minMb = Number(f.minMb) || 0;
+      encodeFilters.sizeUnit = f.sizeUnit || "GB";
+      encodeFilters.bitrateOp = f.bitrateOp || "ge";
+      encodeFilters.minMbps = Number(f.minMbps) || 0;
+      encodeFilters.target = f.target || "all";
+      encodeFilters.status = f.status || "all";
+      if (saved.sort && typeof saved.sort === "object") {
+        encodeSort = { col: saved.sort.col || null, dir: saved.sort.dir || "desc" };
+      }
+      queuePageFilter = saved.queuePageFilter || "all";
+      exploreFilterMode = saved.exploreFilterMode || "all";
+      sortMode = saved.sortMode || "manual";
+    }
+    lastSavedFilterSigByTab.set(queueId, JSON.stringify(serializeActiveTabFilters()));
+    if ($("enc-search-input") && document.activeElement !== $("enc-search-input")) {
+      $("enc-search-input").value = encodeFilters.search;
+    }
+  }
+
+  function persistActiveTabFiltersIfChanged(q) {
+    if (!q || appliedFilterTabId !== q.id) return;
+    const cur = serializeActiveTabFilters();
+    const sig = JSON.stringify(cur);
+    if (lastSavedFilterSigByTab.get(q.id) === sig) return;
+    lastSavedFilterSigByTab.set(q.id, sig);
+    persistedTabFilters[q.id] = cur;
+    if (saveTabFiltersTimer) clearTimeout(saveTabFiltersTimer);
+    saveTabFiltersTimer = setTimeout(() => {
+      saveTabFiltersTimer = null;
+      invoke("save_ui_filters", { section: "tabs", value: persistedTabFilters }).catch(() => {});
+    }, 180);
   }
 
   function resetAllEncodeFilters() {
@@ -2772,6 +2871,7 @@
   }
 
   function renderQueueList(q, allJobs) {
+    persistActiveTabFiltersIfChanged(q);
     const searchMatcher = compileEncodeSearchMatcher();
     let jobs = sortEncodeJobs(allJobs.filter((j) => encodeFilterColumnMatch(j, searchMatcher)));
 
@@ -3685,6 +3785,7 @@
   function renderTabQueueView(q, tabJobs) {
     const el = $("tab-encode-queue-view");
     if (!el || !q || !snapshot) return;
+    persistActiveTabFiltersIfChanged(q);
 
     const allQueued = (tabJobs || [])
       .filter(isQueuedJob)

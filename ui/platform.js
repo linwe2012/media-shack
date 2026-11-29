@@ -865,16 +865,51 @@
     await invoke("catalog_refresh_volumes");
     refreshLibrary();
   };
+  function syncLibraryFilterDomFromState() {
+    const f = state.filter || {};
+    if ($("inp-lib-search")) $("inp-lib-search").value = f.search_text || "";
+    if ($("sel-lib-type")) $("sel-lib-type").value = f.media_type || "all";
+    if ($("sel-lib-online")) $("sel-lib-online").value = f.online_only === true ? "online" : f.online_only === false ? "offline" : "all";
+    if ($("flt-dir")) $("flt-dir").value = f.directory_prefix || "";
+    if ($("flt-codec")) $("flt-codec").value = f.codec || "";
+    if ($("flt-min-w")) $("flt-min-w").value = f.min_width ?? "";
+    if ($("flt-min-mb")) $("flt-min-mb").value = f.min_size_bytes ? Math.round(f.min_size_bytes / (1024 * 1024)) : "";
+    if ($("flt-min-dur")) $("flt-min-dur").value = f.min_duration ?? "";
+    if ($("flt-max-dur")) $("flt-max-dur").value = f.max_duration ?? "";
+    if ($("flt-inc-tags")) $("flt-inc-tags").value = Array.isArray(f.include_tags) ? f.include_tags.join(", ") : "";
+    if ($("flt-exc-tags")) $("flt-exc-tags").value = Array.isArray(f.exclude_tags) ? f.exclude_tags.join(", ") : "";
+    if ($("flt-tag-mode")) $("flt-tag-mode").value = f.tag_match_mode || "and";
+    if ($("flt-creator")) $("flt-creator").value = f.creator || "";
+    if ($("flt-ocr")) $("flt-ocr").value = f.ocr_query || "";
+    if ($("flt-integrity")) $("flt-integrity").value = f.integrity_status || "all";
+    if ($("flt-vr-only")) $("flt-vr-only").checked = Boolean(f.vr_only);
+    if ($("flt-dup-only")) $("flt-dup-only").checked = Boolean(f.only_duplicates);
+    if ($("flt-untagged-only")) $("flt-untagged-only").checked = Boolean(f.only_untagged);
+    if ($("flt-wm-only")) $("flt-wm-only").checked = Boolean(f.only_watermarked);
+  }
+
+  let saveLibFilterTimer = null;
+  function persistLibraryFilter() {
+    try { localStorage.setItem("ms_lib_filter", JSON.stringify(state.filter)); } catch (_) {}
+    if (saveLibFilterTimer) clearTimeout(saveLibFilterTimer);
+    saveLibFilterTimer = setTimeout(() => {
+      saveLibFilterTimer = null;
+      invoke("save_ui_filters", { section: "library", value: state.filter }).catch(() => {});
+    }, 180);
+  }
+
   $("inp-lib-search").oninput = (e) => {
     state.filter.search_text = e.target.value;
     state.filter.offset = 0;
+    persistLibraryFilter();
     refreshLibrary();
   };
   $("chk-lib-semantic").onchange = () => refreshLibrary();
-  $("sel-lib-type").onchange = (e) => { state.filter.media_type = e.target.value; state.filter.offset = 0; refreshLibrary(); };
+  $("sel-lib-type").onchange = (e) => { state.filter.media_type = e.target.value; state.filter.offset = 0; persistLibraryFilter(); refreshLibrary(); };
   $("sel-lib-online").onchange = (e) => {
     state.filter.online_only = e.target.value === "online" ? true : e.target.value === "offline" ? false : null;
     state.filter.offset = 0;
+    persistLibraryFilter();
     refreshLibrary();
   };
   $("btn-lib-adv-filters").onclick = () => $("lib-adv-filters-bar").classList.toggle("hidden");
@@ -896,7 +931,7 @@
     state.filter.only_untagged = $("flt-untagged-only").checked;
     state.filter.only_watermarked = $("flt-wm-only").checked;
     state.filter.offset = 0;
-    localStorage.setItem("ms_lib_filter", JSON.stringify(state.filter));
+    persistLibraryFilter();
     refreshLibrary();
   };
   $("btn-flt-clear").onclick = () => {
@@ -904,12 +939,13 @@
     state.filter = {
       ...state.filter,
       search_text: "", root_id: null, directory_prefix: null, include_tags: [], exclude_tags: [],
+      media_type: "all", online_only: null,
       codec: null, min_width: null, min_size_bytes: null, min_duration: null, max_duration: null,
       creator: null, ocr_query: null, integrity_status: null, vr_only: false,
       only_duplicates: false, only_untagged: false, only_watermarked: false, offset: 0,
     };
-    localStorage.setItem("ms_lib_filter", JSON.stringify(state.filter));
-    $("inp-lib-search").value = "";
+    persistLibraryFilter();
+    syncLibraryFilterDomFromState();
     refreshLibrary();
   };
   $("btn-manage-tags").onclick = async () => {
@@ -1822,7 +1858,7 @@
   function renderUpdatesCardHtml() {
     const upd = state.updateCheck;
     const prog = state.updateProgress;
-    const curVer = upd?.current_version || "0.3.21";
+    const curVer = upd?.current_version || "0.3.22";
     const pct = prog?.percent != null ? Math.max(0, Math.min(100, prog.percent)) : null;
 
     let statusLine = `<span class="muted">Checking GitHub Releases…</span>`;
@@ -2169,6 +2205,15 @@
 
   // Boot into Resource Tabs Workspace while hydrating footer catalog stats
   switchView("transcode");
+  invoke("get_ui_filters")
+    .then((saved) => {
+      if (saved && saved.library && typeof saved.library === "object") {
+        state.filter = Object.assign({}, state.filter, saved.library);
+      }
+      syncLibraryFilterDomFromState();
+      if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary();
+    })
+    .catch(() => { syncLibraryFilterDomFromState(); });
   invoke("faces_get_enabled")
     .then((en) => window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled: Boolean(en) } })))
     .catch(() => {});

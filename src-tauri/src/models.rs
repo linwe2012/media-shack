@@ -1166,6 +1166,8 @@ pub struct AppSnapshot {
     pub live_preview: Option<LivePreviewInfo>,
     pub power_assertion_active: bool,
     pub scheduler_busy_reason: Option<String>,
+    #[serde(default)]
+    pub ui_filters: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

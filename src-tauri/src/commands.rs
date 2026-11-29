@@ -213,6 +213,28 @@ pub fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 }
 
 #[tauri::command]
+pub fn get_ui_filters(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state.scheduler.db.get_workspace_json("ws_ui_filters")
+}
+
+#[tauri::command]
+pub fn save_ui_filters(
+    state: State<'_, AppState>,
+    section: String,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let mut all: serde_json::Map<String, serde_json::Value> = state
+        .scheduler
+        .db
+        .get_workspace_json("ws_ui_filters")?;
+    all.insert(section, value);
+    state
+        .scheduler
+        .db
+        .set_workspace_json("ws_ui_filters", &serde_json::Value::Object(all))
+}
+
+#[tauri::command]
 pub fn locate_ffmpeg_tools(
     state: State<'_, AppState>,
     ffmpeg_path: Option<String>,

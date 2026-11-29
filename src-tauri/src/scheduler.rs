@@ -1542,6 +1542,7 @@ impl Scheduler {
         let tab_repair_items: HashMap<String, TabRepairItemState> =
             self.db.get_workspace_json("ws_tab_repair_items")?;
         let hash_cache_stats = self.db.get_hash_cache_stats().unwrap_or_default();
+        let ui_filters: serde_json::Value = self.db.get_workspace_json("ws_ui_filters")?;
 
         Ok(AppSnapshot {
             queues,
@@ -1565,6 +1566,7 @@ impl Scheduler {
             live_preview,
             power_assertion_active,
             scheduler_busy_reason,
+            ui_filters,
         })
     }
 
