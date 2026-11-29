@@ -1,0 +1,85 @@
+export interface SettingsUpdateCheck {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  update_available: boolean;
+  release_name: string;
+  release_notes: string;
+  html_url: string;
+  published_at: string | null;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size: number | null;
+  platform_label: string;
+}
+
+export interface SettingsUpdateProgress {
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  status: string;
+}
+
+export interface SettingsLlmConfig {
+  enabled: boolean;
+  provider: string;
+  endpoint_url: string;
+  model_name: string;
+  api_key: string | null;
+}
+
+export interface SettingsOcrDetection {
+  id: string;
+  file_key: string;
+  path: string;
+  raw_text: string;
+  normalized_text: string;
+  confidence: number;
+  frequency: number;
+  timestamp_secs: number;
+  classification: string;
+  review_status: string;
+  suggested_creator_tag: string | null;
+}
+
+export interface SettingsViewState {
+  theme: 'auto' | 'dark' | 'light';
+  accent: 'neutral' | 'amber' | 'sage' | 'custom';
+  customHex: string;
+  updateCheck: SettingsUpdateCheck | null;
+  updateProgress: SettingsUpdateProgress | null;
+  updateChecking: boolean;
+  updateError: string | null;
+  updateStatusMessage: string | null;
+  updateDownloading: boolean;
+  updateDownloadedPath: string | null;
+  autoUpdateCheck: boolean;
+  tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
+  facesEnabled: boolean;
+  llm: SettingsLlmConfig;
+  ocr: SettingsOcrDetection[];
+  aliasCount: number;
+}
+
+export const settingsView = $state<SettingsViewState>({
+  theme: 'auto',
+  accent: 'neutral',
+  customHex: '#3B82F6',
+  updateCheck: null,
+  updateProgress: null,
+  updateChecking: false,
+  updateError: null,
+  updateStatusMessage: null,
+  updateDownloading: false,
+  updateDownloadedPath: null,
+  autoUpdateCheck: true,
+  tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
+  facesEnabled: false,
+  llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
+  ocr: [],
+  aliasCount: 0,
+});
+
+export function updateSettingsView(patch: Partial<SettingsViewState>): void {
+  Object.assign(settingsView, patch);
+}

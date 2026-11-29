@@ -1,12 +1,14 @@
 # Media Shack UI stress harness
 
-This serves the actual `ui/index.html`, `ui/app.js`, and `ui/styles.css`. The small server injects `mock-tauri.js` before the app script so the UI runs against deterministic in-memory queue/catalog records. The displayed 1 TB comes from file-size metadata. The harness uses no media files and launches no encoder.
+This serves the built Svelte 5 application from `ui/dist/`. The small server injects `mock-tauri.js` before the compiled app module so the UI runs against deterministic in-memory queue/catalog records. The displayed 1 TB comes from file-size metadata. The harness uses no media files and launches no encoder.
 
 ## Launch
 
 From the repository root:
 
 ```sh
+npm ci
+npm run build
 python3 stress/server.py
 ```
 

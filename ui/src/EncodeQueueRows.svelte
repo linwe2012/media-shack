@@ -1,0 +1,278 @@
+<script lang="ts">
+  import { flushSync, untrack } from 'svelte';
+  import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
+
+  type Props = EncodeQueueSurfaceState & {
+    onAction: (id: string, action: string) => void;
+    onSelect: (id: string) => void;
+    onToggleSelection: (id: string, checked: boolean) => void;
+    onToggleAll: (checked: boolean) => void;
+    onSort: (column: string) => void;
+    onFilter: (column: string, button: HTMLButtonElement) => void;
+  };
+
+  const VISIBLE = 1;
+  const CHECKED = 2;
+  const SELECTED = 4;
+
+  class QueueRowState {
+    readonly id: string;
+    data: EncodeQueueRow = $state.raw({} as EncodeQueueRow);
+    private flags = $state(0);
+
+    constructor(data: EncodeQueueRow) {
+      this.id = data.id;
+      this.replace(data);
+    }
+
+    replace(data: EncodeQueueRow) {
+      this.data = data;
+      this.flags = (data.visible ? VISIBLE : 0)
+        | (data.checked ? CHECKED : 0)
+        | (data.selected ? SELECTED : 0);
+    }
+
+    get visible() { return Boolean(this.flags & VISIBLE); }
+    set visible(value: boolean) { this.toggle(VISIBLE, value); }
+    get checked() { return Boolean(this.flags & CHECKED); }
+    set checked(value: boolean) { this.toggle(CHECKED, value); }
+    get selected() { return Boolean(this.flags & SELECTED); }
+    set selected(value: boolean) { this.toggle(SELECTED, value); }
+
+    private toggle(flag: number, enabled: boolean) {
+      this.flags = enabled ? (this.flags | flag) : (this.flags & ~flag);
+    }
+  }
+
+  let props: Props = $props();
+  const initialRows = untrack(() => props.rows);
+  let rows: QueueRowState[] = $state.raw(initialRows.map((row) => new QueueRowState(row)));
+  let rowsById = untrack(() => new Map(rows.map((row) => [row.id, row])));
+  let selectedId = initialRows.find((row) => row.selected)?.id ?? null;
+  let compact = $state(untrack(() => props.compact));
+  let sortColumn = $state(untrack(() => props.sortColumn));
+  let sortDirection = $state(untrack(() => props.sortDirection));
+  let activeFilters = $state(untrack(() => props.activeFilters));
+  let allChecked = $state(untrack(() => props.allChecked));
+  let someChecked = $state(untrack(() => props.someChecked));
+  let masterInput: HTMLInputElement;
+  let tableElement: HTMLTableElement;
+  let rowGroups = $derived.by(() => {
+    const groups: QueueRowState[][] = [];
+    for (let index = 0; index < rows.length; index += 200) groups.push(rows.slice(index, index + 200));
+    return groups;
+  });
+  const columns: [string, string][] = [
+    ['file', 'File'], ['codec', 'Codec'], ['res', 'Resolution'], ['duration', 'Duration'],
+    ['size', 'Size'], ['bitrate', 'Bitrate'], ['target', 'Target Recipe'], ['status', 'Status'],
+  ];
+
+  $effect(() => {
+    if (masterInput) masterInput.indeterminate = someChecked;
+  });
+
+  function updateHeader(next: EncodeQueueSurfaceState) {
+    compact = next.compact;
+    sortColumn = next.sortColumn;
+    sortDirection = next.sortDirection;
+    activeFilters = next.activeFilters;
+    allChecked = next.allChecked;
+    someChecked = next.someChecked;
+  }
+
+  export function update(next: EncodeQueueSurfaceState): void {
+    flushSync(() => {
+      updateHeader(next);
+      const nextRows = next.rows.map((data) => {
+        const existing = rowsById.get(data.id);
+        if (!existing) return new QueueRowState(data);
+        existing.replace(data);
+        return existing;
+      });
+      selectedId = next.rows.find((row) => row.selected)?.id ?? null;
+      if (rows.length === nextRows.length && rows.every((row, index) => row === nextRows[index])) return;
+      rows = nextRows;
+      rowsById = new Map(nextRows.map((row) => [row.id, row]));
+    });
+  }
+
+  export function updateProgress(id: string, progress: EncodeQueueRow['progress']): void {
+    updateRow(id, { progress });
+  }
+
+  export function updateRow(id: string, patch: Partial<EncodeQueueRow>): void {
+    const row = rowsById.get(id);
+    if (row) row.data = { ...row.data, ...patch };
+  }
+
+  export function updateVisibility(visibleIds: Set<string>, state: EncodeQueueSurfaceState): void {
+    flushSync(() => {
+      updateHeader(state);
+      for (const row of rows) row.visible = visibleIds.has(row.id);
+    });
+  }
+
+  export function updateSelection(id: string, checked: boolean): void {
+    const row = rowsById.get(id);
+    if (row) row.checked = checked;
+  }
+
+  export function updateSelected(id: string): void {
+    flushSync(() => {
+      const previous = selectedId && rowsById.get(selectedId);
+      const next = rowsById.get(id);
+      if (previous) previous.selected = false;
+      if (next) next.selected = true;
+      selectedId = id;
+    });
+  }
+
+  export function getTable(): HTMLTableElement | null {
+    return tableElement || null;
+  }
+
+
+  function statusLabel(row: EncodeQueueRow): string {
+    return row.status;
+  }
+
+  function onTableClick(event: MouseEvent) {
+    if (!(event.target instanceof Element)) return;
+    const target = event.target;
+    const row = target.closest<HTMLTableRowElement>('tr[data-job-id], tr[data-detail-job-id]');
+    const id = row?.dataset.jobId ?? row?.dataset.detailJobId;
+    if (!id) return;
+    const button = target.closest<HTMLButtonElement>('button');
+    if (button?.dataset.rowAction) {
+      props.onAction(id, button.dataset.rowAction);
+    } else if (!button && !target.closest('input') && row?.dataset.jobId) {
+      props.onSelect(id);
+    }
+  }
+
+  function onTableChange(event: Event) {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || !input.classList.contains('job-chk')) return;
+    const id = input.closest<HTMLTableRowElement>('tr[data-job-id]')?.dataset.jobId;
+    if (id) props.onToggleSelection(id, input.checked);
+  }
+
+  function delegateRowEvents(table: HTMLTableElement) {
+    table.addEventListener('click', onTableClick);
+    table.addEventListener('change', onTableChange);
+    return {
+      destroy() {
+        table.removeEventListener('click', onTableClick);
+        table.removeEventListener('change', onTableChange);
+      },
+    };
+  }
+</script>
+
+<table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact}>
+  <thead>
+    <tr>
+      <th style="width:34px;"><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+      {#each columns.filter(([key]) => compact || key !== 'target') as [key, label] (key)}
+        <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
+          <span class="col-th-inner">
+            <button type="button" class="col-sort-btn" class:is-sorted={sortColumn === key} data-col-sort={key} title={`Sort by ${label}`} onclick={() => props.onSort(key)}>
+              <span>{label}</span><span class="col-sort-icon" aria-hidden="true">{sortColumn === key ? (sortDirection === 'asc' ? '↑' : '↓') : '⇅'}</span>
+            </button>
+            <button type="button" class="col-flt-btn" class:is-filtered={activeFilters[key]} data-col-flt={key} title={`Filter ${label}`} onclick={(event) => props.onFilter(key, event.currentTarget)}>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" /></svg>
+            </button>
+          </span>
+          {#if !compact}<span class="col-resize-handle" data-resize-col={key} title="Drag to resize · Double-click to reset widths"></span>{/if}
+        </th>
+      {/each}
+      {#if compact}<th>Actions</th>{:else}<th style="width:112px;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
+    </tr>
+  </thead>
+  {#each rowGroups as group, groupIndex (groupIndex)}
+    <tbody class:tc-compact-group={compact} style={compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined}>
+    {#each group as state (state.id)}
+      {@const row = state.data}
+      {@const progress = row.progress}
+      <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} data-job-id={row.id}>
+        <td><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
+        <td data-col="file" class="min-w-0" class:tc-compact-file={compact}>
+          {#if compact}
+            <button type="button" class="job-chevron" class:open={row.expanded} aria-expanded={row.expanded} title="Toggle stream tracks" aria-label={row.expanded ? 'Hide stream tracks' : 'Show stream tracks'} data-row-action="details">›</button>
+            <div class="tc-compact-file-text">
+              <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
+              <small class="tc-compact-path mono muted truncate" title={row.relativePath}>{row.relativePath}</small>
+              {#if row.shared}<span class="tc-compact-shared badge badge-warn">{row.shared}</span>{/if}
+            </div>
+          {:else}
+          <div class="inline-row" style="gap:6px;min-width:0;">
+            <button type="button" class="job-chevron" class:open={row.expanded} aria-expanded={row.expanded} title="Toggle stream tracks" aria-label={row.expanded ? 'Hide stream tracks' : 'Show stream tracks'} data-row-action="details">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
+            </button>
+            <span class="job-status-icon" class:running={row.iconKind === 'running'} class:done={row.iconKind === 'done'} class:failed={row.iconKind === 'failed'} class:paused={row.iconKind === 'paused'}>
+              {#if row.iconKind === 'running'}<svg class="ms-spinner" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+              {:else if row.iconKind === 'done'}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
+              {:else if row.iconKind === 'failed'}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
+              {:else if row.iconKind === 'paused'}<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><line x1="10" y1="15" x2="10" y2="9" /><line x1="14" y1="15" x2="14" y2="9" /></svg>
+              {:else}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>{/if}
+            </span>
+            <div class="min-w-0" class:tc-compact-file-text={compact} style="flex:1;overflow:hidden;">
+              <div class="inline-row" style="gap:5px;min-width:0;">
+                <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
+                {#if row.shared}<span class="badge badge-warn" style="flex-shrink:0;">{row.shared}</span>{/if}
+              </div>
+              <div class="mono muted truncate" class:tc-compact-path={compact} style="font-size:10.5px;" title={row.relativePath}>{row.relativePath}</div>
+            </div>
+          </div>
+          {/if}
+        </td>
+        <td data-col="codec" class:tc-compact-codec={compact}>{#if compact}{row.codec}{:else}<span class="badge" class:badge-warn={row.modernCodec}>{row.codec}</span>{/if}</td>
+        <td data-col="res" class="tabular-nums muted" class:tc-compact-res={compact} title={row.resolution}>{row.resolution}</td>
+        <td data-col="duration" class="tabular-nums muted" class:tc-compact-duration={compact}>{row.duration}</td>
+        <td data-col="size" class="tabular-nums" class:tc-compact-size={compact} style="text-align:right;font-weight:600;">{row.size}</td>
+        <td data-col="bitrate" class="tabular-nums muted" class:tc-compact-bitrate={compact} style="text-align:right;">{row.bitrate}</td>
+        {#if compact}<td class="tc-compact-recipe muted">{row.recipe}</td>{/if}
+        <td data-col="status" data-status-cell class:tc-compact-status={compact}>
+          {#if progress}
+            <div class="tabular-nums" style:min-width="185px">
+              <div style="font-size:11px;font-weight:600;color:var(--accent-text);">{progress.summary}</div>
+              <div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div>
+            </div>
+          {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'}>{statusLabel(row)}</span>{/if}
+        </td>
+        <td data-col="actions" class:tc-compact-actions={compact} style="text-align:right;">
+          {#if compact}
+            {#each row.actions as action (action.id)}
+              <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
+            {/each}
+          {:else}
+            <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:3px;">
+              {#each row.actions as action (action.id)}
+                <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
+              {/each}
+            </div>
+          {/if}
+        </td>
+      </tr>
+      {#if row.error}
+      <tr class="tc-subrow tc-compact-error" data-detail-job-id={row.id} hidden={!state.visible}><td colspan={compact ? 10 : 9}>
+          <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span class="tc-compact-error-message" style="font-size:11.5px;color:var(--warn);"><strong>{row.error.message}</strong></span>
+            <div class="inline-row tc-compact-error-actions" style="gap:6px;">
+              {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" data-row-action="open-staged">Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" data-row-action="resolve-same">Resolve All {row.error.sameCount} Same…</button>{/if}
+              {:else}<button type="button" class="btn btn-sm btn-secondary" data-row-action="repair">Send to Repair</button>{#if row.error.canMkv}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-mkv">Use MKV</button>{/if}{/if}
+            </div>
+          </div>
+        </td></tr>
+      {/if}
+      {#if row.details}
+      <tr class="tc-subrow tc-compact-detail" hidden={!state.visible}><td colspan={compact ? 10 : 9}>
+          <div>{row.details.summary}</div>
+          <table class="media-tracks-table"><thead><tr><th>#</th><th>Type</th><th>Codec</th><th>Lang</th><th>Specs</th></tr></thead><tbody>
+            {#each row.details.tracks as track (`${track.index}-${track.type}`)}<tr><td>#{track.index}</td><td>{track.type}</td><td>{track.codec}</td><td>{track.language}</td><td>{track.specs}</td></tr>{/each}
+          </tbody></table>
+        </td></tr>
+      {/if}
+    {/each}
+    </tbody>
+  {/each}
+</table>

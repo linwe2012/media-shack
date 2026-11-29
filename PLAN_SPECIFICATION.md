@@ -52,9 +52,9 @@ Relevant existing files include:
 - `src-tauri/src/cleanup.rs`
 - `src-tauri/src/platform/`
 - `src-tauri/src/commands.rs`
-- `ui/app.js`
+- `ui/src/app.ts`
 - `ui/index.html`
-- `ui/styles.css`
+- `ui/src/styles.css`
 
 Inspect the current implementation before making changes. Reuse existing components where appropriate.
 

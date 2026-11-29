@@ -1,0 +1,556 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { startApp } from './app';
+  import { startPlatform } from './platform';
+  import ResourceTabs from './chrome/ResourceTabs.svelte';
+  import SettingsIcon from './chrome/SettingsIcon.svelte';
+  import Overlays from './chrome/Overlays.svelte';
+  import ExploreWorkspace from './explore/ExploreWorkspace.svelte';
+  import ForwardReady from './explore/ForwardReady.svelte';
+  import JobDetails from './setup/JobDetails.svelte';
+  import QueueSetup from './setup/QueueSetup.svelte';
+  import { chromeState } from './chrome/chrome.svelte';
+  import { MODES, WORKSPACE_MODES } from './chrome/modes';
+  import brandIcon from '../icons/media-shack.svg?url&no-inline';
+
+  const actions = $derived(chromeState.actions);
+  const emptyWorkspace = $derived(chromeState.emptyWorkspace);
+
+  onMount(() => {
+    startApp();
+    startPlatform();
+  });
+</script>
+
+
+  <div id="app" class="app-shell">
+    <!-- Unified Chrome-Style Top Header (First-Class Resource Tabs) -->
+    <header id="chrome-header" class="chrome-header" data-tauri-drag-region>
+      <div class="chrome-strip" data-tauri-drag-region>
+        <button id="open-icon-modal-btn" class="brand-icon-btn" type="button" title="Media Shack — Inspect &amp; Export App Icon SVG">
+          <div id="header-icon-slot" class="brand-icon-slot">
+            <img src={brandIcon} alt="" width="24" height="24" />
+          </div>
+        </button>
+
+        <ResourceTabs />
+
+        <button id="btn-new-queue" class="btn btn-tab-add" type="button" title="New independent resource tab" aria-label="New tab">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m7-7H5"/></svg>
+        </button>
+        <div class="chrome-drag-spacer" data-tauri-drag-region aria-hidden="true"></div>
+      </div>
+
+      <div class="chrome-right" data-tauri-drag-region>
+        <button id="btn-update-pill" class="btn btn-sm update-pill-btn hidden" type="button" title="Download, install, and restart Media Shack">
+          <span id="update-pill-fill" class="update-pill-fill" style="width:0%;"></span>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" style="position:relative;z-index:1;"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4.5 18.75h15"/></svg>
+          <span id="lbl-update-pill" style="position:relative;z-index:1;">Update &amp; Restart</span>
+        </button>
+
+        <button id="btn-toggle-inspector" class="btn btn-sm panel-toggle-btn" type="button" title="Toggle Inspector Panel" aria-expanded="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+          <span>Panel</span>
+        </button>
+
+        <button id="btn-open-settings-tab" class="btn btn-sm panel-toggle-btn" type="button" title="Open Settings Tab (Theme, Accent, Updates, FFmpeg, Privacy)">
+          <SettingsIcon />
+          <span>Settings</span>
+        </button>
+      </div>
+      <div id="window-controls-slot" class="window-controls-slot" data-tauri-decorum-tb></div>
+    </header>
+
+    <!-- ================================================================== -->
+    <!-- HERO VIEW: FIRST-CLASS RESOURCE TABS (Explore / Transcode / Organize / Repair) -->
+    <!-- ================================================================== -->
+    <div id="view-transcode" class="nav-view">
+      <!-- Streamlined Connected Action Bar -->
+      <section class="action-bar" aria-label="Tab Mode and Resource Actions">
+        <div class="action-bar-left">
+          <div id="tab-mode-switcher" class="mode-switcher" role="tablist" aria-label="Tab action mode">
+            <button data-tab-mode="explore" class="tab-mode-btn" class:active={actions.mode === "explore"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
+              <span>Explore</span>
+            </button>
+            <button data-tab-mode="encode" class="tab-mode-btn" class:active={actions.mode === "encode"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
+              <span>Transcode</span>
+            </button>
+            <button data-tab-mode="organize" class="tab-mode-btn" class:active={actions.mode === "organize"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 9.776c.112-.017.227-.026.344-.026h15.812c.117 0 .232.009.344.026m-16.5 0a2.25 2.25 0 0 0-1.883 2.542l.857 6a2.25 2.25 0 0 0 2.227 1.932H19.05a2.25 2.25 0 0 0 2.227-1.932l.857-6a2.25 2.25 0 0 0-1.883-2.542m-16.5 0V6A2.25 2.25 0 0 1 6 3.75h3.879a1.5 1.5 0 0 1 1.06.44l2.122 2.12a1.5 1.5 0 0 0 1.06.44H18A2.25 2.25 0 0 1 20.25 9v.776"/></svg>
+              <span>Organize</span>
+            </button>
+            <button data-tab-mode="repair" class="tab-mode-btn" class:active={actions.mode === "repair"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11.42 15.17 17.25 21A2.652 2.652 0 0 0 21 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 1 1-3.586-3.586l6.837-5.63"/></svg>
+              <span>Repair</span>
+            </button>
+          </div>
+
+          <div class="divider-v"></div>
+
+          <div class="btn-segmented-group">
+            <button id="btn-add-files" class="btn btn-secondary" type="button">
+              <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>
+              <span>Files</span>
+            </button>
+            <button id="btn-add-folder" class="btn btn-secondary" type="button">
+              <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
+              <span>Folder</span>
+            </button>
+          </div>
+
+          <button id="btn-preview-15s" class="btn btn-secondary btn-sm" class:hidden={!actions.showPreview} type="button" title="Encode &amp; compare a 15-second sample for selected file">
+            <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.347a1.125 1.125 0 0 1 0 1.972l-11.54 6.347a1.125 1.125 0 0 1-1.667-.986V5.653Z"/></svg>
+            <span>Preview 15s</span>
+          </button>
+        </div>
+
+        <div class="action-bar-right">
+          <div id="filter-pills-container" class="inline-row">
+            {#if actions.reviewCount > 0}
+              <button type="button" class="pill-filter-btn" class:active={actions.reviewActive} onclick={actions.toggleReview}>
+                {actions.reviewCount} need review
+              </button>
+            {/if}
+          </div>
+          <button id="btn-counts-filter" class="counts-pill hidden" type="button"><span id="lbl-counts">0 ready</span></button>
+
+          <button id="btn-forward-tab" class="btn btn-secondary btn-sm forward-btn" disabled={actions.forwardDisabled} type="button" title="Forward items or outputs from this tab to another tab">
+            <span>Forward</span>
+            <span id="forward-tab-count" class="tab-count-pill" class:hidden={actions.forwardCount === 0}>{actions.forwardCount}</span>
+            <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3"/></svg>
+          </button>
+
+          <button id="btn-view-encode-stats" class="btn btn-secondary btn-sm" class:hidden={!actions.statsLabel} class:active={actions.statsActive} type="button" title="View Encoding Format &amp; File Size Distribution">{actions.statsLabel || "Stats & Graphs"}</button>
+          <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
+          <button id="btn-pause-after" class="btn btn-sm btn-warn-outline" class:hidden={!actions.pauseLabel} type="button">{actions.pauseLabel}</button>
+          <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel} type="button">Cancel file</button>
+          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} type="button">{actions.startLabel}</button>
+        </div>
+      </section>
+
+      <!-- Workspace Body: Left/Center Resources + Smart Contextual Right Sidebar -->
+      <div class="ws-body">
+        <main class="ws-main">
+          <!-- Resource Bundle / Pipeline Lineage Strip -->
+          <div id="resource-lineage-bar" class="lineage-bar" class:hidden={!chromeState.lineage}>
+            <div class="lineage-left">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
+              <span id="resource-lineage-text" class="truncate">
+                {#if chromeState.lineage}
+                  {#if chromeState.lineage.forwardedFrom}
+                    <span class="badge" style:margin-right="6px">← Forwarded from {chromeState.lineage.forwardedFrom}</span>
+                  {/if}
+                  <span>{chromeState.lineage.source}</span>
+                {/if}
+              </span>
+            </div>
+            <span id="resource-lineage-meta" class="tabular-nums muted">{chromeState.lineage?.summary}</span>
+          </div>
+
+          <div id="stats-progress-banner" class="stats-prog-banner" class:hidden={!chromeState.probeProgress}>
+            <div class="inline-row" style="justify-content:space-between;gap:10px;">
+              <div class="inline-row" style="gap:8px;min-width:0;flex:1;">
+                <span class="dot pulse"></span>
+                <strong id="stats-prog-title" class="truncate" style="font-size:12px;">{chromeState.probeProgress?.label}</strong>
+                <span id="stats-prog-file" class="mono muted truncate" style="font-size:11px;">{chromeState.probeProgress?.file}</span>
+              </div>
+              <span id="stats-prog-pct" class="tabular-nums muted" style="font-size:11.5px;font-weight:600;flex-shrink:0;">{chromeState.probeProgress?.percent ?? 0}%</span>
+            </div>
+            <div class="stats-prog-track"><div id="stats-prog-fill" class="stats-prog-fill" style:width={`${Math.max(2, chromeState.probeProgress?.percent ?? 0)}%`}></div></div>
+          </div>
+
+          <!-- Empty State Drop Zone -->
+          <div id="empty-drop-state" class="empty-drop hidden">
+            <div class="empty-card">
+              <div class="empty-icon-box">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M12 16V4m0 0l-4 4m4-4l4 4" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <h2 id="empty-drop-title">{emptyWorkspace ? `Attach videos or a folder to "${emptyWorkspace.queueName}"` : "Attach videos or a folder to this tab"}</h2>
+              <p id="empty-defaults-summary" class="muted">{emptyWorkspace ? `Active mode: ${MODES[emptyWorkspace.mode].fullLabel} — ${MODES[emptyWorkspace.mode].desc}` : "Attach resources once, switch modes freely, and forward items to other tabs."}</p>
+
+              <div id="empty-mode-picker" class="empty-mode-grid">
+                {#if emptyWorkspace}
+                  {#each WORKSPACE_MODES as mode (mode)}
+                    {@const meta = MODES[mode]}
+                    <button type="button" data-empty-mode={mode} class="empty-mode-card" class:active={mode === emptyWorkspace.mode} onclick={() => chromeState.emptyWorkspace?.select(mode)}>
+                      <div class="inline-row" style="gap:6px;font-size:12px;font-weight:600;">
+                        <svg aria-hidden="true" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" d={meta.iconPath}/>
+                        </svg>
+                        <span>{meta.label}</span>
+                      </div>
+                      <div class="muted" style="font-size:10.5px;margin-top:4px;line-height:1.35;">{meta.desc}</div>
+                    </button>
+                  {/each}
+                {/if}
+              </div>
+
+              <div class="empty-actions">
+                <button id="btn-empty-folder" class="btn btn-primary" type="button">Browse Folder…</button>
+                <button id="btn-empty-files" class="btn btn-secondary" type="button">Add Files…</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode A: Explore & Triage -->
+          <ExploreWorkspace />
+
+          <!-- Mode B: Transcode Queue (Unified Selection Table + Per-Tab Queue) -->
+          <section id="mode-view-encode" class="mode-view hidden" aria-label="Transcode Queue">
+            <div id="tab-encode-list-view" class="tab-encode-subview">
+              <div id="banner-area" class="banner-area"></div>
+              <div id="queue-controls-bar" class="queue-controls-bar enc-unified-bar">
+                <div class="enc-unified-left">
+                  <div class="enc-search-wrap">
+                    <svg class="enc-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                    <input id="enc-search-input" class="enc-search-input" type="search" placeholder="Search file name…" autocomplete="off" />
+                    <div id="enc-search-mode-seg" class="enc-search-mode-seg" role="group" aria-label="Search target">
+                      <button type="button" class="enc-mode-btn active" data-search-mode="name" title="Match file name only">Name</button>
+                      <button type="button" class="enc-mode-btn" data-search-mode="path" title="Match full file path">Path</button>
+                      <button type="button" class="enc-mode-btn" data-search-mode="regex" title="Match regular expression (against full path)">.*</button>
+                    </div>
+                  </div>
+                  <button id="btn-more-filters" class="btn btn-sm btn-secondary" type="button" aria-expanded="false">Filters ▾</button>
+                  <div id="enc-active-chips" class="enc-active-chips"></div>
+                  <span id="lbl-queue-filter-bar" class="tabular-nums muted hidden"></span>
+                </div>
+                <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
+                <div class="enc-unified-right">
+                  <span id="lbl-encode-sel-pill" class="counts-pill hidden">0 selected</span>
+                  <button id="btn-sel-non-modern" class="btn btn-sm btn-secondary" type="button" title="Select all ready files not yet encoded in HEVC or AV1">Select Non-HEVC/AV1</button>
+                  <button id="btn-desel-all" class="btn btn-sm btn-ghost hidden" type="button">Clear Selection</button>
+                  <button id="btn-reset-col-sort" class="btn btn-sm btn-ghost hidden" type="button" title="Restore original queue order">Reset Sort</button>
+                  <button id="btn-triage-skip-hevc" class="btn btn-sm btn-warn-outline hidden" type="button">Skip already-HEVC</button>
+                  <button id="btn-live-monitor" class="btn btn-sm btn-secondary hidden" type="button">
+                    <span class="dot pulse"></span>
+                    <span>Live Preview</span>
+                  </button>
+                  <button id="btn-retry-failed" class="btn btn-ghost btn-sm hidden" type="button">Retry failed</button>
+                  <button id="btn-clear-completed" class="btn btn-ghost btn-sm hidden" type="button">Remove finished</button>
+                </div>
+              </div>
+              <div id="encode-more-filter-drawer" class="enc-rules-panel hidden"></div>
+            <div id="queue-rows" class="transcode-table-wrap"></div>
+            </div>
+            <div id="tab-encode-stats-view" class="tab-encode-subview hidden"></div>
+            <div id="tab-encode-queue-view" class="tab-encode-subview hidden"></div>
+          </section>
+
+          <!-- Mode C: Organize (Tab Tools + Catalog Library, Duplicates, Batch Rename, Integrity, Tasks) -->
+          <section id="mode-view-organize" class="mode-view hidden" aria-label="Organize Resources">
+            <div class="org-split-layout">
+              <aside id="org-side-rail" class="org-side-rail" aria-label="Organize tools"></aside>
+              <div class="org-main-pane">
+                <div id="org-tab-pane"></div>
+                <div id="org-embedded-tools" class="org-embedded-tools hidden">
+                  <!-- Embedded Catalog Library -->
+                  <div id="view-library" class="org-embedded-panel hidden">
+                    <section class="toolbar" aria-label="Library Toolbar">
+                      <div class="toolbar-left">
+                        <button id="btn-lib-add-folder" class="btn btn-primary btn-sm" type="button">+ Add Folder</button>
+                        <button id="btn-lib-add-file" class="btn btn-secondary btn-sm" type="button">+ Add File</button>
+                        <button id="btn-lib-refresh-vols" class="btn btn-ghost btn-sm" type="button" title="Reconcile drives and offline status">Refresh Drives</button>
+                        <span id="lbl-lib-selected" class="counts-pill hidden">0 selected</span>
+                        <div class="divider-v"></div>
+                        <input id="inp-lib-search" class="search-input" type="search" placeholder="Search filename, path, tag, creator, OCR… (Ctrl+F)" />
+                        <label class="toggle-inline" title="Use local visual semantic similarity search">
+                          <input type="checkbox" id="chk-lib-semantic" />
+                          <span>Semantic</span>
+                        </label>
+                        <select id="sel-lib-type" class="compact-sel" title="Media Type">
+                          <option value="all">All types</option>
+                          <option value="video">Video</option>
+                          <option value="image">Image</option>
+                          <option value="audio">Audio</option>
+                        </select>
+                        <select id="sel-lib-online" class="compact-sel" title="Availability">
+                          <option value="all">Online + Offline</option>
+                          <option value="online">Online only</option>
+                          <option value="offline">Offline only</option>
+                        </select>
+                        <button id="btn-lib-adv-filters" class="btn btn-ghost btn-sm" type="button">Filters ▾</button>
+                      </div>
+                      <div class="toolbar-right">
+                        <button id="btn-lib-view-mode" class="btn btn-ghost btn-sm" type="button">Grid</button>
+                        <button id="btn-lib-columns" class="btn btn-ghost btn-sm" type="button">Columns</button>
+                        <button id="btn-lib-bulk-tag" class="btn btn-secondary btn-sm" type="button">Tag</button>
+                        <button id="btn-lib-send-organize" class="btn btn-secondary btn-sm" type="button">Organize</button>
+                        <button id="btn-lib-send-transcode" class="btn btn-secondary btn-sm" type="button">Transcode</button>
+                        <button id="btn-lib-analyze-menu" class="btn btn-ghost btn-sm" type="button">Analyze ▾</button>
+                      </div>
+                    </section>
+
+                    <div id="lib-adv-filters-bar" class="advanced-drawer hidden">
+                      <div class="compact-filter-row">
+                        <label>Dir <input id="flt-dir" type="text" placeholder="Folder prefix" style="width:120px" /></label>
+                        <label>Codec <input id="flt-codec" type="text" placeholder="h264 / hevc / av1" style="width:105px" /></label>
+                        <label>Min W <input id="flt-min-w" type="number" placeholder="1920" style="width:68px" /></label>
+                        <label>Min MB <input id="flt-min-mb" type="number" placeholder="0" style="width:68px" /></label>
+                        <label>Min Dur(s) <input id="flt-min-dur" type="number" placeholder="0" style="width:62px" /></label>
+                        <label>Max Dur(s) <input id="flt-max-dur" type="number" placeholder="" style="width:62px" /></label>
+                        <label>Include tags <input id="flt-inc-tags" type="text" placeholder="tag1, tag2" style="width:120px" /></label>
+                        <select id="flt-tag-mode" class="compact-sel">
+                          <option value="and">AND</option>
+                          <option value="or">OR</option>
+                        </select>
+                        <label>Exclude tags <input id="flt-exc-tags" type="text" placeholder="tag3" style="width:100px" /></label>
+                        <label>Creator <input id="flt-creator" type="text" placeholder="creator" style="width:90px" /></label>
+                        <label>OCR <input id="flt-ocr" type="text" placeholder="OCR text" style="width:90px" /></label>
+                        <label>Integrity
+                          <select id="flt-integrity" class="compact-sel">
+                            <option value="all">Any</option>
+                            <option value="valid">Valid</option>
+                            <option value="corrupted">Corrupted</option>
+                            <option value="changed">Changed</option>
+                            <option value="unverified">Unverified</option>
+                          </select>
+                        </label>
+                        <label class="toggle-inline"><input type="checkbox" id="flt-vr-only" /><span>VR</span></label>
+                        <label class="toggle-inline"><input type="checkbox" id="flt-dup-only" /><span>Dups</span></label>
+                        <label class="toggle-inline"><input type="checkbox" id="flt-untagged-only" /><span>Untagged</span></label>
+                        <label class="toggle-inline"><input type="checkbox" id="flt-wm-only" /><span>Watermarked</span></label>
+                        <button id="btn-flt-apply" class="btn btn-primary btn-sm" type="button">Apply</button>
+                        <button id="btn-flt-save-col" class="btn btn-secondary btn-sm" type="button">Save Collection…</button>
+                        <button id="btn-flt-clear" class="btn btn-ghost btn-sm" type="button">Reset</button>
+                      </div>
+                    </div>
+
+                    <main class="library-workspace">
+                      <aside id="lib-sidebar" class="lib-sidebar">
+                        <div class="sb-section">
+                          <div class="sb-header"><span>Drives &amp; Volumes</span></div>
+                          <div id="lib-volumes-list" class="sb-list"></div>
+                        </div>
+                        <div class="sb-section">
+                          <div class="sb-header"><span>Library Roots</span></div>
+                          <div id="lib-roots-list" class="sb-list"></div>
+                        </div>
+                        <div class="sb-section">
+                          <div class="sb-header"><span>Virtual Collections</span></div>
+                          <div id="lib-collections-list" class="sb-list"></div>
+                        </div>
+                        <div class="sb-section">
+                          <div class="sb-header" style="display:flex;justify-content:space-between;align-items:center">
+                            <span>Tags</span>
+                            <button id="btn-manage-tags" class="btn btn-ghost btn-sm" type="button" title="Merge tags or add aliases" style="padding:1px 5px;font-size:10px">Manage</button>
+                          </div>
+                          <div id="lib-tags-list" class="sb-list"></div>
+                        </div>
+                      </aside>
+                      <div class="resizer-v" data-target="lib-sidebar" data-side="left"></div>
+
+                      <section class="lib-main">
+                        <div id="lib-table-wrap" class="lib-table-wrap">
+                          <table class="dense-table" id="lib-table">
+                            <thead id="lib-thead"></thead>
+                            <tbody id="lib-tbody"></tbody>
+                          </table>
+                        </div>
+                        <div id="lib-grid-wrap" class="lib-grid-wrap hidden"></div>
+                        <div class="lib-pagination">
+                          <span id="lib-page-info" class="muted">0 items</span>
+                          <div class="inline-row">
+                            <button id="btn-lib-select-all" class="btn btn-ghost btn-sm" type="button">Select page</button>
+                            <button id="btn-lib-prev" class="btn btn-ghost btn-sm" type="button">Prev</button>
+                            <button id="btn-lib-next" class="btn btn-ghost btn-sm" type="button">Next</button>
+                          </div>
+                        </div>
+                      </section>
+
+                      <div class="resizer-v" data-target="lib-inspector" data-side="right"></div>
+                      <aside id="lib-inspector" class="side-panel">
+                        <div id="lib-inspector-content" class="side-panel-content">
+                          <p class="muted">Select a media item to inspect metadata, tags, relationships, OCR text, and integrity.</p>
+                        </div>
+                      </aside>
+                    </main>
+                  </div>
+
+                  <!-- Embedded Catalog Duplicates -->
+                  <div id="view-duplicates" class="org-embedded-panel hidden">
+                    <section class="toolbar">
+                      <div class="toolbar-left">
+                        <button id="btn-dup-scan" class="btn btn-primary btn-sm" type="button">Scan Duplicates &amp; Similar</button>
+                        <label class="toggle-inline"><input type="checkbox" id="chk-dup-sha256" /><span>Also SHA-256</span></label>
+                        <label class="toggle-inline"><input type="checkbox" id="chk-dup-perceptual" checked /><span>Perceptual &amp; Partial Overlap</span></label>
+                        <div class="divider-v"></div>
+                        <select id="sel-dup-filter" class="compact-sel">
+                          <option value="all">All match types</option>
+                          <option value="exact">Exact (BLAKE3)</option>
+                          <option value="equivalent_stream">Equivalent Streams</option>
+                          <option value="perceptual">Perceptual Video</option>
+                          <option value="partial_overlap">Partial / Clip Overlap</option>
+                        </select>
+                      </div>
+                      <div class="toolbar-right">
+                        <span id="lbl-dup-summary" class="muted">0 groups</span>
+                      </div>
+                    </section>
+                    <div id="dup-scan-progress" class="dup-progress-banner hidden">
+                      <div class="inline-row" style="justify-content:space-between;font-size:12px;">
+                        <strong id="dup-prog-title">Scanning catalog duplicates…</strong>
+                        <span id="dup-prog-pct" class="muted tabular-nums">0%</span>
+                      </div>
+                      <div style="height:5px;border-radius:999px;background:var(--surface-2);overflow:hidden;">
+                        <div id="dup-prog-fill" style="height:100%;width:0%;background:var(--accent-solid);transition:width .15s ease;"></div>
+                      </div>
+                      <div id="dup-prog-detail" class="muted truncate" style="font-size:11px;">Preparing scan…</div>
+                    </div>
+                    <main class="split-workspace">
+                      <aside class="dup-groups-pane" id="dup-groups-list"></aside>
+                      <section class="dup-detail-pane" id="dup-detail-pane">
+                        <p class="muted">Run a duplicate scan or select a candidate group to compare copies side-by-side.</p>
+                      </section>
+                    </main>
+                  </div>
+
+                  <!-- Embedded Batch Rename, Move/Copy & AI Rules -->
+                  <div id="view-organize" class="org-embedded-panel hidden">
+                    <section class="toolbar">
+                      <div class="toolbar-left">
+                        <span id="lbl-org-selected" class="counts-pill">0 files selected from Library</span>
+                        <button id="btn-org-mode-rename" class="btn btn-secondary btn-sm" type="button">Batch Rename</button>
+                        <button id="btn-org-mode-move" class="btn btn-ghost btn-sm" type="button">Move / Copy</button>
+                        <button id="btn-org-mode-llm" class="btn btn-ghost btn-sm" type="button">AI Rules (Optional)</button>
+                        <button id="btn-org-mode-history" class="btn btn-ghost btn-sm" type="button">History &amp; Undo</button>
+                      </div>
+                      <div class="toolbar-right">
+                        <button id="btn-org-preview" class="btn btn-secondary btn-sm" type="button">Preview Changes</button>
+                        <button id="btn-org-execute" class="btn btn-primary btn-sm" type="button" disabled>Execute Operation</button>
+                      </div>
+                    </section>
+                    <div id="org-controls-panel" class="config-strip"></div>
+                    <div id="org-preview-wrap" class="org-preview-wrap">
+                      <p class="muted">Select files in Catalog Library, configure a rename or folder template, and click Preview Changes.</p>
+                    </div>
+                  </div>
+
+                  <!-- Embedded Catalog People (Opt-In Face Grouping) -->
+                  <div id="view-people" class="org-embedded-panel hidden">
+                    <section class="toolbar">
+                      <div class="toolbar-left">
+                        <button id="btn-people-scan-selected" class="btn btn-primary btn-sm" type="button">Group Faces in Selected Library Files</button>
+                        <button id="btn-people-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+                      </div>
+                      <div class="toolbar-right">
+                        <button id="btn-people-purge" class="btn btn-danger-outline btn-sm" type="button">Delete All Biometric Data</button>
+                      </div>
+                    </section>
+                    <main class="split-workspace">
+                      <aside class="dup-groups-pane" id="people-groups-list"></aside>
+                      <section class="dup-detail-pane" id="people-detail-pane">
+                        <p class="muted">Face grouping is local-only and opt-in. Select a person group to label, merge, split, or exclude observations.</p>
+                      </section>
+                    </main>
+                  </div>
+
+                  <!-- Embedded Integrity & PAR2 -->
+                  <div id="view-repair" class="org-embedded-panel hidden">
+                    <section class="toolbar">
+                      <div class="toolbar-left">
+                        <button id="btn-rep-pick-damaged" class="btn btn-secondary btn-sm" type="button">Select Damaged Video…</button>
+                        <input id="inp-rep-damaged" type="text" class="search-input" placeholder="Path to damaged MP4/MOV/MKV…" style="width:280px" />
+                        <button id="btn-rep-pick-ref" class="btn btn-ghost btn-sm" type="button">Reference Video…</button>
+                        <input id="inp-rep-ref" type="text" class="search-input" placeholder="Optional healthy reference MP4…" style="width:230px" />
+                      </div>
+                      <div class="toolbar-right">
+                        <button id="btn-rep-diagnose" class="btn btn-secondary btn-sm" type="button">Diagnose</button>
+                        <button id="btn-rep-run" class="btn btn-primary btn-sm" type="button">Repair (Non-Destructive)</button>
+                        <button id="btn-int-par2" class="btn btn-ghost btn-sm" type="button">Create PAR2 Parity</button>
+                        <button id="btn-int-export" class="btn btn-ghost btn-sm" type="button">Export Checksum Manifest</button>
+                      </div>
+                    </section>
+                    <div id="archival-repair-workspace" class="panel-workspace">
+                      <div id="repair-result-panel" class="card-panel">
+                        <p class="muted">Choose a damaged video (or right-click a file in Catalog Library → Send to Repair) to inspect MP4 atoms (`ftyp`/`moov`/`mdat`), FFprobe readability, and recovery options.</p>
+                      </div>
+                      <div id="integrity-history-panel" class="card-panel"></div>
+                    </div>
+                  </div>
+
+                  <!-- Embedded Tasks & Resource Budgets -->
+                  <div id="view-tasks" class="org-embedded-panel hidden">
+                    <section class="toolbar">
+                      <div class="toolbar-left">
+                        <strong>Unified Task Manager &amp; Resource Budgets</strong>
+                      </div>
+                      <div class="toolbar-right">
+                        <button id="btn-tasks-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+                        <button id="btn-cache-evict" class="btn btn-secondary btn-sm" type="button">Enforce Cache Budget</button>
+                        <button id="btn-cache-clear" class="btn btn-danger-outline btn-sm" type="button">Clear Visual Cache</button>
+                      </div>
+                    </section>
+                    <div id="tasks-workspace" class="panel-workspace"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Mode D: Repair Videos -->
+          <section id="mode-view-repair" class="mode-view hidden" aria-label="Repair Resources"></section>
+
+          <!-- Sticky Handoff Footer -->
+          <ForwardReady />
+        </main>
+
+        <!-- Smart Contextual Right Sidebar -->
+        <aside id="side-panel" class="side-panel" aria-label="Contextual Inspector">
+          <div class="sidebar-switcher-wrap">
+            <div class="sidebar-switcher">
+              <button id="sidebar-tab-setup" class="sidebar-tab-btn active" type="button">Queue Setup</button>
+              <button id="sidebar-tab-job" class="sidebar-tab-btn" type="button">Job Details</button>
+            </div>
+          </div>
+
+          <div class="sidebar-body">
+            <!-- Panel A: Transcode Queue Setup -->
+            <QueueSetup />
+
+            <!-- Panel B: Selected Job Details -->
+            <JobDetails />
+
+            <!-- Panel C: Mode Setup (Explore / Dedupe / Repair) -->
+            <div id="panel-mode-config" class="sidebar-panel-stack hidden"></div>
+
+            <!-- Panel D: Mode Inspector (Storyboard / Copy Compare / Diagnosis) -->
+            <div id="panel-mode-inspect" class="sidebar-panel-stack hidden"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- ================================================================== -->
+    <!-- VIEW: SETTINGS, UPDATES, OCR REVIEW & BACKUP                       -->
+    <!-- ================================================================== -->
+    <div id="view-settings" class="nav-view hidden">
+      <div id="settings-workspace" class="panel-workspace"></div>
+    </div>
+
+    <!-- Footer Status -->
+    <footer class="status-bar">
+      <div class="status-bar-left">
+        <span id="lbl-power-status">{chromeState.footer.powerStatus}</span>
+        <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">☀ Keep Awake</span>
+      </div>
+      <span id="lbl-catalog-footer" class="muted truncate"></span>
+      <div class="status-bar-right">
+        <span id="lbl-scheduler-status" class="muted">{chromeState.footer.schedulerStatus}</span>
+        <button id="footer-icon-btn" class="btn-link" type="button" style="font-size:11px;color:var(--muted);">App Icon SVG</button>
+        <button id="btn-tools-status" class="tool-pill" type="button" title="Inspect or locate FFmpeg and ffprobe">
+          <span class="dot" class:ok={chromeState.footer.toolsTone === "ok"} class:err={chromeState.footer.toolsTone === "err"} id="tool-dot"></span>
+          <span id="tool-label">{chromeState.footer.toolsLabel}</span>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Context Menu -->
+  <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
+
+  <Overlays />

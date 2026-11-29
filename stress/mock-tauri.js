@@ -286,7 +286,15 @@
     }
     if (command === "update_queue_settings") {
       const q = queues.find((x) => x.id === args.queueId);
-      if (q) Object.assign(q, args);
+      if (!q) throw new Error("Unknown mock queue");
+      Object.assign(q, args.patch);
+      fire("snapshot_changed");
+      return q;
+    }
+    if (command === "set_job_decision") {
+      const job = jobs.find((item) => item.id === args.jobId);
+      if (!job) throw new Error("Unknown mock file");
+      snapshot.job_decisions[job.id] = args.decision;
       fire("snapshot_changed");
       return true;
     }
@@ -338,7 +346,11 @@
       listen: async (name, fn) => {
         if (!listeners.has(name)) listeners.set(name, []);
         listeners.get(name).push(fn);
-        return () => {};
+        return () => {
+          const remaining = (listeners.get(name) || []).filter((listener) => listener !== fn);
+          if (remaining.length) listeners.set(name, remaining);
+          else listeners.delete(name);
+        };
       },
     },
     dialog: {

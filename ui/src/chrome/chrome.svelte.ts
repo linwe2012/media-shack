@@ -1,0 +1,181 @@
+import type { ExploreView, ForwardReadyView } from "../explore/explore-types";
+import type { JobDetailsView, QueueSetupView } from "../setup/setup-types";
+import type { JobProgressEvent, Profile } from "../app-domain";
+import type { SamplePreviewState } from "../preview/preview-types";
+import type { ImportProgress, TrashPreviewPlan } from "../file-commands";
+import type { WorkspaceMode } from "./modes";
+
+export interface ResourceTabView {
+  id: string;
+  name: string;
+  iconPath: string;
+  modeLabel: string;
+  active: boolean;
+  hideDivider: boolean;
+  highlightIcon: boolean;
+  busy: boolean;
+  count: number;
+  progress: number | null;
+  select: () => void;
+  rename: () => void;
+  close?: () => void;
+}
+
+export interface SettingsTabView {
+  active: boolean;
+  select: () => void;
+  close: () => void;
+}
+
+interface FooterView {
+  toolsTone: "ok" | "err" | null;
+  toolsLabel: string;
+  powerStatus: string;
+  keepAwake: boolean;
+  schedulerStatus: string;
+}
+
+export interface ToastAction {
+  label: string;
+  onClick: () => unknown;
+}
+
+interface Toast {
+  id: number;
+  message: string;
+  tone: string;
+  action: ToastAction | null;
+}
+
+export interface ModalButton {
+  label: string;
+  cls?: string;
+  disabled?: boolean;
+  autofocus?: boolean;
+  onClick: (event: MouseEvent) => unknown;
+}
+
+export type ModalBody = HTMLElement
+  | { kind: "icon" }
+  | { kind: "trashPlan"; plan: TrashPreviewPlan }
+  | { kind: "scan"; queueName: string; progress: ImportProgress | null }
+  | { kind: "prompt"; label: string; value: string; submit: () => Promise<void> }
+  | { kind: "profiles"; profiles: Profile[]; save: (profile: Profile) => Promise<void>; remove: (profile: Profile) => Promise<void> }
+  | { kind: "sample"; jobId: string; sourcePath: string; duration: number; initialSample: SamplePreviewState | null }
+  | { kind: "live"; jobId: string; duration: number; progress: JobProgressEvent | null };
+
+export interface ModalView {
+  title: string;
+  body: ModalBody;
+  buttons: readonly ModalButton[];
+  wide: boolean;
+  close: () => void;
+}
+
+export interface ActionBarView {
+  mode: WorkspaceMode | null;
+  showPreview: boolean;
+  forwardDisabled: boolean;
+  forwardCount: number;
+  reviewCount: number;
+  reviewActive: boolean;
+  toggleReview: () => void;
+  statsLabel: string;
+  queueLabel: string;
+  statsActive: boolean;
+  queueActive: boolean;
+  pauseLabel: string;
+  startLabel: string;
+  startHidden: boolean;
+  startDisabled: boolean;
+}
+
+interface EmptyWorkspaceView {
+  queueName: string;
+  mode: WorkspaceMode;
+  select: (mode: WorkspaceMode) => void;
+}
+
+interface LineageView {
+  forwardedFrom: string | null;
+  source: string;
+  summary: string;
+}
+
+interface ProbeProgressView {
+  label: string;
+  file: string;
+  percent: number;
+}
+
+interface ChromeState {
+  tabs: ResourceTabView[];
+  settings: SettingsTabView | null;
+  footer: FooterView;
+  queueSetup: QueueSetupView | null;
+  jobDetails: JobDetailsView | null;
+  explore: ExploreView | null;
+  forwardReady: ForwardReadyView | null;
+  lineage: LineageView | null;
+  probeProgress: ProbeProgressView | null;
+  actions: ActionBarView;
+  emptyWorkspace: EmptyWorkspaceView | null;
+  toasts: Toast[];
+  modal: ModalView | null;
+  modalExpanded: boolean;
+}
+
+export function defaultActions(): ActionBarView {
+  return {
+    mode: null,
+    showPreview: false,
+    forwardDisabled: true,
+    forwardCount: 0,
+    reviewCount: 0,
+    reviewActive: false,
+    toggleReview: () => {},
+    statsLabel: "",
+    queueLabel: "",
+    statsActive: false,
+    queueActive: false,
+    pauseLabel: "",
+    startLabel: "Select Videos to Queue",
+    startHidden: false,
+    startDisabled: true,
+  };
+}
+
+export const chromeState: ChromeState = $state({
+  tabs: [],
+  settings: null,
+  actions: defaultActions(),
+  emptyWorkspace: null,
+  lineage: null,
+  probeProgress: null,
+  queueSetup: null,
+  jobDetails: null,
+  explore: null,
+  forwardReady: null,
+  footer: {
+    toolsTone: null,
+    toolsLabel: "Checking FFmpeg…",
+    powerStatus: "Idle",
+    keepAwake: false,
+    schedulerStatus: "",
+  },
+  toasts: [],
+  modal: null,
+  modalExpanded: false,
+});
+
+let nextToastId = 0;
+
+export function dismissToast(id: number) {
+  chromeState.toasts = chromeState.toasts.filter((toast) => toast.id !== id);
+}
+
+export function showToast(message: string, tone = "info", action: ToastAction | null = null) {
+  const id = nextToastId++;
+  chromeState.toasts.push({ id, message, tone, action });
+  setTimeout(() => dismissToast(id), action ? 4600 : 3000);
+}

@@ -1,6 +1,6 @@
 # Media Shack
 
-An all-in-one local desktop media management workstation for **macOS** and **Windows**, built with **Tauri 2**, **Rust**, and a lightweight static **HTML/CSS/JS** interface.
+An all-in-one local desktop media management workstation for **macOS** and **Windows**, built with **Tauri 2**, **Rust**, **Svelte 5**, and **TypeScript**.
 
 Each tab has a mode selector (**Encode** or **Repair**):
 

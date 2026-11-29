@@ -1,0 +1,49 @@
+import type { JobRecord, NamedPreset, Profile, QueueTab, VolumeSpaceInfo } from "../app-domain";
+
+export type QueueSettingsPatch = Pick<QueueTab,
+  "recipe" | "priority" | "recursive_import" | "destination_root" | "output_config"
+  | "keep_awake" | "error_policy" | "min_savings_enabled" | "min_savings_pct" | "min_savings_mb"
+  | "cleanup_policy" | "full_decode_verify"
+>;
+
+export type UpdateQueueSettings = (mutator: (patch: QueueSettingsPatch) => void) => Promise<void>;
+
+export interface QueueSetupView {
+  queue: QueueTab;
+  profiles: Profile[];
+  presets: NamedPreset[];
+  waitingLabel: string | null;
+  completedCount: number;
+  keptCompletedCount: number;
+  stagedCount: number;
+  volume: VolumeSpaceInfo | null;
+  update: UpdateQueueSettings;
+  selectProfile: (id: string) => Promise<void>;
+  manageProfiles: () => void;
+  applyWaiting: () => Promise<void>;
+  chooseDestination: () => Promise<void>;
+  configureReserve: () => void;
+  previewPaths: () => Promise<void>;
+  reviewOriginals: () => Promise<void>;
+  compareStaged: () => void;
+  savePreset: () => void;
+  choosePreset: (id: string) => void;
+  deletePreset: (id: string) => Promise<void>;
+}
+
+export interface JobDetailsView {
+  job: JobRecord;
+  name: string;
+  duration: number;
+  codec: string;
+  bitrateMbps: number;
+  recoverable: boolean;
+  outputBytes: number;
+  ratio: string;
+  preview: () => void;
+  watchLive: () => void;
+  forward: () => void;
+  resolve: () => void;
+  reveal: () => void;
+  chooseOutput: () => Promise<void>;
+}

@@ -1,8 +1,12 @@
 # Building Media Shack
 
-Media Shack is built with **Tauri 2**, **Rust**, and a static **HTML/CSS/JavaScript** frontend (`ui/`), using the Cargo Tauri CLI with no Node.js toolchain required.
+Media Shack is built with **Tauri 2**, **Rust**, and a **Svelte 5 + TypeScript** frontend (`ui/src/`) built with Vite. Node.js and npm are required for frontend builds.
 
 ## Pinned Toolchain
+
+- **Node.js:** 22 or later (npm lockfile in `package-lock.json`)
+- **Frontend:** Svelte 5, TypeScript, Vite
+- `npm run check` checks the full frontend, then checks components and shared modules with implicit `any` and unchecked null access disabled. The two existing controllers still use relaxed checks for those cases.
 
 - **Rust:** `1.93.0` (pinned in [rust-toolchain.toml](rust-toolchain.toml))
 - **Tauri CLI:** `cargo-tauri 2.12.6`
@@ -35,6 +39,7 @@ The source artwork variants are in `src-tauri/icons/source/`. To regenerate afte
    On first launch, Media Shack searches configured tools directories, `/opt/homebrew/bin`, `/usr/local/bin`, `/opt/local/bin`, and trusted `PATH` entries (skipping the current working directory). You can also click **Locate FFmpeg tools** in the app.
 5. Run in development or build the native bundle (`.app` and `.dmg`) from the project root:
    ```sh
+   npm ci
    cargo tauri dev
    cargo tauri build
    ```
@@ -51,6 +56,7 @@ The source artwork variants are in `src-tauri/icons/source/`. To regenerate afte
 4. Install FFmpeg and ffprobe (e.g. `winget install Gyan.FFmpeg` or place `ffmpeg.exe` and `ffprobe.exe` in `C:\ffmpeg\bin` or `%LOCALAPPDATA%\Programs\ffmpeg\bin`).
 5. Run from the project root:
    ```powershell
+   npm ci
    cargo tauri dev
    cargo tauri build
    ```

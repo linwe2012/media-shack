@@ -1,0 +1,117 @@
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import type { JobDecision } from '../app-domain';
+  import { chromeState, showToast } from '../chrome/chrome.svelte';
+  import { formatBytes, formatDuration } from '../format-media';
+  import type { ExploreFilter } from './explore-types';
+
+  const view = $derived(chromeState.explore);
+  let chart = $state<HTMLElement>();
+  const filters: { id: ExploreFilter; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'unreviewed', label: 'Unreviewed' },
+    { id: 'compress', label: 'To Compress' },
+    { id: 'protected', label: 'Protected ★' },
+    { id: 'repair', label: 'Repair' },
+  ];
+  const decisions: Record<JobDecision, { label: string; badge: string; row: string }> = {
+    unreviewed: { label: 'Unreviewed', badge: '', row: '' },
+    protected: { label: '★ Protected · Keep Original', badge: 'badge-warn', row: 'dec-protected' },
+    compress_balanced: { label: 'Compress · Balanced HEVC', badge: 'badge-ok', row: 'dec-compress' },
+    compress_compact: { label: 'Compress · Compact AV1', badge: 'badge-ok', row: 'dec-compress' },
+    repair: { label: 'Needs Repair', badge: 'badge-err', row: 'dec-repair' },
+  };
+  const tags: { id: JobDecision; label: string; active: string }[] = [
+    { id: 'protected', label: '★ Keep', active: 'active-protect' },
+    { id: 'compress_balanced', label: 'Balanced', active: 'active-balanced' },
+    { id: 'compress_compact', label: 'Compact', active: 'active-compact' },
+    { id: 'repair', label: 'Repair', active: 'active-repair' },
+  ];
+
+  $effect(() => {
+    const current = view;
+    const root = chart;
+    if (current?.display === 'stats' && root) untrack(() => current.renderStats(root));
+  });
+
+  function selectOutsideControls(event: MouseEvent | KeyboardEvent, id: string) {
+    if (event.target instanceof Element && event.target.closest('button')) return;
+    view?.select(id);
+  }
+
+  async function handle(action: () => unknown) {
+    try {
+      await action();
+    } catch (error) {
+      showToast(String(error), 'warn');
+    }
+  }
+</script>
+
+<section id="mode-view-explore" class="mode-view hidden" aria-label="Explore Resources">
+  {#if view}
+    <div class="explore-filter-bar">
+      <div class="inline-row" style:flex-wrap="wrap">
+        {#each filters as filter (filter.id)}
+          <button type="button" data-exp-flt={filter.id} class="pill-filter-btn" class:active={view.filter === filter.id} onclick={() => view?.changeFilter(filter.id)}>
+            {filter.label} ({view.counts[filter.id]})
+          </button>
+        {/each}
+      </div>
+      <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+        <div class="btn-segmented-group" role="group" aria-label="Explore display mode">
+          <button type="button" data-exp-view="list" class="btn btn-sm" class:btn-primary={view.display === 'list'} class:btn-secondary={view.display !== 'list'} onclick={() => view?.changeDisplay('list')}>List</button>
+          <button type="button" data-exp-view="stats" class="btn btn-sm" class:btn-primary={view.display === 'stats'} class:btn-secondary={view.display !== 'stats'} onclick={() => view?.changeDisplay('stats')}>Stats &amp; Graphs</button>
+        </div>
+        <label class="inline-row muted" style:font-size="12px">
+          <span>Sort:</span>
+          <select id="sel-explore-sort" class="compact-sel" value={view.sort} onchange={(event) => {
+            view?.changeSort(event.currentTarget.value === 'bitrate' ? 'bitrate' : 'largest');
+          }}>
+            <option value="largest">Largest First (Reclaim Max GB)</option>
+            <option value="bitrate">Highest Bitrate First</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    {#if view.display === 'stats'}
+      <div id="explore-rows-list" class="sidebar-panel-stack" bind:this={chart}></div>
+    {:else}
+      <div id="explore-rows-list" class="sidebar-panel-stack">
+        {#each view.rows as row (row.id)}
+          {@const decision = decisions[row.decision]}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions (the card selects a row; the tag actions keep native button semantics) -->
+          <article class={`explore-row ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
+            onkeydown={(event) => { if (event.key === 'Enter') selectOutsideControls(event, row.id); }}>
+            <div class="explore-size-fill" style:width={`${row.percent}%`}></div>
+            <div class="explore-row-inner">
+              <div class="min-w-0" style:flex="1">
+                <div class="inline-row" style="flex-wrap:wrap;gap:6px;">
+                  <strong style:font-size="13px">{row.name}</strong>
+                  <span class={`badge ${decision.badge}`}>{decision.label}</span>
+                </div>
+                <div class="muted tabular-nums" style="font-size:11.5px;margin-top:3px;">
+                  {row.codec} · {row.resolution} · {row.bitrate > 0 ? `${row.bitrate} Mbps` : '—'} · {formatDuration(row.duration)} · <span class="mono">{row.source}</span>
+                </div>
+              </div>
+              <div class="inline-row" style:gap="10px">
+                <div style:text-align="right" class="tabular-nums">
+                  <div style="font-size:13px;font-weight:700;">{formatBytes(row.bytes)}</div>
+                  <div class="muted" style:font-size="10.5px">{row.percent}% of largest</div>
+                </div>
+                <div class="triage-group">
+                  {#each tags as tag (tag.id)}
+                    <button type="button" class={`triage-btn ${row.decision === tag.id ? tag.active : ''}`} data-tag={`${row.id}:${tag.id}`} aria-pressed={row.decision === tag.id}
+                      onclick={() => handle(() => view?.tag(row.id, row.decision === tag.id ? 'unreviewed' : tag.id))}>{tag.label}</button>
+                  {/each}
+                </div>
+                <button type="button" class="btn btn-ghost btn-sm" data-rm={row.id} title="Remove from tab" onclick={() => handle(() => view?.detach(row.id))}>×</button>
+              </div>
+            </div>
+          </article>
+        {/each}
+      </div>
+    {/if}
+  {/if}
+</section>

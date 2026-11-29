@@ -1,0 +1,42 @@
+import type { JobDecision } from "../app-domain";
+
+export type ExploreFilter = "all" | "unreviewed" | "compress" | "protected" | "repair";
+export type ExploreSort = "largest" | "bitrate";
+export type ExploreDisplay = "list" | "stats";
+
+export interface ExploreRow {
+  id: string;
+  name: string;
+  source: string;
+  decision: JobDecision;
+  codec: string;
+  resolution: string;
+  bitrate: number;
+  duration: number;
+  bytes: number;
+  percent: number;
+  selected: boolean;
+}
+
+export interface ExploreView {
+  display: ExploreDisplay;
+  filter: ExploreFilter;
+  sort: ExploreSort;
+  counts: Record<ExploreFilter, number>;
+  rows: ExploreRow[];
+  select: (id: string) => void;
+  tag: (id: string, decision: JobDecision) => Promise<void>;
+  detach: (id: string) => Promise<void>;
+  changeDisplay: (view: ExploreDisplay) => void;
+  changeFilter: (filter: ExploreFilter) => void;
+  changeSort: (sort: ExploreSort) => void;
+  renderStats: (root: HTMLElement) => void;
+}
+
+export interface ForwardReadyView {
+  compress: number;
+  repair: number;
+  compressBytes: number;
+  forwardCompress: () => void;
+  forwardRepair: () => void;
+}

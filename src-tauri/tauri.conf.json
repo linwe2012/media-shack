@@ -4,7 +4,10 @@
   "version": "0.3.26",
   "identifier": "com.mediashack.desktop",
   "build": {
-    "frontendDist": "../ui"
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:5173",
+    "frontendDist": "../ui/dist"
   },
   "app": {
     "withGlobalTauri": true,

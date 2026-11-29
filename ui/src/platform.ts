@@ -1,24 +1,182 @@
-(() => {
+import { mount, type Component } from 'svelte';
+import LibraryItems from './LibraryItems.svelte';
+import PeopleGroups from './PeopleGroups.svelte';
+import PeopleDetail from './PeopleDetail.svelte';
+import SettingsWorkspace from './SettingsWorkspace.svelte';
+import DuplicateGroups from './DuplicateGroups.svelte';
+import DuplicateDetail from './DuplicateDetail.svelte';
+import RepairResult from './RepairResult.svelte';
+import IntegrityHistory from './IntegrityHistory.svelte';
+import TasksWorkspace from './TasksWorkspace.svelte';
+import {
+  setLibraryView,
+  type CatalogPage,
+  type LibraryCollection,
+  type LibraryColumn,
+  type LibraryItem,
+  type LibraryRoot,
+  type LibraryTagSummary,
+  type LibraryVolume,
+  type SemanticHit,
+  type DuplicateGroup,
+} from './library-view.svelte';
+import { updatePeopleView, type FaceGroup, type FaceObservation } from './people-view.svelte';
+import { controlChecked, controlValue } from './dom-controls';
+import type { AppSnapshot } from './app-domain';
+import {
+  settingsView as settingsRune,
+  updateSettingsView,
+  type SettingsLlmConfig,
+  type SettingsOcrDetection,
+  type SettingsUpdateCheck,
+  type SettingsUpdateProgress,
+} from './settings-view.svelte';
+import { duplicateView, setDuplicateFrame, setDuplicateGroups, setDuplicateLoadError, clearDuplicateFrames } from './duplicate-view.svelte';
+import { setIntegrityHistory, setRepairDiagnosis, setRepairResult, type IntegrityHistory as IntegrityHistoryRecord, type RepairDiagnosis, type RepairResult as RepairResultData } from './repair-view.svelte';
+import { setTasksView, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
+
+type AccentName = 'neutral' | 'amber' | 'sage' | 'custom';
+
+type CatalogEntry = LibraryItem & { asset_id: string; file_key: string; tags: Array<LibraryItem['tags'][number]> };
+interface AssetDetail { entry: CatalogEntry; relationships: Array<{ relationship_type: string }>; ocr_snippets: string[]; }
+interface IntegrityCheck { status: string; details: string | null; }
+interface MetadataSyncReport { target: string; status: string; message: string; }
+interface BlackFrozenReport { sampled_frames: number; black_ratio: number; frozen_intervals: Array<[number, number]>; }
+interface TrashPreviewItem { filename: string; parent_dir: string; size_bytes: number; eligible: boolean; reason: string | null; }
+interface TrashPreviewPlan { items: TrashPreviewItem[]; trash_supported: boolean; trash_support_error: string | null; eligible_count: number; total_bytes: number; blocked_count: number; plan_id: string; }
+interface TrashResult { outcomes: Array<{ moved: boolean; filename: string; error: string | null }>; moved_count: number; failed_count: number; }
+interface FileOperationPreview { plan_id: string | null; items: Array<{ old_path: string; new_path: string; op_kind: string; validation_error: string | null; cross_volume: boolean }>; valid_count: number; error_count: number; collision_count: number; }
+interface LlmProposal { summary: string; suggested_tags: Array<[string, string[]]>; rename_preview: FileOperationPreview | null; move_preview: FileOperationPreview | null; }
+interface OrganizationExecuteResult { errors: string[]; succeeded: number; failed: number; }
+interface OrganizationHistory { id: string; created_at: number; summary: string; entries: unknown[]; state: string; }
+interface CacheBudgetStats extends CacheStats {}
+
+export function startPlatform() {
   const { core, event, dialog } = window.__TAURI__;
   const invoke = core.invoke;
-  const $ = (id) => document.getElementById(id);
+  const $ = (id: string): HTMLElement | null => document.getElementById(id);
+  const required = <T extends HTMLElement>(id: string): T => {
+    const element = $(id);
+    if (!element) throw new Error(`Missing required platform UI element: #${id}`);
+    return element as T;
+  };
+  const control = (id: string): HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement => {
+    const element = $(id);
+    if (!(element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement)) {
+      throw new Error(`Missing or invalid platform control: #${id}`);
+    }
+    return element;
+  };
+  const input = (id: string): HTMLInputElement => required<HTMLInputElement>(id);
+  const select = (id: string): HTMLSelectElement => required<HTMLSelectElement>(id);
+  const button = (id: string): HTMLButtonElement => required<HTMLButtonElement>(id);
+
+  const libraryMain = document.querySelector('.lib-main');
+  if (libraryMain) {
+    const slot = document.createElement('div');
+    slot.className = 'lib-items-svelte-root';
+    Object.assign(slot.style, { flex: '1', minHeight: '0', display: 'flex', flexDirection: 'column' });
+    libraryMain.insertBefore(slot, libraryMain.firstChild);
+    document.getElementById('lib-table-wrap')?.remove();
+    document.getElementById('lib-grid-wrap')?.remove();
+    mount(LibraryItems as Component<Record<string, never>>, { target: slot, renderer: undefined });
+  }
+  const peopleGroupsRoot = document.getElementById('people-groups-list');
+  const peopleDetailRoot = document.getElementById('people-detail-pane');
+  if (peopleGroupsRoot && peopleDetailRoot) {
+    peopleGroupsRoot.replaceChildren();
+    peopleDetailRoot.replaceChildren();
+    mount(PeopleGroups as Component<Record<string, never>>, { target: peopleGroupsRoot, renderer: undefined });
+    mount(PeopleDetail as Component<Record<string, never>>, { target: peopleDetailRoot, renderer: undefined });
+  }
+  const settingsRoot = document.getElementById('settings-workspace');
+  if (settingsRoot) mount(SettingsWorkspace as Component<Record<string, never>>, { target: settingsRoot, renderer: undefined });
+  const duplicateGroupsRoot = document.getElementById('dup-groups-list');
+  const duplicateDetailRoot = document.getElementById('dup-detail-pane');
+  if (duplicateGroupsRoot && duplicateDetailRoot) {
+    duplicateGroupsRoot.replaceChildren();
+    duplicateDetailRoot.replaceChildren();
+    mount(DuplicateGroups as Component<Record<string, never>>, { target: duplicateGroupsRoot, renderer: undefined });
+    mount(DuplicateDetail as Component<Record<string, never>>, { target: duplicateDetailRoot, renderer: undefined });
+  }
+  const repairResultRoot = document.getElementById('repair-result-panel');
+  const integrityHistoryRoot = document.getElementById('integrity-history-panel');
+  if (repairResultRoot && integrityHistoryRoot) {
+    repairResultRoot.replaceChildren();
+    integrityHistoryRoot.replaceChildren();
+    mount(RepairResult as Component<Record<string, never>>, { target: repairResultRoot, renderer: undefined });
+    mount(IntegrityHistory as Component<Record<string, never>>, { target: integrityHistoryRoot, renderer: undefined });
+  }
+  const tasksRoot = document.getElementById('tasks-workspace');
+  if (tasksRoot) mount(TasksWorkspace as Component<Record<string, never>>, { target: tasksRoot, renderer: undefined });
+
+  window.addEventListener('ms-library-sort', (event) => {
+    const column = (event as CustomEvent<{ column: LibraryColumn }>).detail.column;
+    const sortMap: Partial<Record<LibraryColumn, string>> = { size: 'size', duration: 'duration', resolution: 'resolution', codec: 'codec', bitrate: 'bitrate', filename: 'filename' };
+    const sortBy = sortMap[column];
+    if (!sortBy) return;
+    if (state.filter.sort_by === sortBy) state.filter.sort_dir = state.filter.sort_dir === 'asc' ? 'desc' : 'asc';
+    else { state.filter.sort_by = sortBy; state.filter.sort_dir = 'asc'; }
+    refreshLibrary();
+  });
+  window.addEventListener('ms-library-select', (event) => {
+    const detail = (event as CustomEvent<{ item: LibraryItem; index: number; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; checkbox: boolean }>).detail;
+    handleRowSelect(detail.item, detail.index, state.semanticResults ? libraryViewItems() : state.catalogPage.items, {
+      shiftKey: detail.shiftKey, ctrlKey: detail.ctrlKey, metaKey: detail.metaKey, target: { type: detail.checkbox ? 'checkbox' : 'row' },
+    });
+  });
+  window.addEventListener('ms-library-context', (event) => {
+    const detail = (event as CustomEvent<{ item: LibraryItem; x: number; y: number }>).detail;
+    if (!state.selectedFileKeys.has(detail.item.file_key)) {
+      state.selectedFileKeys.clear(); state.selectedFileKeys.add(detail.item.file_key); state.activeFileKey = detail.item.file_key;
+      renderLibraryItems(); updateSelectionPill();
+    }
+    openLibraryContextMenu(detail.x, detail.y, detail.item);
+  });
+  window.addEventListener('ms-library-select-all', (event) => {
+    const selected = (event as CustomEvent<{ selected: boolean }>).detail.selected;
+    const items = libraryViewItems();
+    items.forEach((item) => selected ? state.selectedFileKeys.add(item.file_key) : state.selectedFileKeys.delete(item.file_key));
+    renderLibraryItems(); updateSelectionPill();
+  });
+  window.addEventListener('ms-face-group-select', (event) => {
+    state.selectedFaceGroupId = (event as CustomEvent<{ id: string }>).detail.id;
+    refreshPeopleView();
+  });
+  window.addEventListener('ms-face-label', (event) => {
+    const { id, label } = (event as CustomEvent<{ id: string; label: string }>).detail;
+    void invoke('faces_label_group', { groupId: id, label }).then(refreshPeopleView);
+  });
+  window.addEventListener('ms-face-merge', (event) => {
+    const { id } = (event as CustomEvent<{ id: string }>).detail;
+    const target = prompt('Target group ID to merge into:', state.faceGroups.find((group) => group.id !== id)?.id || '');
+    if (target) void invoke('faces_merge_groups', { sourceGroupId: id, targetGroupId: target }).then(refreshPeopleView);
+  });
+  window.addEventListener('ms-face-split', (event) => {
+    const { id } = (event as CustomEvent<{ id: string }>).detail;
+    void invoke('faces_split_observation', { observationId: id }).then(refreshPeopleView);
+  });
+  window.addEventListener('ms-face-exclude', (event) => {
+    const { id } = (event as CustomEvent<{ id: string }>).detail;
+    void invoke('faces_exclude_observation', { observationId: id }).then(refreshPeopleView);
+  });
 
   // Shared platform state & selection across Resource Tabs, Library, Organize, Duplicates, Repair
   const state = {
-    currentView: "transcode",
-    activeOrgTool: null,
-    lastFacesEnabled: null,
+    currentView: "transcode" as "transcode" | "settings" | "library",
+    activeOrgTool: null as string | null,
+    lastFacesEnabled: null as boolean | null,
     theme: localStorage.getItem("ms_theme") || "auto",
-    viewMode: "table", // "table" | "grid"
-    roots: [],
-    volumes: [],
-    collections: [],
-    tags: [],
-    catalogPage: { items: [], total_count: 0, total_bytes: 0, online_count: 0, offline_count: 0 },
-    selectedFileKeys: new Set(),
-    activeFileKey: null,
+    viewMode: "table" as "table" | "grid",
+    roots: [] as LibraryRoot[],
+    volumes: [] as LibraryVolume[],
+    collections: [] as LibraryCollection[],
+    tags: [] as LibraryTagSummary[],
+    catalogPage: { items: [], total_count: 0, total_bytes: 0, online_count: 0, offline_count: 0 } as CatalogPage,
+    selectedFileKeys: new Set<string>(),
+    activeFileKey: null as string | null,
     lastClickedIndex: -1,
-    activeCollectionId: null,
+    activeCollectionId: null as string | null,
     filter: Object.assign({
       search_text: "",
       root_id: null,
@@ -45,24 +203,24 @@
       limit: 200,
       offset: 0,
     }, JSON.parse(localStorage.getItem("ms_lib_filter") || "{}")),
-    columns: JSON.parse(localStorage.getItem("ms_lib_cols") || '["filename","media_type","resolution","codec","duration","size","integrity","tags"]'),
-    semanticResults: null,
-    dupGroups: [],
-    selectedDupGroupId: null,
-    orgMode: "rename", // rename | move | llm | history
-    orgPreview: null,
-    faceGroups: [],
-    selectedFaceGroupId: null,
-    tasks: [],
-    budgets: null,
-    repairDiagnosis: null,
-    updateCheck: null,
+    columns: JSON.parse(localStorage.getItem("ms_lib_cols") || '["filename","media_type","resolution","codec","duration","size","integrity","tags"]') as LibraryColumn[],
+    semanticResults: null as SemanticHit[] | null,
+    dupGroups: [] as DuplicateGroup[],
+    selectedDupGroupId: null as string | null,
+    orgMode: "rename" as "rename" | "move" | "llm" | "history",
+    orgPreview: null as (FileOperationPreview & { suggested_tags?: Array<[string, string[]]>; summary?: string; succeeded?: number }) | null,
+    faceGroups: [] as FaceGroup[],
+    selectedFaceGroupId: null as string | null,
+    tasks: [] as TaskRecord[],
+    budgets: null as ResourceBudgets | null,
+    updateCheck: null as SettingsUpdateCheck | null,
     updateChecking: false,
     updateError: null,
     updateStatusMessage: null,
     updateDownloading: false,
-    updateProgress: null,
-    updateDownloadedPath: null,
+    updateProgress: null as SettingsUpdateProgress | null,
+    updateDownloadedPath: null as string | null,
+    dupScanProgress: null as { state?: string; phase?: string; done?: number; total?: number; pct?: number; current_file?: string; label?: string } | null,
     autoUpdateCheck: localStorage.getItem("ms_auto_update_check") !== "false",
   };
 
@@ -106,9 +264,9 @@
     amber: "#F59E0B",
     sage: "#5FA78E",
   };
-  let currentAccent = localStorage.getItem("ms_accent") || "neutral";
+  const savedAccent = localStorage.getItem("ms_accent") || "neutral";
+  let currentAccent: AccentName = ["neutral", "amber", "sage", "custom"].includes(savedAccent) ? savedAccent as AccentName : "neutral";
   let currentCustomHex = localStorage.getItem("ms_custom_accent") || "#3B82F6";
-  if (!["neutral", "amber", "sage", "custom"].includes(currentAccent)) currentAccent = "neutral";
 
   function normalizeHex(hex) {
     if (!hex) return "#3B82F6";
@@ -173,9 +331,9 @@
     st.setProperty("--accent-progress", `linear-gradient(90deg, ${norm} 0%, ${hoverHex} 100%)`);
   }
 
-  function applyAccent(accent, customHex = null) {
+  function applyAccent(accent: AccentName, customHex: string | null = null) {
     if (customHex) currentCustomHex = normalizeHex(customHex);
-    currentAccent = ["neutral", "amber", "sage", "custom"].includes(accent) ? accent : "neutral";
+    currentAccent = accent;
     localStorage.setItem("ms_accent", currentAccent);
     localStorage.setItem("ms_custom_accent", currentCustomHex);
     document.documentElement.setAttribute("data-accent", currentAccent);
@@ -185,21 +343,7 @@
       clearCustomAccentVars();
       document.documentElement.removeAttribute("data-accent-bright");
     }
-    document.querySelectorAll("[data-accent-pick]").forEach((btn) => {
-      const val = btn.getAttribute("data-accent-pick");
-      const isSelected = val === currentAccent;
-      btn.classList.toggle("active", isSelected);
-      btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-    });
-    const customHexLbl = $("lbl-custom-accent-hex");
-    if (customHexLbl) {
-      const displayHex = currentAccent === "custom" ? currentCustomHex : (PRESET_ACCENT_HEX[currentAccent] || currentCustomHex);
-      customHexLbl.textContent = displayHex;
-    }
-    const pickerInp = $("inp-custom-accent");
-    if (pickerInp && pickerInp.value.toUpperCase() !== currentCustomHex) {
-      pickerInp.value = currentCustomHex;
-    }
+    updateSettingsView({ accent: currentAccent, customHex: currentCustomHex });
   }
   applyAccent(currentAccent);
 
@@ -210,11 +354,7 @@
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    document.querySelectorAll("[data-theme-pick]").forEach((btn) => {
-      const isSelected = btn.getAttribute("data-theme-pick") === state.theme;
-      btn.classList.toggle("active", isSelected);
-      btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-    });
+    updateSettingsView({ theme: state.theme as "auto" | "dark" | "light", autoUpdateCheck: state.autoUpdateCheck });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
   }
   applyTheme();
@@ -243,7 +383,7 @@
     const next = view === "settings" ? "settings" : "transcode";
     state.currentView = next;
     if (openSettingsTabBtn) openSettingsTabBtn.classList.toggle("active", next === "settings");
-    document.querySelectorAll(".nav-view").forEach((el) => {
+    document.querySelectorAll<HTMLElement>(".nav-view").forEach((el) => {
       el.classList.toggle("hidden", el.id !== `view-${next}`);
     });
     window.dispatchEvent(new CustomEvent("ms-view-changed", { detail: { view: next } }));
@@ -290,7 +430,7 @@
   }
 
   // Resizable panels
-  document.querySelectorAll(".resizer-v").forEach((handle) => {
+  document.querySelectorAll<HTMLElement>(".resizer-v").forEach((handle) => {
     handle.addEventListener("mousedown", (ev) => {
       ev.preventDefault();
       const target = $(handle.dataset.target);
@@ -326,12 +466,12 @@
     libRefreshInFlight = true;
     try {
       const [roots, vols, cols, tags, stats, faceEnabled] = await Promise.all([
-        invoke("catalog_list_roots"),
-        invoke("catalog_refresh_volumes").catch(() => []),
-        invoke("collections_list"),
-        invoke("tags_list"),
-        invoke("catalog_get_stats"),
-        invoke("faces_get_enabled").catch(() => false),
+        invoke<LibraryRoot[]>("catalog_list_roots"),
+        invoke<LibraryVolume[]>("catalog_refresh_volumes").catch((): LibraryVolume[] => []),
+        invoke<LibraryCollection[]>("collections_list"),
+        invoke<LibraryTagSummary[]>("tags_list"),
+        invoke<{ total_files: number; online_files: number; offline_files: number; total_bytes: number; total_tags: number }>("catalog_get_stats"),
+        invoke<boolean>("faces_get_enabled").catch(() => false),
       ]);
       state.roots = roots;
       state.volumes = vols;
@@ -346,15 +486,15 @@
       $("lbl-catalog-footer").textContent =
         `Catalog: ${stats.total_files} files (${stats.online_files} online, ${stats.offline_files} offline) · ${fmtBytes(stats.total_bytes)} · ${stats.total_tags} tags`;
 
-      if ($("chk-lib-semantic").checked && state.filter.search_text.trim()) {
-        state.semanticResults = await invoke("semantic_search", {
+      if (input("chk-lib-semantic").checked && state.filter.search_text.trim()) {
+        state.semanticResults = await invoke<SemanticHit[]>("semantic_search", {
           query: state.filter.search_text.trim(),
           filter: state.filter,
           limit: 100,
         });
       } else {
         state.semanticResults = null;
-        state.catalogPage = await invoke("catalog_query", { filter: state.filter });
+        state.catalogPage = await invoke<CatalogPage>("catalog_query", { filter: state.filter });
       }
       renderLibrarySidebar();
       renderLibraryItems();
@@ -477,130 +617,42 @@
     }
   }
 
-  function renderLibraryItems() {
-    const items = state.semanticResults
-      ? state.semanticResults.map((h) => ({
-          file_key: h.file_key,
-          asset_id: h.asset_id,
-          filename: h.filename,
-          path: h.path,
+  function libraryViewItems(): LibraryItem[] {
+    return state.semanticResults
+      ? state.semanticResults.map((hit) => ({
+          file_key: hit.file_key,
+          asset_id: hit.asset_id,
+          filename: hit.filename,
+          path: hit.path,
           media_type: "video",
           width: null,
           height: null,
           video_codec: null,
-          duration_secs: h.best_timestamp_secs,
+          duration_secs: hit.best_timestamp_secs,
           size_bytes: 0,
-          integrity_status: `score ${(h.score * 100).toFixed(0)}% @ ${fmtDur(h.best_timestamp_secs)}`,
+          integrity_status: `score ${(hit.score * 100).toFixed(0)}% @ ${fmtDur(hit.best_timestamp_secs)}`,
           tags: [],
-          thumbnail_path: h.thumbnail_path,
+          thumbnail_path: hit.thumbnail_path,
           is_online: true,
         }))
       : state.catalogPage.items;
+  }
 
-    $("lib-table-wrap").classList.toggle("hidden", state.viewMode !== "table");
-    $("lib-grid-wrap").classList.toggle("hidden", state.viewMode !== "grid");
-
-    if (state.viewMode === "table") {
-      const colLabels = {
-        filename: "Filename",
-        media_type: "Type",
-        resolution: "Resolution",
-        codec: "Codec",
-        duration: "Duration",
-        size: "Size",
-        bitrate: "Bitrate",
-        integrity: "Integrity",
-        tags: "Tags",
-        path: "Path",
-      };
-      const thead = $("lib-thead");
-      thead.innerHTML = `<tr><th style="width:26px"><input type="checkbox" id="chk-lib-head-all" /></th>${state.columns
-        .map((c) => `<th data-sort="${c}">${esc(colLabels[c] || c)}</th>`)
-        .join("")}</tr>`;
-
-      thead.querySelectorAll("th[data-sort]").forEach((th) => {
-        th.onclick = () => {
-          const s = th.dataset.sort;
-          const mapSort = { size: "size", duration: "duration", resolution: "resolution", codec: "codec", bitrate: "bitrate", filename: "filename" };
-          if (!mapSort[s]) return;
-          if (state.filter.sort_by === mapSort[s]) {
-            state.filter.sort_dir = state.filter.sort_dir === "asc" ? "desc" : "asc";
-          } else {
-            state.filter.sort_by = mapSort[s];
-            state.filter.sort_dir = "asc";
-          }
-          refreshLibrary();
-        };
-      });
-      $("chk-lib-head-all").onchange = (e) => {
-        if (e.target.checked) items.forEach((it) => state.selectedFileKeys.add(it.file_key));
-        else items.forEach((it) => state.selectedFileKeys.delete(it.file_key));
-        renderLibraryItems();
-        updateSelectionPill();
-      };
-
-      const tbody = $("lib-tbody");
-      tbody.innerHTML = "";
-      items.forEach((it, idx) => {
-        const tr = document.createElement("tr");
-        const isSel = state.selectedFileKeys.has(it.file_key);
-        tr.className = (isSel ? "selected " : "") + (!it.is_online ? "offline-row" : "");
-        const resStr = it.width && it.height ? `${it.width}×${it.height}` : "—";
-        const tagsStr = (it.tags || []).map((t) => t.name).join(", ");
-        const cells = {
-          filename: `<td title="${esc(it.path)}">${esc(it.filename)}${!it.is_online ? ' <span class="badge badge-warn">Offline</span>' : ""}</td>`,
-          media_type: `<td>${esc(it.media_type)}</td>`,
-          resolution: `<td>${esc(resStr)}</td>`,
-          codec: `<td>${esc(it.video_codec || "—")}</td>`,
-          duration: `<td>${state.semanticResults ? esc(it.integrity_status) : fmtDur(it.duration_secs)}</td>`,
-          size: `<td>${it.size_bytes ? fmtBytes(it.size_bytes) : "—"}</td>`,
-          bitrate: `<td>${it.bitrate ? `${Math.round(it.bitrate / 1000)} kbps` : "—"}</td>`,
-          integrity: `<td>${esc(it.integrity_status)}</td>`,
-          tags: `<td title="${esc(tagsStr)}">${esc(tagsStr || "—")}</td>`,
-          path: `<td class="mono" title="${esc(it.path)}">${esc(it.path)}</td>`,
-        };
-        tr.innerHTML = `<td><input type="checkbox" ${isSel ? "checked" : ""} /></td>${state.columns.map((c) => cells[c] || "<td>—</td>").join("")}`;
-        tr.onclick = (e) => handleRowSelect(it, idx, items, e);
-        tr.oncontextmenu = (e) => {
-          e.preventDefault();
-          if (!state.selectedFileKeys.has(it.file_key)) {
-            state.selectedFileKeys.clear();
-            state.selectedFileKeys.add(it.file_key);
-            state.activeFileKey = it.file_key;
-            renderLibraryItems();
-            updateSelectionPill();
-          }
-          openLibraryContextMenu(e.clientX, e.clientY, it);
-        };
-        tbody.appendChild(tr);
-      });
-    } else {
-      const grid = $("lib-grid-wrap");
-      grid.innerHTML = "";
-      items.forEach((it, idx) => {
-        const card = document.createElement("div");
-        const isSel = state.selectedFileKeys.has(it.file_key);
-        card.className = "thumb-card" + (isSel ? " selected" : "");
-        const turl = thumbUrlFromAbs(it.thumbnail_path);
-        const mediaHtml = turl
-          ? `<img src="${turl}" alt="${esc(it.filename)}" loading="lazy" />`
-          : `<div class="thumb-placeholder">${esc(it.video_codec || it.media_type)}</div>`;
-        card.innerHTML = `${mediaHtml}<div class="thumb-meta"><div class="thumb-title" title="${esc(it.filename)}">${esc(it.filename)}</div><div class="muted">${it.width ? `${it.width}×${it.height}` : ""} · ${fmtDur(it.duration_secs)}</div></div>`;
-        card.onclick = (e) => handleRowSelect(it, idx, items, e);
-        card.oncontextmenu = (e) => {
-          e.preventDefault();
-          openLibraryContextMenu(e.clientX, e.clientY, it);
-        };
-        grid.appendChild(card);
-      });
-    }
-
-    if (state.semanticResults) {
-      $("lib-page-info").textContent = `${items.length} semantic visual matches`;
-    } else {
-      const p = state.catalogPage;
-      $("lib-page-info").textContent = `${p.items.length} of ${p.total_count} items · ${fmtBytes(p.total_bytes)}`;
-    }
+  function renderLibraryItems() {
+    const items = libraryViewItems();
+    const page = state.catalogPage;
+    setLibraryView({
+      items,
+      columns: state.columns as LibraryColumn[],
+      selectedFileKeys: [...state.selectedFileKeys],
+      mode: state.viewMode,
+      semantic: Boolean(state.semanticResults),
+      totalCount: state.semanticResults ? items.length : page.total_count,
+      totalBytes: page.total_bytes,
+    });
+    $("lib-page-info").textContent = state.semanticResults
+      ? `${items.length} semantic visual matches`
+      : `${page.items.length} of ${page.total_count} items · ${fmtBytes(page.total_bytes)}`;
   }
 
   function handleRowSelect(item, idx, items, ev) {
@@ -625,7 +677,7 @@
   async function loadInspector(fileKey) {
     const box = $("lib-inspector-content");
     try {
-      const detail = await invoke("catalog_get_asset_detail", { fileKey });
+      const detail = await invoke<AssetDetail>("catalog_get_asset_detail", { fileKey });
       const e = detail.entry;
       const turl = thumbUrlFromAbs(e.thumbnail_path);
       const tagChips = (e.tags || [])
@@ -705,27 +757,27 @@
       $("insp-reveal").onclick = () => invoke("reveal_output", { path: e.path });
       $("insp-open").onclick = () => invoke("open_output_player", { path: e.path });
       $("insp-verify").onclick = async () => {
-        const res = await invoke("integrity_verify_files", { fileKeys: [e.file_key], fullDecode: false });
+        const res = await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: [e.file_key], fullDecode: false });
         alert(res[0] ? `${res[0].status}: ${res[0].details}` : "Checked");
         refreshLibrary();
         loadInspector(e.file_key);
       };
       $("insp-repair").onclick = () => {
-        $("inp-rep-damaged").value = e.path;
+        control("inp-rep-damaged").value = e.path;
         openOrganizeSubtab("integrity");
       };
       $("insp-save-meta").onclick = async () => {
         await invoke("catalog_update_asset_metadata", {
           assetId: e.asset_id,
-          title: $("insp-title").value || null,
+          title: control("insp-title").value || null,
           description: null,
-          creator: $("insp-creator").value || null,
-          recordedAt: $("insp-date").value || null,
+          creator: control("insp-creator").value || null,
+          recordedAt: control("insp-date").value || null,
         });
         refreshLibrary();
       };
       $("insp-btn-add-tag").onclick = async () => {
-        const val = $("insp-add-tag").value.trim();
+        const val = control("insp-add-tag").value.trim();
         if (!val) return;
         await invoke("tags_assign_bulk", {
           assetIds: [e.asset_id],
@@ -736,7 +788,7 @@
         refreshLibrary();
         loadInspector(e.file_key);
       };
-      box.querySelectorAll("[data-rm-tag]").forEach((btn) => {
+      box.querySelectorAll<HTMLElement>("[data-rm-tag]").forEach((btn) => {
         btn.onclick = async () => {
           await invoke("tags_remove_bulk", {
             assetIds: [e.asset_id],
@@ -748,18 +800,18 @@
         };
       });
       $("insp-sync-os").onclick = async () => {
-        const rep = await invoke("metadata_sync_os_tags", { fileKey: e.file_key, direction: "push", policy: $("insp-sync-policy").value });
+        const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: e.file_key, direction: "push", policy: control("insp-sync-policy").value });
         alert(`${rep.target}: ${rep.status} — ${rep.message}`);
       };
       $("insp-pull-os").onclick = async () => {
-        const rep = await invoke("metadata_sync_os_tags", { fileKey: e.file_key, direction: "pull", policy: $("insp-sync-policy").value });
+        const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: e.file_key, direction: "pull", policy: control("insp-sync-policy").value });
         alert(`${rep.target}: ${rep.status} — ${rep.message}`);
         refreshLibrary();
         loadInspector(e.file_key);
       };
       $("insp-write-emb").onclick = async () => {
         try {
-          const msg = await invoke("metadata_write_embedded", {
+          const msg = await invoke<string>("metadata_write_embedded", {
             fileKey: e.file_key,
             tags: (e.tags || []).map((t) => t.name),
             title: e.title,
@@ -770,11 +822,11 @@
         } catch (err) { alert(err); }
       };
       $("insp-exp-sidecar").onclick = async () => {
-        const files = await invoke("metadata_export_sidecars", { fileKey: e.file_key, writeJson: true, writeXmp: true });
+        const files = await invoke<string[]>("metadata_export_sidecars", { fileKey: e.file_key, writeJson: true, writeXmp: true });
         alert(`Exported:\n${files.join("\n")}`);
       };
       $("insp-imp-sidecar").onclick = async () => {
-        const rep = await invoke("metadata_import_sidecar", { fileKey: e.file_key, policy: $("insp-sync-policy").value });
+        const rep = await invoke<MetadataSyncReport>("metadata_import_sidecar", { fileKey: e.file_key, policy: control("insp-sync-policy").value });
         alert(`${rep.status}: ${rep.message}`);
         refreshLibrary();
         loadInspector(e.file_key);
@@ -789,13 +841,13 @@
     const keys = Array.from(state.selectedFileKeys);
     const items = [
       { label: `Assign Tags (${keys.length})…`, fn: () => promptBulkTag() },
-      { label: "Verify Integrity (BLAKE3 + Probe)", fn: () => invoke("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(() => refreshLibrary()) },
+      { label: "Verify Integrity (BLAKE3 + Probe)", fn: () => invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false }).then(() => refreshLibrary()) },
       { label: "Analyze OCR & Watermarks", fn: () => invoke("ocr_analyze_files", { fileKeys: keys }).then(() => refreshLibrary()) },
       { label: "Index Semantic Search", fn: () => invoke("semantic_index_files", { fileKeys: keys }).then((n) => alert(`Indexed ${n} frame vectors.`)) },
-      { label: "Detect Black / Frozen Frames", fn: () => invoke("analyze_black_frozen", { fileKey: item.file_key }).then((r) => alert(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`)) },
+      { label: "Detect Black / Frozen Frames", fn: () => invoke<BlackFrozenReport>("analyze_black_frozen", { fileKey: item.file_key }).then((r) => alert(`Sampled ${r.sampled_frames} frames · Black ratio ${(r.black_ratio * 100).toFixed(0)}% · Frozen segments: ${r.frozen_intervals.length}`)) },
       { label: "Send to Organize", fn: () => openOrganizeSubtab("batch") },
       { label: "Send to Transcode Queue", fn: () => sendSelectionToTranscode() },
-      { label: "Send to Repair", fn: () => { $("inp-rep-damaged").value = item.path; openOrganizeSubtab("integrity"); } },
+      { label: "Send to Repair", fn: () => { control("inp-rep-damaged").value = item.path; openOrganizeSubtab("integrity"); } },
       { label: "Reveal in File Manager", fn: () => invoke("reveal_output", { path: item.path }) },
     ];
     menu.innerHTML = "";
@@ -832,7 +884,7 @@
   async function sendSelectionToTranscode() {
     const keys = Array.from(state.selectedFileKeys);
     if (!keys.length) return alert("Select video items in the Library first.");
-    const snap = await invoke("get_snapshot");
+    const snap = await invoke<AppSnapshot>("get_snapshot");
     const qid = snap.active_queue_id || snap.queues[0]?.id;
     if (!qid) return;
     const n = await invoke("transcode_enqueue_from_catalog", { queueId: qid, fileKeys: keys });
@@ -846,7 +898,7 @@
     if (!res) return;
     const dirs = Array.isArray(res) ? res : [res];
     for (const d of dirs) {
-      const root = await invoke("catalog_add_root", { path: d, recursive: true, autoAnalysisLevel: 1 });
+      const root = await invoke<LibraryRoot>("catalog_add_root", { path: d, recursive: true, autoAnalysisLevel: 1 });
       await invoke("catalog_scan_root", { rootId: root.id, targetLevel: 1 });
     }
     refreshLibrary();
@@ -856,7 +908,7 @@
     if (!res) return;
     const files = Array.isArray(res) ? res : [res];
     for (const f of files) {
-      const root = await invoke("catalog_add_root", { path: f, recursive: false, autoAnalysisLevel: 1 });
+      const root = await invoke<LibraryRoot>("catalog_add_root", { path: f, recursive: false, autoAnalysisLevel: 1 });
       await invoke("catalog_scan_root", { rootId: root.id, targetLevel: 1 });
     }
     refreshLibrary();
@@ -867,25 +919,25 @@
   };
   function syncLibraryFilterDomFromState() {
     const f = state.filter || {};
-    if ($("inp-lib-search")) $("inp-lib-search").value = f.search_text || "";
-    if ($("sel-lib-type")) $("sel-lib-type").value = f.media_type || "all";
-    if ($("sel-lib-online")) $("sel-lib-online").value = f.online_only === true ? "online" : f.online_only === false ? "offline" : "all";
-    if ($("flt-dir")) $("flt-dir").value = f.directory_prefix || "";
-    if ($("flt-codec")) $("flt-codec").value = f.codec || "";
-    if ($("flt-min-w")) $("flt-min-w").value = f.min_width ?? "";
-    if ($("flt-min-mb")) $("flt-min-mb").value = f.min_size_bytes ? Math.round(f.min_size_bytes / (1024 * 1024)) : "";
-    if ($("flt-min-dur")) $("flt-min-dur").value = f.min_duration ?? "";
-    if ($("flt-max-dur")) $("flt-max-dur").value = f.max_duration ?? "";
-    if ($("flt-inc-tags")) $("flt-inc-tags").value = Array.isArray(f.include_tags) ? f.include_tags.join(", ") : "";
-    if ($("flt-exc-tags")) $("flt-exc-tags").value = Array.isArray(f.exclude_tags) ? f.exclude_tags.join(", ") : "";
-    if ($("flt-tag-mode")) $("flt-tag-mode").value = f.tag_match_mode || "and";
-    if ($("flt-creator")) $("flt-creator").value = f.creator || "";
-    if ($("flt-ocr")) $("flt-ocr").value = f.ocr_query || "";
-    if ($("flt-integrity")) $("flt-integrity").value = f.integrity_status || "all";
-    if ($("flt-vr-only")) $("flt-vr-only").checked = Boolean(f.vr_only);
-    if ($("flt-dup-only")) $("flt-dup-only").checked = Boolean(f.only_duplicates);
-    if ($("flt-untagged-only")) $("flt-untagged-only").checked = Boolean(f.only_untagged);
-    if ($("flt-wm-only")) $("flt-wm-only").checked = Boolean(f.only_watermarked);
+    if ($("inp-lib-search")) control("inp-lib-search").value = f.search_text || "";
+    if ($("sel-lib-type")) control("sel-lib-type").value = f.media_type || "all";
+    if ($("sel-lib-online")) control("sel-lib-online").value = f.online_only === true ? "online" : f.online_only === false ? "offline" : "all";
+    if ($("flt-dir")) control("flt-dir").value = f.directory_prefix || "";
+    if ($("flt-codec")) control("flt-codec").value = f.codec || "";
+    if ($("flt-min-w")) control("flt-min-w").value = f.min_width ?? "";
+    if ($("flt-min-mb")) control("flt-min-mb").value = f.min_size_bytes ? String(Math.round(f.min_size_bytes / (1024 * 1024))) : "";
+    if ($("flt-min-dur")) control("flt-min-dur").value = f.min_duration ?? "";
+    if ($("flt-max-dur")) control("flt-max-dur").value = f.max_duration ?? "";
+    if ($("flt-inc-tags")) control("flt-inc-tags").value = Array.isArray(f.include_tags) ? f.include_tags.join(", ") : "";
+    if ($("flt-exc-tags")) control("flt-exc-tags").value = Array.isArray(f.exclude_tags) ? f.exclude_tags.join(", ") : "";
+    if ($("flt-tag-mode")) control("flt-tag-mode").value = f.tag_match_mode || "and";
+    if ($("flt-creator")) control("flt-creator").value = f.creator || "";
+    if ($("flt-ocr")) control("flt-ocr").value = f.ocr_query || "";
+    if ($("flt-integrity")) control("flt-integrity").value = f.integrity_status || "all";
+    if ($("flt-vr-only")) input("flt-vr-only").checked = Boolean(f.vr_only);
+    if ($("flt-dup-only")) input("flt-dup-only").checked = Boolean(f.only_duplicates);
+    if ($("flt-untagged-only")) input("flt-untagged-only").checked = Boolean(f.only_untagged);
+    if ($("flt-wm-only")) input("flt-wm-only").checked = Boolean(f.only_watermarked);
   }
 
   let saveLibFilterTimer = null;
@@ -899,37 +951,37 @@
   }
 
   $("inp-lib-search").oninput = (e) => {
-    state.filter.search_text = e.target.value;
+    state.filter.search_text = controlValue(e);
     state.filter.offset = 0;
     persistLibraryFilter();
     refreshLibrary();
   };
   $("chk-lib-semantic").onchange = () => refreshLibrary();
-  $("sel-lib-type").onchange = (e) => { state.filter.media_type = e.target.value; state.filter.offset = 0; persistLibraryFilter(); refreshLibrary(); };
+  $("sel-lib-type").onchange = (e) => { state.filter.media_type = controlValue(e); state.filter.offset = 0; persistLibraryFilter(); refreshLibrary(); };
   $("sel-lib-online").onchange = (e) => {
-    state.filter.online_only = e.target.value === "online" ? true : e.target.value === "offline" ? false : null;
+    state.filter.online_only = controlValue(e) === "online" ? true : controlValue(e) === "offline" ? false : null;
     state.filter.offset = 0;
     persistLibraryFilter();
     refreshLibrary();
   };
   $("btn-lib-adv-filters").onclick = () => $("lib-adv-filters-bar").classList.toggle("hidden");
   $("btn-flt-apply").onclick = () => {
-    state.filter.directory_prefix = $("flt-dir").value.trim() || null;
-    state.filter.codec = $("flt-codec").value.trim() || null;
-    state.filter.min_width = $("flt-min-w").value ? Number($("flt-min-w").value) : null;
-    state.filter.min_size_bytes = $("flt-min-mb").value ? Number($("flt-min-mb").value) * 1024 * 1024 : null;
-    state.filter.min_duration = $("flt-min-dur").value ? Number($("flt-min-dur").value) : null;
-    state.filter.max_duration = $("flt-max-dur").value ? Number($("flt-max-dur").value) : null;
-    state.filter.include_tags = $("flt-inc-tags").value.split(",").map((s) => s.trim()).filter(Boolean);
-    state.filter.exclude_tags = $("flt-exc-tags").value.split(",").map((s) => s.trim()).filter(Boolean);
-    state.filter.tag_match_mode = $("flt-tag-mode").value;
-    state.filter.creator = $("flt-creator").value.trim() || null;
-    state.filter.ocr_query = $("flt-ocr").value.trim() || null;
-    state.filter.integrity_status = $("flt-integrity").value;
-    state.filter.vr_only = $("flt-vr-only").checked;
-    state.filter.only_duplicates = $("flt-dup-only").checked;
-    state.filter.only_untagged = $("flt-untagged-only").checked;
-    state.filter.only_watermarked = $("flt-wm-only").checked;
+    state.filter.directory_prefix = control("flt-dir").value.trim() || null;
+    state.filter.codec = control("flt-codec").value.trim() || null;
+    state.filter.min_width = control("flt-min-w").value ? Number(control("flt-min-w").value) : null;
+    state.filter.min_size_bytes = control("flt-min-mb").value ? Number(control("flt-min-mb").value) * 1024 * 1024 : null;
+    state.filter.min_duration = control("flt-min-dur").value ? Number(control("flt-min-dur").value) : null;
+    state.filter.max_duration = control("flt-max-dur").value ? Number(control("flt-max-dur").value) : null;
+    state.filter.include_tags = control("flt-inc-tags").value.split(",").map((s) => s.trim()).filter(Boolean);
+    state.filter.exclude_tags = control("flt-exc-tags").value.split(",").map((s) => s.trim()).filter(Boolean);
+    state.filter.tag_match_mode = control("flt-tag-mode").value;
+    state.filter.creator = control("flt-creator").value.trim() || null;
+    state.filter.ocr_query = control("flt-ocr").value.trim() || null;
+    state.filter.integrity_status = control("flt-integrity").value;
+    state.filter.vr_only = input("flt-vr-only").checked;
+    state.filter.only_duplicates = input("flt-dup-only").checked;
+    state.filter.only_untagged = input("flt-untagged-only").checked;
+    state.filter.only_watermarked = input("flt-wm-only").checked;
     state.filter.offset = 0;
     persistLibraryFilter();
     refreshLibrary();
@@ -985,7 +1037,7 @@
     const all = ["filename", "media_type", "resolution", "codec", "duration", "size", "bitrate", "integrity", "tags", "path"];
     const next = prompt(`Visible columns (comma-separated from: ${all.join(", ")}):`, state.columns.join(","));
     if (!next) return;
-    state.columns = next.split(",").map((s) => s.trim()).filter((c) => all.includes(c));
+    state.columns = next.split(",").map((s) => s.trim()).filter((c): c is LibraryColumn => all.includes(c));
     localStorage.setItem("ms_lib_cols", JSON.stringify(state.columns));
     renderLibraryItems();
   };
@@ -998,7 +1050,7 @@
     const choice = prompt("Enter analysis action: 1=OCR+Watermarks, 2=Semantic Embeddings, 3=Integrity Verify", "1");
     if (choice === "1") await invoke("ocr_analyze_files", { fileKeys: keys });
     if (choice === "2") await invoke("semantic_index_files", { fileKeys: keys });
-    if (choice === "3") await invoke("integrity_verify_files", { fileKeys: keys, fullDecode: false });
+    if (choice === "3") await invoke<IntegrityCheck[]>("integrity_verify_files", { fileKeys: keys, fullDecode: false });
     refreshLibrary();
   };
   $("btn-lib-select-all").onclick = () => {
@@ -1035,7 +1087,7 @@
   // =========================================================================
 
   $("btn-dup-scan").onclick = async () => {
-    const btn = $("btn-dup-scan");
+    const btn = $("btn-dup-scan") as HTMLButtonElement | null;
     try {
       if (btn) {
         btn.disabled = true;
@@ -1043,8 +1095,8 @@
       }
       renderDupScanProgress({ state: "running", pct: 2, phase: "Starting", done: 0, total: 0, label: "Starting duplicate scan…" });
       await invoke("duplicates_run_scan", {
-        alsoSha256: $("chk-dup-sha256").checked,
-        includePerceptual: $("chk-dup-perceptual").checked,
+        alsoSha256: input("chk-dup-sha256").checked,
+        includePerceptual: input("chk-dup-perceptual").checked,
       });
     } catch (err) {
       renderDupScanProgress({ state: "failed", pct: 0, label: String(err) });
@@ -1059,7 +1111,7 @@
   function renderDupScanProgress(p) {
     state.dupScanProgress = p || null;
     const box = $("dup-scan-progress");
-    const btn = $("btn-dup-scan");
+    const btn = $("btn-dup-scan") as HTMLButtonElement | null;
     const title = $("dup-prog-title");
     const pctEl = $("dup-prog-pct");
     const fill = $("dup-prog-fill");
@@ -1127,31 +1179,14 @@
     const summaryEl = $("lbl-dup-summary");
     if (summaryEl) summaryEl.textContent = "Loading duplicate groups…";
     try {
-      const kind = $("sel-dup-filter").value;
-      state.dupGroups = await invoke("duplicates_list_groups", { matchKind: kind === "all" ? null : kind });
-      const list = $("dup-groups-list");
-      list.innerHTML = "";
+      const kind = control("sel-dup-filter").value;
+      state.dupGroups = await invoke<DuplicateGroup[]>("duplicates_list_groups", { matchKind: kind === "all" ? null : kind });
       let totalSave = 0;
       if (!state.selectedDupGroupId || !state.dupGroups.some((g) => g.group_id === state.selectedDupGroupId)) {
         state.selectedDupGroupId = state.dupGroups[0]?.group_id || null;
       }
-      state.dupGroups.forEach((g) => {
-        totalSave += g.estimated_savings_bytes;
-        const card = document.createElement("div");
-        card.dataset.groupId = g.group_id;
-        card.className = "dup-group-card" + (state.selectedDupGroupId === g.group_id ? " active" : "");
-        card.innerHTML = `
-          <div><strong>${esc(g.match_kind)}</strong> · ${(g.confidence * 100).toFixed(0)}%</div>
-          <div class="muted">${g.members.length} files · Save ${fmtBytes(g.estimated_savings_bytes)}</div>`;
-        card.onclick = () => {
-          state.selectedDupGroupId = g.group_id;
-          list.querySelectorAll(".dup-group-card").forEach((el) => {
-            el.classList.toggle("active", el.dataset.groupId === g.group_id);
-          });
-          renderDupDetail();
-        };
-        list.appendChild(card);
-      });
+      state.dupGroups.forEach((g) => { totalSave += g.estimated_savings_bytes; });
+      setDuplicateGroups(state.dupGroups, state.selectedDupGroupId);
       if (summaryEl) summaryEl.textContent = `${state.dupGroups.length} groups · Est. savings ${fmtBytes(totalSave)}`;
       window.dispatchEvent(new CustomEvent("ms-catalog-dup-status", {
         detail: {
@@ -1161,12 +1196,10 @@
           scanned: true,
         },
       }));
-      await renderDupDetail();
     } catch (err) {
       console.error("refreshDuplicates error:", err);
       if (summaryEl) summaryEl.textContent = "Failed to load duplicate groups";
-      const pane = $("dup-detail-pane");
-      if (pane) pane.innerHTML = `<p class="muted">Failed loading Catalog Duplicates: ${esc(String(err))}</p>`;
+      setDuplicateLoadError(String(err));
     } finally {
       dupRefreshInFlight = false;
       if (dupRefreshQueued) {
@@ -1176,150 +1209,85 @@
     }
   }
 
-  async function renderDupDetail() {
-    const pane = $("dup-detail-pane");
-    const grp = state.dupGroups.find((g) => g.group_id === state.selectedDupGroupId) || state.dupGroups[0];
-    if (!grp) {
-      pane.innerHTML = `<p class="muted">No duplicate groups found for the selected filter.</p>`;
-      return;
-    }
-    const kept = grp.members.find((m) => m.suggested_keep) || grp.members[0];
-    const redundant = grp.members.filter((m) => m.entry.file_key !== kept.entry.file_key);
-    const edgeInfo = grp.edges
-      .map((ed) => {
-        if (ed.overlap_start_a !== null && ed.overlap_start_a !== undefined) {
-          return `<div>Overlap: A [${fmtDur(ed.overlap_start_a)}–${fmtDur(ed.overlap_end_a)}] (${(ed.overlap_pct_a || 0).toFixed(0)}%) ↔ B [${fmtDur(ed.overlap_start_b)}–${fmtDur(ed.overlap_end_b)}] (${(ed.overlap_pct_b || 0).toFixed(0)}%)</div>`;
-        }
-        return `<div>${esc(ed.match_kind)} · confidence ${(ed.confidence * 100).toFixed(1)}%</div>`;
-      })
-      .join("");
-
-    pane.innerHTML = `
-      <div class="card-panel">
-        <div class="inline-row" style="justify-content:space-between">
-          <div><strong>Group (${esc(grp.match_kind)})</strong> · Estimated savings: <strong>${fmtBytes(grp.estimated_savings_bytes)}</strong></div>
-          <div class="inline-row">
-            <button id="dup-merge-tags" class="btn btn-secondary btn-sm" type="button">Merge Tags into Kept</button>
-            <button id="dup-dismiss" class="btn btn-ghost btn-sm" type="button">Dismiss Group</button>
-            <button id="dup-trash-checked" class="btn btn-danger-outline btn-sm" type="button">Move Checked Copies to Trash</button>
-          </div>
-        </div>
-        <div class="muted" style="margin-top:6px">${edgeInfo}</div>
-      <div class="muted" style="margin-top:4px;font-size:12px;">${
-        grp.match_kind === "exact"
-          ? "Exact byte-for-byte duplicate (BLAKE3 verified). At least one copy is always protected from deletion."
-          : "Visual / stream similarity match — audio tracks and endings may differ. Nothing is pre-checked; compare side-by-side before selecting."
-      }</div>
-      <div class="compare-grid" id="dup-compare-frames" style="margin:10px 0"></div>
-      <table class="table-simple">
-        <thead><tr><th>Trash?</th><th>Path</th><th>Size</th><th>Res / Codec</th><th>Duration / Bitrate</th><th>Integrity</th><th>Recommendation</th></tr></thead>
-        <tbody>
-          ${grp.members
-            .map(
-              (m) => `<tr>
-                <td><input type="checkbox" class="dup-copy-chk" value="${esc(m.entry.file_key)}" ${grp.match_kind === "exact" && !m.suggested_keep ? "checked" : ""} /></td>
-                <td class="mono" style="max-width:260px;word-break:break-all">${esc(m.entry.path)}</td>
-                <td>${fmtBytes(m.entry.size_bytes)}</td>
-                <td>${m.entry.width ? `${m.entry.width}×${m.entry.height}` : "—"} · ${esc(m.entry.video_codec || "—")}</td>
-                <td>${fmtDur(m.entry.duration_secs)} · ${m.entry.bitrate ? `${Math.round(m.entry.bitrate / 1000)}k` : "—"}</td>
-                <td>${esc(m.entry.integrity_status)}</td>
-                <td>${m.suggested_keep ? '<span class="badge badge-ok">Keep</span> ' : ""}${esc(m.keep_reason)}</td>
-              </tr>`
-            )
-            .join("")}
-        </tbody>
-      </table>`;
-
-    // Side-by-side frame preview + synchronized timestamp scrubber for top 2 members
-    const compDiv = $("dup-compare-frames");
-    const pair = grp.members.slice(0, 2);
-    const maxDur = Math.max(1, ...pair.map((m) => m.entry.duration_secs || 1));
-    const syncBar = document.createElement("div");
-    syncBar.style.gridColumn = "1 / -1";
-    syncBar.className = "inline-row";
-    syncBar.innerHTML = `<label>Synchronized Timestamp: <strong id="dup-ts-lbl">0.5s</strong></label>
-      <input id="dup-sync-ts" type="range" min="0" max="${maxDur.toFixed(1)}" step="0.5" value="0.5" style="flex:1" />
-      <button id="btn-dup-sync-load" class="btn btn-secondary btn-sm" type="button">Compare Frames at Timestamp</button>`;
-    compDiv.appendChild(syncBar);
-
-    const frameImgs = [];
-    for (const m of pair) {
-      const card = document.createElement("div");
-      card.className = "compare-pane";
-      const turl = thumbUrlFromAbs(m.entry.thumbnail_path);
-      const audioLbl = m.entry.audio_codec ? `Audio: ${esc(m.entry.audio_codec)}` : "No audio";
-      card.innerHTML = `<div class="compare-label">${esc(m.entry.filename)} (${fmtBytes(m.entry.size_bytes)} · ${audioLbl})</div>${
-        turl ? `<img src="${turl}" />` : `<div class="thumb-placeholder">Click Compare Frames to decode frame</div>`
-      }`;
-      compDiv.appendChild(card);
-      frameImgs.push({ member: m, card });
-    }
-    $("dup-sync-ts").oninput = (e) => { $("dup-ts-lbl").textContent = `${Number(e.target.value).toFixed(1)}s`; };
-    $("btn-dup-sync-load").onclick = async () => {
-      const ts = Number($("dup-sync-ts").value);
-      for (const item of frameImgs) {
-        try {
-          const bytes = await invoke("get_comparison_frame", {
-            mediaPath: item.member.entry.path,
-            timestampSecs: ts,
-            fullResolution: false,
-          });
-          const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }));
-          let img = item.card.querySelector("img");
-          if (!img) {
-            const ph = item.card.querySelector(".thumb-placeholder");
-            if (ph) ph.remove();
-            img = document.createElement("img");
-            item.card.appendChild(img);
-          }
-          img.src = url;
-        } catch (_) {}
-      }
-    };
-
-    $("dup-merge-tags").onclick = async () => {
-      const fromIds = redundant.map((r) => r.entry.asset_id);
-      const n = await invoke("duplicates_merge_tags", { fromAssetIds: fromIds, intoAssetId: kept.entry.asset_id });
-      alert(`Merged ${n} tag assignment(s) into ${kept.entry.filename}.`);
-    };
-    $("dup-dismiss").onclick = async () => {
-      for (const ed of grp.edges) await invoke("duplicates_dismiss_edge", { edgeId: ed.id });
-      refreshDuplicates();
-    };
-    $("dup-trash-checked").onclick = async () => {
-      const keys = Array.from(pane.querySelectorAll(".dup-copy-chk:checked")).map((c) => c.value);
-      if (!keys.length) return;
-      try {
-        const plan = await invoke("preview_tab_trash", {
-          queueId: null,
-          itemIds: keys,
-          removalReason: "library_duplicate_copy",
-        });
-        const listLines = (plan.items || [])
-          .map((it) => `• ${it.filename} (${it.parent_dir}) — ${fmtBytes(it.size_bytes)} [${it.eligible ? "Ready" : `BLOCKED: ${it.reason || "Protected"}`}]`)
-          .join("\n");
-        const supportWarn = !plan.trash_supported && plan.trash_support_error
-          ? `\nWARNING — OS Trash unavailable: ${plan.trash_support_error}\n`
-          : "";
-        if (plan.eligible_count === 0) {
-          alert(`No checked files can be moved to OS Trash.${supportWarn}\n${listLines}`);
-          return;
-        }
-        const ok = confirm(
-          `Scope: Library Duplicate Group (${grp.match_kind})\nMove ${plan.eligible_count} file(s) (${fmtBytes(plan.total_bytes)}) to recoverable OS Trash?${plan.blocked_count ? ` (${plan.blocked_count} blocked/protected will be kept)` : ""}${supportWarn}\n\n${listLines}`
-        );
-        if (!ok) return;
-        const res = await invoke("execute_tab_trash_plan", { planId: plan.plan_id });
-        const errs = (res.outcomes || []).filter((o) => !o.moved).map((o) => `${o.filename}: ${o.error || "Kept"}`);
-        if (errs.length) {
-          alert(`Moved ${res.moved_count} to OS Trash; ${res.failed_count} kept:\n${errs.join("\n")}`);
-        }
-        refreshDuplicates();
-      } catch (err) {
-        alert(String(err));
-      }
-    };
+  function getSelectedDuplicateGroup(): DuplicateGroup | null {
+    return state.dupGroups.find((group) => group.group_id === state.selectedDupGroupId) ?? state.dupGroups[0] ?? null;
   }
+
+  function clearDuplicateFrameUrls(): void {
+    Object.values(duplicateView.comparisonFrames).forEach((url) => URL.revokeObjectURL(url));
+    clearDuplicateFrames();
+  }
+
+  window.addEventListener("ms-duplicate-group-select", (event) => {
+    state.selectedDupGroupId = (event as CustomEvent<{ groupId: string }>).detail.groupId;
+    clearDuplicateFrameUrls();
+    setDuplicateGroups(state.dupGroups, state.selectedDupGroupId);
+  });
+  window.addEventListener("ms-duplicate-merge-tags", async () => {
+    const group = getSelectedDuplicateGroup();
+    if (!group) return;
+    const kept = group.members.find((member) => member.suggested_keep) || group.members[0];
+    if (!kept) return;
+    const fromIds = group.members.filter((member) => member.entry.file_key !== kept.entry.file_key).map((member) => member.entry.asset_id);
+    const count = await invoke<number>("duplicates_merge_tags", { fromAssetIds: fromIds, intoAssetId: kept.entry.asset_id });
+    alert(`Merged ${count} tag assignment(s) into ${kept.entry.filename}.`);
+  });
+  window.addEventListener("ms-duplicate-dismiss", async () => {
+    const group = getSelectedDuplicateGroup();
+    if (!group) return;
+    for (const edge of group.edges) await invoke("duplicates_dismiss_edge", { edgeId: edge.id });
+    refreshDuplicates();
+  });
+  window.addEventListener("ms-duplicate-load-frames", async (event) => {
+    const group = getSelectedDuplicateGroup();
+    if (!group) return;
+    const timestampSecs = (event as CustomEvent<{ timestampSecs: number }>).detail.timestampSecs;
+    for (const member of group.members.slice(0, 2)) {
+      try {
+        const bytes = await invoke<number[]>("get_comparison_frame", {
+          mediaPath: member.entry.path,
+          timestampSecs,
+          fullResolution: false,
+        });
+        const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }));
+        const previous = duplicateView.comparisonFrames[member.entry.file_key];
+        if (previous) URL.revokeObjectURL(previous);
+        setDuplicateFrame(member.entry.file_key, url);
+      } catch (error) {
+        console.warn("Could not decode comparison frame:", error);
+      }
+    }
+  });
+  window.addEventListener("ms-duplicate-trash", async (event) => {
+    const group = getSelectedDuplicateGroup();
+    const fileKeys = (event as CustomEvent<{ fileKeys: string[] }>).detail.fileKeys;
+    if (!group || !fileKeys.length) return;
+    try {
+      const plan = await invoke<TrashPreviewPlan>("preview_tab_trash", {
+        queueId: null,
+        itemIds: fileKeys,
+        removalReason: "library_duplicate_copy",
+      });
+      const listLines = plan.items.map((item) => `• ${item.filename} (${item.parent_dir}) — ${fmtBytes(item.size_bytes)} [${item.eligible ? "Ready" : `BLOCKED: ${item.reason || "Protected"}`}]`).join("\n");
+      const supportWarn = !plan.trash_supported && plan.trash_support_error
+        ? `\nWARNING — OS Trash unavailable: ${plan.trash_support_error}\n`
+        : "";
+      if (plan.eligible_count === 0) {
+        alert(`No checked files can be moved to OS Trash.${supportWarn}\n${listLines}`);
+        return;
+      }
+      const confirmed = confirm(
+        `Scope: Library Duplicate Group (${group.match_kind})\nMove ${plan.eligible_count} file(s) (${fmtBytes(plan.total_bytes)}) to recoverable OS Trash?${plan.blocked_count ? ` (${plan.blocked_count} blocked/protected will be kept)` : ""}${supportWarn}\n\n${listLines}`
+      );
+      if (!confirmed) return;
+      const result = await invoke<TrashResult>("execute_tab_trash_plan", { planId: plan.plan_id });
+      const errors = result.outcomes.filter((outcome) => !outcome.moved).map((outcome) => `${outcome.filename}: ${outcome.error || "Kept"}`);
+      if (errors.length) alert(`Moved ${result.moved_count} to OS Trash; ${result.failed_count} kept:\n${errors.join("\n")}`);
+      refreshDuplicates();
+    } catch (error) {
+      alert(String(error));
+    }
+  });
 
   // =========================================================================
   // ORGANIZE VIEW (Rename, Move/Copy, Local LLM, History/Undo)
@@ -1327,7 +1295,7 @@
 
   function invalidateOrgPreview() {
     state.orgPreview = null;
-    $("btn-org-execute").disabled = true;
+    button("btn-org-execute").disabled = true;
     const w = $("org-preview-wrap");
     if (w && state.orgMode !== "history") w.innerHTML = "";
   }
@@ -1341,7 +1309,7 @@
     updateSelectionPill();
     const panel = $("org-controls-panel");
     const prevWrap = $("org-preview-wrap");
-    $("btn-org-execute").disabled = !state.orgPreview || state.orgPreview.valid_count === 0;
+    button("btn-org-execute").disabled = !state.orgPreview || state.orgPreview.valid_count === 0;
 
     if (state.orgMode === "rename") {
       panel.innerHTML = `
@@ -1358,7 +1326,7 @@
           <label>Case <select id="org-ren-case"><option value="preserve">Preserve</option><option value="lower">lower</option><option value="upper">UPPER</option><option value="title">Title</option></select></label>
           <label class="toggle-inline"><input type="checkbox" id="org-ren-uni" /><span>Unicode norm</span></label>
         </div>`;
-      panel.querySelectorAll("input, select").forEach((inp) => {
+      panel.querySelectorAll<HTMLElement>("input, select").forEach((inp) => {
         inp.addEventListener("input", invalidateOrgPreview);
         inp.addEventListener("change", invalidateOrgPreview);
       });
@@ -1371,14 +1339,14 @@
           <label>Op <select id="org-mv-copy"><option value="move">Move (copy+verify across drives)</option><option value="copy">Copy / Export</option></select></label>
           <label>Multi-tag <select id="org-mv-multi"><option value="first">First value (no silent dup)</option><option value="join">Join with _</option></select></label>
         </div>`;
-      panel.querySelectorAll("input, select").forEach((inp) => {
+      panel.querySelectorAll<HTMLElement>("input, select").forEach((inp) => {
         inp.addEventListener("input", invalidateOrgPreview);
         inp.addEventListener("change", invalidateOrgPreview);
       });
       $("btn-org-pick-dest").onclick = async () => {
         const d = await dialog.open({ directory: true });
         if (d) {
-          $("org-mv-dest").value = d;
+          control("org-mv-dest").value = d;
           invalidateOrgPreview();
         }
       };
@@ -1393,7 +1361,7 @@
         const keys = Array.from(state.selectedFileKeys);
         if (!keys.length) return alert("Select files in Library first.");
         try {
-          const prop = await invoke("llm_propose_organization", { instruction: $("org-llm-instr").value, fileKeys: keys });
+          const prop = await invoke<LlmProposal>("llm_propose_organization", { instruction: control("org-llm-instr").value, fileKeys: keys });
           const tagsBox = $("org-llm-tags-box");
           if (prop.suggested_tags && prop.suggested_tags.length) {
             tagsBox.innerHTML = `Suggested tags for ${prop.suggested_tags.length} item(s). <button id="btn-llm-apply-tags" class="btn btn-secondary btn-sm" type="button">Apply Suggested Tags</button>`;
@@ -1418,7 +1386,7 @@
       };
     } else if (state.orgMode === "history") {
       panel.innerHTML = `<div class="muted">Durable operation journal (supports safe Undo when original paths remain free).</div>`;
-      const hist = await invoke("organize_list_history");
+      const hist = await invoke<OrganizationHistory[]>("organize_list_history");
       prevWrap.innerHTML = `<table class="table-simple">
         <thead><tr><th>Date</th><th>Summary</th><th>Items</th><th>State</th><th>Action</th></tr></thead>
         <tbody>${hist.map((h) => `<tr>
@@ -1428,10 +1396,10 @@
           <td>${esc(h.state)}</td>
           <td>${h.state !== "undone" ? `<button class="btn btn-ghost btn-sm" data-undo="${esc(h.id)}">Undo</button>` : "Undone"}</td>
         </tr>`).join("")}</tbody></table>`;
-      prevWrap.querySelectorAll("[data-undo]").forEach((b) => {
+      prevWrap.querySelectorAll<HTMLElement>("[data-undo]").forEach((b) => {
         b.onclick = async () => {
           try {
-            const res = await invoke("organize_undo", { operationId: b.dataset.undo });
+            const res = await invoke<{ succeeded: number }>("organize_undo", { operationId: b.dataset.undo });
             alert(`Undid ${res.succeeded} item(s).`);
             renderOrganizeView();
             refreshLibrary();
@@ -1446,41 +1414,41 @@
     if (!keys.length) return alert("Select files in Library first.");
     try {
       if (state.orgMode === "rename") {
-        state.orgPreview = await invoke("organize_preview_rename", {
+        state.orgPreview = await invoke<FileOperationPreview>("organize_preview_rename", {
           fileKeys: keys,
           options: {
-            template: $("org-ren-tmpl").value,
-            prefix: $("org-ren-pfx").value || null,
-            suffix: $("org-ren-sfx").value || null,
-            remove_text: $("org-ren-rem").value || null,
-            find_text: $("org-ren-find").value || null,
-            replace_text: $("org-ren-rep").value || null,
-            use_regex: $("org-ren-regex").checked,
-            start_index: Number($("org-ren-start").value) || 1,
-            index_pad: Number($("org-ren-pad").value) || 3,
-            case_mode: $("org-ren-case").value,
-            normalize_unicode: $("org-ren-uni").checked,
+            template: control("org-ren-tmpl").value,
+            prefix: control("org-ren-pfx").value || null,
+            suffix: control("org-ren-sfx").value || null,
+            remove_text: control("org-ren-rem").value || null,
+            find_text: control("org-ren-find").value || null,
+            replace_text: control("org-ren-rep").value || null,
+            use_regex: input("org-ren-regex").checked,
+            start_index: Number(control("org-ren-start").value) || 1,
+            index_pad: Number(control("org-ren-pad").value) || 3,
+            case_mode: control("org-ren-case").value,
+            normalize_unicode: input("org-ren-uni").checked,
           },
         });
       } else if (state.orgMode === "move") {
-        const dest = $("org-mv-dest").value.trim();
+        const dest = control("org-mv-dest").value.trim();
         if (!dest) return alert("Choose a destination directory.");
-        state.orgPreview = await invoke("organize_preview_move_copy", {
+        state.orgPreview = await invoke<FileOperationPreview>("organize_preview_move_copy", {
           fileKeys: keys,
           destRoot: dest,
-          folderTemplate: $("org-mv-tmpl").value || null,
-          isCopy: $("org-mv-copy").value === "copy",
-          multiValuePolicy: $("org-mv-multi").value,
+          folderTemplate: control("org-mv-tmpl").value || null,
+          isCopy: control("org-mv-copy").value === "copy",
+          multiValuePolicy: control("org-mv-multi").value,
         });
       }
       renderOrgPreviewTable();
     } catch (err) { alert(err); }
   };
 
-  function renderOrgPreviewTable(note) {
+  function renderOrgPreviewTable(note = null) {
     const p = state.orgPreview;
     if (!p) return;
-    $("btn-org-execute").disabled = p.valid_count === 0 || p.error_count > 0;
+    button("btn-org-execute").disabled = p.valid_count === 0 || p.error_count > 0;
     $("org-preview-wrap").innerHTML = `
       <div style="margin-bottom:8px">${note ? `<strong>${esc(note)}</strong> · ` : ""}Valid: ${p.valid_count} · Collisions: ${p.collision_count} · Errors: ${p.error_count}</div>
       <table class="table-simple">
@@ -1498,7 +1466,7 @@
   $("btn-org-execute").onclick = async () => {
     if (!state.orgPreview) return;
     try {
-      const res = await invoke("organize_execute_batch", {
+      const res = await invoke<OrganizationExecuteResult>("organize_execute_batch", {
         items: state.orgPreview.plan_id ? null : state.orgPreview.items,
         summary: `${state.orgMode} (${state.orgPreview.items.length} items)`,
         planId: state.orgPreview.plan_id || null,
@@ -1533,56 +1501,13 @@
   };
 
   async function refreshPeopleView() {
-    state.faceGroups = await invoke("faces_list_groups");
-    const list = $("people-groups-list");
-    list.innerHTML = "";
-    state.faceGroups.forEach((g) => {
-      const card = document.createElement("div");
-      card.className = "dup-group-card" + (state.selectedFaceGroupId === g.id ? " active" : "");
-      card.innerHTML = `<strong>${esc(g.label || (g.is_unassigned ? "Unassigned" : "Unnamed Person"))}</strong><div class="muted">${g.observation_count} observations across ${g.media_count} files</div>`;
-      card.onclick = () => { state.selectedFaceGroupId = g.id; refreshPeopleView(); };
-      list.appendChild(card);
-    });
-    const detail = $("people-detail-pane");
-    const sel = state.faceGroups.find((g) => g.id === state.selectedFaceGroupId) || state.faceGroups[0];
-    if (!sel) { detail.innerHTML = `<p class="muted">No face groups yet.</p>`; return; }
-    const obs = await invoke("faces_list_observations", { groupId: sel.id });
-    detail.innerHTML = `
-      <div class="card-panel">
-        <div class="inline-row">
-          <input id="inp-face-label" type="text" value="${esc(sel.label || "")}" placeholder="Label person…" />
-          <button id="btn-face-label" class="btn btn-primary btn-sm" type="button">Save Label</button>
-          <button id="btn-face-merge" class="btn btn-secondary btn-sm" type="button">Merge into Group…</button>
-        </div>
-      </div>
-      <div class="lib-grid-wrap">${obs.map((o) => {
-        const url = thumbUrlFromAbs(o.crop_path);
-        return `<div class="thumb-card">${url ? `<img src="${url}" />` : '<div class="thumb-placeholder">Face</div>'}
-          <div class="thumb-meta">
-            <div class="thumb-title">${fmtDur(o.timestamp_secs)}</div>
-            <div class="inline-row">
-              <button class="btn btn-ghost btn-sm" data-split="${esc(o.id)}">Split</button>
-              <button class="btn btn-ghost btn-sm" data-excl="${esc(o.id)}">Exclude</button>
-            </div>
-          </div></div>`;
-      }).join("")}</div>`;
-    $("btn-face-label").onclick = async () => {
-      await invoke("faces_label_group", { groupId: sel.id, label: $("inp-face-label").value });
-      refreshPeopleView();
-    };
-    $("btn-face-merge").onclick = async () => {
-      const target = prompt("Target group ID to merge into:", state.faceGroups.find((x) => x.id !== sel.id)?.id || "");
-      if (target) {
-        await invoke("faces_merge_groups", { sourceGroupId: sel.id, targetGroupId: target });
-        refreshPeopleView();
-      }
-    };
-    detail.querySelectorAll("[data-split]").forEach((b) => {
-      b.onclick = () => invoke("faces_split_observation", { observationId: b.dataset.split }).then(refreshPeopleView);
-    });
-    detail.querySelectorAll("[data-excl]").forEach((b) => {
-      b.onclick = () => invoke("faces_exclude_observation", { observationId: b.dataset.excl }).then(refreshPeopleView);
-    });
+    state.faceGroups = await invoke<FaceGroup[]>("faces_list_groups");
+    const selected = state.faceGroups.find((group) => group.id === state.selectedFaceGroupId) || state.faceGroups[0] || null;
+    state.selectedFaceGroupId = selected?.id ?? null;
+    const observations = selected
+      ? await invoke<FaceObservation[]>("faces_list_observations", { groupId: selected.id })
+      : [];
+    updatePeopleView(state.faceGroups, state.selectedFaceGroupId, observations);
   }
 
   // =========================================================================
@@ -1591,47 +1516,38 @@
 
   $("btn-rep-pick-damaged").onclick = async () => {
     const p = await dialog.open({ multiple: false });
-    if (p) $("inp-rep-damaged").value = p;
+    if (p) control("inp-rep-damaged").value = p;
   };
   $("btn-rep-pick-ref").onclick = async () => {
     const p = await dialog.open({ multiple: false });
-    if (p) $("inp-rep-ref").value = p;
+    if (p) control("inp-rep-ref").value = p;
   };
   $("btn-rep-diagnose").onclick = async () => {
-    const path = $("inp-rep-damaged").value.trim();
+    const path = control("inp-rep-damaged").value.trim();
     if (!path) return alert("Select a damaged video file first.");
     try {
-      const d = await invoke("repair_diagnose", { path, fileKey: state.activeFileKey });
-      state.repairDiagnosis = d;
-      $("repair-result-panel").innerHTML = `
-        <h3>Diagnosis: ${esc(d.container_integrity)}</h3>
-        <p>${esc(d.summary)}</p>
-        <div>FFprobe readable: <strong>${d.ffprobe_readable}</strong> · Missing moov: <strong>${d.missing_moov_atom}</strong> · Truncated mdat: <strong>${d.truncated_mdat}</strong> · Decoder errors: <strong>${d.decoder_errors}</strong></div>
-        <div style="margin-top:8px">${d.atoms.map((a) => `<span class="atom-pill ${a.truncated ? "bad" : ""}">${esc(a.box_type)} (${fmtBytes(a.size)})</span>`).join("")}</div>`;
+      const d = await invoke<RepairDiagnosis>("repair_diagnose", { path, fileKey: state.activeFileKey });
+      setRepairDiagnosis(d);
       refreshRepairView();
     } catch (err) { alert(err); }
   };
   $("btn-rep-run").onclick = async () => {
-    const damagedPath = $("inp-rep-damaged").value.trim();
+    const damagedPath = control("inp-rep-damaged").value.trim();
     if (!damagedPath) return alert("Select a damaged video file first.");
     try {
-      const res = await invoke("repair_execute", {
+      const res = await invoke<RepairResultData>("repair_execute", {
         damagedPath,
-        referencePath: $("inp-rep-ref").value.trim() || null,
+        referencePath: control("inp-rep-ref").value.trim() || null,
         outputDir: null,
         sourceFileKey: state.activeFileKey,
       });
-      $("repair-result-panel").innerHTML = `
-        <h3>Recovery Succeeded (${esc(res.strategy_used)})</h3>
-        <div>Output: <span class="mono">${esc(res.output_path)}</span> (${fmtBytes(res.output_bytes)} · ${fmtDur(res.duration_secs)})</div>
-        <div>Verified decoded: <strong>${res.verified_decoded}</strong> · Partial recovery: <strong>${res.partial_recovery}</strong></div>
-        <pre class="mono" style="white-space:pre-wrap;margin-top:8px">${esc(res.logs.join("\n"))}</pre>`;
+      setRepairResult(res);
       refreshLibrary();
       refreshRepairView();
     } catch (err) { alert(err); }
   };
   $("btn-int-par2").onclick = async () => {
-    const target = $("inp-rep-damaged").value.trim();
+    const target = control("inp-rep-damaged").value.trim();
     if (!target) return alert("Select a file path first.");
     try {
       const msg = await invoke("integrity_create_par2", { targetPath: target, redundancyPct: 10 });
@@ -1647,20 +1563,8 @@
   };
 
   async function refreshRepairView() {
-    const hist = await invoke("integrity_list_history", { limit: 50 });
-    $("integrity-history-panel").innerHTML = `
-      <h3>Archival Integrity History</h3>
-      <table class="table-simple">
-        <thead><tr><th>Checked</th><th>Path</th><th>Check</th><th>Status</th><th>Copies</th><th>Details</th></tr></thead>
-        <tbody>${hist.map((h) => `<tr>
-          <td>${new Date(h.checked_at * 1000).toLocaleString()}</td>
-          <td class="mono">${esc(h.path)}</td>
-          <td>${esc(h.check_type)}</td>
-          <td><strong>${esc(h.status)}</strong></td>
-          <td>${h.backup_copy_count}${h.backup_warning ? " ⚠" : ""}</td>
-          <td>${esc(h.details || "")}</td>
-        </tr>`).join("")}</tbody>
-      </table>`;
+    const history = await invoke<IntegrityHistoryRecord[]>("integrity_list_history", { limit: 50 });
+    setIntegrityHistory(history);
   }
 
   // =========================================================================
@@ -1669,7 +1573,7 @@
 
   $("btn-tasks-refresh").onclick = refreshTasksView;
   $("btn-cache-evict").onclick = async () => {
-    const stats = await invoke("cache_get_stats");
+    const stats = await invoke<CacheStats>("cache_get_stats");
     const freed = await invoke("cache_evict", { maxBytes: stats.budget_bytes });
     alert(`Evicted ${fmtBytes(freed)} from analysis cache.`);
     refreshTasksView();
@@ -1683,66 +1587,35 @@
 
   async function refreshTasksView() {
     const [tasks, budgets, cache] = await Promise.all([
-      invoke("tasks_list"),
-      invoke("tasks_get_budgets"),
-      invoke("cache_get_stats"),
+      invoke<TaskRecord[]>("tasks_list"),
+      invoke<ResourceBudgets>("tasks_get_budgets"),
+      invoke<CacheStats>("cache_get_stats"),
     ]);
     state.tasks = tasks;
     state.budgets = budgets;
-    const activeCnt = tasks.filter((t) => t.state === "running" || t.state === "queued").length;
-    window.dispatchEvent(new CustomEvent("ms-tasks-count-changed", { detail: { count: activeCnt } }));
-
-    $("tasks-workspace").innerHTML = `
-      <div class="card-panel">
-        <h3>Resource Budgets &amp; Cache (${fmtBytes(cache.total_bytes)} / ${fmtBytes(cache.budget_bytes)}, ${cache.file_count} files)</h3>
-        <div class="compact-filter-row">
-          <label>CPU Workers <input id="b-cpu" type="number" value="${budgets.cpu_workers}" style="width:60px" /></label>
-          <label>GPU Slots <input id="b-gpu" type="number" value="${budgets.gpu_concurrency}" style="width:60px" /></label>
-          <label>Disk I/O <input id="b-io" type="number" value="${budgets.disk_io_concurrency}" style="width:60px" /></label>
-          <label>Max FFmpeg <input id="b-ff" type="number" value="${budgets.max_ffmpeg_processes}" style="width:60px" /></label>
-          <label>Memory MB <input id="b-mem" type="number" value="${budgets.memory_limit_mb}" style="width:80px" /></label>
-          <label>Cache MB <input id="b-cache" type="number" value="${budgets.cache_max_mb}" style="width:80px" /></label>
-          <label class="toggle-inline"><input id="b-throttle" type="checkbox" ${budgets.throttle_analysis_while_transcoding ? "checked" : ""} /><span>Throttle analysis while transcoding</span></label>
-          <button id="btn-save-budgets" class="btn btn-primary btn-sm" type="button">Save Budgets</button>
-        </div>
-      </div>
-      <div class="card-panel">
-        <h3>Background Tasks</h3>
-        <table class="table-simple">
-          <thead><tr><th>Task</th><th>Category</th><th>Priority</th><th>State</th><th>Progress / Throughput</th><th>Controls</th></tr></thead>
-          <tbody>${tasks.map((t) => `<tr>
-            <td>${esc(t.task_type)}</td>
-            <td>${esc(t.category)} (${esc(t.resource_kind)})</td>
-            <td>${t.priority}</td>
-            <td><strong>${esc(t.state)}</strong>${t.error_message ? `<div class="muted">${esc(t.error_message)}</div>` : ""}</td>
-            <td>${Math.round(t.progress_pct)}% ${t.throughput_label ? `· ${esc(t.throughput_label)}` : ""}</td>
-            <td>
-              <button class="btn btn-ghost btn-sm" data-tpause="${esc(t.id)}">Pause</button>
-              <button class="btn btn-ghost btn-sm" data-tresume="${esc(t.id)}">Resume</button>
-              <button class="btn btn-ghost btn-sm" data-tcancel="${esc(t.id)}">Cancel</button>
-            </td>
-          </tr>`).join("")}</tbody>
-        </table>
-      </div>`;
-
-    $("btn-save-budgets").onclick = async () => {
-      await invoke("tasks_save_budgets", {
-        budgets: {
-          cpu_workers: Number($("b-cpu").value),
-          gpu_concurrency: Number($("b-gpu").value),
-          memory_limit_mb: Number($("b-mem").value),
-          disk_io_concurrency: Number($("b-io").value),
-          max_ffmpeg_processes: Number($("b-ff").value),
-          cache_max_mb: Number($("b-cache").value),
-          throttle_analysis_while_transcoding: $("b-throttle").checked,
-        },
-      });
-      alert("Saved resource budgets.");
-    };
-    $("tasks-workspace").querySelectorAll("[data-tpause]").forEach((b) => { b.onclick = () => invoke("tasks_pause", { taskId: b.dataset.tpause }).then(refreshTasksView); });
-    $("tasks-workspace").querySelectorAll("[data-tresume]").forEach((b) => { b.onclick = () => invoke("tasks_resume", { taskId: b.dataset.tresume }).then(refreshTasksView); });
-    $("tasks-workspace").querySelectorAll("[data-tcancel]").forEach((b) => { b.onclick = () => invoke("tasks_cancel", { taskId: b.dataset.tcancel }).then(refreshTasksView); });
+    setTasksView(tasks, budgets, cache);
+    const activeCount = tasks.filter((task) => task.state === "running" || task.state === "queued").length;
+    window.dispatchEvent(new CustomEvent("ms-tasks-count-changed", { detail: { count: activeCount } }));
   }
+
+  window.addEventListener("ms-tasks-save-budgets", async (event) => {
+    const budgets = (event as CustomEvent<{ budgets: ResourceBudgets }>).detail.budgets;
+    await invoke("tasks_save_budgets", { budgets });
+    alert("Saved resource budgets.");
+    refreshTasksView();
+  });
+  window.addEventListener("ms-task-pause", (event) => {
+    const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
+    void invoke("tasks_pause", { taskId }).then(refreshTasksView);
+  });
+  window.addEventListener("ms-task-resume", (event) => {
+    const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
+    void invoke("tasks_resume", { taskId }).then(refreshTasksView);
+  });
+  window.addEventListener("ms-task-cancel", (event) => {
+    const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
+    void invoke("tasks_cancel", { taskId }).then(refreshTasksView);
+  });
 
   // =========================================================================
   // SETTINGS, OCR REVIEW & DATABASE BACKUP VIEW
@@ -1762,7 +1635,7 @@
         : (pct != null ? Math.max(4, pct) : 25);
       pill.classList.remove("hidden");
       pill.classList.add("is-downloading");
-      pill.disabled = true;
+      required<HTMLButtonElement>("btn-update-pill").disabled = true;
       if (fill) fill.style.width = `${barPct.toFixed(1)}%`;
       lbl.textContent = prog?.status === "preparing"
         ? "Preparing…"
@@ -1776,7 +1649,7 @@
     }
 
     pill.classList.remove("is-downloading");
-    pill.disabled = false;
+    required<HTMLButtonElement>("btn-update-pill").disabled = false;
     if (fill) fill.style.width = "0%";
     if (upd && upd.update_available) {
       const ver = upd.tag_name || (upd.latest_version ? `v${upd.latest_version}` : "");
@@ -1844,7 +1717,7 @@
     state.updateError = null;
     if (!silent && state.currentView === "settings") refreshSettingsCardUpdatesOnly();
     try {
-      const res = await invoke("check_for_updates");
+      const res = await invoke<SettingsUpdateCheck>("check_for_updates");
       state.updateCheck = res;
       syncUpdatePill();
     } catch (e) {
@@ -1855,349 +1728,110 @@
     }
   }
 
-  function renderUpdatesCardHtml() {
-    const upd = state.updateCheck;
-    const prog = state.updateProgress;
-    const curVer = upd?.current_version || "0.3.25";
-    const pct = prog?.percent != null ? Math.max(0, Math.min(100, prog.percent)) : null;
-
-    let statusLine = `<span class="muted">Checking GitHub Releases…</span>`;
-    if (state.updateChecking) {
-      statusLine = `<span>Checking GitHub Releases…</span>`;
-    } else if (state.updateError) {
-      statusLine = `<span style="color:var(--err);">${esc(state.updateError)}</span>`;
-    } else if (state.updateStatusMessage) {
-      statusLine = `<span style="color:var(--ok);font-weight:600;">${esc(state.updateStatusMessage)}</span>`;
-    } else if (upd && upd.update_available) {
-      statusLine = `<span style="color:var(--ok);font-weight:600;">Update available: ${esc(upd.tag_name)}</span>` +
-        (upd.asset_size ? ` <span class="muted">(${fmtBytes(upd.asset_size)} · ${esc(upd.platform_label)})</span>` : "");
-    } else if (upd) {
-      statusLine = `<span style="color:var(--ok);">You are up to date (v${esc(curVer)}).</span>`;
-    }
-
-    const canDownload = Boolean(upd && upd.update_available && upd.asset_url && upd.asset_name);
-    const updateBtnLabel = state.updateDownloading
-      ? (prog?.status === "installing" ? "Restarting…" : prog?.status === "preparing" ? "Preparing…" : pct != null ? `Updating ${Math.round(pct)}%` : "Updating…")
-      : "Update &amp; Restart";
-    const downloadBtn = canDownload
-      ? `<button id="btn-download-update" class="btn btn-primary btn-sm" type="button" ${state.updateDownloading ? "disabled" : ""}>${updateBtnLabel}</button>`
-      : "";
-    const progStageTxt = prog?.status === "preparing"
-      ? `Preparing bundle &amp; stripping quarantine attributes for ${esc(upd?.asset_name || "")}…`
-      : prog?.status === "installing"
-        ? `Applying update and restarting Media Shack…`
-        : `Downloading ${esc(upd?.asset_name || "")}: ${fmtBytes(prog?.downloaded_bytes || 0)}${prog?.total_bytes ? ` / ${fmtBytes(prog.total_bytes)}` : ""}${pct != null ? ` (${pct.toFixed(0)}%)` : ""}`;
-    const progressHtml = state.updateDownloading && prog
-      ? `<div style="margin-top:8px;">
-           <div class="muted" style="font-size:12px;">${progStageTxt}</div>
-           <div class="update-progress-track"><div class="update-progress-fill" style="width:${pct != null ? pct.toFixed(1) : 35}%;"></div></div>
-         </div>`
-      : "";
-    const downloadedNote = state.updateDownloadedPath && !state.updateDownloading
-      ? `<div class="muted" style="font-size:12px;margin-top:6px;">Saved to <span class="mono">${esc(state.updateDownloadedPath)}</span></div>`
-      : "";
-    const notesHtml = upd && upd.update_available && upd.release_notes
-      ? `<div class="update-release-notes">${esc(upd.release_notes)}</div>`
-      : "";
-
-    return `
-      <div class="inline-row" style="justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
-        <div>
-          <h3 style="margin:0;">Software Updates</h3>
-          <div class="muted" style="font-size:12px;">Installed: <span class="mono">v${esc(curVer)}</span> · ${esc(upd?.platform_label || "Desktop Release")}</div>
-        </div>
-        <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-          <label class="toggle-inline" style="font-size:12px;">
-            <input id="chk-auto-update" type="checkbox" ${state.autoUpdateCheck ? "checked" : ""} />
-            <span>Check on launch</span>
-          </label>
-          ${downloadBtn}
-          <div class="update-more-wrap">
-            <button id="btn-update-more" class="btn btn-secondary btn-sm" type="button" aria-expanded="false">More ▾</button>
-            <div id="menu-update-more" class="update-more-menu hidden" role="menu">
-              <button id="btn-check-updates" class="update-more-item" type="button" role="menuitem" ${state.updateChecking ? "disabled" : ""}>${state.updateChecking ? "Checking…" : "Check Now"}</button>
-              ${canDownload && !state.updateDownloading ? `<button id="btn-download-only" class="update-more-item" type="button" role="menuitem">Open Installer</button>` : ""}
-              ${state.updateDownloadedPath ? `<button id="btn-reveal-update" class="update-more-item" type="button" role="menuitem">Reveal Installer</button>` : ""}
-              <button id="btn-open-releases" class="update-more-item" type="button" role="menuitem">GitHub Releases ↗</button>
-            </div>
-          </div>
-        </div>
-      </div>
-      <div>${statusLine}</div>
-      ${progressHtml}
-      ${downloadedNote}
-      ${notesHtml}
-    `;
-  }
-
-  let closeUpdateMoreMenuFn = null;
-  function bindUpdatesCardEvents() {
-    if (closeUpdateMoreMenuFn) {
-      document.removeEventListener("click", closeUpdateMoreMenuFn);
-      closeUpdateMoreMenuFn = null;
-    }
-    const chk = $("chk-auto-update");
-    if (chk) {
-      chk.onchange = (e) => {
-        state.autoUpdateCheck = Boolean(e.target.checked);
-        localStorage.setItem("ms_auto_update_check", state.autoUpdateCheck ? "true" : "false");
-      };
-    }
-    const moreBtn = $("btn-update-more");
-    const moreMenu = $("menu-update-more");
-    const closeMenu = () => {
-      if (moreMenu) moreMenu.classList.add("hidden");
-      if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
-    };
-    closeUpdateMoreMenuFn = closeMenu;
-    document.addEventListener("click", closeMenu);
-    if (moreBtn && moreMenu) {
-      moreBtn.onclick = (e) => {
-        e.stopPropagation();
-        const isOpen = !moreMenu.classList.toggle("hidden");
-        moreBtn.setAttribute("aria-expanded", String(isOpen));
-      };
-      moreMenu.onclick = (e) => e.stopPropagation();
-    }
-    const btnCheck = $("btn-check-updates");
-    if (btnCheck) {
-      btnCheck.onclick = () => {
-        closeMenu();
-        runUpdateCheck({ silent: false });
-      };
-    }
-    const btnRel = $("btn-open-releases");
-    if (btnRel) {
-      btnRel.onclick = () => {
-        closeMenu();
-        const url = state.updateCheck?.html_url || "https://github.com/linwe2012/media-shack/releases";
-        invoke("open_external_url", { url }).catch((e) => alert(String(e)));
-      };
-    }
-    const btnDl = $("btn-download-update");
-    if (btnDl) btnDl.onclick = () => startAppUpdate(true);
-    const btnDlOnly = $("btn-download-only");
-    if (btnDlOnly) {
-      btnDlOnly.onclick = () => {
-        closeMenu();
-        startAppUpdate(false);
-      };
-    }
-    const btnRev = $("btn-reveal-update");
-    if (btnRev && state.updateDownloadedPath) {
-      btnRev.onclick = () => {
-        closeMenu();
-        invoke("reveal_output", { path: state.updateDownloadedPath }).catch((e) => alert(String(e)));
-      };
-    }
-  }
-
   function refreshSettingsCardUpdatesOnly() {
-    const card = $("settings-updates-card");
-    if (!card) return;
-    card.innerHTML = renderUpdatesCardHtml();
-    bindUpdatesCardEvents();
+    updateSettingsView({
+      updateCheck: state.updateCheck,
+      updateProgress: state.updateProgress,
+      updateChecking: state.updateChecking,
+      updateError: state.updateError,
+      updateStatusMessage: state.updateStatusMessage,
+      updateDownloading: state.updateDownloading,
+      updateDownloadedPath: state.updateDownloadedPath,
+      autoUpdateCheck: state.autoUpdateCheck,
+      theme: state.theme as "auto" | "dark" | "light",
+      accent: currentAccent,
+      customHex: currentCustomHex,
+    });
   }
 
   async function refreshSettingsView() {
-    const [tools, faceEnabled, llmCfg, ocrList, aliases] = await Promise.all([
-      invoke("metadata_check_tools"),
-      invoke("faces_get_enabled"),
-      invoke("llm_get_config"),
-      invoke("ocr_list_detections", { reviewStatus: "pending" }),
-      invoke("ocr_list_creator_aliases"),
+    const [tools, faceEnabled, llm, ocr, aliases] = await Promise.all([
+      invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
+      invoke<boolean>("faces_get_enabled"),
+      invoke<SettingsLlmConfig>("llm_get_config"),
+      invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
+      invoke<Record<string, string>>("ocr_list_creator_aliases"),
     ]);
-
-    $("settings-workspace").innerHTML = `
-      <div class="card-panel">
-        <div class="inline-row" style="justify-content:space-between;margin-bottom:8px;">
-          <div>
-            <h3 style="margin:0;">Appearance &amp; Theme</h3>
-            <div class="muted" style="font-size:12px;">Choose light or dark mode and workspace accent palette.</div>
-          </div>
-          <button id="btn-set-done" class="btn btn-sm btn-secondary" type="button">Back to Resource Tabs</button>
-        </div>
-        <div class="settings-appearance-row">
-          <div class="field-block settings-field">
-            <span class="field-label">Theme Mode</span>
-            <div class="mode-switcher settings-seg" role="group" aria-label="Theme Mode">
-              <button type="button" class="tab-mode-btn ${state.theme === "auto" ? "active" : ""}" data-theme-pick="auto">◐ Auto</button>
-              <button type="button" class="tab-mode-btn ${state.theme === "dark" ? "active" : ""}" data-theme-pick="dark">☾ Dark</button>
-              <button type="button" class="tab-mode-btn ${state.theme === "light" ? "active" : ""}" data-theme-pick="light">☀ Light</button>
-            </div>
-          </div>
-          <div class="field-block settings-field">
-            <span class="field-label">Accent Color</span>
-            <div class="inline-row" style="gap:8px;flex-wrap:wrap;align-items:center;">
-              <div class="mode-switcher settings-seg" role="group" aria-label="Accent Palette">
-                <button type="button" class="tab-mode-btn ${currentAccent === "neutral" ? "active" : ""}" data-accent-pick="neutral">
-                  <span class="accent-dot" data-accent-pick="neutral" style="pointer-events:none"></span>
-                  <span>Neutral</span>
-                </button>
-                <button type="button" class="tab-mode-btn ${currentAccent === "amber" ? "active" : ""}" data-accent-pick="amber">
-                  <span class="accent-dot" data-accent-pick="amber" style="pointer-events:none"></span>
-                  <span>Amber</span>
-                </button>
-                <button type="button" class="tab-mode-btn ${currentAccent === "sage" ? "active" : ""}" data-accent-pick="sage">
-                  <span class="accent-dot" data-accent-pick="sage" style="pointer-events:none"></span>
-                  <span>Sage</span>
-                </button>
-              </div>
-              <div class="mode-switcher settings-seg" role="group" aria-label="Custom Accent Swatches">
-                ${["#3B82F6", "#8B5CF6", "#EC4899", "#14B8A6"].map((hex) => `
-                  <button type="button" class="settings-swatch-btn ${currentAccent === "custom" && currentCustomHex === hex ? "active" : ""}" data-swatch-hex="${hex}" title="Use ${hex}">
-                    <span class="settings-swatch-fill" style="background:${hex};"></span>
-                  </button>
-                `).join("")}
-                <label class="settings-color-picker-pill ${currentAccent === "custom" ? "active" : ""}" title="Pick any custom accent color">
-                  <input id="inp-custom-accent" type="color" value="${esc(currentCustomHex)}" aria-label="Custom accent color" />
-                  <span id="lbl-custom-accent-hex" class="mono">${esc(currentAccent === "custom" ? currentCustomHex : (PRESET_ACCENT_HEX[currentAccent] || currentCustomHex))}</span>
-                </label>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div id="settings-updates-card" class="card-panel">
-        ${renderUpdatesCardHtml()}
-      </div>
-
-      <div class="card-panel">
-        <h3>Media Tools &amp; Catalog Database</h3>
-        <div class="inline-row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-          <button id="btn-set-ffmpeg" class="btn btn-secondary btn-sm" type="button">Configure FFmpeg &amp; ffprobe…</button>
-          <button id="btn-db-backup" class="btn btn-secondary btn-sm" type="button">Backup SQLite Catalog…</button>
-        </div>
-        <div>ExifTool: <span class="mono">${esc(tools.exiftool_path || "Not found (optional)")}</span></div>
-        <div>PAR2: <span class="mono">${esc(tools.par2_path || "Not found (optional)")}</span></div>
-        <div>ML Worker (PaddleOCR/ONNX): <span class="mono">${esc(tools.ml_worker_path || "Built-in Rust engine")}</span></div>
-      </div>
-      <div class="card-panel">
-        <h3>Privacy &amp; Optional Intelligence</h3>
-        <div class="sidebar-panel-stack" style="gap:10px;">
-          <label class="check-row-card" style="cursor:pointer;">
-            <span>Enable opt-in local anonymous Face Grouping (People tab)</span>
-            <input id="chk-set-faces" type="checkbox" class="switch-chk" ${faceEnabled ? "checked" : ""} />
-          </label>
-          <div class="compact-filter-row" style="gap:10px;">
-            <label class="check-row" style="gap:8px;"><input id="chk-llm-en" type="checkbox" class="switch-chk" ${llmCfg.enabled ? "checked" : ""} /><span>Enable Local LLM</span></label>
-          <select id="sel-llm-prov"><option value="ollama" ${llmCfg.provider === "ollama" ? "selected" : ""}>Ollama</option><option value="lm_studio" ${llmCfg.provider === "lm_studio" ? "selected" : ""}>LM Studio</option><option value="openai_compat" ${llmCfg.provider === "openai_compat" ? "selected" : ""}>OpenAI-Compat</option></select>
-          <input id="inp-llm-url" type="text" value="${esc(llmCfg.endpoint_url)}" style="width:190px" />
-          <input id="inp-llm-model" type="text" value="${esc(llmCfg.model_name)}" style="width:120px" />
-          <input id="inp-llm-key" type="password" value="${esc(llmCfg.api_key || "")}" placeholder="Optional API key" style="width:120px" />
-          <button id="btn-save-llm" class="btn btn-primary btn-sm" type="button">Save LLM Config</button>
-        </div>
-        </div>
-      </div>
-      <div class="card-panel">
-        <div class="inline-row" style="justify-content:space-between;margin-bottom:8px">
-          <h3 style="margin:0">OCR &amp; Watermark Review Queue (${ocrList.length} pending)</h3>
-          ${ocrList.length ? `<button id="btn-ocr-approve-all" class="btn btn-secondary btn-sm" type="button">Batch Approve All Creator Tags</button>` : ""}
-        </div>
-        <div class="inline-row" style="margin-bottom:8px">
-          <input id="inp-alias-from" type="text" placeholder="OCR alias e.g. @user_old" />
-          <input id="inp-alias-to" type="text" placeholder="Canonical creator e.g. UserName" />
-          <button id="btn-add-alias" class="btn btn-secondary btn-sm" type="button">Save Creator Alias</button>
-          <span class="muted">${Object.keys(aliases).length} aliases</span>
-        </div>
-        <table class="table-simple">
-          <thead><tr><th>Text (Normalized)</th><th>Class</th><th>Conf / Freq</th><th>Suggested Tag</th><th>Review</th></tr></thead>
-          <tbody>${ocrList.map((o) => `<tr>
-            <td>${esc(o.normalized_text)}</td>
-            <td>${esc(o.classification)}</td>
-            <td>${(o.confidence * 100).toFixed(0)}% · ${o.frequency}×</td>
-            <td>${esc(o.suggested_creator_tag || "—")}</td>
-            <td>
-              <button class="btn btn-primary btn-sm" data-ocr-app="${esc(o.id)}">Approve</button>
-              <button class="btn btn-ghost btn-sm" data-ocr-rej="${esc(o.id)}">Reject</button>
-            </td>
-          </tr>`).join("")}</tbody>
-        </table>
-      </div>`;
-
-    $("settings-workspace").querySelectorAll("[data-theme-pick]").forEach((btn) => {
-      btn.onclick = () => {
-        state.theme = btn.getAttribute("data-theme-pick") || "auto";
-        localStorage.setItem("ms_theme", state.theme);
-        applyTheme();
-      };
+    updateSettingsView({
+      tools,
+      facesEnabled: faceEnabled,
+      llm,
+      ocr,
+      aliasCount: Object.keys(aliases).length,
     });
-    $("settings-workspace").querySelectorAll("[data-accent-pick]").forEach((btn) => {
-      btn.onclick = () => {
-        applyAccent(btn.getAttribute("data-accent-pick"));
-        $("settings-workspace").querySelectorAll("[data-swatch-hex]").forEach((s) => s.classList.remove("active"));
-        $("settings-workspace").querySelector(".settings-color-picker-pill")?.classList.remove("active");
-      };
-    });
-    $("settings-workspace").querySelectorAll("[data-swatch-hex]").forEach((btn) => {
-      btn.onclick = () => {
-        const hex = btn.getAttribute("data-swatch-hex");
-        applyAccent("custom", hex);
-        $("settings-workspace").querySelectorAll("[data-swatch-hex]").forEach((s) => s.classList.toggle("active", s === btn));
-        $("settings-workspace").querySelector(".settings-color-picker-pill")?.classList.add("active");
-      };
-    });
-    const customAccentInp = $("inp-custom-accent");
-    if (customAccentInp) {
-      customAccentInp.addEventListener("input", (e) => {
-        applyAccent("custom", e.target.value);
-        $("settings-workspace").querySelectorAll("[data-swatch-hex]").forEach((s) => s.classList.toggle("active", s.getAttribute("data-swatch-hex") === currentCustomHex));
-        $("settings-workspace").querySelector(".settings-color-picker-pill")?.classList.add("active");
-      });
-    }
-    $("btn-set-done")?.addEventListener("click", () => switchView("transcode"));
-    bindUpdatesCardEvents();
-    $("btn-set-ffmpeg")?.addEventListener("click", () => window.dispatchEvent(new CustomEvent("ms-open-tools-modal")));
-    $("btn-db-backup").onclick = async () => {
-      const dest = await dialog.save({ defaultPath: "media_shack_backup.db" });
-      if (!dest) return;
-      await invoke("catalog_backup_database", { destPath: dest });
-      alert(`Catalog backed up cleanly to ${dest}`);
-    };
-    $("chk-set-faces").onchange = async (e) => {
-      await invoke("faces_set_enabled", { enabled: e.target.checked });
-      window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled: e.target.checked } }));
-    };
-    $("btn-save-llm").onclick = async () => {
-      await invoke("llm_save_config", {
-        config: {
-          enabled: $("chk-llm-en").checked,
-          provider: $("sel-llm-prov").value,
-          endpoint_url: $("inp-llm-url").value.trim(),
-          model_name: $("inp-llm-model").value.trim(),
-          api_key: $("inp-llm-key").value.trim() || null,
-        },
-      });
-      alert("Saved local LLM config.");
-    };
-    if ($("btn-ocr-approve-all")) {
-      $("btn-ocr-approve-all").onclick = async () => {
-        const ids = ocrList.filter((o) => o.suggested_creator_tag).map((o) => o.id);
-        if (!ids.length) return alert("No pending detections have reliable creator tag suggestions.");
-        const n = await invoke("ocr_review_batch", { detectionIds: ids, approve: true, tagPrefix: "creator" });
-        alert(`Approved ${n} creator suggestion(s).`);
-        refreshSettingsView();
-      };
-    }
-    $("btn-add-alias").onclick = async () => {
-      await invoke("ocr_save_creator_alias", { alias: $("inp-alias-from").value, canonical: $("inp-alias-to").value });
-      refreshSettingsView();
-    };
-    $("settings-workspace").querySelectorAll("[data-ocr-app]").forEach((b) => {
-      b.onclick = () => invoke("ocr_review_batch", { detectionIds: [b.dataset.ocrApp], approve: true, tagPrefix: "creator" }).then(refreshSettingsView);
-    });
-    $("settings-workspace").querySelectorAll("[data-ocr-rej]").forEach((b) => {
-      b.onclick = () => invoke("ocr_review_batch", { detectionIds: [b.dataset.ocrRej], approve: false, tagPrefix: null }).then(refreshSettingsView);
-    });
+    refreshSettingsCardUpdatesOnly();
   }
+
+  window.addEventListener("ms-settings-back", () => switchView("transcode"));
+  window.addEventListener("ms-settings-theme", (event) => {
+    const { theme } = (event as CustomEvent<{ theme: "auto" | "dark" | "light" }>).detail;
+    state.theme = theme;
+    localStorage.setItem("ms_theme", theme);
+    applyTheme();
+  });
+  window.addEventListener("ms-settings-accent", (event) => {
+    const { accent, hex } = (event as CustomEvent<{ accent: AccentName; hex?: string }>).detail;
+    applyAccent(accent, hex ?? null);
+  });
+  window.addEventListener("ms-settings-auto-update", (event) => {
+    state.autoUpdateCheck = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+    localStorage.setItem("ms_auto_update_check", state.autoUpdateCheck ? "true" : "false");
+    refreshSettingsCardUpdatesOnly();
+  });
+  window.addEventListener("ms-settings-check-updates", () => runUpdateCheck({ silent: false }));
+  window.addEventListener("ms-settings-download-update", (event) => {
+    const autoInstall = (event as CustomEvent<{ autoInstall: boolean }>).detail.autoInstall;
+    startAppUpdate(autoInstall);
+  });
+  window.addEventListener("ms-settings-open-releases", () => {
+    const url = state.updateCheck?.html_url || "https://github.com/linwe2012/media-shack/releases";
+    void invoke("open_external_url", { url }).catch((error) => alert(String(error)));
+  });
+  window.addEventListener("ms-settings-reveal-update", () => {
+    if (state.updateDownloadedPath) void invoke("reveal_output", { path: state.updateDownloadedPath }).catch((error) => alert(String(error)));
+  });
+  window.addEventListener("ms-settings-open-tools", () => window.dispatchEvent(new CustomEvent("ms-open-tools-modal")));
+  window.addEventListener("ms-settings-backup-catalog", async () => {
+    const destination = await dialog.save({ defaultPath: "media_shack_backup.db" });
+    if (!destination) return;
+    await invoke("catalog_backup_database", { destPath: destination });
+    alert(`Catalog backed up cleanly to ${destination}`);
+  });
+  window.addEventListener("ms-settings-faces-enabled", async (event) => {
+    const enabled = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+    await invoke("faces_set_enabled", { enabled });
+    updateSettingsView({ facesEnabled: enabled });
+    window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled } }));
+  });
+  window.addEventListener("ms-settings-save-llm", async (event) => {
+    const config = (event as CustomEvent<{ config: SettingsLlmConfig }>).detail.config;
+    await invoke("llm_save_config", { config });
+    alert("Saved local LLM config.");
+  });
+  window.addEventListener("ms-settings-ocr-approve-all", async () => {
+    const ids = settingsRune.ocr.filter((item) => item.suggested_creator_tag).map((item) => item.id);
+    if (!ids.length) return alert("No pending detections have reliable creator tag suggestions.");
+    const count = await invoke<number>("ocr_review_batch", { detectionIds: ids, approve: true, tagPrefix: "creator" });
+    alert(`Approved ${count} creator suggestion(s).`);
+    refreshSettingsView();
+  });
+  window.addEventListener("ms-settings-add-alias", async (event) => {
+    const { alias, canonical } = (event as CustomEvent<{ alias: string; canonical: string }>).detail;
+    await invoke("ocr_save_creator_alias", { alias, canonical });
+    refreshSettingsView();
+  });
+  window.addEventListener("ms-settings-ocr-review", async (event) => {
+    const { id, approve } = (event as CustomEvent<{ id: string; approve: boolean }>).detail;
+    await invoke("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
+    refreshSettingsView();
+  });
 
   // Listen to backend catalog/tasks/duplicates events
   event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
   event.listen("duplicates_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "catalog_dups") refreshDuplicates(); });
-  event.listen("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
+  event.listen<{ state: string; pct: number; phase?: string; done?: number; total?: number; current_file?: string; label?: string }>("catalog_dup_progress", (e) => renderDupScanProgress(e.payload));
   event.listen("tasks_changed", () => { refreshTasksView(); });
-  event.listen("update_download_progress", (e) => {
+  event.listen<SettingsUpdateProgress>("update_download_progress", (e) => {
     state.updateProgress = e.payload;
     syncUpdatePill();
     if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
@@ -2205,7 +1839,7 @@
 
   // Boot into Resource Tabs Workspace while hydrating footer catalog stats
   switchView("transcode");
-  invoke("get_ui_filters")
+  invoke<{ library?: Record<string, unknown> }>("get_ui_filters")
     .then((saved) => {
       if (saved && saved.library && typeof saved.library === "object") {
         state.filter = Object.assign({}, state.filter, saved.library);
@@ -2220,10 +1854,10 @@
   if (state.autoUpdateCheck) {
     setTimeout(() => runUpdateCheck({ silent: true }), 2500);
   }
-  invoke("catalog_get_stats").then((stats) => {
+  invoke<{ total_files: number; online_files: number; total_bytes: number }>("catalog_get_stats").then((stats) => {
     if ($("lbl-catalog-footer")) {
       $("lbl-catalog-footer").textContent =
         `Catalog: ${stats.total_files} files (${stats.online_files} online) · ${fmtBytes(stats.total_bytes)}`;
     }
   }).catch(() => {});
-})();
+}

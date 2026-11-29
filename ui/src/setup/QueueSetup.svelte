@@ -1,0 +1,456 @@
+<script lang="ts">
+  import type { EncodeRecipe, OutputConfig } from '../app-domain';
+  import type { QueueSettingsPatch } from './setup-types';
+  import { applyCodecDefaults } from './recipe';
+  import { chromeState, showToast } from '../chrome/chrome.svelte';
+  import { formatBytes } from '../format-media';
+
+  const setup = $derived(chromeState.queueSetup);
+  const queue = $derived(setup?.queue);
+  const recipe = $derived(queue?.recipe);
+  const output = $derived(queue?.output_config);
+  const replacing = $derived(output?.mode === 'replace_original');
+  const keeping = $derived(replacing ? output?.replace_behavior === 'keep_for_comparison' : queue?.cleanup_policy !== 'trash_after_each_file');
+  const av1 = $derived(recipe?.codec === 'av1');
+  const crfMax = $derived(av1 ? 63 : 51);
+  const space = $derived(setup?.volume);
+  const diskPercent = $derived(space?.total_bytes ? Math.min(100, Math.max(4, Math.round(100 * (space.total_bytes - space.free_bytes) / space.total_bytes))) : 0);
+  const efforts = $derived(av1
+    ? [
+        { key: '6', label: 'P6', title: 'Fastest AV1 encode, larger files' },
+        { key: '5', label: 'P5', title: 'Balanced encode speed and file size' },
+        { key: '4', label: 'P4', title: 'Smaller files, slower encode' },
+        { key: '3', label: 'P3', title: 'Maximum savings for overnight batches' },
+      ]
+    : [
+        { key: 'medium', label: 'Medium', title: 'Fastest HEVC encode, larger files' },
+        { key: 'slow', label: 'Slow', title: 'Balanced encode speed and file size' },
+        { key: 'slower', label: 'Slower', title: 'Smaller files for overnight batches' },
+        { key: 'veryslow', label: 'Veryslow', title: 'Maximum savings at very slow speed' },
+      ]);
+  let applying = $state(false);
+  let advanced = $state(false);
+  let help = $state<Record<string, boolean>>({});
+  let crfDraft = $state<number>();
+  let namedPreset = $state('');
+  const selectedNamedPreset = $derived(setup?.presets.some((preset) => preset.id === namedPreset) ? namedPreset : '');
+  const advancedSummary = $derived(queue
+    ? `${queue.priority} · ${queue.keep_awake ? 'Keep awake' : 'Allow sleep'} · ${queue.error_policy === 'continue' ? 'Continue on error' : 'Pause on error'}`
+    : 'Background · Keep awake · Continue on error');
+  const keepOriginalSummary = $derived(
+    replacing
+      ? keeping ? 'Stages replacement so you can compare before swapping' : 'Auto-replaces & removes original after verify'
+      : keeping ? 'Keeps source files so you can compare & delete or revert later' : 'Auto-moves verified originals to Trash',
+  );
+
+  $effect(() => { crfDraft = recipe?.crf ?? 20; });
+
+  async function run(action: () => unknown) {
+    try {
+      await action();
+    } catch (error) {
+      showToast(String(error), 'warn');
+    }
+  }
+
+  function update(change: (patch: QueueSettingsPatch) => void) {
+    return run(() => setup?.update(change));
+  }
+
+  function setRecipe<K extends keyof EncodeRecipe>(key: K, value: EncodeRecipe[K]) {
+    return update(({ recipe }) => {
+      recipe[key] = value;
+      if (key === 'family' || key === 'codec' || key === 'variant') applyCodecDefaults(recipe);
+    });
+  }
+
+  function commitCrf(value: string) {
+    const crf = Math.min(crfMax, Math.max(0, Number(value) || 0));
+    crfDraft = crf;
+    return setRecipe('crf', crf);
+  }
+
+  function setOutput<K extends keyof OutputConfig>(key: K, value: OutputConfig[K]) {
+    return update(({ output_config }) => { output_config[key] = value; });
+  }
+
+  function setKeepOriginal(keep: boolean) {
+    return update((patch) => {
+      if (patch.output_config.mode === 'replace_original') {
+        patch.output_config.replace_behavior = keep ? 'keep_for_comparison' : 'auto_delete_original';
+      } else {
+        patch.cleanup_policy = keep ? 'review_after_completion' : 'trash_after_each_file';
+      }
+    });
+  }
+
+  function resetRecipe() {
+    return update(({ recipe }) => {
+      recipe.tune = null;
+      recipe.aq_mode = null;
+      applyCodecDefaults(recipe);
+    });
+  }
+
+  async function animePreset() {
+    try {
+      await setup?.update(({ recipe }) => {
+        recipe.codec = 'hevc';
+        recipe.tune = 'animation';
+        recipe.ten_bit = true;
+        recipe.aq_mode = 3;
+        if (recipe.crf > 21) recipe.crf = 19;
+      });
+      showToast('Applied Anime 10-bit HEVC tuning.', 'success');
+    } catch (error) {
+      showToast(String(error), 'warn');
+    }
+  }
+
+  async function applyWaiting() {
+    if (applying || !setup?.waitingLabel) return;
+    applying = true;
+    try {
+      await run(setup.applyWaiting);
+    } finally {
+      applying = false;
+    }
+  }
+
+  function useSavingsPreset(mb: number) {
+    return update((patch) => {
+      patch.min_savings_enabled = true;
+      patch.min_savings_pct = 5;
+      patch.min_savings_mb = mb;
+    });
+  }
+</script>
+
+<div id="panel-queue-setup" class="sidebar-panel-stack">
+  <div class="setup-card">
+    <div class="setup-card-head">
+      <span class="setup-kicker">Workflow Profile</span>
+      <button id="btn-profile-menu" class="btn-link" onclick={() => setup?.manageProfiles()} type="button">Save / Manage</button>
+    </div>
+    <select id="sel-profile" class="full-input" value={queue?.profile_id ?? ''} aria-label="Workflow Profile" onchange={(event) => { const id = event.currentTarget.value; void run(() => setup?.selectProfile(id)); }}>
+      <option value="">Custom / Queue Settings</option>
+      {#each setup?.profiles ?? [] as profile (profile.id)}
+        <option value={profile.id}>{profile.name}</option>
+      {/each}
+    </select>
+    <div class="setup-row-between">
+      <span id="lbl-apply-waiting-hint" class="muted" style="font-size:11px;">{setup?.waitingLabel ? "Updates already-queued waiting items" : "Used automatically when adding to Queue"}</span>
+      <button id="btn-apply-waiting" class="accent-pill-btn" class:hidden={!setup?.waitingLabel} disabled={applying || !setup?.waitingLabel} type="button" onclick={applyWaiting}>{applying ? "Applying…" : setup?.waitingLabel}</button>
+    </div>
+  </div>
+
+  <div class="setup-card">
+    <div class="setup-card-head">
+      <span class="setup-kicker">Encoding Recipe</span>
+      <span class="inline-row">
+        <span id="badge-custom" class="badge badge-warn" class:hidden={!recipe?.is_custom}>Custom</span>
+        <button id="btn-reset-preset" class="btn-link" onclick={resetRecipe} class:hidden={!recipe?.is_custom} type="button">Reset</button>
+      </span>
+    </div>
+
+    <!-- Hidden synced selects for full compatibility -->
+    <select id="sel-family" class="hidden" value={recipe?.family}><option value="archive">Archive</option><option value="remux">Remux</option></select>
+    <select id="sel-variant" class="hidden" value={recipe?.variant}><option value="balanced">Balanced</option><option value="best">Best</option></select>
+    <select id="sel-codec" class="hidden" value={recipe?.codec}><option value="hevc">HEVC</option><option value="av1">AV1</option></select>
+    <select id="sel-container" class="hidden" value={recipe?.container}><option value="mkv">MKV</option><option value="mp4">MP4</option></select>
+
+    <div class="field-block">
+      <span class="field-label">Mode</span>
+      <div class="seg-grid-2" data-seg="family">
+        <button type="button" data-val="archive" class="seg-btn" class:active={recipe?.family === "archive"} onclick={() => setRecipe("family", "archive")}>Archive</button>
+        <button type="button" data-val="remux" class="seg-btn" class:active={recipe?.family === "remux"} onclick={() => setRecipe("family", "remux")}>Remux</button>
+      </div>
+    </div>
+
+    <div id="wrap-encode-controls" class="sidebar-panel-stack" class:hidden={recipe?.family === "remux"}>
+      <div class="seg-pair-grid">
+        <div class="field-block">
+          <span class="field-label">Codec</span>
+          <div class="seg-grid-2" data-seg="codec">
+            <button type="button" data-val="hevc" class="seg-btn" class:active={recipe?.codec === "hevc"} onclick={() => setRecipe("codec", "hevc")}>HEVC</button>
+            <button type="button" data-val="av1" class="seg-btn" class:active={recipe?.codec === "av1"} onclick={() => setRecipe("codec", "av1")}>AV1</button>
+          </div>
+        </div>
+        <div class="field-block">
+          <span class="field-label">Container</span>
+          <div class="seg-grid-2" data-seg="container">
+            <button type="button" data-val="mkv" class="seg-btn" class:active={recipe?.container === "mkv"} onclick={() => setRecipe("container", "mkv")}>MKV</button>
+            <button type="button" data-val="mp4" class="seg-btn" class:active={recipe?.container === "mp4"} onclick={() => setRecipe("container", "mp4")}>MP4</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="field-block">
+        <span class="field-label">Preset Tier</span>
+        <div class="seg-grid-2" data-seg="variant">
+          <button type="button" data-val="balanced" class="seg-btn" class:active={recipe?.variant === "balanced"} onclick={() => setRecipe("variant", "balanced")}>Balanced</button>
+          <button type="button" data-val="best" class="seg-btn" class:active={recipe?.variant === "best"} onclick={() => setRecipe("variant", "best")}>Best</button>
+        </div>
+      </div>
+
+      <div class="field-block">
+        <div class="setup-row-between">
+          <span class="field-label" style="display:inline-flex;align-items:center;">
+            <label for="inp-crf" style="cursor:pointer;">Constant Quality (CRF <span id="lbl-crf-range">0–{crfMax}</span>)</label>
+            <button type="button" class="help-q-btn" data-help-toggle="help-crf-box" aria-expanded={Boolean(help["help-crf-box"])} class:active={help["help-crf-box"]} onclick={() => help["help-crf-box"] = !help["help-crf-box"]} title="Which CRF number should I choose?">?</button>
+          </span>
+          <input id="inp-crf" class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} />
+        </div>
+        <input id="rng-crf" type="range" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" />
+        <div class="crf-hints"><span>Higher quality</span><span>Smaller file</span></div>
+        <div id="help-crf-box" class="help-tip-box" class:hidden={!help["help-crf-box"]}>
+          {#if av1}
+            <strong>AV1 (SVT-AV1) CRF guide:</strong><br>20–24: Archival · 25–29: Balanced · 30–34: Compact
+          {:else}
+            <strong>HEVC (x265) CRF guide:</strong><br>16–18: Archival · 19–21: Balanced · 22–24: Compact
+          {/if}
+        </div>
+      </div>
+
+      <div id="adv-encode-fields" class="field-block">
+        <span class="field-label" style="display:inline-flex;align-items:center;">
+          <span>Encoding Effort</span>
+          <button type="button" class="help-q-btn" data-help-toggle="help-effort-box" aria-expanded={Boolean(help["help-effort-box"])} class:active={help["help-effort-box"]} onclick={() => help["help-effort-box"] = !help["help-effort-box"]} title="What does Encoding Effort change?">?</button>
+        </span>
+        <div id="effort-pills" class="seg-grid-4">
+          {#each efforts as effort (effort.key)}
+            <button type="button" class="seg-btn" class:active={recipe?.effort === effort.key} title={effort.title} onclick={() => setRecipe("effort", effort.key)}>{effort.label}</button>
+          {/each}
+        </div>
+        <div class="crf-hints"><span>Faster encode</span><span>Smaller file (more CPU time)</span></div>
+        <select id="sel-effort" class="hidden" value={recipe?.effort}>
+          {#each efforts as effort (effort.key)}<option value={effort.key}>{effort.key}</option>{/each}
+        </select>
+        <div id="help-effort-box" class="help-tip-box" class:hidden={!help["help-effort-box"]}>
+          <strong>Encoding Effort</strong><br>At the same CRF, more effort spends more CPU time to produce a smaller file.
+          {#each efforts as effort (effort.key)}<br>• <strong>{effort.label}:</strong> {effort.title}{/each}
+        </div>
+      </div>
+
+      <div class="field-block">
+        <div class="setup-row-between" style="gap:6px;">
+          <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
+            <span>Fine-Tuning</span>
+            <button type="button" class="help-q-btn" data-help-toggle="help-tune-box" aria-expanded={Boolean(help["help-tune-box"])} class:active={help["help-tune-box"]} onclick={() => help["help-tune-box"] = !help["help-tune-box"]} title="What do Content Tune and AQ control?">?</button>
+          </span>
+          <button type="button" id="btn-anime-preset-quick" onclick={animePreset} class="accent-pill-btn" class:hidden={av1} style="padding:2px 8px;font-size:10.5px;white-space:nowrap;" title="Sets Tune: Animation + 10-bit + AQ Mode 3">Anime Preset</button>
+        </div>
+        <select id="sel-tune" onchange={(event) => setRecipe("tune", event.currentTarget.value || null)} class="full-input" disabled={av1} value={av1 ? "" : recipe?.tune ?? ""}>
+          <option value="">Content Tune: Default</option>
+          <option value="animation">Tune: Anime / Animation</option>
+          <option value="grain">Tune: Film / Grain</option>
+          <option value="fastdecode">Tune: Fast Playback</option>
+        </select>
+        <select id="sel-aq-mode" onchange={(event) => setRecipe("aq_mode", Number(event.currentTarget.value) || null)} class="full-input" disabled={av1} value={av1 || !recipe?.aq_mode ? "" : String(recipe.aq_mode)} title="Adaptive Quantization bit allocation">
+          <option value="">AQ: Encoder Default</option>
+          <option value="3">AQ 3: Dark &amp; Flat Guard (Anime)</option>
+          <option value="1">AQ 1: Uniform Variance</option>
+        </select>
+        <div id="help-tune-box" class="help-tip-box" class:hidden={!help["help-tune-box"]}>
+          <strong>HEVC Fine-Tuning (libx265):</strong><br>• <strong>Animation</strong> (`-tune animation`): tunes deblocking and B-frames for flat cel colors and crisp line art.<br>• <strong>AQ 3</strong> (`aq-mode=3`): shifts extra bits into dark shadows &amp; smooth areas where banding shows up first.<br>• <strong>Film / Grain</strong> retains organic noise; <strong>Fast Playback</strong> eases decode load.
+        </div>
+      </div>
+
+      <div class="field-block">
+        <div class="check-row-card" style="padding-top:2px;">
+          <div class="min-w-0">
+            <div class="check-title" style="display:inline-flex;align-items:center;">
+              <label for="chk-ten-bit" style="cursor:pointer;">10-bit Color Depth</label>
+              <button type="button" class="help-q-btn" data-help-toggle="help-tenbit-box" aria-expanded={Boolean(help["help-tenbit-box"])} class:active={help["help-tenbit-box"]} onclick={() => help["help-tenbit-box"] = !help["help-tenbit-box"]} title="What does 10-bit Color Depth ON vs OFF do?">?</button>
+            </div>
+            <div class="check-sub">On by default (HEVC Main 10 &amp; AV1)</div>
+          </div>
+          <input id="chk-ten-bit" onchange={(event) => setRecipe("ten_bit", event.currentTarget.checked)} type="checkbox" class="switch-chk" checked={recipe?.ten_bit ?? true} />
+        </div>
+        <div id="help-tenbit-box" class="help-tip-box" class:hidden={!help["help-tenbit-box"]}>
+          <strong>10-bit Color Depth (default: ON):</strong><br>• <strong>On:</strong> Encodes in 10-bit (<code>yuv420p10le</code>, 1024 shades/channel) with smoother gradients, similar or slightly smaller files, and ~15–25% slower encoding.<br>• <strong>Off:</strong> Encodes in 8-bit (<code>yuv420p</code>, 256 shades/channel) for faster encoding and broader legacy player compatibility.
+        </div>
+      </div>
+
+      <div class="field-block">
+        <span class="field-label">Saved Presets</span>
+        <div class="inline-row">
+          <select
+            id="sel-named-preset" class="full-input" aria-label="Saved preset"
+            value={selectedNamedPreset}
+            onchange={(event) => {
+              namedPreset = event.currentTarget.value;
+              if (namedPreset) setup?.choosePreset(namedPreset);
+            }}
+          >
+            <option value="">Load saved preset…</option>
+            {#each setup?.presets ?? [] as preset (preset.id)}
+              <option value={preset.id}>{preset.name}</option>
+            {/each}
+          </select>
+          <button id="btn-save-named-preset" onclick={() => setup?.savePreset()} class="btn btn-ghost btn-sm" type="button">Save…</button>
+          <button id="btn-delete-named-preset" class="btn btn-ghost btn-sm" class:hidden={!selectedNamedPreset} onclick={() => run(() => setup?.deletePreset(selectedNamedPreset))} type="button" title="Delete preset">×</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="setup-card">
+    <span class="setup-kicker">Encoded File Location &amp; Storage</span>
+
+    <div class="field-block">
+      <span class="field-label">Where to Put Encoded Files</span>
+      <div class="seg-grid-2" id="seg-output-mode">
+        <button type="button" data-out-mode="template_folder" onclick={() => setOutput("mode", "template_folder")} class="seg-btn" class:active={!replacing}>Save to Folder</button>
+        <button type="button" data-out-mode="replace_original" onclick={() => setOutput("mode", "replace_original")} class="seg-btn" class:active={replacing}>Replace Original</button>
+      </div>
+    </div>
+
+    <div id="wrap-out-folder" class="sidebar-panel-stack" class:hidden={replacing}>
+      <div class="setup-row-between">
+        <div class="min-w-0" style="flex:1;">
+          <div class="inline-row" style="gap:6px;">
+            <span class="field-label">Base Folder</span>
+            <button id="btn-reset-dest-root" onclick={() => update((patch) => { patch.destination_root = null; })} class="btn-link" class:hidden={!queue?.destination_root} type="button" style="font-size:10.5px;">Reset</button>
+          </div>
+          <div id="lbl-dest-root" class="truncate" style="font-size:12px;font-weight:500;">{queue?.destination_root || "Same folder as source"}</div>
+        </div>
+        <button id="btn-choose-dest" onclick={() => run(() => setup?.chooseDestination())} class="btn btn-secondary btn-sm" type="button">Change</button>
+      </div>
+
+      <div class="field-block">
+        <div class="setup-row-between">
+          <span class="field-label" style="display:inline-flex;align-items:center;">
+            <label for="inp-out-template" style="cursor:pointer;">Path &amp; Name Template</label>
+            <button type="button" class="help-q-btn" data-help-toggle="help-tmpl-box" aria-expanded={Boolean(help["help-tmpl-box"])} class:active={help["help-tmpl-box"]} onclick={() => help["help-tmpl-box"] = !help["help-tmpl-box"]} title="Available template variables">?</button>
+          </span>
+        </div>
+        <input id="inp-out-template" onchange={(event) => setOutput("path_template", event.currentTarget.value.trim() || null)} type="text" value={output?.path_template ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Default: &#123;stem&#125;.&#123;tag&#125;.&#123;ext&#125;" />
+        <div class="out-preset-chips">
+          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="" class:active={!output?.path_template} title="Default naming in Base Folder">Default</button>
+          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="$sourceFolder/encoded/$sourceFileName" class:active={output?.path_template === "$sourceFolder/encoded/$sourceFileName"} title="Put in encoded subfolder">$sourceFolder/encoded</button>
+          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="$sourceFilePath/..&#47;&#36;&#123;sourceFileNameStem&#125;.encoded.&#36;&#123;ext&#125;" class:active={output?.path_template === '$sourceFilePath/../${sourceFileNameStem}.encoded.${ext}'} title="Adjacent .encoded file">../*.encoded</button>
+        </div>
+        <div id="help-tmpl-box" class="help-tip-box" class:hidden={!help["help-tmpl-box"]}>
+          <strong>Variables (<code>$var</code> or <code>&#36;&#123;var&#125;</code>):</strong><br>
+          <code>$sourceFolder</code> · <code>$sourceFilePath</code> · <code>$sourceFileName</code><br>
+          <code>$sourceFileNameStem</code> · <code>$sourceExt</code> · <code>$ext</code> · <code>$tag</code> · <code>$codec</code> · <code>$crf</code> · <code>$destRoot</code> · <code>$relDir</code>
+        </div>
+      </div>
+
+      <div class="field-block">
+        <span class="field-label">Regex Rename on Filename Stem (Optional)</span>
+        <div class="out-regex-row">
+          <input id="inp-out-regex-find" onchange={(event) => { const value = event.currentTarget.value; void setOutput("regex_find", value.trim() ? value : null); }} type="text" value={output?.regex_find ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Find regex (e.g. _RAW$)" />
+          <input id="inp-out-regex-replace" onchange={(event) => setOutput("regex_replace", event.currentTarget.value || null)} type="text" value={output?.regex_replace ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Replace ($1)" />
+        </div>
+      </div>
+    </div>
+
+    <div id="wrap-out-replace" class="sidebar-panel-stack" class:hidden={!replacing}>
+      <div class="field-block">
+        <label class="field-label" for="sel-replace-behavior">Original File Handling</label>
+        <select id="sel-replace-behavior" onchange={(event) => { const value = event.currentTarget.value; if (value === "auto_delete_original" || value === "keep_for_comparison") void setOutput("replace_behavior", value); }} class="full-input" value={output?.replace_behavior ?? "auto_delete_original"}>
+          <option value="keep_for_comparison">Compare before deleting original (safest)</option>
+          <option value="auto_delete_original">Replace &amp; remove original after verify</option>
+        </select>
+      </div>
+      <div class="muted" style="font-size:11px;line-height:1.4;">
+        Uses fault-tolerant staged replacement: verifies new output first, backs up original before swap, and preserves staged output if anything fails.
+      </div>
+    </div>
+
+    <div id="out-preflight-box" class="out-preflight-box">
+      <div class="setup-row-between" style="gap:6px;">
+        <span id="lbl-preflight-status" class="badge" style="font-size:10px;">Preflight ready</span>
+        <button id="btn-preflight-preview" onclick={() => run(() => setup?.previewPaths())} class="btn-link" type="button" style="font-size:11px;">Preview paths…</button>
+      </div>
+      <div id="lbl-out-preview-sample" class="mono muted truncate" style="font-size:10.5px;margin-top:4px;">—</div>
+    </div>
+
+    <div class="field-block">
+      <div class="setup-row-between" style="font-size:11px;">
+        <span class="muted">Free Space</span>
+        <button id="btn-volume-reserve" onclick={() => setup?.configureReserve()} class="btn-link" type="button"><span id="lbl-dest-space">{space ? `${formatBytes(space.free_bytes)} free (${space.mount_point})` : "Auto"}</span></button>
+      </div>
+      <div class="disk-bar-track"><div id="disk-bar-fill" class="disk-bar-fill" style:width={`${diskPercent}%`}></div></div>
+    </div>
+  </div>
+
+  <div class="setup-card">
+    <div class="setup-card-head">
+      <span class="setup-kicker">Originals &amp; Decide Later</span>
+    </div>
+
+    <label class="check-row-card" style="cursor:pointer;">
+      <div class="min-w-0">
+        <div class="check-title">Keep original to choose later</div>
+        <div id="lbl-keep-original-sub" class="check-sub">{keepOriginalSummary}</div>
+      </div>
+      <input type="checkbox" id="chk-keep-original-later" onchange={(event) => setKeepOriginal(event.currentTarget.checked)} class="switch-chk" checked={keeping} />
+    </label>
+
+    <div id="wrap-cleanup-policy" class="field-block" class:hidden={replacing}>
+      <label class="field-label" for="sel-cleanup-policy">After Encoding Policy</label>
+      <select id="sel-cleanup-policy" onchange={(event) => {
+        const value = event.currentTarget.value;
+        if (value === "keep_originals" || value === "review_after_completion" || value === "trash_after_each_file") {
+          void update((patch) => { patch.cleanup_policy = value; });
+        }
+      }} class="full-input" value={queue?.cleanup_policy ?? "keep_originals"}>
+        <option value="keep_originals">Keep originals (default)</option>
+        <option value="review_after_completion">Keep &amp; prompt to review later</option>
+        <option value="trash_after_each_file">Auto-delete / Trash after verify</option>
+      </select>
+    </div>
+
+    <div class="sidebar-panel-stack" style="gap:6px;">
+      <label class="check-row-card" style="cursor:pointer;">
+        <div class="min-w-0">
+          <div class="check-title">Minimum savings guardrail</div>
+          <div class="check-sub">Keep original if &lt; <input id="inp-min-savings-pct" onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); void update((patch) => { patch.min_savings_pct = value; }); }} type="number" min="0" max="95" step="1" value={queue?.min_savings_pct ?? 5} class="pct-inline-inp" />% or &lt; <input id="inp-min-savings-mb" onchange={(event) => { const value = Math.max(0, Number(event.currentTarget.value) || 0); void update((patch) => { patch.min_savings_mb = value; }); }} type="number" min="0" max="50000" step="1" value={queue?.min_savings_mb ?? 0} class="pct-inline-inp" style="width:48px;" /> MB</div>
+        </div>
+        <input type="checkbox" id="chk-min-savings" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.min_savings_enabled = value; }); }} class="switch-chk" checked={queue?.min_savings_enabled} />
+      </label>
+      <div class="out-preset-chips">
+        <button type="button" class="out-chip-btn" data-savings-preset="5:50" onclick={() => useSavingsPreset(50)} class:active={queue?.min_savings_enabled && queue.min_savings_pct === 5 && queue.min_savings_mb === 50} title="Require at least 5% AND 50 MB saved">Preset: 5% &amp; 50 MB</button>
+        <button type="button" class="out-chip-btn" data-savings-preset="5:5" onclick={() => useSavingsPreset(5)} class:active={queue?.min_savings_enabled && queue.min_savings_pct === 5 && queue.min_savings_mb === 5} title="Require at least 5% AND 5 MB saved">Preset: 5% &amp; 5 MB</button>
+      </div>
+    </div>
+
+    <div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-top:2px;">
+      <button type="button" id="btn-side-review-originals" onclick={() => run(() => setup?.reviewOriginals())} class="btn btn-sm btn-secondary" style="flex:1;" disabled={!setup?.completedCount}>{setup?.keptCompletedCount ? `Choose / Delete Originals (${setup.keptCompletedCount})…` : `Review Originals (${setup?.completedCount ?? 0})…`}</button>
+      <button type="button" id="btn-side-resolve-staged" onclick={() => setup?.compareStaged()} class="btn btn-sm btn-primary" class:hidden={!setup?.stagedCount} style="flex:1;">{`Compare Staged (${setup?.stagedCount ?? 0})…`}</button>
+    </div>
+  </div>
+
+  <div class="setup-card" style="padding:0;overflow:hidden;">
+    <button id="btn-toggle-advanced" class="accordion-btn" type="button" aria-expanded={advanced} onclick={() => advanced = !advanced}>
+      <div>
+        <div class="check-title">Overnight &amp; System Rules</div>
+        <div id="lbl-advanced-summary" class="check-sub">{advancedSummary}</div>
+      </div>
+      <svg class="acc-chev" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5"/></svg>
+    </button>
+    <div id="advanced-drawer" class="accordion-body" class:hidden={!advanced}>
+      <div class="field-block">
+        <span class="field-label">CPU Priority (applies live &amp; next files)</span>
+        <select id="sel-priority" onchange={(event) => { const value = event.currentTarget.value; if (value === "background" || value === "below_normal" || value === "normal") void update((patch) => { patch.priority = value; }); }} class="full-input" value={queue?.priority ?? "background"}>
+          <option value="background">Background (Low, default)</option>
+          <option value="below_normal">Quiet / Below Normal</option>
+          <option value="normal">Normal (Full Speed)</option>
+        </select>
+      </div>
+      <div class="field-block">
+        <label class="field-label" for="sel-error-policy">Error Policy</label>
+        <select id="sel-error-policy" onchange={(event) => { const value = event.currentTarget.value; if (value === "continue" || value === "pause_on_first") void update((patch) => { patch.error_policy = value; }); }} class="full-input" value={queue?.error_policy ?? "continue"}>
+          <option value="continue">Continue on individual errors</option>
+          <option value="pause_on_first">Pause on first error</option>
+        </select>
+      </div>
+      <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Include nested subfolders</span><input type="checkbox" id="chk-recursive" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.recursive_import = value; }); }} class="switch-chk" checked={queue?.recursive_import ?? true} /></label>
+      <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Keep computer awake</span><input type="checkbox" id="chk-keep-awake" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.keep_awake = value; }); }} class="switch-chk" checked={queue?.keep_awake ?? true} /></label>
+      <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Full A/V decode verify</span><input type="checkbox" id="chk-full-decode" onchange={(event) => { const value = event.currentTarget.checked; void update((patch) => { patch.full_decode_verify = value; }); }} class="switch-chk" checked={queue?.full_decode_verify} /></label>
+    </div>
+  </div>
+</div>

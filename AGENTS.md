@@ -1,7 +1,7 @@
 # Media Shack — Agent & Contributor Guidelines
 
 ## Architecture & Platform Targets
-- **Stack:** Tauri 2 + Rust backend (`src-tauri/`) with a static HTML/CSS/JS frontend (`ui/`, no Node bundler).
+- **Stack:** Tauri 2 + Rust backend (`src-tauri/`) with a Svelte 5 and TypeScript frontend (`ui/src/`). Vite builds the frontend with Runes Mode required.
 - **Supported Targets:** macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`).
 - **Window Chrome:** Cross-platform Chrome-style overlay titlebar via `tauri-plugin-decorum` (`titleBarStyle: Overlay` + `hiddenTitle: true` on macOS; frameless Snap Layout controls in `#window-controls-slot` on Windows).
 - **In-App Updates:** `src-tauri/src/updater.rs` queries GitHub Releases (`linwe2012/media-shack`), compares semver strictly, skips drafts and prereleases, and downloads the matching `.dmg` / `-setup.exe` installer into `app_data_dir/updates/`.
@@ -17,7 +17,8 @@
 - **Hook location:** `.githooks/pre-commit`
 - **Enable locally:** `git config core.hooksPath .githooks`
 - **Checks run on every commit:**
-  - `node --check` on `ui/app.js`, `ui/platform.js`, and `stress/mock-tauri.js`
+  - `npm run check` and `npm run build` for the frontend
+  - `node --check` on `stress/mock-tauri.js`
   - JSON syntax validation on `src-tauri/tauri.conf.json`, `src-tauri/tauri.bundle.json`, and `src-tauri/capabilities/default.json`
   - `cargo check --all-targets` and `cargo clippy --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` (when `cargo` is installed locally; otherwise enforced in GitHub Actions)
 

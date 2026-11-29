@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noImplicitAny": true,
+    "strictNullChecks": true
+  },
+  "exclude": ["ui/src/app.ts", "ui/src/platform.ts", "ui/src/App.svelte", "ui/src/main.ts"]
+}

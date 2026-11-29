@@ -14,7 +14,7 @@ The queue organizer shares one selection across tabs. Its backend accepts job ID
 - For duplicates, let the user choose the keeper. For exact duplicates, verify a distinct, accessible, matching file survives outside the selection. Two jobs pointing to the same physical file count as one file. Keep visually similar items out of automatic bulk selection. Show each comparison for explicit review because a clip can share pictures while containing different audio or an ending worth keeping.
 - Report outcomes per item. If item two changes after item one was moved, record the first move, leave the second file alone, and show the reason. A missing file should never increment the “moved to Trash” count.
 
-**Where to start:** `ui/app.js` (`orgSelectedDeleteIds`, `trashOrgSelected`), `ui/platform.js` (Library duplicates), `commands.rs` (`trash_tab_specific_items`, `trash_tab_duplicates`, `trash_selected_originals`), `catalog_commands.rs` (`duplicates_trash_copies`), and `scheduler.rs` → `cleanup.rs` for unattended cleanup. Rust filenames here are under `src-tauri/src/`.
+**Where to start:** `ui/src/app.ts` (`orgSelectedDeleteIds`, `trashOrgSelected`), `ui/src/platform.ts` (Library duplicates), `commands.rs` (`trash_tab_specific_items`, `trash_tab_duplicates`, `trash_selected_originals`), `catalog_commands.rs` (`duplicates_trash_copies`), and `scheduler.rs` → `cleanup.rs` for unattended cleanup. Rust filenames here are under `src-tauri/src/`.
 
 ## 2. Require a verified output and a recoverable removal
 
