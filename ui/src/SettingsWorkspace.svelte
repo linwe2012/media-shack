@@ -8,6 +8,7 @@
   let progress = $derived(settingsView.updateProgress);
   let percent = $derived(progress?.percent == null ? null : Math.max(0, Math.min(100, progress.percent)));
   let canDownload = $derived(Boolean(update?.update_available && update.asset_url && update.asset_name));
+  let hasExtraUpdateActions = $derived(Boolean((canDownload && !settingsView.updateDownloading) || settingsView.updateDownloadedPath));
   let currentVersion = $derived(update?.current_version ?? '0.3.25');
 
   function emit(name: string, detail?: Record<string, unknown>): void {
@@ -39,12 +40,9 @@
 </script>
 
 <div class="card-panel">
-  <div class="inline-row" style="justify-content:space-between;margin-bottom:8px;">
-    <div>
-      <h3 style="margin:0;">Appearance &amp; Theme</h3>
-      <div class="muted" style="font-size:12px;">Choose light or dark mode and workspace accent palette.</div>
-    </div>
-    <button class="btn btn-sm btn-secondary" type="button" onclick={() => emit('ms-settings-back')}>Back to Resource Tabs</button>
+  <div style="margin-bottom:8px;">
+    <h3 style="margin:0;">Appearance &amp; Theme</h3>
+    <div class="muted" style="font-size:12px;">Choose light or dark mode, accent palette, and macOS window transparency.</div>
   </div>
   <div class="settings-appearance-row">
     <div class="field-block settings-field">
@@ -79,19 +77,137 @@
       </div>
     </div>
   </div>
+
+  {#if settingsView.supportsBlur || settingsView.supportsLiquidGlass}
+    <div class="settings-backdrop-section">
+      <div class="settings-appearance-row" style="margin-top:0;">
+        <div class="field-block settings-field">
+          <span class="field-label">Window Material (macOS)</span>
+          <div class="mode-switcher settings-seg" role="group" aria-label="Window Material">
+            <button
+              type="button"
+              class="tab-mode-btn"
+              class:active={settingsView.windowMaterial === 'opaque'}
+              aria-pressed={settingsView.windowMaterial === 'opaque'}
+              onclick={() => emit('ms-settings-window-material', { mode: 'opaque' })}
+            >Opaque</button>
+            <button
+              type="button"
+              class="tab-mode-btn"
+              class:active={settingsView.windowMaterial === 'blur'}
+              aria-pressed={settingsView.windowMaterial === 'blur'}
+              onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
+              title="Classic macOS NSVisualEffectView frosted blur"
+            >Classic Blur</button>
+            <button
+              type="button"
+              class="tab-mode-btn"
+              class:active={settingsView.windowMaterial === 'liquid_glass'}
+              aria-pressed={settingsView.windowMaterial === 'liquid_glass'}
+              disabled={!settingsView.supportsLiquidGlass}
+              onclick={() => emit('ms-settings-window-material', { mode: 'liquid_glass' })}
+              title={settingsView.supportsLiquidGlass ? 'macOS 26+ NSGlassEffectView Liquid Glass' : `Requires macOS 26 or later${settingsView.windowMaterialMacosMajor ? ` (detected macOS ${settingsView.windowMaterialMacosMajor})` : ''}`}
+            >Liquid Glass{#if !settingsView.supportsLiquidGlass} <span class="muted" style="font-size:10px;">(26+)</span>{/if}</button>
+          </div>
+        </div>
+
+        {#if settingsView.windowMaterial === 'liquid_glass'}
+          <div class="field-block settings-field">
+            <span class="field-label">Glass Style</span>
+            <div class="mode-switcher settings-seg" role="group" aria-label="Liquid Glass Style">
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={settingsView.windowGlassStyle === 'regular'}
+                aria-pressed={settingsView.windowGlassStyle === 'regular'}
+                onclick={() => emit('ms-settings-glass-style', { style: 'regular' })}
+              >Regular</button>
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={settingsView.windowGlassStyle === 'clear'}
+                aria-pressed={settingsView.windowGlassStyle === 'clear'}
+                onclick={() => emit('ms-settings-glass-style', { style: 'clear' })}
+              >Clear</button>
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      {#if settingsView.windowMaterial !== 'opaque'}
+        <div class="settings-sliders-grid">
+          <label class="field-block settings-slider-field">
+            <div class="setup-row-between">
+              <span class="field-label">Title Bar Transparency</span>
+              <span class="mono muted" style="font-size:11px;">{settingsView.titlebarTransparency}%</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              class="crf-range-full"
+              value={settingsView.titlebarTransparency}
+              aria-label="Title bar transparency percentage"
+              oninput={(event) => emit('ms-settings-transparency', { titlebarTransparency: Number(event.currentTarget.value) })}
+            />
+          </label>
+          <label class="field-block settings-slider-field">
+            <div class="setup-row-between">
+              <span class="field-label">Background Transparency</span>
+              <span class="mono muted" style="font-size:11px;">{settingsView.bgTransparency}%</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              class="crf-range-full"
+              value={settingsView.bgTransparency}
+              aria-label="Background transparency percentage"
+              oninput={(event) => emit('ms-settings-transparency', { bgTransparency: Number(event.currentTarget.value) })}
+            />
+          </label>
+          {#if settingsView.titlebarTransparency !== 65 || settingsView.bgTransparency !== 25}
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              style="align-self:flex-end;"
+              onclick={() => emit('ms-settings-transparency', { titlebarTransparency: 65, bgTransparency: 25 })}
+            >Reset</button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <div class="card-panel">
-  <div class="inline-row" style="justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
-    <div>
-      <h3 style="margin:0;">Software Updates</h3>
-      <div class="muted" style="font-size:12px;">Installed: <span class="mono">v{currentVersion}</span> · {update?.platform_label ?? 'Desktop Release'}</div>
+  <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;">
+    <div style="min-width:0;">
+      <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+        <h3 style="margin:0;">Software Updates</h3>
+        {#if settingsView.updateChecking}
+          <span class="badge">Checking…</span>
+        {:else if settingsView.updateError}
+          <span class="badge badge-err">Check failed</span>
+        {:else if settingsView.updateStatusMessage}
+          <span class="badge badge-ok">{settingsView.updateStatusMessage}</span>
+        {:else if update?.update_available}
+          <span class="badge badge-ok">{update.tag_name} available</span>
+        {:else if update}
+          <span class="badge badge-ok">Up to date</span>
+        {/if}
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:3px;">
+        Installed <span class="mono">v{currentVersion}</span> · {update?.platform_label ?? 'Desktop Release'}
+        {#if update?.update_available && update.asset_size}
+          · <span class="mono">{formatBytes(update.asset_size)}</span>
+        {/if}
+      </div>
     </div>
-    <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-      <label class="toggle-inline" style="font-size:12px;">
-        <input type="checkbox" checked={settingsView.autoUpdateCheck} onchange={(event) => emit('ms-settings-auto-update', { enabled: event.currentTarget.checked })} />
-        <span>Check on launch</span>
-      </label>
+
+    <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
       {#if canDownload}
         <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.updateDownloading} onclick={() => emit('ms-settings-download-update', { autoInstall: true })}>
           {#if settingsView.updateDownloading}
@@ -99,29 +215,48 @@
           {:else}Update &amp; Restart{/if}
         </button>
       {/if}
-      <div class="update-more-wrap">
-        <button class="btn btn-secondary btn-sm" type="button" aria-expanded={updateMenuOpen} onclick={(event) => { event.stopPropagation(); updateMenuOpen = !updateMenuOpen; }}>More ▾</button>
-        {#if updateMenuOpen}
-          <div class="update-more-menu" role="menu" tabindex="-1">
-            <button class="update-more-item" type="button" role="menuitem" disabled={settingsView.updateChecking} onclick={() => { updateMenuOpen = false; emit('ms-settings-check-updates'); }}>{settingsView.updateChecking ? 'Checking…' : 'Check Now'}</button>
-            {#if canDownload && !settingsView.updateDownloading}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-download-update', { autoInstall: false }); }}>Open Installer</button>{/if}
-            {#if settingsView.updateDownloadedPath}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-reveal-update'); }}>Reveal Installer</button>{/if}
-            <button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-open-releases'); }}>GitHub Releases ↗</button>
-          </div>
-        {/if}
-      </div>
+      <button
+        class="btn btn-secondary btn-sm"
+        type="button"
+        disabled={settingsView.updateChecking}
+        onclick={() => emit('ms-settings-check-updates')}
+      >
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <polyline points="21 3 21 9 15 9" />
+        </svg>
+        <span>{settingsView.updateChecking ? 'Checking…' : 'Check Now'}</span>
+      </button>
+      <button
+        class="btn btn-secondary btn-sm icon-only-btn"
+        type="button"
+        title="View releases on GitHub"
+        aria-label="View releases on GitHub"
+        onclick={() => emit('ms-settings-open-releases')}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.77.11 3.06.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.4-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
+        </svg>
+      </button>
+      {#if hasExtraUpdateActions}
+        <div class="update-more-wrap">
+          <button class="btn btn-secondary btn-sm icon-only-btn" type="button" title="More update options" aria-label="More update options" aria-expanded={updateMenuOpen} onclick={(event) => { event.stopPropagation(); updateMenuOpen = !updateMenuOpen; }}>⋯</button>
+          {#if updateMenuOpen}
+            <div class="update-more-menu" role="menu" tabindex="-1">
+              {#if canDownload && !settingsView.updateDownloading}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-download-update', { autoInstall: false }); }}>Open Installer</button>{/if}
+              {#if settingsView.updateDownloadedPath}<button class="update-more-item" type="button" role="menuitem" onclick={() => { updateMenuOpen = false; emit('ms-settings-reveal-update'); }}>Reveal Installer</button>{/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
   </div>
-  <div>
-    {#if settingsView.updateChecking}<span>Checking GitHub Releases…</span>
-    {:else if settingsView.updateError}<span style="color:var(--err);">{settingsView.updateError}</span>
-    {:else if settingsView.updateStatusMessage}<span style="color:var(--ok);font-weight:600;">{settingsView.updateStatusMessage}</span>
-    {:else if update?.update_available}<span style="color:var(--ok);font-weight:600;">Update available: {update.tag_name}{#if update.asset_size}<span class="muted"> ({formatBytes(update.asset_size)} · {update.platform_label})</span>{/if}</span>
-    {:else if update}<span style="color:var(--ok);">You are up to date (v{currentVersion}).</span>
-    {:else}<span class="muted">Checking GitHub Releases…</span>{/if}
-  </div>
+
+  {#if settingsView.updateError}
+    <div style="color:var(--err);font-size:12px;margin-top:8px;">{settingsView.updateError}</div>
+  {/if}
   {#if settingsView.updateDownloading && progress}
-    <div style="margin-top:8px;">
+    <div style="margin-top:10px;">
       <div class="muted" style="font-size:12px;">
         {#if progress.status === 'preparing'}Preparing bundle &amp; stripping quarantine attributes for {update?.asset_name ?? ''}…
         {:else if progress.status === 'installing'}Applying update and restarting Media Shack…
@@ -130,8 +265,21 @@
       <div class="update-progress-track"><div class="update-progress-fill" style={`width:${percent?.toFixed(1) ?? 35}%;`}></div></div>
     </div>
   {/if}
-  {#if settingsView.updateDownloadedPath && !settingsView.updateDownloading}<div class="muted" style="font-size:12px;margin-top:6px;">Saved to <span class="mono">{settingsView.updateDownloadedPath}</span></div>{/if}
-  {#if update?.update_available && update.release_notes}<div class="update-release-notes">{update.release_notes}</div>{/if}
+  {#if settingsView.updateDownloadedPath && !settingsView.updateDownloading}
+    <div class="muted" style="font-size:12px;margin-top:8px;">Saved to <span class="mono">{settingsView.updateDownloadedPath}</span></div>
+  {/if}
+  {#if update?.update_available && update.release_notes}
+    <div class="update-release-notes">{update.release_notes}</div>
+  {/if}
+
+  <div class="hairline-h" style="margin:12px 0 10px;"></div>
+  <label class="check-row-card" style="cursor:pointer;">
+    <div class="min-w-0">
+      <div class="check-title">Check for updates on launch</div>
+      <div class="check-sub">Automatically check for new releases when Media Shack starts</div>
+    </div>
+    <input type="checkbox" class="switch-chk" checked={settingsView.autoUpdateCheck} onchange={(event) => emit('ms-settings-auto-update', { enabled: event.currentTarget.checked })} />
+  </label>
 </div>
 
 <div class="card-panel">

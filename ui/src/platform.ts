@@ -30,12 +30,20 @@ import {
   type SettingsOcrDetection,
   type SettingsUpdateCheck,
   type SettingsUpdateProgress,
+  type WindowGlassStyle,
+  type WindowMaterialMode,
 } from './settings-view.svelte';
 import { duplicateView, setDuplicateFrame, setDuplicateGroups, setDuplicateLoadError, clearDuplicateFrames } from './duplicate-view.svelte';
 import { setIntegrityHistory, setRepairDiagnosis, setRepairResult, type IntegrityHistory as IntegrityHistoryRecord, type RepairDiagnosis, type RepairResult as RepairResultData } from './repair-view.svelte';
 import { setTasksView, type CacheStats, type ResourceBudgets, type TaskRecord } from './tasks-view.svelte';
 
 type AccentName = 'neutral' | 'amber' | 'sage' | 'custom';
+interface WindowMaterialInfo {
+  platform: string;
+  macos_major: number | null;
+  supports_blur: boolean;
+  supports_liquid_glass: boolean;
+}
 
 type CatalogEntry = LibraryItem & { asset_id: string; file_key: string; tags: Array<LibraryItem['tags'][number]> };
 interface AssetDetail { entry: CatalogEntry; relationships: Array<{ relationship_type: string }>; ocr_snippets: string[]; }
@@ -363,6 +371,83 @@ export function startPlatform() {
       if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
     });
   }
+
+  // Window material & transparency management (macOS Classic Blur & macOS 26+ Liquid Glass)
+  const savedMaterial = localStorage.getItem("ms_window_material") || "opaque";
+  let currentWindowMaterial: WindowMaterialMode = (["opaque", "blur", "liquid_glass"].includes(savedMaterial) ? savedMaterial : "opaque") as WindowMaterialMode;
+  const savedGlassStyle = localStorage.getItem("ms_glass_style") || "regular";
+  let currentGlassStyle: WindowGlassStyle = (savedGlassStyle === "clear" ? "clear" : "regular");
+  const clampPct = (val: number, fallback: number): number => (Number.isFinite(val) ? Math.max(0, Math.min(100, Math.round(val))) : fallback);
+  let currentTitlebarTransparency = clampPct(Number(localStorage.getItem("ms_titlebar_transparency") ?? 65), 65);
+  let currentBgTransparency = clampPct(Number(localStorage.getItem("ms_bg_transparency") ?? 25), 25);
+  let windowMaterialCaps: WindowMaterialInfo = { platform: "", macos_major: null, supports_blur: false, supports_liquid_glass: false };
+
+  function applyTransparencyCssVars() {
+    const st = document.documentElement.style;
+    const tbAlpha = (100 - currentTitlebarTransparency) / 100;
+    const bgAlpha = (100 - currentBgTransparency) / 100;
+    st.setProperty("--ms-titlebar-alpha", tbAlpha.toFixed(3));
+    st.setProperty("--ms-surface-alpha", bgAlpha.toFixed(3));
+    updateSettingsView({
+      titlebarTransparency: currentTitlebarTransparency,
+      bgTransparency: currentBgTransparency,
+    });
+  }
+
+  async function applyWindowMaterial(mode: WindowMaterialMode, glassStyle: WindowGlassStyle = currentGlassStyle) {
+    currentWindowMaterial = mode;
+    currentGlassStyle = glassStyle;
+    localStorage.setItem("ms_window_material", mode);
+    localStorage.setItem("ms_glass_style", glassStyle);
+    applyTransparencyCssVars();
+    try {
+      const effective = await invoke<string>("set_window_material", { mode, glassStyle });
+      const resolvedMode: WindowMaterialMode =
+        effective === "liquid_glass" || effective === "blur" ? effective : "opaque";
+      currentWindowMaterial = resolvedMode;
+      if (resolvedMode === "opaque") {
+        document.documentElement.removeAttribute("data-backdrop");
+      } else {
+        document.documentElement.setAttribute("data-backdrop", resolvedMode);
+      }
+      updateSettingsView({
+        windowMaterial: resolvedMode,
+        windowGlassStyle: currentGlassStyle,
+      });
+    } catch (err) {
+      console.warn("set_window_material failed:", err);
+      document.documentElement.removeAttribute("data-backdrop");
+      currentWindowMaterial = "opaque";
+      updateSettingsView({ windowMaterial: "opaque" });
+    }
+  }
+
+  applyTransparencyCssVars();
+  void invoke<WindowMaterialInfo>("get_window_material_info")
+    .then((info) => {
+      windowMaterialCaps = info;
+      updateSettingsView({
+        windowMaterialPlatform: info.platform,
+        windowMaterialMacosMajor: info.macos_major,
+        supportsBlur: info.supports_blur,
+        supportsLiquidGlass: info.supports_liquid_glass,
+      });
+      if (info.supports_blur || info.supports_liquid_glass) {
+        const initialMode: WindowMaterialMode =
+          currentWindowMaterial === "liquid_glass" && !info.supports_liquid_glass
+            ? "blur"
+            : currentWindowMaterial;
+        if (initialMode !== "opaque") {
+          void applyWindowMaterial(initialMode, currentGlassStyle);
+        } else {
+          updateSettingsView({ windowMaterial: "opaque", windowGlassStyle: currentGlassStyle });
+        }
+      } else {
+        document.documentElement.removeAttribute("data-backdrop");
+        updateSettingsView({ windowMaterial: "opaque" });
+      }
+    })
+    .catch(() => {});
 
   // Primary navigation (Resource Tabs + Settings)
   const openSettingsTabBtn = $("btn-open-settings-tab");
@@ -1772,6 +1857,27 @@ export function startPlatform() {
   window.addEventListener("ms-settings-accent", (event) => {
     const { accent, hex } = (event as CustomEvent<{ accent: AccentName; hex?: string }>).detail;
     applyAccent(accent, hex ?? null);
+  });
+  window.addEventListener("ms-settings-window-material", (event) => {
+    const { mode } = (event as CustomEvent<{ mode: WindowMaterialMode }>).detail;
+    if (mode === "liquid_glass" && !windowMaterialCaps.supports_liquid_glass) return;
+    void applyWindowMaterial(mode, currentGlassStyle);
+  });
+  window.addEventListener("ms-settings-glass-style", (event) => {
+    const { style } = (event as CustomEvent<{ style: WindowGlassStyle }>).detail;
+    void applyWindowMaterial(currentWindowMaterial, style);
+  });
+  window.addEventListener("ms-settings-transparency", (event) => {
+    const detail = (event as CustomEvent<{ titlebarTransparency?: number; bgTransparency?: number }>).detail;
+    if (typeof detail.titlebarTransparency === "number") {
+      currentTitlebarTransparency = clampPct(detail.titlebarTransparency, currentTitlebarTransparency);
+      localStorage.setItem("ms_titlebar_transparency", String(currentTitlebarTransparency));
+    }
+    if (typeof detail.bgTransparency === "number") {
+      currentBgTransparency = clampPct(detail.bgTransparency, currentBgTransparency);
+      localStorage.setItem("ms_bg_transparency", String(currentBgTransparency));
+    }
+    applyTransparencyCssVars();
   });
   window.addEventListener("ms-settings-auto-update", (event) => {
     state.autoUpdateCheck = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;

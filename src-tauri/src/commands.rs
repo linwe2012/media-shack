@@ -5122,3 +5122,106 @@ pub async fn revert_jobs_to_original(
     .await
     .map_err(|e| format!("revert_jobs_to_original task failed: {e}"))?
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WindowMaterialInfo {
+    pub platform: String,
+    pub macos_major: Option<u32>,
+    pub supports_blur: bool,
+    pub supports_liquid_glass: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_major_version() -> Option<u32> {
+    static MACOS_MAJOR: OnceLock<Option<u32>> = OnceLock::new();
+    *MACOS_MAJOR.get_or_init(|| {
+        let output = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let ver = String::from_utf8_lossy(&output.stdout);
+        ver.trim().split('.').next()?.parse::<u32>().ok()
+    })
+}
+
+#[tauri::command]
+pub fn get_window_material_info() -> WindowMaterialInfo {
+    #[cfg(target_os = "macos")]
+    {
+        let macos_major = detect_macos_major_version();
+        let supports_liquid_glass = macos_major.map(|v| v >= 26).unwrap_or(false);
+        WindowMaterialInfo {
+            platform: "macos".to_string(),
+            macos_major,
+            supports_blur: true,
+            supports_liquid_glass,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WindowMaterialInfo {
+            platform: std::env::consts::OS.to_string(),
+            macos_major: None,
+            supports_blur: false,
+            supports_liquid_glass: false,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn set_window_material(
+    window: tauri::WebviewWindow,
+    mode: String,
+    glass_style: Option<String>,
+) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use window_vibrancy::{
+            apply_liquid_glass, apply_vibrancy, clear_liquid_glass, clear_vibrancy,
+            LiquidGlassOptions, NSGlassEffectViewStyle, NSVisualEffectMaterial,
+        };
+
+        let _ = clear_liquid_glass(&window);
+        let _ = clear_vibrancy(&window);
+
+        match mode.as_str() {
+            "opaque" => Ok("opaque".to_string()),
+            "blur" => {
+                apply_vibrancy(&window, NSVisualEffectMaterial::UnderWindowBackground, None, None)
+                    .map_err(|e| format!("Failed applying macOS blur: {e}"))?;
+                Ok("blur".to_string())
+            }
+            "liquid_glass" => {
+                let supports_glass = detect_macos_major_version()
+                    .map(|v| v >= 26)
+                    .unwrap_or(false);
+                if supports_glass {
+                    let style = match glass_style.as_deref() {
+                        Some("clear") => NSGlassEffectViewStyle::Clear,
+                        _ => NSGlassEffectViewStyle::Regular,
+                    };
+                    let options = LiquidGlassOptions::new(style);
+                    match apply_liquid_glass(&window, options) {
+                        Ok(()) => return Ok("liquid_glass".to_string()),
+                        Err(_) => {
+                            // Fall back cleanly to classic macOS vibrancy if Liquid Glass fails
+                        }
+                    }
+                }
+                apply_vibrancy(&window, NSVisualEffectMaterial::UnderWindowBackground, None, None)
+                    .map_err(|e| format!("Failed applying macOS blur fallback: {e}"))?;
+                Ok("blur".to_string())
+            }
+            other => Err(format!("Unsupported window material: {other}")),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&window, &mode, &glass_style);
+        Ok("opaque".to_string())
+    }
+}
+

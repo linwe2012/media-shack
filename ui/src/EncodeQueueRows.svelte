@@ -186,7 +186,7 @@
           {#if !compact}<span class="col-resize-handle" data-resize-col={key} title="Drag to resize · Double-click to reset widths"></span>{/if}
         </th>
       {/each}
-      {#if compact}<th>Actions</th>{:else}<th style="width:185px;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
+      {#if compact}<th>Actions</th>{:else}<th style="width:268px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
   {#each rowGroups as group, groupIndex (groupIndex)}
@@ -246,7 +246,7 @@
               <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
             {/each}
           {:else}
-            <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:3px;">
+            <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;">
               {#each row.actions as action (action.id)}
                 <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
               {/each}

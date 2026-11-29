@@ -46,10 +46,6 @@
           <span id="lbl-update-pill" style="position:relative;z-index:1;">Update &amp; Restart</span>
         </button>
 
-        <button id="btn-toggle-inspector" class="btn btn-sm panel-toggle-btn" type="button" title="Toggle Inspector Panel" aria-expanded="true">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
-          <span>Panel</span>
-        </button>
 
         <button id="btn-open-settings-tab" class="btn btn-sm panel-toggle-btn" type="button" title="Open Settings Tab (Theme, Accent, Updates, FFmpeg, Privacy)">
           <SettingsIcon />
@@ -97,11 +93,6 @@
               <span>Folder</span>
             </button>
           </div>
-
-          <button id="btn-preview-15s" class="btn btn-secondary btn-sm" class:hidden={!actions.showPreview} type="button" title="Encode &amp; compare a 15-second sample for selected file">
-            <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.347a1.125 1.125 0 0 1 0 1.972l-11.54 6.347a1.125 1.125 0 0 1-1.667-.986V5.653Z"/></svg>
-            <span>Preview 15s</span>
-          </button>
         </div>
 
         <div class="action-bar-right">
@@ -114,17 +105,20 @@
           </div>
           <button id="btn-counts-filter" class="counts-pill hidden" type="button"><span id="lbl-counts">0 ready</span></button>
 
-          <button id="btn-forward-tab" class="btn btn-secondary btn-sm forward-btn" disabled={actions.forwardDisabled} type="button" title="Forward items or outputs from this tab to another tab">
-            <span>Forward</span>
-            <span id="forward-tab-count" class="tab-count-pill" class:hidden={actions.forwardCount === 0}>{actions.forwardCount}</span>
-            <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3"/></svg>
+          <button id="btn-forward-tab" class="btn btn-secondary btn-sm action-icon-btn" disabled={actions.forwardDisabled} type="button" aria-label={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected` : "Forward selected items"} title={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected item${actions.forwardCount === 1 ? "" : "s"} to another tab` : "Select items to forward to another tab"}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
           </button>
 
-          <button id="btn-view-encode-stats" class="btn btn-secondary btn-sm" class:hidden={!actions.statsLabel} class:active={actions.statsActive} type="button" title="View Encoding Format &amp; File Size Distribution">{actions.statsLabel || "Stats & Graphs"}</button>
+          <button id="btn-view-encode-stats" class="btn btn-secondary btn-sm action-icon-btn" class:hidden={!actions.statsLabel} class:active={actions.statsActive} aria-pressed={actions.statsActive} aria-label={actions.statsActive ? "Back to Video List" : "Stats & Graphs"} type="button" title={actions.statsActive ? "Back to Video List" : "Stats & Graphs"}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+          </button>
           <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
           <button id="btn-pause-after" class="btn btn-sm btn-warn-outline" class:hidden={!actions.pauseLabel} type="button">{actions.pauseLabel}</button>
           <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel} type="button">Cancel file</button>
           <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} type="button">{actions.startLabel}</button>
+          <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+          </button>
         </div>
       </section>
 
@@ -528,7 +522,22 @@
     <!-- VIEW: SETTINGS, UPDATES, OCR REVIEW & BACKUP                       -->
     <!-- ================================================================== -->
     <div id="view-settings" class="nav-view hidden">
-      <div id="settings-workspace" class="panel-workspace"></div>
+      <section class="action-bar settings-action-bar" aria-label="Settings Header">
+        <div class="action-bar-left">
+          <strong style="font-size:13.5px;">Settings</strong>
+          <span class="muted" style="font-size:12px;">Appearance, backdrop, updates, local tools, and privacy</span>
+        </div>
+        <div class="action-bar-right">
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            onclick={() => window.dispatchEvent(new CustomEvent('ms-settings-back'))}
+          >← Back to Resource Tabs</button>
+        </div>
+      </section>
+      <div class="settings-scroll-body">
+        <div id="settings-workspace" class="panel-workspace settings-workspace-inner"></div>
+      </div>
     </div>
 
     <!-- Footer Status -->

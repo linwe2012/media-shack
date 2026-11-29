@@ -27,14 +27,23 @@
           </svg>
         </span>
         <span class="tab-label">{tab.name}</span>
-        {#if tab.progress !== null}
-          <span class="tab-prog-pill" data-tab-prog-pct title={`${tab.count} items · Total queue progress ${tab.progress.toFixed(1)}%`}>
-            {Math.round(tab.progress)}%
-          </span>
-        {:else}
+        {#if tab.progress === null}
           <span class="tab-count-pill">{tab.count}</span>
         {/if}
       </button>
+
+      {#if tab.progress !== null}
+        <button
+          type="button"
+          class="tab-prog-pill"
+          data-tab-prog-pct
+          title={`Open Queue · ${tab.count} items · Total queue progress ${tab.progress.toFixed(1)}%`}
+          onmousedown={(e) => e.stopPropagation()}
+          onclick={(e) => { e.stopPropagation(); tab.openQueue ? tab.openQueue() : tab.select(); }}
+        >
+          {Math.round(tab.progress)}%
+        </button>
+      {/if}
 
       {#if tab.close}
         <button type="button" class="tab-close" title="Close tab" onmousedown={(e) => e.stopPropagation()} onclick={tab.close}>

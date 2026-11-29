@@ -1,10 +1,11 @@
 [package]
 name = "media-shack"
-version = "0.3.32"
+version = "0.3.33"
 description = "Media Shack — overnight local video archiving and remuxing desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"
 rust-version = "1.90"
+default-run = "media-shack"
 
 [lib]
 name = "media_shack_lib"
@@ -22,7 +23,7 @@ path = "src/bin/video_recover.rs"
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2.12", features = [] }
+tauri = { version = "2.12", features = ["macos-private-api"] }
 tauri-plugin-decorum = "1.1"
 tauri-plugin-dialog = "2.7"
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +40,9 @@ regex = "1"
 rayon = "1.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ureq = { version = "2.10", features = ["json"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+window-vibrancy = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

@@ -225,7 +225,7 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, file: 300, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 185, actions: 185 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, file: 280, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 215, actions: 268 };
   const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
@@ -247,7 +247,7 @@ export function startApp() {
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
-  let encodeColWidths = loadColWidths("ms_encode_col_widths_v1", ENCODE_COL_DEFAULTS);
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v2", ENCODE_COL_DEFAULTS);
   let queueColWidths = loadColWidths("ms_queue_col_widths_v2", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
@@ -673,6 +673,31 @@ export function startApp() {
             renderTabs();
           }
         },
+        openQueue: () => {
+          if (currentPlatformView !== "transcode") {
+            window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
+          }
+          setActiveEncodeSubView(q, "queue");
+          if (snapshot && q.id !== snapshot.active_queue_id) {
+            pendingActiveQueueId = q.id;
+            snapshot.active_queue_id = q.id;
+            rebuildSourceLookups();
+            const tabJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
+            if (!selectedJobId || !tabJobs.some((j) => j.id === selectedJobId)) {
+              selectedJobId = tabJobs[0]?.id || null;
+            }
+            applySavedTabFilters(q.id);
+            renderAll();
+            invoke("select_queue_tab", { queueId: q.id }).catch((err) => {
+              if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
+              showToast(String(err), "warn");
+            });
+          } else {
+            renderWorkspace();
+            renderActionBar();
+            renderTabs();
+          }
+        },
         rename: () => {
           openPromptModal("Rename Resource Tab", "Tab name:", q.name, async (name: string) => {
             await invoke("rename_queue_tab", { queueId: q.id, name });
@@ -738,8 +763,8 @@ export function startApp() {
     return {
       startDisabled: ready === 0,
       startLabel: ready > 0
-        ? `Add ${ready} to Queue`
-        : probing > 0 ? `Waiting Stats (${probing})…` : "Select Videos to Queue",
+        ? `Start (${ready})`
+        : probing > 0 ? `Waiting Stats (${probing})…` : "Start",
     };
   }
 
@@ -751,8 +776,8 @@ export function startApp() {
     const actions = defaultActions();
     actions.mode = mode;
     actions.showPreview = (mode === "explore" || mode === "encode") && jobs.length > 0;
-    actions.forwardDisabled = jobs.length === 0;
     actions.forwardCount = getDefaultForwardPlan(q, jobs).jobIds.length;
+    actions.forwardDisabled = actions.forwardCount === 0;
 
     if (mode === "encode") {
       const tabQueued = jobs.filter(isQueuedJob);
@@ -996,7 +1021,7 @@ export function startApp() {
         persistActiveTabFiltersIfChanged(q);
         renderExploreView(q, jobs);
       },
-      renderStats: (container) => renderStatsGraphView(container, q, sorted.map(({ job }) => job), { mode: "explore" }),
+      renderStats: (container) => renderStatsGraphView(container, q, sorted.map(({ job }) => job), { mode: "explore", totalUnfiltered: jobs.length }),
     };
     chromeState.forwardReady = exploreViewMode === "list" && (compress.length || repair.length) ? {
       compress: compress.length,
@@ -1014,7 +1039,8 @@ export function startApp() {
     const doneJobs = batchJobs.filter((j) => ["completed", "below_savings_target"].includes(j.status));
     const completedJobs = batchJobs.filter((j) => j.status === "completed");
     const waitingJobs = batchJobs.filter((j) => ["queued", "ready", "probing"].includes(j.status));
-    const failedCount = batchJobs.filter((j) => ["failed", "interrupted", "needs_attention", "canceled"].includes(j.status)).length;
+    const warnJobs = batchJobs.filter((j) => ["failed", "interrupted", "needs_attention", "canceled"].includes(j.status));
+    const failedCount = warnJobs.length;
     const activeJob = (prog && batchJobs.find((j) => j.id === prog.job_id))
       || batchJobs.find((j) => ["encoding", "verifying", "publishing"].includes(j.status))
       || null;
@@ -1050,10 +1076,18 @@ export function startApp() {
 
     const totalBytes = batchJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const doneBytes = doneJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
+    const warnBytes = warnJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const activeFracBytes = activeJob ? (activeJob.input_bytes || 0) * (curPct / 100) : 0;
-    const totPct = totalBytes > 0
-      ? Math.min(100, ((doneBytes + activeFracBytes) / totalBytes) * 100)
+    const totOkPct = totalBytes > 0
+      ? Math.min(100, (doneBytes / totalBytes) * 100)
       : (batchJobs.length > 0 ? (doneJobs.length / batchJobs.length) * 100 : 0);
+    const totActivePct = totalBytes > 0
+      ? Math.min(Math.max(0, 100 - totOkPct), (activeFracBytes / totalBytes) * 100)
+      : 0;
+    const totWarnPct = totalBytes > 0
+      ? Math.min(Math.max(0, 100 - totOkPct - totActivePct), (warnBytes / totalBytes) * 100)
+      : (batchJobs.length > 0 ? Math.min(Math.max(0, 100 - totOkPct), (warnJobs.length / batchJobs.length) * 100) : 0);
+    const totPct = Math.min(100, totOkPct + totActivePct);
     const totTitle = `${doneJobs.length} / ${batchJobs.length} videos · ${fmtBytes(doneBytes + activeFracBytes)} / ${fmtBytes(totalBytes)}`;
     const totStat = `${totPct.toFixed(1)}%`;
 
@@ -1072,13 +1106,20 @@ export function startApp() {
       }
     }
 
+    const allCleanDone = !activeJob && waitingJobs.length === 0 && failedCount === 0 && completedJobs.length > 0;
+    const curTone = allCleanDone ? "is-ok" : "";
+
     return {
       activeJob,
       completedJobs,
       curPct,
       curTitle,
       curStat,
+      curTone,
       totPct,
+      totOkPct,
+      totActivePct,
+      totWarnPct,
       totTitle,
       totStat,
       summaryText,
@@ -1090,11 +1131,12 @@ export function startApp() {
     if (!m) return "";
     const inQueuePage = Boolean(opts.inQueuePage);
     return `
-      <div class="dual-progress-card ${inQueuePage ? "in-queue-page" : ""}" data-dual-prog-card>
+      <div class="dual-progress-card ${inQueuePage ? "in-queue-page" : "is-clickable"}" data-dual-prog-card ${inQueuePage ? "" : `role="button" tabindex="0" title="Click to open Queue page"`}>
         <div class="dual-prog-header">
           <div class="inline-row" style="gap:8px;min-width:0;flex-wrap:wrap;">
             <strong>${m.activeJob ? "Encoding Queue Active" : m.completedJobs.length > 0 ? "Queue Progress" : "Queue Ready"}</strong>
             ${m.summaryText ? `<span class="muted tabular-nums" data-dual-summary>${escapeHtml(m.summaryText)}</span>` : ""}
+            ${inQueuePage ? "" : `<span class="dual-prog-open-hint">Open Queue →</span>`}
           </div>
           <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
             ${m.activeJob && !inQueuePage ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-live>Live</button>` : ""}
@@ -1108,14 +1150,14 @@ export function startApp() {
               <span class="truncate" style="min-width:0;" title="${escapeHtml(m.curTitle)}"><strong>Current Video:</strong> <span data-dual-cur-title>${escapeHtml(m.curTitle)}</span></span>
               <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-cur-stat>${escapeHtml(m.curStat)}</span>
             </div>
-            <div class="dual-prog-track"><div class="dual-prog-fill" data-dual-cur-fill style="width:${m.curPct.toFixed(1)}%"></div></div>
+            <div class="dual-prog-track"><div class="dual-prog-fill ${m.curTone}" data-dual-cur-fill style="width:${m.curPct.toFixed(1)}%"></div></div>
           </div>`}
           <div class="dual-prog-item">
             <div class="dual-prog-row">
               <span class="truncate" style="min-width:0;"><strong>Total Progress:</strong> <span data-dual-tot-title>${escapeHtml(m.totTitle)}</span></span>
               <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-tot-stat>${escapeHtml(m.totStat)}</span>
             </div>
-            <div class="dual-prog-track"><div class="dual-prog-fill is-total" data-dual-tot-fill style="width:${m.totPct.toFixed(1)}%"></div></div>
+            <div class="dual-prog-track is-segmented"><div class="dual-prog-seg is-ok" data-dual-tot-ok style="width:${m.totOkPct.toFixed(2)}%"></div><div class="dual-prog-seg is-active" data-dual-tot-active style="width:${m.totActivePct.toFixed(2)}%"></div><div class="dual-prog-seg is-warn" data-dual-tot-warn style="width:${m.totWarnPct.toFixed(2)}%"></div></div>
           </div>
         </div>
       </div>
@@ -1126,6 +1168,25 @@ export function startApp() {
     if (!rootEl) return;
     const m = computeDualProgressMetrics(q, jobs, prog);
     if (!m) return;
+    const card = queryHtml(rootEl, "[data-dual-prog-card]");
+    if (card && card.classList.contains("is-clickable")) {
+      const openQueuePage = () => {
+        setActiveEncodeSubView(q, "queue");
+        renderWorkspace();
+        renderActionBar();
+      };
+      card.addEventListener("click", (ev) => {
+        if (asElement(ev.target)?.closest("button, a, input, select")) return;
+        openQueuePage();
+      });
+      card.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          if (asElement(ev.target)?.closest("button, a, input, select")) return;
+          ev.preventDefault();
+          openQueuePage();
+        }
+      });
+    }
     queryHtml(rootEl, "[data-dual-live]")?.addEventListener("click", () => {
       if (m.activeJob) openLivePreviewModal(m.activeJob.id);
     });
@@ -1144,13 +1205,20 @@ export function startApp() {
       const cFill = queryHtml(card, "[data-dual-cur-fill]");
       const tTitle = queryHtml(card, "[data-dual-tot-title]");
       const tStat = queryHtml(card, "[data-dual-tot-stat]");
-      const tFill = queryHtml(card, "[data-dual-tot-fill]");
+      const tOk = queryHtml(card, "[data-dual-tot-ok]");
+      const tAct = queryHtml(card, "[data-dual-tot-active]");
+      const tWarn = queryHtml(card, "[data-dual-tot-warn]");
       if (cTitle) cTitle.textContent = m.curTitle;
       if (cStat) cStat.textContent = m.curStat;
-      if (cFill) cFill.style.width = `${m.curPct.toFixed(1)}%`;
+      if (cFill) {
+        cFill.style.width = `${m.curPct.toFixed(1)}%`;
+        cFill.className = `dual-prog-fill ${m.curTone}`.trim();
+      }
       if (tTitle) tTitle.textContent = m.totTitle;
       if (tStat) tStat.textContent = m.totStat;
-      if (tFill) tFill.style.width = `${m.totPct.toFixed(1)}%`;
+      if (tOk) tOk.style.width = `${m.totOkPct.toFixed(2)}%`;
+      if (tAct) tAct.style.width = `${m.totActivePct.toFixed(2)}%`;
+      if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
     });
   }
 
@@ -1715,7 +1783,7 @@ export function startApp() {
 
       <div>
         <div class="fr-sec-head">
-          <span class="fr-sec-label">Encodings in Queue (Multi-Select)</span>
+          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/></svg>Encodings in Queue</span>
           <div class="fr-quick-links">
             <button type="button" class="fr-qlink ${encodeFilters.selectedCodecs.size === 0 && encodeFilters.codec === "all" ? "active" : ""}" data-fr-codec-quick="all">Any</button>
             <span>·</span>
@@ -1726,7 +1794,7 @@ export function startApp() {
           ${codecEntries.map(([name, cnt]) => {
             const active = encodeFilters.selectedCodecs.has(name);
             return `
-              <button type="button" class="fr-codec-chip ${active ? "active" : ""}" data-fr-codec="${escapeHtml(name)}">
+              <button type="button" class="fr-codec-chip ${active ? "active" : ""} ${cnt === 0 && !active ? "is-empty" : ""}" data-fr-codec="${escapeHtml(name)}">
                 <span class="fr-chk-box" aria-hidden="true">${active ? "✓" : ""}</span>
                 <span>${escapeHtml(name)}</span>
                 <span class="fr-codec-cnt">(${cnt})</span>
@@ -1738,9 +1806,32 @@ export function startApp() {
 
       <div class="fr-divider"></div>
 
+      <div>
+        <div class="fr-sec-head">
+          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>Job Status</span>
+        </div>
+        <div class="fr-preset-row">
+          ${([
+            ["all", "All", allJobs.length],
+            ["listed", "Ready", allJobs.filter((j) => !isQueuedJob(j) && j.status === "listed").length],
+            ["selected", "Selected", allJobs.filter((j) => isEncodeSelectableJob(j) && checkedJobIds.has(j.id)).length],
+            ["ready", "In Queue", allJobs.filter((j) => ["queued", "ready"].includes(j.status)).length],
+            ["completed", "Completed", allJobs.filter((j) => j.status === "completed").length],
+            ["needs_attention", "Needs Attention", allJobs.filter((j) => j.status === "needs_attention").length],
+            ["failed", "Failed / Interrupted", allJobs.filter((j) => ["failed", "interrupted", "canceled"].includes(j.status)).length],
+          ] as [string, string, number][])
+            .filter(([val, , cnt]) => val === "all" || cnt > 0 || encodeFilters.status === val)
+            .map(([val, lbl, cnt]) => `
+              <button type="button" class="fr-preset-btn ${val === "all" ? "is-any" : ""} ${encodeFilters.status === val ? "active" : ""}" data-fr-status="${val}">${lbl} <span class="fr-codec-cnt">(${cnt})</span></button>
+            `).join("")}
+        </div>
+      </div>
+
+      <div class="fr-divider"></div>
+
       <div class="fr-thresh-grid">
         <div class="fr-thresh-block">
-          <span class="fr-sec-label">File Size (Custom)</span>
+          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>File Size</span>
           <div class="fr-compound-input">
             <button type="button" id="fr-size-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.sizeOp)}</button>
             <input id="fr-size-val" class="fr-num-input" type="number" min="0" step="any" placeholder="Any" value="${escapeHtml(sizeValStr)}" />
@@ -1748,13 +1839,13 @@ export function startApp() {
           </div>
           <div class="fr-preset-row">
             ${[[0, "Any"], [500, "500 MB"], [1024, "1 GB"], [2560, "2.5 GB"], [5120, "5 GB"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${encodeFilters.minMb === v ? "active" : ""}" data-fr-size-preset="${v}">${lbl}</button>
+              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.minMb === v ? "active" : ""}" data-fr-size-preset="${v}">${lbl}</button>
             `).join("")}
           </div>
         </div>
 
         <div class="fr-thresh-block">
-          <span class="fr-sec-label">Bitrate (Custom)</span>
+          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>Bitrate</span>
           <div class="fr-compound-input">
             <button type="button" id="fr-mbps-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.bitrateOp)}</button>
             <input id="fr-mbps-val" class="fr-num-input" type="number" min="0" step="any" placeholder="Any" value="${escapeHtml(mbpsValStr)}" />
@@ -1762,13 +1853,13 @@ export function startApp() {
           </div>
           <div class="fr-preset-row">
             ${[[0, "Any"], [10, "10M"], [20, "20M"], [40, "40M"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${encodeFilters.minMbps === v ? "active" : ""}" data-fr-mbps-preset="${v}">${lbl}</button>
+              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.minMbps === v ? "active" : ""}" data-fr-mbps-preset="${v}">${lbl}</button>
             `).join("")}
           </div>
         </div>
 
         <div class="fr-thresh-block">
-          <span class="fr-sec-label">Resolution (Custom)</span>
+          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>Resolution</span>
           <div class="fr-compound-input">
             <button type="button" id="fr-res-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.resOp)}</button>
             <input id="fr-res-val" class="fr-num-input" type="number" min="0" step="60" placeholder="Any" value="${escapeHtml(resValStr)}" />
@@ -1776,13 +1867,13 @@ export function startApp() {
           </div>
           <div class="fr-preset-row">
             ${[[0, "Any"], [720, "720p"], [1080, "1080p"], [2160, "4K"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${encodeFilters.resHeight === v ? "active" : ""}" data-fr-res-preset="${v}">${lbl}</button>
+              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.resHeight === v ? "active" : ""}" data-fr-res-preset="${v}">${lbl}</button>
             `).join("")}
           </div>
         </div>
 
         <div class="fr-thresh-block">
-          <span class="fr-sec-label">Duration (Custom)</span>
+          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Duration</span>
           <div class="fr-compound-input">
             <button type="button" id="fr-dur-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.durOp)}</button>
             <input id="fr-dur-val" class="fr-num-input" type="number" min="0" step="any" placeholder="Any" value="${escapeHtml(durValStr)}" />
@@ -1790,7 +1881,7 @@ export function startApp() {
           </div>
           <div class="fr-preset-row">
             ${[[0, "Any"], [60, "1m"], [300, "5m"], [900, "15m"], [3600, "1h"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${encodeFilters.durSecs === v ? "active" : ""}" data-fr-dur-preset="${v}">${lbl}</button>
+              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.durSecs === v ? "active" : ""}" data-fr-dur-preset="${v}">${lbl}</button>
             `).join("")}
           </div>
         </div>
@@ -1869,6 +1960,14 @@ export function startApp() {
         encodeFilters.codec = "all";
         if (encodeFilters.selectedCodecs.has(c)) encodeFilters.selectedCodecs.delete(c);
         else encodeFilters.selectedCodecs.add(c);
+        refreshAll();
+      };
+    });
+
+    queryHtmlAll(dr, "[data-fr-status]").forEach((btn) => {
+      btn.onclick = () => {
+        const st = btn.getAttribute("data-fr-status") || "all";
+        encodeFilters.status = encodeFilters.status === st && st !== "all" ? "all" : st;
         refreshAll();
       };
     });
@@ -1993,14 +2092,7 @@ export function startApp() {
       file: { title: "Filter by Name", type: "search" },
       codec: {
         title: "Filter Codec",
-        field: "codec",
-        options: [
-          ["all", "All Codecs"],
-          ["non_modern", "Exclude HEVC & AV1"],
-          ["only_h264", "Only H.264 / AVC"],
-          ["only_legacy", "Only Legacy"],
-          ["modern_only", "HEVC / AV1 only"],
-        ],
+        type: "codec_multi",
       },
       res: {
         title: "Filter Resolution",
@@ -2155,6 +2247,48 @@ export function startApp() {
           </div>
         </div>
       `;
+    } else if (cfg.type === "codec_multi") {
+      const codecCounts = new Map<string, number>([["H.264", 0], ["AV1", 0], ["HEVC", 0], ["ProRes", 0]]);
+      for (const j of activeQueueJobs()) {
+        const c = canonicalCodecLabel(j);
+        if (!c) continue;
+        codecCounts.set(c, (codecCounts.get(c) || 0) + 1);
+      }
+      const entries = Array.from(codecCounts.entries())
+        .filter(([name, cnt]) => cnt > 0 || encodeFilters.selectedCodecs.has(name))
+        .sort((a, b) => b[1] - a[1]);
+      const presets: [string, string][] = [
+        ["all", "All Codecs"],
+        ["non_modern", "Exclude HEVC & AV1"],
+        ["modern_only", "HEVC / AV1 only"],
+      ];
+      pop.style.minWidth = "225px";
+      pop.innerHTML = `
+        <div class="col-filter-popover-title">Quick Presets</div>
+        ${presets.map(([val, lbl]) => {
+          const isAct = encodeFilters.selectedCodecs.size === 0 && encodeFilters.codec === val;
+          return `
+            <button type="button" class="col-filter-opt ${isAct ? "active" : ""}" data-pop-codec-preset="${val}">
+              <span>${escapeHtml(lbl)}</span>
+              <span>${isAct ? "✓" : ""}</span>
+            </button>
+          `;
+        }).join("")}
+        ${entries.length > 0 ? `
+          <div style="border-top:1px solid var(--border);margin:4px 0;padding-top:6px;">
+            <div class="col-filter-popover-title" style="margin-bottom:4px;">Encodings in Queue (Multi-Select)</div>
+            ${entries.map(([name, cnt]) => {
+              const checked = encodeFilters.selectedCodecs.has(name);
+              return `
+                <button type="button" class="col-filter-opt ${checked ? "active" : ""}" data-pop-codec-pick="${escapeHtml(name)}">
+                  <span class="inline-row" style="gap:7px;"><span class="fr-chk-box" aria-hidden="true">${checked ? "✓" : ""}</span><span>${escapeHtml(name)}</span></span>
+                  <span class="muted tabular-nums" style="font-size:11px;">(${cnt})</span>
+                </button>
+              `;
+            }).join("")}
+          </div>
+        ` : ""}
+      `;
     } else {
       const curVal = encodeFilters[cfg.field];
       pop.innerHTML = `<div class="col-filter-popover-title">${cfg.title}</div>` +
@@ -2285,6 +2419,28 @@ export function startApp() {
       nVal?.addEventListener("keydown", (e: KeyboardEvent) => {
         if (e.key === "Enter") { e.preventDefault(); applyCustomNum(); }
       });
+    } else if (cfg.type === "codec_multi") {
+      queryHtmlAll(pop, "[data-pop-codec-preset]").forEach((btn) => {
+        btn.onclick = () => {
+          encodeFilters.selectedCodecs.clear();
+          encodeFilters.codec = btn.getAttribute("data-pop-codec-preset") || "all";
+          closeColFilterPopover();
+          renderQueueList(activeQueue(), activeQueueJobs());
+          renderActionBar();
+        };
+      });
+      queryHtmlAll(pop, "[data-pop-codec-pick]").forEach((btn) => {
+        btn.onclick = () => {
+          const name = btn.getAttribute("data-pop-codec-pick");
+          if (!name) return;
+          encodeFilters.codec = "all";
+          if (encodeFilters.selectedCodecs.has(name)) encodeFilters.selectedCodecs.delete(name);
+          else encodeFilters.selectedCodecs.add(name);
+          renderQueueList(activeQueue(), activeQueueJobs());
+          renderActionBar();
+          openColFilterPopover("codec", anchorEl);
+        };
+      });
     } else {
       queryHtmlAll(pop, "[data-pop-val]").forEach((btn) => {
         btn.onclick = () => {
@@ -2341,25 +2497,29 @@ export function startApp() {
       const wrap = tbl.parentElement;
       const avail = wrap ? Math.floor(wrap.clientWidth) : 0;
       const raw: Record<string, number> = {};
+      let totalRaw = 0;
       for (const k of colKeys) {
         raw[k] = k === "chk" ? 36 : Math.max(56, Number(widthsMap[k] || defaultsMap[k] || 110));
+        totalRaw += raw[k];
       }
-      if (avail <= 240) {
+      if (avail <= 240 || avail < totalRaw) {
+        tbl.style.width = `${totalRaw}px`;
         colKeys.forEach((k) => {
           const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
           if (col) col.style.width = `${raw[k]}px`;
         });
         return;
       }
-      const fixedKeys = new Set<string>(["chk"]);
-      if (lockedKey && lockedKey !== "chk") fixedKeys.add(lockedKey);
+      tbl.style.width = "100%";
+      const fixedKeys = new Set<string>(["chk", "actions"]);
+      if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
       let fixedSum = 0;
       for (const k of fixedKeys) {
         if (k in raw) fixedSum += raw[k];
       }
       const flexKeys = colKeys.filter((k) => !fixedKeys.has(k));
       const flexRawSum = flexKeys.reduce((acc, k) => acc + raw[k], 0);
-      const targetFlex = Math.max(flexKeys.length * 48, avail - fixedSum);
+      const targetFlex = Math.max(flexRawSum, avail - fixedSum);
       const scale = flexRawSum > 0 ? targetFlex / flexRawSum : 1;
 
       let assigned = fixedSum;
@@ -2370,9 +2530,9 @@ export function startApp() {
         if (fixedKeys.has(k)) {
           w = raw[k];
         } else if (k === flexKeys[flexKeys.length - 1]) {
-          w = Math.max(48, avail - assigned);
+          w = Math.max(raw[k], avail - assigned);
         } else {
-          w = Math.max(48, Math.round(raw[k] * scale));
+          w = Math.max(raw[k], Math.round(raw[k] * scale));
           assigned += w;
         }
         col.style.width = `${w}px`;
@@ -2551,14 +2711,25 @@ export function startApp() {
     return encodeRowNodes.get(id) || null;
   }
 
-  function renderStatsGraphView(container: HTMLElement, q: QueueTab, jobs: JobRecord[], opts: { mode?: WorkspaceMode } = {}) {
+  let statsTopMode: "largest" | "bitrate" = "largest";
+
+  function renderStatsGraphView(container: HTMLElement, q: QueueTab, rawJobs: JobRecord[], opts: { mode?: WorkspaceMode; totalUnfiltered?: number } = {}) {
     if (!container) return;
+    const isEncodeMode = opts.mode !== "explore";
+    const sm = isEncodeMode ? compileEncodeSearchMatcher() : null;
+    const jobs = isEncodeMode ? rawJobs.filter((j) => encodeFilterColumnMatch(j, sm)) : rawJobs;
+    const unfilteredCount = opts.totalUnfiltered ?? rawJobs.length;
+    const isFiltered = jobs.length < unfilteredCount;
+
     const totalFiles = jobs.length;
     const totalBytes = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
     const probedJobs = jobs.filter((j) => Boolean(j.probe));
     const infos = jobs.map((j) => ({ job: j, info: jobVideoInfo(j), canon: canonicalCodecLabel(j) || "PENDING" }));
     const totalDur = infos.reduce((a, x) => a + (x.info.dur || 0), 0);
     const avgBrMbps = totalDur > 0 ? +(((totalBytes * 8) / totalDur) / 1_000_000).toFixed(1) : 0;
+    const peakBrMbps = infos.reduce((m, x) => Math.max(m, x.info.mbps || 0), 0);
+    const sortedBytes = jobs.map((j) => j.input_bytes || 0).sort((a, b) => a - b);
+    const medianBytes = sortedBytes.length > 0 ? sortedBytes[Math.floor(sortedBytes.length / 2)] : 0;
 
     const modernItems = infos.filter((x) => x.job.probe && isModernCodec(x.info.codec));
     const modernBytes = modernItems.reduce((a, x) => a + (x.job.input_bytes || 0), 0);
@@ -2629,17 +2800,82 @@ export function startApp() {
     }).filter((b) => b.count > 0);
     const maxBrBytes = Math.max(1, ...brBuckets.map((b) => b.bytes));
 
-    const topLargest = [...infos].sort((a, b) => (b.job.input_bytes || 0) - (a.job.input_bytes || 0)).slice(0, 8);
-    const maxTopBytes = Math.max(1, topLargest[0]?.job?.input_bytes || 1);
+    // 5. Duration distribution
+    const durDefs = [
+      { label: "< 1 min", min: 0.01, max: 60 },
+      { label: "1 – 5 min", min: 60, max: 300 },
+      { label: "5 – 15 min", min: 300, max: 900 },
+      { label: "15 – 60 min", min: 900, max: 3600 },
+      { label: "1h+", min: 3600, max: Infinity },
+    ];
+    const durBuckets = durDefs.map((d) => {
+      const items = infos.filter((x) => (x.info.dur || 0) >= d.min && (x.info.dur || 0) < d.max);
+      return { label: d.label, count: items.length, bytes: items.reduce((a, x) => a + (x.job.input_bytes || 0), 0) };
+    }).filter((b) => b.count > 0);
+    const maxDurBytes = Math.max(1, ...durBuckets.map((b) => b.bytes));
+
+    // 6. Containers & Technical Mix (10-bit/HDR, 60fps+, VFR, Audio codecs)
+    const extMap = new Map<string, { label: string; count: number; bytes: number }>();
+    const audioMap = new Map<string, number>();
+    let tenBitCount = 0;
+    let hdrCount = 0;
+    let highFpsCount = 0;
+    let vfrCount = 0;
+    const parseFps = (raw?: string | null): number => {
+      if (!raw) return 0;
+      const parts = raw.split("/");
+      if (parts.length === 2) {
+        const num = Number(parts[0]);
+        const den = Number(parts[1]);
+        return den > 0 ? num / den : 0;
+      }
+      return Number(raw) || 0;
+    };
+    for (const x of infos) {
+      const extMatch = (x.job.source_path || "").match(/\.([a-z0-9]+)$/i);
+      const ext = extMatch ? extMatch[1].toUpperCase() : "OTHER";
+      const cur = extMap.get(ext) || { label: ext, count: 0, bytes: 0 };
+      cur.count += 1;
+      cur.bytes += x.job.input_bytes || 0;
+      extMap.set(ext, cur);
+
+      const v = x.info.v;
+      if (v) {
+        if ((v.bit_depth && v.bit_depth >= 10) || /10(le|be)?$/i.test(v.pix_fmt || "")) tenBitCount += 1;
+        if (/smpte2084|arib-std-b67|bt2020/i.test(`${v.color_transfer || ""} ${v.color_primaries || ""}`)) hdrCount += 1;
+        const fps = parseFps(v.avg_frame_rate) || parseFps(v.r_frame_rate);
+        if (fps >= 50) highFpsCount += 1;
+        if (v.is_vfr) vfrCount += 1;
+      }
+      const aud = x.job.probe?.streams?.find((s) => s.codec_type === "audio");
+      if (aud?.codec_name) {
+        const ac = aud.codec_name.toUpperCase();
+        audioMap.set(ac, (audioMap.get(ac) || 0) + 1);
+      }
+    }
+    const extBuckets = Array.from(extMap.values()).sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+    const maxExtBytes = Math.max(1, ...extBuckets.map((b) => b.bytes));
+    const topAudio = Array.from(audioMap.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3);
+
+    const topItems = statsTopMode === "bitrate"
+      ? [...infos].filter((x) => x.info.mbps > 0).sort((a, b) => (b.info.mbps || 0) - (a.info.mbps || 0)).slice(0, 8)
+      : [...infos].sort((a, b) => (b.job.input_bytes || 0) - (a.job.input_bytes || 0)).slice(0, 8);
+    const maxTopVal = statsTopMode === "bitrate"
+      ? Math.max(1, topItems[0]?.info?.mbps || 1)
+      : Math.max(1, topItems[0]?.job?.input_bytes || 1);
 
     container.innerHTML = `
       <div class="stats-graph-wrap">
         <div class="summary-hero-card">
           <div>
-            <strong style="font-size:14px;">Collection Distribution &amp; Media Statistics · ${escapeHtml(q.name)}</strong>
+            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:14px;">Collection Distribution &amp; Media Statistics · ${escapeHtml(q.name)}</strong>
+              ${isFiltered ? `<span class="badge badge-active">Filtered · ${totalFiles} of ${unfilteredCount} files</span>` : ""}
+            </div>
             <div class="muted" style="font-size:12px;margin-top:3px;">${probedJobs.length} / ${totalFiles} probed · Click any encoding format bar to filter &amp; inspect those files in Video List.</div>
           </div>
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+            ${isFiltered && isEncodeMode ? `<button type="button" id="st-clear-filters" class="btn btn-sm btn-secondary">Clear Filters</button>` : ""}
             ${reencodeItems.length > 0 ? `<button type="button" id="st-sel-nonmodern" class="btn btn-sm btn-primary">Filter Non-HEVC/AV1 (${reencodeItems.length})</button>` : ""}
             <button type="button" id="st-back-list" class="btn btn-sm btn-secondary">Back to List</button>
           </div>
@@ -2647,9 +2883,9 @@ export function startApp() {
 
         <div class="stats-kpi-grid">
           <div class="stats-kpi-card">
-            <span class="stats-kpi-label">Total Collection</span>
+            <span class="stats-kpi-label">${isFiltered ? "Filtered Selection" : "Total Collection"}</span>
             <span class="stats-kpi-val">${fmtBytes(totalBytes)}</span>
-            <span class="stats-kpi-sub">${totalFiles} file(s) · ${fmtDuration(totalDur)}</span>
+            <span class="stats-kpi-sub">${totalFiles} file(s) · ${fmtDuration(totalDur)}${medianBytes > 0 ? ` · Med ${fmtBytes(medianBytes)}` : ""}</span>
           </div>
           <div class="stats-kpi-card">
             <span class="stats-kpi-label">Re-encodable (H.264 / Legacy)</span>
@@ -2664,7 +2900,7 @@ export function startApp() {
           <div class="stats-kpi-card">
             <span class="stats-kpi-label">Weighted Avg Bitrate</span>
             <span class="stats-kpi-val">${avgBrMbps > 0 ? `${avgBrMbps} Mbps` : "—"}</span>
-            <span class="stats-kpi-sub">${probedJobs.length}/${totalFiles} media stats loaded</span>
+            <span class="stats-kpi-sub">${peakBrMbps > 0 ? `Peak ${peakBrMbps} Mbps · ` : ""}${probedJobs.length}/${totalFiles} probed</span>
           </div>
         </div>
 
@@ -2755,21 +2991,78 @@ export function startApp() {
               }).join("")}
             </div>
           </section>
+
+          <section class="stats-chart-card">
+            <div class="inline-row" style="justify-content:space-between;">
+              <strong>Duration Distribution</strong>
+              <span class="muted" style="font-size:11px;">Clip length &amp; storage</span>
+            </div>
+            <div class="stats-bar-list">
+              ${durBuckets.length > 0 ? durBuckets.map((b) => {
+                const wPct = Math.max(2, Math.round((b.bytes / maxDurBytes) * 100));
+                const sharePct = totalBytes > 0 ? ((b.bytes / totalBytes) * 100).toFixed(1) : "0.0";
+                return `
+                  <div class="stats-bar-row">
+                    <div class="stats-bar-head">
+                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
+                      <span class="tabular-nums"><strong>${fmtBytes(b.bytes)}</strong> <span class="muted">(${sharePct}%)</span></span>
+                    </div>
+                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
+                  </div>
+                `;
+              }).join("") : `<div class="muted" style="font-size:12px;">No duration data available.</div>`}
+            </div>
+          </section>
+
+          <section class="stats-chart-card">
+            <div class="inline-row" style="justify-content:space-between;">
+              <strong>Containers &amp; Technical Mix</strong>
+              <span class="muted" style="font-size:11px;">Format &amp; stream traits</span>
+            </div>
+            <div class="stats-bar-list">
+              ${extBuckets.map((b) => {
+                const wPct = Math.max(2, Math.round((b.bytes / maxExtBytes) * 100));
+                return `
+                  <div class="stats-bar-row">
+                    <div class="stats-bar-head">
+                      <span><strong>.${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
+                      <span class="tabular-nums">${fmtBytes(b.bytes)}</span>
+                    </div>
+                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+            <div class="inline-row" style="gap:5px;flex-wrap:wrap;margin-top:auto;padding-top:4px;border-top:1px solid var(--border);">
+              <span class="badge">10-bit: ${tenBitCount}</span>
+              ${hdrCount > 0 ? `<span class="badge badge-active">HDR: ${hdrCount}</span>` : ""}
+              ${highFpsCount > 0 ? `<span class="badge">50fps+: ${highFpsCount}</span>` : ""}
+              ${vfrCount > 0 ? `<span class="badge badge-warn">VFR: ${vfrCount}</span>` : ""}
+              ${topAudio.map(([ac, cnt]) => `<span class="badge">${escapeHtml(ac)}: ${cnt}</span>`).join("")}
+            </div>
+          </section>
         </div>
 
         <section class="stats-chart-card">
-          <div class="inline-row" style="justify-content:space-between;">
-            <strong>Top ${topLargest.length} Largest Files</strong>
+          <div class="inline-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <div class="inline-row" style="gap:8px;">
+              <strong>Top ${topItems.length} ${statsTopMode === "bitrate" ? "Highest-Bitrate" : "Largest"} Files</strong>
+              <div class="qp-metric-seg" role="group" aria-label="Top files ranking">
+                <button type="button" class="qp-metric-btn ${statsTopMode === "largest" ? "active" : ""}" data-st-top-mode="largest">By Size</button>
+                <button type="button" class="qp-metric-btn ${statsTopMode === "bitrate" ? "active" : ""}" data-st-top-mode="bitrate">By Bitrate</button>
+              </div>
+            </div>
             <span class="muted" style="font-size:11px;">Click a row to inspect in sidebar</span>
           </div>
           <div class="stats-bar-list">
-            ${topLargest.map((x, idx) => {
-              const wPct = Math.max(2, Math.round(((x.job.input_bytes || 0) / maxTopBytes) * 100));
+            ${topItems.map((x, idx) => {
+              const val = statsTopMode === "bitrate" ? (x.info.mbps || 0) : (x.job.input_bytes || 0);
+              const wPct = Math.max(2, Math.round((val / maxTopVal) * 100));
               return `
                 <div class="stats-bar-row is-clickable" data-st-job="${escapeHtml(x.job.id)}">
                   <div class="stats-bar-head">
                     <span class="truncate" style="min-width:0;flex:1;">#${idx + 1} <strong>${escapeHtml(jobFileName(x.job))}</strong> <span class="badge">${escapeHtml(x.info.codec)}</span> <span class="muted">${escapeHtml(x.info.res)}${x.info.mbps > 0 ? ` · ${x.info.mbps} Mbps` : ""}</span></span>
-                    <span class="tabular-nums" style="flex-shrink:0;"><strong>${fmtBytes(x.job.input_bytes)}</strong></span>
+                    <span class="tabular-nums" style="flex-shrink:0;"><strong>${statsTopMode === "bitrate" ? `${x.info.mbps} Mbps` : fmtBytes(x.job.input_bytes)}</strong>${statsTopMode === "bitrate" ? ` <span class="muted">(${fmtBytes(x.job.input_bytes)})</span>` : ""}</span>
                   </div>
                   <div class="stats-bar-track"><div class="stats-bar-fill ${isModernCodec(x.info.codec) ? "is-ok" : ""}" style="width:${wPct}%"></div></div>
                 </div>
@@ -2790,11 +3083,17 @@ export function startApp() {
       });
     }
 
+    queryHtml(container, "#st-clear-filters")?.addEventListener("click", () => {
+      isChartInteracting = false;
+      resetAllEncodeFilters();
+      renderStatsGraphView(container, q, rawJobs, opts);
+      renderActionBar();
+    });
     queryHtml(container, "#st-back-list")?.addEventListener("click", () => {
       isChartInteracting = false;
       if (opts.mode === "explore") {
         exploreViewMode = "list";
-        renderExploreView(q, jobs);
+        renderExploreView(q, rawJobs);
       } else {
         setActiveEncodeSubView(q, "list");
         renderWorkspace();
@@ -2811,6 +3110,15 @@ export function startApp() {
       setActiveEncodeSubView(q, "list");
       renderWorkspace();
       renderActionBar();
+    });
+    queryHtmlAll(container, "[data-st-top-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.getAttribute("data-st-top-mode");
+        if (nextMode === "largest" || nextMode === "bitrate") {
+          statsTopMode = nextMode;
+          renderStatsGraphView(container, q, rawJobs, opts);
+        }
+      });
     });
     queryHtmlAll(container, "[data-st-codec]").forEach((row) => {
       row.addEventListener("click", async () => {
@@ -3092,7 +3400,7 @@ export function startApp() {
       encodeRowsCompact = compact;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v1", (next) => { encodeColWidths = next; });
+      if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v2", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else { encodeRowNodes.clear(); encodeRowsController.update(surfaceState); }
@@ -5654,32 +5962,37 @@ export function startApp() {
       const rep = jobs.filter((j) => jobDecision(j) === "repair");
       if (rep.length > 0) return { jobIds: rep.map((j) => j.id), targetMode: "repair", label: "clips tagged for repair", useOutputFile: false };
       const sel = jobs.find((j) => j.id === selectedJobId);
-      const nonProt = jobs.filter((j) => jobDecision(j) !== "protected");
-      const pick = sel ? [sel] : nonProt;
-      return { jobIds: pick.map((j) => j.id), targetMode: "encode", label: "selected clips", useOutputFile: false };
+      return { jobIds: sel ? [sel.id] : [], targetMode: "encode", label: "selected clip", useOutputFile: false };
     }
     if (mode === "repair") {
+      const sel = jobs.find((j) => j.id === selectedJobId);
       const repDone = jobs.filter((j) => {
         const st = snapshot.tab_repair_items?.[j.id]?.status;
         return ["recovered", "partial_recovery"].includes(st);
       });
       if (repDone.length > 0) return { jobIds: repDone.map((j) => j.id), targetMode: "encode", label: "verified repaired outputs", useOutputFile: true };
-      return { jobIds: jobs.map((j) => j.id), targetMode: "encode", label: "clips", useOutputFile: false };
+      return { jobIds: sel ? [sel.id] : [], targetMode: "encode", label: "selected clip", useOutputFile: false };
     }
     if (mode === "organize") {
       const s = getOrgSelectedSet(q.id);
-      if (s.size > 0) {
-        const kept = jobs.filter((j) => !s.has(j.id));
-        if (kept.length > 0) return { jobIds: kept.map((k) => k.id), targetMode: "encode", label: "organized items", useOutputFile: false };
-      }
-      return { jobIds: jobs.map((j) => j.id), targetMode: "encode", label: "collection items", useOutputFile: false };
+      const picked = jobs.filter((j) => s.has(j.id));
+      return { jobIds: picked.map((j) => j.id), targetMode: "encode", label: "selected items", useOutputFile: false };
     }
-    // encode mode
-    const done = jobs.filter((j) => j.status === "completed");
-    if (done.length > 0) return { jobIds: done.map((j) => j.id), targetMode: "explore", label: "completed outputs", useOutputFile: true };
-    const review = jobs.filter((j) => j.status === "needs_attention");
-    if (review.length > 0) return { jobIds: review.map((j) => j.id), targetMode: "repair", label: "clips needing repair", useOutputFile: false };
-    return { jobIds: jobs.map((j) => j.id), targetMode: "explore", label: "queue clips", useOutputFile: false };
+    // encode mode: forward only checked items (Queue table selection on Queue subview, Video List selection otherwise)
+    const subView = activeEncodeSubView(q);
+    const selSet = subView === "queue" ? queueCheckedIds : checkedJobIds;
+    const picked = jobs.filter((j) => selSet.has(j.id));
+    if (picked.length === 0) {
+      return { jobIds: [], targetMode: "explore", label: "selected videos", useOutputFile: false };
+    }
+    const allCompleted = picked.every((j) => j.status === "completed");
+    const allReview = picked.every((j) => ["needs_attention", "failed"].includes(j.status));
+    return {
+      jobIds: picked.map((j) => j.id),
+      targetMode: allReview ? "repair" : "explore",
+      label: allCompleted ? "selected completed outputs" : "selected videos",
+      useOutputFile: allCompleted,
+    };
   }
 
   function openForwardModal(customJobIds: string[] | null = null, targetMode = null, customLabel = null, useOutputFile = null) {
@@ -5696,72 +6009,145 @@ export function startApp() {
     }
 
     const chosenJobs = jobIds.map((id) => snapshot.jobs.find((j) => j.id === id)).filter(Boolean);
+    const totalFwdBytes = chosenJobs.reduce((sum, j) => sum + (j.input_bytes || 0), 0);
     const otherTabs = snapshot.queues.filter((oq) => oq.id !== q.id);
     const preferredExisting = otherTabs.find((oq) => activeMode(oq) === destMode);
-    const defaultNewName = destMode === "encode" ? `${q.name} · Compress` : destMode === "repair" ? `${q.name} · Repair` : destMode === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
+    let selectedTargetId = preferredExisting ? preferredExisting.id : "__new__";
+    let selectedNewMode = destMode;
+    const defaultNewName = (m: string) => m === "encode" ? `${q.name} · Compress` : m === "repair" ? `${q.name} · Repair` : m === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
+    const tabJobCounts = new Map<string, number>();
+    for (const j of snapshot.jobs) tabJobCounts.set(j.queue_id, (tabJobCounts.get(j.queue_id) || 0) + 1);
 
     const wrap = document.createElement("div");
     wrap.className = "sidebar-panel-stack";
     wrap.innerHTML = `
-      <div class="muted" style="font-size:12px;">Forwarding <strong>${chosenJobs.length}</strong> ${escapeHtml(label)} from "${escapeHtml(q.name)}"</div>
-      <div style="max-height:150px;overflow-y:auto;padding:8px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px;">
+      <div class="inline-row" style="justify-content:space-between;font-size:12px;">
+        <span class="muted">Forwarding <strong style="color:var(--text);">${chosenJobs.length}</strong> ${escapeHtml(label)} from "${escapeHtml(q.name)}"</span>
+        <span class="muted tabular-nums">${fmtBytes(totalFwdBytes)}</span>
+      </div>
+      <div style="max-height:140px;overflow-y:auto;padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px;">
         ${chosenJobs.map((j) => `
-          <div class="inline-row" style="justify-content:space-between;font-size:11.5px;">
+          <div class="inline-row" style="justify-content:space-between;font-size:11.5px;gap:10px;">
             <span class="truncate" style="font-weight:500;">${escapeHtml(useOut && snapshot.tab_repair_items?.[j.id]?.output_path ? snapshot.tab_repair_items[j.id].output_path.split(/[\\/]/).pop() : jobFileName(j))}</span>
-            <span class="muted tabular-nums">${fmtBytes(j.input_bytes)}</span>
+            <span class="muted tabular-nums" style="flex-shrink:0;">${fmtBytes(j.input_bytes)}</span>
           </div>
         `).join("")}
       </div>
       <div class="field-block">
-        <label class="field-label" for="fwd-target-sel">Destination Tab</label>
-        <select id="fwd-target-sel" class="full-input">
-          ${otherTabs.map((ot) => `<option value="${escapeHtml(ot.id)}" ${preferredExisting?.id === ot.id ? "selected" : ""}>Existing: ${escapeHtml(ot.name)} (${(MODE_META[activeMode(ot)] || MODE_META.encode).label})</option>`).join("")}
-          <option value="__new__" ${!preferredExisting ? "selected" : ""}>+ Create New ${(MODE_META[destMode] || MODE_META.encode).fullLabel} Tab…</option>
-        </select>
+        <span class="field-label">Destination Tab</span>
+        <div class="fwd-tab-grid" role="radiogroup" aria-label="Destination Tab">
+          ${otherTabs.map((ot) => {
+            const m = activeMode(ot);
+            const meta = MODE_META[m] || MODE_META.encode;
+            const cnt = tabJobCounts.get(ot.id) || 0;
+            const isSel = selectedTargetId === ot.id;
+            return `
+              <button type="button" class="fwd-tab-card ${isSel ? "active" : ""}" data-fwd-target="${escapeHtml(ot.id)}" role="radio" aria-checked="${isSel ? "true" : "false"}">
+                <div class="fwd-tab-card-top">
+                  <span class="inline-row min-w-0" style="gap:6px;">
+                    <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" style="flex-shrink:0;"><path stroke-linecap="round" stroke-linejoin="round" d="${meta.iconPath}"/></svg>
+                    <strong class="truncate">${escapeHtml(ot.name)}</strong>
+                  </span>
+                  <span class="fwd-tab-check" aria-hidden="true">${isSel ? "✓" : ""}</span>
+                </div>
+                <div class="fwd-tab-card-meta">
+                  <span>${escapeHtml(meta.label)}</span>
+                  <span class="tabular-nums">${cnt} item${cnt === 1 ? "" : "s"}</span>
+                </div>
+              </button>
+            `;
+          }).join("")}
+          <button type="button" class="fwd-tab-card is-new ${selectedTargetId === "__new__" ? "active" : ""}" data-fwd-target="__new__" role="radio" aria-checked="${selectedTargetId === "__new__" ? "true" : "false"}">
+            <div class="fwd-tab-card-top">
+              <span class="inline-row min-w-0" style="gap:6px;">
+                <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="flex-shrink:0;"><path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m7-7H5"/></svg>
+                <strong>New Tab</strong>
+              </span>
+              <span class="fwd-tab-check" aria-hidden="true">${selectedTargetId === "__new__" ? "✓" : ""}</span>
+            </div>
+            <div class="fwd-tab-card-meta">
+              <span>Create fresh workspace tab</span>
+            </div>
+          </button>
+        </div>
       </div>
-      <div id="fwd-new-row" class="${preferredExisting ? "hidden" : ""} seg-pair-grid">
+      <div id="fwd-new-row" class="${selectedTargetId === "__new__" ? "" : "hidden"} sidebar-panel-stack" style="gap:10px;padding-top:2px;">
         <div class="field-block">
           <label class="field-label" for="fwd-new-name">New Tab Name</label>
-          <input id="fwd-new-name" class="full-input" type="text" value="${escapeHtml(defaultNewName)}" />
+          <input id="fwd-new-name" class="full-input" type="text" value="${escapeHtml(defaultNewName(selectedNewMode))}" />
         </div>
         <div class="field-block">
-          <label class="field-label" for="fwd-new-mode">Action Mode</label>
-          <select id="fwd-new-mode" class="full-input">
-            <option value="encode" ${destMode === "encode" ? "selected" : ""}>Transcode Queue</option>
-            <option value="repair" ${destMode === "repair" ? "selected" : ""}>Repair Videos</option>
-            <option value="organize" ${destMode === "organize" ? "selected" : ""}>Organize Collection</option>
-            <option value="explore" ${destMode === "explore" ? "selected" : ""}>Explore &amp; Triage</option>
-          </select>
+          <span class="field-label">Action Mode</span>
+          <div class="mode-switcher" style="width:100%;display:grid;grid-template-columns:repeat(4,1fr);">
+            ${(["explore", "encode", "organize", "repair"] as const).map((m) => {
+              const meta = MODE_META[m];
+              return `<button type="button" class="tab-mode-btn ${selectedNewMode === m ? "active" : ""}" data-fwd-mode="${m}" style="justify-content:center;">${escapeHtml(meta.label)}</button>`;
+            }).join("")}
+          </div>
         </div>
       </div>
     `;
 
-    const sel = wrap.querySelector<HTMLSelectElement>("#fwd-target-sel");
     const newRow = queryHtml(wrap, "#fwd-new-row");
-    sel.onchange = () => newRow.classList.toggle("hidden", sel.value !== "__new__");
+    const nameInput = wrap.querySelector<HTMLInputElement>("#fwd-new-name");
+    let userEditedName = false;
+    nameInput?.addEventListener("input", () => { userEditedName = true; });
+
+    const submitForward = async () => {
+      const isNew = selectedTargetId === "__new__";
+      try {
+        const dest = await invoke<QueueTab>("forward_resources_to_tab", {
+          fromQueueId: q.id,
+          targetQueueId: isNew ? null : selectedTargetId,
+          newTabName: isNew ? (nameInput?.value.trim() || defaultNewName(selectedNewMode)) : null,
+          newTabMode: isNew ? selectedNewMode : null,
+          jobIds,
+          useOutputFile: Boolean(useOut),
+        });
+        closeModal();
+        showToast(`Forwarded ${chosenJobs.length} item${chosenJobs.length === 1 ? "" : "s"} to "${dest.name}"`, "success");
+      } catch (err) {
+        showToast(String(err), "warn");
+      }
+    };
+
+    queryHtmlAll(wrap, "[data-fwd-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectedTargetId = btn.getAttribute("data-fwd-target") || "__new__";
+        queryHtmlAll(wrap, "[data-fwd-target]").forEach((card) => {
+          const active = card.getAttribute("data-fwd-target") === selectedTargetId;
+          card.classList.toggle("active", active);
+          card.setAttribute("aria-checked", active ? "true" : "false");
+          const chk = queryHtml(card, ".fwd-tab-check");
+          if (chk) chk.textContent = active ? "✓" : "";
+        });
+        newRow?.classList.toggle("hidden", selectedTargetId !== "__new__");
+        if (selectedTargetId === "__new__") nameInput?.focus();
+      });
+      if (btn.getAttribute("data-fwd-target") !== "__new__") {
+        btn.addEventListener("dblclick", () => {
+          selectedTargetId = btn.getAttribute("data-fwd-target") || "__new__";
+          void submitForward();
+        });
+      }
+    });
+
+    queryHtmlAll(wrap, "[data-fwd-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.getAttribute("data-fwd-mode");
+        if (!nextMode) return;
+        selectedNewMode = nextMode;
+        queryHtmlAll(wrap, "[data-fwd-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+        if (!userEditedName && nameInput) nameInput.value = defaultNewName(nextMode);
+      });
+    });
 
     openModalEl("Forward Resources to Tab", wrap, [
       { label: "Cancel", cls: "btn", onClick: closeModal },
       {
         label: "Forward & Open Tab",
         cls: "btn btn-primary",
-        onClick: async () => {
-          const isNew = sel.value === "__new__";
-          try {
-            const dest = await invoke<QueueTab>("forward_resources_to_tab", {
-              fromQueueId: q.id,
-              targetQueueId: isNew ? null : sel.value,
-              newTabName: isNew ? wrap.querySelector<HTMLInputElement>("#fwd-new-name").value : null,
-              newTabMode: isNew ? wrap.querySelector<HTMLSelectElement>("#fwd-new-mode").value : null,
-              jobIds,
-              useOutputFile: Boolean(useOut),
-            });
-            closeModal();
-            showToast(`Forwarded ${chosenJobs.length} item${chosenJobs.length === 1 ? "" : "s"} to "${dest.name}"`, "success");
-          } catch (err) {
-            showToast(String(err), "warn");
-          }
-        },
+        onClick: submitForward,
       },
     ]);
   }
@@ -7001,12 +7387,6 @@ export function startApp() {
   $<HTMLButtonElement>("btn-empty-files").onclick = pickFiles;
   $<HTMLButtonElement>("btn-add-folder").onclick = pickFolder;
   $<HTMLButtonElement>("btn-empty-folder").onclick = pickFolder;
-
-  $<HTMLButtonElement>("btn-preview-15s").onclick = () => {
-    const jobs = activeQueueJobs();
-    const job = jobs.find((j) => j.id === selectedJobId) || jobs[0];
-    if (job) openSamplePreviewModal(job);
-  };
 
   $<HTMLButtonElement>("btn-forward-tab").onclick = () => openForwardModal();
 

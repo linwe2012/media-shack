@@ -42,10 +42,21 @@ export interface SettingsOcrDetection {
   suggested_creator_tag: string | null;
 }
 
+export type WindowMaterialMode = 'opaque' | 'blur' | 'liquid_glass';
+export type WindowGlassStyle = 'regular' | 'clear';
+
 export interface SettingsViewState {
   theme: 'auto' | 'dark' | 'light';
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
   customHex: string;
+  windowMaterial: WindowMaterialMode;
+  windowGlassStyle: WindowGlassStyle;
+  titlebarTransparency: number;
+  bgTransparency: number;
+  windowMaterialPlatform: string;
+  windowMaterialMacosMajor: number | null;
+  supportsBlur: boolean;
+  supportsLiquidGlass: boolean;
   updateCheck: SettingsUpdateCheck | null;
   updateProgress: SettingsUpdateProgress | null;
   updateChecking: boolean;
@@ -65,6 +76,14 @@ export const settingsView = $state<SettingsViewState>({
   theme: 'auto',
   accent: 'neutral',
   customHex: '#3B82F6',
+  windowMaterial: 'opaque',
+  windowGlassStyle: 'regular',
+  titlebarTransparency: 65,
+  bgTransparency: 25,
+  windowMaterialPlatform: '',
+  windowMaterialMacosMajor: null,
+  supportsBlur: false,
+  supportsLiquidGlass: false,
   updateCheck: null,
   updateProgress: null,
   updateChecking: false,

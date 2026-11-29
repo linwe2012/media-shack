@@ -10,7 +10,6 @@
   const recipe = $derived(queue?.recipe);
   const output = $derived(queue?.output_config);
   const replacing = $derived(output?.mode === 'replace_original');
-  const keeping = $derived(replacing ? output?.replace_behavior === 'keep_for_comparison' : queue?.cleanup_policy !== 'trash_after_each_file');
   const av1 = $derived(recipe?.codec === 'av1');
   const crfMax = $derived(av1 ? 63 : 51);
   const space = $derived(setup?.volume);
@@ -37,10 +36,12 @@
   const advancedSummary = $derived(queue
     ? `${queue.priority} · ${queue.keep_awake ? 'Keep awake' : 'Allow sleep'} · ${queue.error_policy === 'continue' ? 'Continue on error' : 'Pause on error'}`
     : 'Background · Keep awake · Continue on error');
-  const keepOriginalSummary = $derived(
-    replacing
-      ? keeping ? 'Stages replacement so you can compare before swapping' : 'Auto-replaces & removes original after verify'
-      : keeping ? 'Keeps source files so you can compare & delete or revert later' : 'Auto-moves verified originals to Trash',
+  const cleanupPolicyHint = $derived(
+    queue?.cleanup_policy === 'trash_after_each_file'
+      ? 'Auto-moves verified originals to OS Trash after each encode'
+      : queue?.cleanup_policy === 'review_after_completion'
+        ? 'Keeps source files and prompts you to compare & clean up later'
+        : 'Keeps source files untouched on disk',
   );
 
   $effect(() => { crfDraft = recipe?.crf ?? 20; });
@@ -74,15 +75,6 @@
     return update(({ output_config }) => { output_config[key] = value; });
   }
 
-  function setKeepOriginal(keep: boolean) {
-    return update((patch) => {
-      if (patch.output_config.mode === 'replace_original') {
-        patch.output_config.replace_behavior = keep ? 'keep_for_comparison' : 'auto_delete_original';
-      } else {
-        patch.cleanup_policy = keep ? 'review_after_completion' : 'trash_after_each_file';
-      }
-    });
-  }
 
   function resetRecipe() {
     return update(({ recipe }) => {
@@ -382,14 +374,6 @@
       <span class="setup-kicker">Originals &amp; Decide Later</span>
     </div>
 
-    <label class="check-row-card" style="cursor:pointer;">
-      <div class="min-w-0">
-        <div class="check-title">Keep original to choose later</div>
-        <div id="lbl-keep-original-sub" class="check-sub">{keepOriginalSummary}</div>
-      </div>
-      <input type="checkbox" id="chk-keep-original-later" onchange={(event) => setKeepOriginal(event.currentTarget.checked)} class="switch-chk" checked={keeping} />
-    </label>
-
     <div id="wrap-cleanup-policy" class="field-block" class:hidden={replacing}>
       <label class="field-label" for="sel-cleanup-policy">After Encoding Policy</label>
       <select id="sel-cleanup-policy" onchange={(event) => {
@@ -402,6 +386,7 @@
         <option value="review_after_completion">Keep &amp; prompt to review later</option>
         <option value="trash_after_each_file">Auto-delete / Trash after verify</option>
       </select>
+      <div id="lbl-keep-original-sub" class="check-sub">{cleanupPolicyHint}</div>
     </div>
 
     <div class="sidebar-panel-stack" style="gap:6px;">

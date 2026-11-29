@@ -17,6 +17,7 @@ export interface ResourceTabView {
   count: number;
   progress: number | null;
   select: () => void;
+  openQueue?: () => void;
   rename: () => void;
   close?: () => void;
 }

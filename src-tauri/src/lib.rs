@@ -151,6 +151,10 @@ pub fn run() {
 
             if let Some(main_window) = app.get_webview_window("main") {
                 let _ = main_window.create_overlay_titlebar();
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = main_window.set_traffic_lights_inset(14.0, 14.0);
+                }
                 clamp_window_to_work_area(&main_window);
             }
 
@@ -319,6 +323,8 @@ pub fn run() {
             commands::reveal_folder,
             commands::resolve_staged_publish,
             commands::batch_resolve_staged_publish,
+            commands::get_window_material_info,
+            commands::set_window_material,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Media Shack");
