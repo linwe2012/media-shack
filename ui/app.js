@@ -188,8 +188,15 @@
   let queueColWidths = loadColWidths("ms_queue_col_widths_v1", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
+  let isChartInteracting = false;
+  let isWorkspacePointerDown = false;
   let deferredFullRender = false;
+  let deferredStatsRedraw = false;
   let suppressSortClickUntil = 0;
+
+  function isUiInteractionBusy() {
+    return isTableHeaderInteracting || isColResizing || isChartInteracting || isWorkspacePointerDown;
+  }
 
   function activeEncodeSubView(q) {
     return (q && encodeSubViewByTab.get(q.id)) || "list";
@@ -408,7 +415,7 @@
   }
 
   function flushDeferredRender() {
-    if (!deferredFullRender || isTableHeaderInteracting || isColResizing) return;
+    if (!deferredFullRender || isUiInteractionBusy()) return;
     deferredFullRender = false;
     renderAll();
   }
@@ -449,7 +456,7 @@
       }
       const qBeforeRender = activeQueue();
       if (qBeforeRender) applySavedTabFilters(qBeforeRender.id);
-      if (isTableHeaderInteracting || isColResizing) {
+      if (isUiInteractionBusy()) {
         deferredFullRender = true;
         renderTabs();
         renderQueueBadges();
@@ -460,7 +467,7 @@
         renderAll();
       }
       const q = activeQueue();
-      if (q && activeMode(q) === "organize" && !isTableHeaderInteracting && !isColResizing) {
+      if (q && activeMode(q) === "organize" && !isUiInteractionBusy()) {
         loadOrganizeOverview(q.id, true);
       }
     } finally {
@@ -2419,19 +2426,31 @@
   }
 
   let statsRedrawTimer = null;
+  function runStatsViewRedrawNow() {
+    if (isUiInteractionBusy()) {
+      deferredStatsRedraw = true;
+      return;
+    }
+    deferredStatsRedraw = false;
+    const q = activeQueue();
+    if (!q) return;
+    const jobs = activeQueueJobs();
+    if (activeMode(q) === "encode" && activeEncodeSubView(q) === "stats") {
+      renderStatsGraphView($("tab-encode-stats-view"), q, jobs, { mode: "encode" });
+    } else if (activeMode(q) === "explore" && exploreViewMode === "stats") {
+      const list = document.querySelector("#explore-rows-list");
+      if (list) renderStatsGraphView(list, q, jobs, { mode: "explore" });
+    }
+  }
+  function flushDeferredStatsRedraw() {
+    if (!deferredStatsRedraw || isUiInteractionBusy()) return;
+    runStatsViewRedrawNow();
+  }
   function scheduleStatsViewRedraw() {
     if (statsRedrawTimer) return;
     statsRedrawTimer = setTimeout(() => {
       statsRedrawTimer = null;
-      const q = activeQueue();
-      if (!q) return;
-      const jobs = activeQueueJobs();
-      if (activeMode(q) === "encode" && activeEncodeSubView(q) === "stats") {
-        renderStatsGraphView($("tab-encode-stats-view"), q, jobs, { mode: "encode" });
-      } else if (activeMode(q) === "explore" && exploreViewMode === "stats") {
-        const list = document.querySelector("#explore-rows-list");
-        if (list) renderStatsGraphView(list, q, jobs, { mode: "explore" });
-      }
+      runStatsViewRedrawNow();
     }, 650);
   }
 
@@ -2826,7 +2845,18 @@
       </div>
     `;
 
+    const statsWrap = container.querySelector(".stats-graph-wrap");
+    if (statsWrap) {
+      statsWrap.addEventListener("mouseenter", () => { isChartInteracting = true; });
+      statsWrap.addEventListener("mouseleave", () => {
+        isChartInteracting = false;
+        flushDeferredRender();
+        flushDeferredStatsRedraw();
+      });
+    }
+
     container.querySelector("#st-back-list")?.addEventListener("click", () => {
+      isChartInteracting = false;
       if (opts.mode === "explore") {
         exploreViewMode = "list";
         renderExploreView(q, jobs);
@@ -2837,6 +2867,7 @@
       }
     });
     container.querySelector("#st-sel-nonmodern")?.addEventListener("click", async () => {
+      isChartInteracting = false;
       if (activeMode(q) !== "encode") {
         await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
       }
@@ -2850,6 +2881,7 @@
       row.addEventListener("click", async () => {
         const codecName = row.getAttribute("data-st-codec");
         if (!codecName) return;
+        isChartInteracting = false;
         if (activeMode(q) !== "encode") {
           await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
         }
@@ -3551,8 +3583,8 @@
     `;
   }
 
-  function buildQueueTelemetryHtml(job, prog, history) {
-    if (!job) return "";
+  function computeQueueTelemetryState(job, prog, history) {
+    if (!job) return null;
     const p = prog && prog.job_id === job.id ? prog : null;
     const dur = p?.duration_secs || jobVideoInfo(job).dur || 0;
     const outTime = p?.out_time_secs || 0;
@@ -3586,9 +3618,11 @@
     if (p?.fps) speedSubParts.push(`${p.fps.toFixed(1)} fps`);
     if (avgSpeed) speedSubParts.push(`Avg ${avgSpeed.toFixed(2)}x`);
     if (peakSpeed) speedSubParts.push(`Peak ${peakSpeed.toFixed(2)}x`);
+    const speedSub = speedSubParts.length ? speedSubParts.join(" · ") : "Measuring speed…";
 
     const progMain = `${pct.toFixed(1)}%`;
     const progSub = `${fmtDuration(outTime)} / ${dur > 0 ? fmtDuration(dur) : "—"} · ETA ${p?.eta_secs ? fmtDuration(p.eta_secs) : "—"}`;
+    const elapsedText = `Elapsed ${p ? fmtDuration(p.elapsed_secs) : "—"}`;
 
     let chartTitle = "Encode Speed Over Time (realtime multiplier)";
     let chartLegend = `● Current ${curSpeed ? curSpeed.toFixed(2) + "x" : "—"} · Peak ${peakSpeed ? peakSpeed.toFixed(2) + "x" : "—"} · Avg ${avgSpeed ? avgSpeed.toFixed(2) + "x" : "—"}`;
@@ -3628,58 +3662,160 @@
       });
     }
 
+    return {
+      pct,
+      elapsedText,
+      ratioMain,
+      ratioSub,
+      outMain,
+      outSub,
+      speedMain,
+      speedSub,
+      progMain,
+      progSub,
+      chartTitle,
+      chartLegend,
+      chartBody,
+    };
+  }
+
+  function buildQueueTelemetryShellHtml(job, state) {
+    if (!job) return "";
+    const s = state || {
+      pct: 0,
+      elapsedText: "Elapsed —",
+      ratioMain: "Estimating…",
+      ratioSub: "",
+      outMain: "0 B",
+      outSub: "",
+      speedMain: "—",
+      speedSub: "Measuring speed…",
+      progMain: "0.0%",
+      progSub: "—",
+      chartTitle: "",
+      chartLegend: "",
+      chartBody: "",
+    };
     return `
-      <div class="qp-telemetry-card">
+      <div class="qp-telemetry-card" data-tel-job-id="${escapeHtml(job.id)}">
         <div class="qp-tel-head">
           <div class="inline-row" style="gap:8px;min-width:0;flex-wrap:wrap;">
-            <span class="badge badge-active">${escapeHtml(statusLabel(job.status))}</span>
+            <span class="badge badge-active" data-tel-status>${escapeHtml(statusLabel(job.status))}</span>
             <strong class="truncate" style="font-size:13px;" title="${escapeHtml(job.source_path)}">${escapeHtml(jobFileName(job))}</strong>
-            <span class="muted tabular-nums" style="font-size:11.5px;">Elapsed ${p ? fmtDuration(p.elapsed_secs) : "—"}</span>
+            <span class="muted tabular-nums" style="font-size:11.5px;" data-tel-elapsed>${escapeHtml(s.elapsedText)}</span>
           </div>
           <div class="progress-track" style="width:200px;height:6px;max-width:100%;">
-            <div class="progress-fill" style="width:${pct.toFixed(1)}%"></div>
+            <div class="progress-fill" data-tel-head-fill style="width:${s.pct.toFixed(1)}%"></div>
           </div>
         </div>
 
         <div class="qp-tel-grid">
           <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to view Compression Ratio Over Time & File Distribution">
             <div class="qp-tel-label">Est. Compression Ratio <span class="qp-tel-click-hint">Chart</span></div>
-            <div class="qp-tel-value">${ratioMain}</div>
-            <div class="qp-tel-sub" title="${escapeHtml(ratioSub)}">${escapeHtml(ratioSub)}</div>
+            <div class="qp-tel-value" data-tel-ratio-main>${escapeHtml(s.ratioMain)}</div>
+            <div class="qp-tel-sub" data-tel-ratio-sub title="${escapeHtml(s.ratioSub)}">${escapeHtml(s.ratioSub)}</div>
           </button>
           <div class="qp-tel-kpi">
             <div class="qp-tel-label">Current Output Size</div>
-            <div class="qp-tel-value">${outMain}</div>
-            <div class="qp-tel-sub" title="${escapeHtml(outSub)}">${escapeHtml(outSub)}</div>
+            <div class="qp-tel-value" data-tel-out-main>${escapeHtml(s.outMain)}</div>
+            <div class="qp-tel-sub" data-tel-out-sub title="${escapeHtml(s.outSub)}">${escapeHtml(s.outSub)}</div>
           </div>
           <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartMetric === "speed" ? "is-active" : ""}" data-tel-metric="speed" title="Click to view Encode Speed Over Time">
             <div class="qp-tel-label">Encode Speed <span class="qp-tel-click-hint">Chart</span></div>
-            <div class="qp-tel-value">${speedMain}</div>
-            <div class="qp-tel-sub">${speedSubParts.length ? speedSubParts.join(" · ") : "Measuring speed…"}</div>
+            <div class="qp-tel-value" data-tel-speed-main>${escapeHtml(s.speedMain)}</div>
+            <div class="qp-tel-sub" data-tel-speed-sub>${escapeHtml(s.speedSub)}</div>
           </button>
           <div class="qp-tel-kpi">
             <div class="qp-tel-label">Progress &amp; ETA</div>
-            <div class="qp-tel-value">${progMain}</div>
-            <div class="qp-tel-sub">${progSub}</div>
+            <div class="qp-tel-value" data-tel-prog-main>${escapeHtml(s.progMain)}</div>
+            <div class="qp-tel-sub" data-tel-prog-sub>${escapeHtml(s.progSub)}</div>
           </div>
         </div>
 
         <div class="qp-chart-box">
           <div class="qp-chart-head">
             <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-              <strong>${escapeHtml(chartTitle)}</strong>
+              <strong data-tel-chart-title>${escapeHtml(s.chartTitle)}</strong>
               <div class="qp-metric-seg" role="group" aria-label="Telemetry chart metric">
                 <button type="button" class="qp-metric-btn ${telemetryChartMetric === "speed" ? "active" : ""}" data-tel-metric="speed">Speed</button>
                 <button type="button" class="qp-metric-btn ${telemetryChartMetric === "ratio" ? "active" : ""}" data-tel-metric="ratio">Ratio + Files</button>
                 <button type="button" class="qp-metric-btn ${telemetryChartMetric === "compare" ? "active" : ""}" data-tel-metric="compare">Speed vs Ratio</button>
               </div>
             </div>
-            <span class="muted tabular-nums">${chartLegend}</span>
+            <span class="muted tabular-nums" data-tel-chart-legend>${s.chartLegend}</span>
           </div>
-          ${chartBody}
+          <div data-tel-chart-body>${s.chartBody}</div>
         </div>
       </div>
     `;
+  }
+
+  function buildQueueTelemetryHtml(job, prog, history) {
+    const s = computeQueueTelemetryState(job, prog, history);
+    return s ? buildQueueTelemetryShellHtml(job, s) : "";
+  }
+
+  // Keep interactive buttons/KPI cards mounted during live progress ticks so clicks never get dropped mid-flight.
+  function patchQueueTelemetryCard(wrap, job, prog, history) {
+    if (!wrap || !job) return;
+    const s = computeQueueTelemetryState(job, prog, history);
+    if (!s) return;
+    wrap.classList.remove("hidden");
+
+    const card = wrap.firstElementChild;
+    if (!card || card.getAttribute("data-tel-job-id") !== job.id) {
+      wrap.innerHTML = buildQueueTelemetryShellHtml(job, s);
+      return;
+    }
+
+    const setText = (sel, text) => {
+      const n = card.querySelector(sel);
+      if (n && n.textContent !== text) n.textContent = text;
+    };
+    setText("[data-tel-status]", statusLabel(job.status));
+    setText("[data-tel-elapsed]", s.elapsedText);
+    const fill = card.querySelector("[data-tel-head-fill]");
+    if (fill) fill.style.width = `${s.pct.toFixed(1)}%`;
+
+    setText("[data-tel-ratio-main]", s.ratioMain);
+    const ratioSubEl = card.querySelector("[data-tel-ratio-sub]");
+    if (ratioSubEl) {
+      if (ratioSubEl.textContent !== s.ratioSub) ratioSubEl.textContent = s.ratioSub;
+      if (ratioSubEl.title !== s.ratioSub) ratioSubEl.title = s.ratioSub;
+    }
+    setText("[data-tel-out-main]", s.outMain);
+    const outSubEl = card.querySelector("[data-tel-out-sub]");
+    if (outSubEl) {
+      if (outSubEl.textContent !== s.outSub) outSubEl.textContent = s.outSub;
+      if (outSubEl.title !== s.outSub) outSubEl.title = s.outSub;
+    }
+    setText("[data-tel-speed-main]", s.speedMain);
+    setText("[data-tel-speed-sub]", s.speedSub);
+    setText("[data-tel-prog-main]", s.progMain);
+    setText("[data-tel-prog-sub]", s.progSub);
+
+    card.querySelectorAll(".qp-tel-kpi-btn[data-tel-metric]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.getAttribute("data-tel-metric") === telemetryChartMetric);
+    });
+    card.querySelectorAll(".qp-metric-btn[data-tel-metric]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-tel-metric") === telemetryChartMetric);
+    });
+
+    setText("[data-tel-chart-title]", s.chartTitle);
+    const legendEl = card.querySelector("[data-tel-chart-legend]");
+    if (legendEl && legendEl.innerHTML !== s.chartLegend) {
+      legendEl.innerHTML = s.chartLegend;
+    }
+
+    const bodyEl = card.querySelector("[data-tel-chart-body]");
+    if (bodyEl && bodyEl.innerHTML !== s.chartBody) {
+      const prevDistScroll = bodyEl.querySelector(".qp-dist-list")?.scrollTop || 0;
+      bodyEl.innerHTML = s.chartBody;
+      if (prevDistScroll > 0) {
+        const nextDist = bodyEl.querySelector(".qp-dist-list");
+        if (nextDist) nextDist.scrollTop = prevDistScroll;
+      }
+    }
   }
 
   function updateQueueTelemetryDom(prog) {
@@ -3687,7 +3823,7 @@
     if (!wrap || !prog?.job_id) return;
     const job = queueJobsById.get(prog.job_id) || (snapshot?.jobs || []).find((x) => x.id === prog.job_id);
     if (!job || !["encoding", "verifying", "publishing"].includes(job.status)) return;
-    wrap.innerHTML = buildQueueTelemetryHtml(job, prog, liveSpeedHistory);
+    patchQueueTelemetryCard(wrap, job, prog, liveSpeedHistory);
   }
 
   function updateEncodeProgressDom(progress) {
@@ -3904,7 +4040,7 @@
           : (snapshot?.jobs || []).find((x) => aq && x.queue_id === aq.id && ["encoding", "verifying", "publishing"].includes(x.status));
         if (aJob) {
           const wrap = $("qp-telemetry-wrap");
-          if (wrap) wrap.innerHTML = buildQueueTelemetryHtml(aJob, aProg, liveSpeedHistory);
+          if (wrap) patchQueueTelemetryCard(wrap, aJob, aProg, liveSpeedHistory);
         }
       });
     }
@@ -8191,6 +8327,25 @@
     rootObs.observe(document.body, { childList: true, subtree: true });
   }
 
+  function initWorkspacePointerGuard() {
+    const wsEl = $("workspace");
+    if (!wsEl || wsEl.dataset.pointerGuardBound) return;
+    wsEl.dataset.pointerGuardBound = "1";
+    wsEl.addEventListener("mousedown", () => { isWorkspacePointerDown = true; });
+    window.addEventListener("mouseup", () => {
+      if (!isWorkspacePointerDown) return;
+      isWorkspacePointerDown = false;
+      // Delay deferred full redraws past the synchronous post-mouseup click dispatch.
+      setTimeout(() => {
+        if (isWorkspacePointerDown) return;
+        if (!document.querySelector(".stats-graph-wrap:hover")) isChartInteracting = false;
+        flushDeferredRender();
+        flushDeferredStatsRedraw();
+      }, 30);
+    });
+  }
+
+  initWorkspacePointerGuard();
   initCustomSelects();
   refreshSnapshot();
 })();
