@@ -37,6 +37,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Exclude build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            "$env:USERPROFILE\.cargo",
+            "$env:USERPROFILE\.rustup",
+            "$env:LOCALAPPDATA\npm-cache"
+          ) | Where-Object { $_ }
+          foreach ($p in $paths) {
+            Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue
+          }
+
       - name: Install Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -59,8 +74,11 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@main
+
       - name: Install pinned Cargo Tauri CLI (2.12.6)
-        run: cargo install tauri-cli --version 2.12.6 --locked
+        run: cargo binstall tauri-cli --version 2.12.6 --no-confirm
 
       - name: Install FFmpeg (macOS)
         if: runner.os == 'macOS'
