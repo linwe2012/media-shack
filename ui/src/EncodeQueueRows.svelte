@@ -55,6 +55,7 @@
   let activeFilters = $state(untrack(() => props.activeFilters));
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
+  let openMenuRowId = $state<string | null>(null);
   let masterInput: HTMLInputElement;
   let tableElement: HTMLTableElement;
   let rowGroups = $derived.by(() => {
@@ -90,6 +91,7 @@
         return existing;
       });
       selectedId = next.rows.find((row) => row.selected)?.id ?? null;
+      if (openMenuRowId && !nextRows.some((row) => row.id === openMenuRowId)) openMenuRowId = null;
       if (rows.length === nextRows.length && rows.every((row, index) => row === nextRows[index])) return;
       rows = nextRows;
       rowsById = new Map(nextRows.map((row) => [row.id, row]));
@@ -156,8 +158,9 @@
     if (!id) return;
     const button = target.closest<HTMLButtonElement>('button');
     if (button?.dataset.rowAction) {
+      openMenuRowId = null;
       props.onAction(id, button.dataset.rowAction);
-    } else if (!button && !target.closest('input') && row?.dataset.jobId) {
+    } else if (!button && !target.closest('input') && !target.closest('.qp-row-menu-wrap') && row?.dataset.jobId) {
       props.onSelect(id);
     }
   }
@@ -179,7 +182,20 @@
       },
     };
   }
+
+  function handleWindowClick(event: MouseEvent): void {
+    if (!openMenuRowId) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.qp-row-menu-wrap')) return;
+    openMenuRowId = null;
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && openMenuRowId) openMenuRowId = null;
+  }
 </script>
+
+<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact}>
   <thead>
@@ -201,7 +217,7 @@
           {#if !compact}<span class="col-resize-handle" data-resize-col={key} title="Drag to resize · Double-click to reset widths"></span>{/if}
         </th>
       {/each}
-      {#if compact}<th>Actions</th>{:else}<th style="width:268px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
+      {#if compact}<th>Actions</th>{:else}<th style="width:118px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
   {#each rowGroups as group, groupIndex (groupIndex)}
@@ -254,15 +270,17 @@
               <div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div>
             </div>
           {:else}
+            {@const badgeLabel = row.selectionBadge ? (state.checked ? 'Selected' : 'Ready') : row.status}
             <span class="badge"
               class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
               class:badge-ok={row.statusClass === 'ok'}
               class:badge-warn={row.statusClass === 'warn'}
               class:badge-err={row.statusClass === 'err'}
-            >{row.selectionBadge ? (state.checked ? 'Selected' : 'Ready') : row.status}</span>
+              title={badgeLabel}
+            >{badgeLabel}</span>
           {/if}
         </td>
-        <td data-col="actions" class:tc-compact-actions={compact} style="text-align:right;">
+        <td data-col="actions" class:col-actions={!compact} class:tc-compact-actions={compact} style="text-align:right;">
           {#if compact}
             {#each row.actions as action (action.id)}
               <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
@@ -272,6 +290,18 @@
               {#each row.actions as action (action.id)}
                 <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
               {/each}
+              {#if row.overflowActions && row.overflowActions.length > 0}
+                <div class="qp-row-menu-wrap">
+                  <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); openMenuRowId = openMenuRowId === row.id ? null : row.id; }}>⋯</button>
+                  {#if openMenuRowId === row.id}
+                    <div class="qp-row-menu" role="menu">
+                      {#each row.overflowActions as action (action.id)}
+                        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} data-row-action={action.id}>{action.label}</button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
         </td>

@@ -243,7 +243,7 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, file: 280, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 215, actions: 268 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, file: 260, codec: 82, res: 96, duration: 82, size: 90, bitrate: 96, status: 260, actions: 118 };
   const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
@@ -265,8 +265,8 @@ export function startApp() {
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
-  let encodeColWidths = loadColWidths("ms_encode_col_widths_v2", ENCODE_COL_DEFAULTS);
-  let queueColWidths = loadColWidths("ms_queue_col_widths_v2", QUEUE_COL_DEFAULTS);
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v3", ENCODE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v3", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -2703,16 +2703,33 @@ export function startApp() {
     });
     tbl.insertBefore(colgroup, tbl.firstChild);
 
+    const MIN_COL_WIDTHS: Record<string, number> = {
+      chk: 36,
+      rank: 48,
+      file: 150,
+      video: 150,
+      recipe: 120,
+      codec: 64,
+      res: 74,
+      duration: 66,
+      size: 70,
+      source: 68,
+      bitrate: 74,
+      compression: 120,
+      status: 100,
+      actions: 112,
+    };
+
     function applyFittedWidths(lockedKey?: string) {
       const wrap = tbl.parentElement;
       const avail = wrap ? Math.floor(wrap.clientWidth) : 0;
       const raw: Record<string, number> = {};
       let totalRaw = 0;
       for (const k of colKeys) {
-        raw[k] = k === "chk" ? 36 : Math.max(56, Number(widthsMap[k] || defaultsMap[k] || 110));
+        raw[k] = k === "chk" ? 36 : Math.max(48, Number(widthsMap[k] || defaultsMap[k] || 110));
         totalRaw += raw[k];
       }
-      if (avail <= 240 || avail < totalRaw) {
+      if (avail <= 240) {
         tbl.style.width = `${totalRaw}px`;
         colKeys.forEach((k) => {
           const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
@@ -2720,7 +2737,7 @@ export function startApp() {
         });
         return;
       }
-      tbl.style.width = "100%";
+
       const fixedKeys = new Set<string>(["chk", "actions"]);
       if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
       let fixedSum = 0;
@@ -2728,24 +2745,78 @@ export function startApp() {
         if (k in raw) fixedSum += raw[k];
       }
       const flexKeys = colKeys.filter((k) => !fixedKeys.has(k));
-      const flexRawSum = flexKeys.reduce((acc, k) => acc + raw[k], 0);
-      const targetFlex = Math.max(flexRawSum, avail - fixedSum);
-      const scale = flexRawSum > 0 ? targetFlex / flexRawSum : 1;
+      const minW: Record<string, number> = {};
+      let minFlexSum = 0;
+      for (const k of flexKeys) {
+        minW[k] = Math.min(raw[k], MIN_COL_WIDTHS[k] ?? 56);
+        minFlexSum += minW[k];
+      }
 
-      let assigned = fixedSum;
+      const minTotal = fixedSum + minFlexSum;
+      if (avail < minTotal) {
+        tbl.style.width = `${minTotal}px`;
+        colKeys.forEach((k) => {
+          const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
+          if (col) col.style.width = `${fixedKeys.has(k) ? raw[k] : minW[k]}px`;
+        });
+        return;
+      }
+
+      tbl.style.width = "100%";
+      const targetFlex = Math.max(0, avail - fixedSum);
+      const fitted: Record<string, number> = {};
+      for (const k of fixedKeys) {
+        if (k in raw) fitted[k] = raw[k];
+      }
+
+      if (avail >= totalRaw) {
+        const flexRawSum = flexKeys.reduce((acc, k) => acc + raw[k], 0);
+        const scale = flexRawSum > 0 ? targetFlex / flexRawSum : 1;
+        let assigned = fixedSum;
+        flexKeys.forEach((k, idx) => {
+          if (idx === flexKeys.length - 1) {
+            fitted[k] = Math.max(raw[k], avail - assigned);
+          } else {
+            fitted[k] = Math.max(raw[k], Math.round(raw[k] * scale));
+            assigned += fitted[k];
+          }
+        });
+      } else {
+        const remaining = new Set<string>(flexKeys);
+        let budget = targetFlex;
+        let changed = true;
+        while (changed && remaining.size > 0) {
+          changed = false;
+          let remRawSum = 0;
+          for (const k of remaining) remRawSum += raw[k];
+          const scale = remRawSum > 0 ? budget / remRawSum : 1;
+          for (const k of Array.from(remaining)) {
+            if (raw[k] * scale <= minW[k]) {
+              fitted[k] = minW[k];
+              budget -= minW[k];
+              remaining.delete(k);
+              changed = true;
+            }
+          }
+        }
+        const remList = Array.from(remaining);
+        let remRawSum = 0;
+        for (const k of remList) remRawSum += raw[k];
+        const scale = remRawSum > 0 ? budget / remRawSum : 1;
+        let assignedRem = 0;
+        remList.forEach((k, idx) => {
+          if (idx === remList.length - 1) {
+            fitted[k] = Math.max(minW[k], budget - assignedRem);
+          } else {
+            fitted[k] = Math.max(minW[k], Math.round(raw[k] * scale));
+            assignedRem += fitted[k];
+          }
+        });
+      }
+
       colKeys.forEach((k) => {
         const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
-        if (!col) return;
-        let w: number;
-        if (fixedKeys.has(k)) {
-          w = raw[k];
-        } else if (k === flexKeys[flexKeys.length - 1]) {
-          w = Math.max(raw[k], avail - assigned);
-        } else {
-          w = Math.max(raw[k], Math.round(raw[k] * scale));
-          assigned += w;
-        }
-        col.style.width = `${w}px`;
+        if (col && k in fitted) col.style.width = `${fitted[k]}px`;
       });
     }
 
@@ -3417,12 +3488,13 @@ export function startApp() {
       }
 
       const actions: EncodeQueueRow['actions'] = [];
+      const overflowActions: EncodeQueueRow['overflowActions'] = [];
       if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Live", className: "btn btn-sm btn-secondary" });
       if (job.status === "completed") {
         actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
-        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
+        overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
         if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
-          actions.push({ id: "replace-orig", label: "Replace Orig", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
+          overflowActions.push({ id: "replace-orig", label: "Replace Original…", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
         }
       } else if (job.status === "below_savings_target") {
         actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
@@ -3432,7 +3504,13 @@ export function startApp() {
         else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-secondary" });
       }
       if (isSelectable || ["ready", "queued", "needs_attention", "interrupted", "failed", "completed", "below_savings_target"].includes(job.status)) {
-        actions.push({ id: "remove", label: "×", title: isQueuedJob(job) ? "Remove from Queue (returns video to list)" : "Remove from tab (keeps file on disk)", className: "btn btn-ghost btn-sm" });
+        const removeTitle = isQueuedJob(job) ? "Remove from Queue (returns video to list)" : "Remove from tab (keeps file on disk)";
+        const removeLabel = isQueuedJob(job) ? "Remove from Queue" : "Remove from Tab";
+        if (!compact && (actions.length >= 1 || overflowActions.length > 0)) {
+          overflowActions.push({ id: "remove", label: removeLabel, title: removeTitle, className: "btn btn-ghost btn-sm" });
+        } else {
+          actions.push({ id: "remove", label: "×", title: removeTitle, className: "btn btn-ghost btn-sm" });
+        }
       }
 
       let error: EncodeQueueRow['error'] = null;
@@ -3468,7 +3546,7 @@ export function startApp() {
         checked: isChecked, selectable: isSelectable, selected: job.id === selectedJobId,
         expanded: expandedJobIds.has(job.id), visible: visibleIds.has(job.id),
         progress: progressEvent ? { percent, summary: progressParts.join(" · ") } : null,
-        status, statusClass, selectionBadge: isSelectedStatus && !info.isPendingStats, actions, error, details,
+        status, statusClass, selectionBadge: isSelectedStatus && !info.isPendingStats, actions, overflowActions, error, details,
       };
     });
   }
@@ -3575,7 +3653,7 @@ export function startApp() {
       encodeRowsCompact = compact;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v2", (next) => { encodeColWidths = next; });
+      if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v3", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
@@ -4394,6 +4472,7 @@ export function startApp() {
       <div class="queue-page-header">
         <div>
           <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
+            <button type="button" id="qp-back-videos" class="btn btn-sm btn-secondary" title="Return to Video List">← Back</button>
             <h2 style="margin:0;font-size:16px;">${escapeHtml(q.name)} · Queue</h2>
             <span class="counts-pill tabular-nums">${activeList.length} active/waiting · ${completedList.length} completed${failedList.length ? ` · ${failedList.length} failed` : ""}</span>
           </div>
@@ -4641,7 +4720,7 @@ export function startApp() {
       queuePageRowsMountTarget = wrap;
       queuePageRowsQueueId = q.id;
       const table = queuePageRowsController.getTable();
-      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v2", (next) => { queueColWidths = next; });
+      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v3", (next) => { queueColWidths = next; });
     } else {
       queuePageRowsController.update(tableState);
     }

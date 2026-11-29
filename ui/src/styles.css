@@ -1917,6 +1917,7 @@ body {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px 14px;
   display: flex;
   flex-direction: column;
@@ -3599,9 +3600,11 @@ input[type="radio"] {
 }
 
 .transcode-table.tc-fixed td .badge {
+  display: inline-block;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   vertical-align: middle;
 }
 
@@ -4397,7 +4400,7 @@ input[type="radio"] {
 #tab-encode-queue-view {
   padding: 8px 12px 24px;
   gap: 9px;
-  overflow-y: auto;
+  overflow: visible;
 }
 
 .queue-page-header {

@@ -273,8 +273,10 @@ export function startPlatform() {
     amber: "#F59E0B",
     sage: "#5FA78E",
   };
-  const savedAccent = localStorage.getItem("ms_accent") || "neutral";
-  let currentAccent: AccentName = ["neutral", "amber", "sage", "custom"].includes(savedAccent) ? savedAccent as AccentName : "neutral";
+  const savedAccentRaw = localStorage.getItem("ms_accent");
+  const accentUserSet = localStorage.getItem("ms_accent_user_set") === "1";
+  const savedAccent = (!savedAccentRaw || (savedAccentRaw === "neutral" && !accentUserSet)) ? "sage" : savedAccentRaw;
+  let currentAccent: AccentName = ["neutral", "amber", "sage", "custom"].includes(savedAccent) ? savedAccent as AccentName : "sage";
   let currentCustomHex = localStorage.getItem("ms_custom_accent") || "#3B82F6";
 
   function normalizeHex(hex) {
@@ -1856,6 +1858,7 @@ export function startPlatform() {
   });
   window.addEventListener("ms-settings-accent", (event) => {
     const { accent, hex } = (event as CustomEvent<{ accent: AccentName; hex?: string }>).detail;
+    localStorage.setItem("ms_accent_user_set", "1");
     applyAccent(accent, hex ?? null);
   });
   window.addEventListener("ms-settings-window-material", (event) => {

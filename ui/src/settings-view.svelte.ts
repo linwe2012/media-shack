@@ -75,7 +75,7 @@ export interface SettingsViewState {
 
 export const settingsView = $state<SettingsViewState>({
   theme: 'auto',
-  accent: 'neutral',
+  accent: 'sage',
   customHex: '#3B82F6',
   windowMaterial: 'opaque',
   windowGlassStyle: 'regular',
