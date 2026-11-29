@@ -5059,7 +5059,20 @@
     $("rng-crf").max = crfMax;
     $("rng-crf").value = r.crf;
 
-    const efforts = r.codec === "hevc" ? ["medium", "slow", "slower", "veryslow"] : ["3", "4", "5", "6"];
+    const efforts = r.codec === "hevc" ? ["medium", "slow", "slower", "veryslow"] : ["6", "5", "4", "3"];
+    const effortTitles = r.codec === "hevc"
+      ? {
+          medium: "Medium: Fastest HEVC encode, slightly larger files",
+          slow: "Slow: Daily balance between speed and file size",
+          slower: "Slower: Smaller files for overnight batches",
+          veryslow: "Veryslow: Maximum storage savings at very slow speed",
+        }
+      : {
+          "6": "P6: Fastest AV1 encode, slightly larger files",
+          "5": "P5: Balanced encode speed and file size",
+          "4": "P4: Smaller files (better storage efficiency, slower encode)",
+          "3": "P3: Maximum storage savings (slowest encode, best overnight)",
+        };
     const effPills = $("effort-pills");
     effPills.innerHTML = "";
     const selEff = $("sel-effort");
@@ -5075,8 +5088,16 @@
       b.type = "button";
       b.className = "seg-btn" + (String(r.effort) === ef ? " active" : "");
       b.textContent = r.codec === "av1" ? `P${ef}` : ef.charAt(0).toUpperCase() + ef.slice(1);
+      b.title = effortTitles[ef] || "";
       b.onclick = () => patchActiveQueueSettings((p) => { p.recipe.effort = ef; });
       effPills.appendChild(b);
+    }
+
+    const effortHelp = $("help-effort-box");
+    if (effortHelp) {
+      effortHelp.innerHTML = r.codec === "hevc"
+        ? `<strong>Encoding Effort (Speed vs. Storage Space):</strong><br>At the same CRF quality, higher effort spends more CPU time to compress further for a <strong>smaller file</strong> (better storage efficiency).<br>• <strong>Medium</strong>: Faster encode, larger files<br>• <strong>Slow</strong>: Daily balance (good compression without long waits)<br>• <strong>Slower</strong>: Smaller files for overnight batches<br>• <strong>Veryslow</strong>: Tiny extra storage savings, much slower`
+        : `<strong>Encoding Effort (Speed vs. Storage Space):</strong><br>At the same CRF quality, lower P-numbers spend more CPU time so the video takes <strong>less storage space</strong> (better compression efficiency).<br>• <strong>P6</strong>: Fastest encode, larger files<br>• <strong>P5</strong>: Balanced daily encode speed &amp; size<br>• <strong>P4</strong>: Better storage efficiency (smaller file, slower encode)<br>• <strong>P3</strong>: Maximum storage savings (very slow; best overnight)`;
     }
 
     const crfHelp = $("help-crf-box");
