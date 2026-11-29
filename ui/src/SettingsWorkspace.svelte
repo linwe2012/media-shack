@@ -42,7 +42,7 @@
 <div class="card-panel">
   <div style="margin-bottom:8px;">
     <h3 style="margin:0;">Appearance &amp; Theme</h3>
-    <div class="muted" style="font-size:12px;">Choose light or dark mode, accent palette, and macOS window transparency.</div>
+    <div class="muted" style="font-size:12px;">Choose light, dark, or high contrast mode, accent palette, and macOS window transparency.</div>
   </div>
   <div class="settings-appearance-row">
     <div class="field-block settings-field">
@@ -51,6 +51,7 @@
         <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'auto'} aria-pressed={settingsView.theme === 'auto'} onclick={() => emit('ms-settings-theme', { theme: 'auto' })}>◐ Auto</button>
         <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'dark'} aria-pressed={settingsView.theme === 'dark'} onclick={() => emit('ms-settings-theme', { theme: 'dark' })}>☾ Dark</button>
         <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'light'} aria-pressed={settingsView.theme === 'light'} onclick={() => emit('ms-settings-theme', { theme: 'light' })}>☀ Light</button>
+        <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'high-contrast'} aria-pressed={settingsView.theme === 'high-contrast'} onclick={() => emit('ms-settings-theme', { theme: 'high-contrast' })}>◑ High Contrast</button>
       </div>
     </div>
     <div class="field-block settings-field">
@@ -283,58 +284,186 @@
 </div>
 
 <div class="card-panel">
-  <h3>Media Tools &amp; Catalog Database</h3>
-  <div class="inline-row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-    <button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-open-tools')}>Configure FFmpeg &amp; ffprobe…</button>
-    <button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-backup-catalog')}>Backup SQLite Catalog…</button>
+  <div class="settings-card-head">
+    <div class="min-w-0">
+      <h3 style="margin:0;">Media Tools &amp; Catalog Database</h3>
+      <div class="muted" style="font-size:12px;margin-top:3px;">Configure FFmpeg binaries, back up your SQLite catalog, and inspect optional local tools.</div>
+    </div>
+    <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+      <button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-open-tools')}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+        </svg>
+        <span>Configure FFmpeg…</span>
+      </button>
+      <button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-backup-catalog')}>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <ellipse cx="12" cy="5" rx="9" ry="3" />
+          <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+          <path d="M3 12a9 3 0 0 0 18 0" />
+        </svg>
+        <span>Backup Catalog…</span>
+      </button>
+    </div>
   </div>
-  <div>ExifTool: <span class="mono">{settingsView.tools.exiftool_path ?? 'Not found (optional)'}</span></div>
-  <div>PAR2: <span class="mono">{settingsView.tools.par2_path ?? 'Not found (optional)'}</span></div>
-  <div>ML Worker (PaddleOCR/ONNX): <span class="mono">{settingsView.tools.ml_worker_path ?? 'Built-in Rust engine'}</span></div>
-</div>
 
-<div class="card-panel">
-  <h3>Privacy &amp; Optional Intelligence</h3>
-  <div class="sidebar-panel-stack" style="gap:10px;">
-    <label class="check-row-card" style="cursor:pointer;">
-      <span>Enable opt-in local anonymous Face Grouping (People tab)</span>
-      <input type="checkbox" class="switch-chk" checked={settingsView.facesEnabled} onchange={(event) => emit('ms-settings-faces-enabled', { enabled: event.currentTarget.checked })} />
-    </label>
-    <div class="compact-filter-row" style="gap:10px;">
-      <label class="check-row" style="gap:8px;"><input type="checkbox" class="switch-chk" checked={settingsView.llm.enabled} oninput={(event) => settingsView.llm.enabled = event.currentTarget.checked} /><span>Enable Local LLM</span></label>
-      <select bind:value={settingsView.llm.provider} aria-label="LLM provider"><option value="ollama">Ollama</option><option value="lm_studio">LM Studio</option><option value="openai_compat">OpenAI-Compat</option></select>
-      <input type="text" bind:value={settingsView.llm.endpoint_url} aria-label="LLM endpoint URL" style="width:190px" />
-      <input type="text" bind:value={settingsView.llm.model_name} aria-label="LLM model name" style="width:120px" />
-      <input type="password" bind:value={settingsView.llm.api_key} placeholder="Optional API key" aria-label="LLM API key" style="width:120px" />
-      <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-save-llm', { config: { ...settingsView.llm } })}>Save LLM Config</button>
+  <div class="hairline-h" style="margin:12px 0 6px;"></div>
+
+  <div class="settings-status-list">
+    <div class="settings-status-row">
+      <div class="min-w-0">
+        <div class="check-title">ExifTool</div>
+        <div class="check-sub">Extended camera EXIF &amp; container metadata inspection</div>
+      </div>
+      <div class="settings-status-right">
+        {#if settingsView.tools.exiftool_path}
+          <span class="mono muted truncate settings-tool-path" title={settingsView.tools.exiftool_path}>{settingsView.tools.exiftool_path}</span>
+          <span class="badge badge-ok">Available</span>
+        {:else}
+          <span class="badge">Optional · Not installed</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="settings-status-row">
+      <div class="min-w-0">
+        <div class="check-title">PAR2</div>
+        <div class="check-sub">Parity recovery volumes for archival media integrity</div>
+      </div>
+      <div class="settings-status-right">
+        {#if settingsView.tools.par2_path}
+          <span class="mono muted truncate settings-tool-path" title={settingsView.tools.par2_path}>{settingsView.tools.par2_path}</span>
+          <span class="badge badge-ok">Available</span>
+        {:else}
+          <span class="badge">Optional · Not installed</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="settings-status-row">
+      <div class="min-w-0">
+        <div class="check-title">ML Worker (OCR / ONNX)</div>
+        <div class="check-sub">Local watermark text &amp; face detection engine</div>
+      </div>
+      <div class="settings-status-right">
+        {#if settingsView.tools.ml_worker_path}
+          <span class="mono muted truncate settings-tool-path" title={settingsView.tools.ml_worker_path}>{settingsView.tools.ml_worker_path}</span>
+          <span class="badge badge-ok">Custom</span>
+        {:else}
+          <span class="badge badge-ok">Built-in Rust engine</span>
+        {/if}
+      </div>
     </div>
   </div>
 </div>
 
 <div class="card-panel">
-  <div class="inline-row" style="justify-content:space-between;margin-bottom:8px">
-    <h3 style="margin:0">OCR &amp; Watermark Review Queue ({settingsView.ocr.length} pending)</h3>
-    {#if settingsView.ocr.length}<button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-ocr-approve-all')}>Batch Approve All Creator Tags</button>{/if}
+  <div style="margin-bottom:10px;">
+    <h3 style="margin:0;">Privacy &amp; Optional Intelligence</h3>
+    <div class="muted" style="font-size:12px;margin-top:3px;">All processing stays on your device unless you configure a remote API endpoint.</div>
   </div>
-  <div class="inline-row" style="margin-bottom:8px">
-    <input id="settings-alias-from" type="text" placeholder="OCR alias e.g. @user_old" />
-    <input id="settings-alias-to" type="text" placeholder="Canonical creator e.g. UserName" />
+
+  <div class="settings-toggle-stack">
+    <label class="check-row-card" style="cursor:pointer;">
+      <div class="min-w-0">
+        <div class="check-title">Anonymous Face Grouping</div>
+        <div class="check-sub">Enable opt-in local face clustering in the Organize → People tab</div>
+      </div>
+      <input type="checkbox" class="switch-chk" checked={settingsView.facesEnabled} onchange={(event) => emit('ms-settings-faces-enabled', { enabled: event.currentTarget.checked })} />
+    </label>
+
+    <div class="hairline-h"></div>
+
+    <label class="check-row-card" style="cursor:pointer;">
+      <div class="min-w-0">
+        <div class="check-title">Local LLM Assistant</div>
+        <div class="check-sub">Connect Ollama, LM Studio, or an OpenAI-compatible server for AI tagging &amp; rename rules</div>
+      </div>
+      <input type="checkbox" class="switch-chk" checked={settingsView.llm.enabled} onchange={(event) => { settingsView.llm.enabled = event.currentTarget.checked; }} />
+    </label>
+
+    <div class="settings-subpanel" class:is-dimmed={!settingsView.llm.enabled}>
+      <div class="settings-llm-grid">
+        <label class="field-block">
+          <span class="field-label">Provider</span>
+          <select class="full-input" bind:value={settingsView.llm.provider} aria-label="LLM provider">
+            <option value="ollama">Ollama</option>
+            <option value="lm_studio">LM Studio</option>
+            <option value="openai_compat">OpenAI-Compat</option>
+          </select>
+        </label>
+        <label class="field-block">
+          <span class="field-label">Endpoint URL</span>
+          <input class="full-input mono" type="text" bind:value={settingsView.llm.endpoint_url} placeholder="Local server URL" aria-label="LLM endpoint URL" />
+        </label>
+        <label class="field-block">
+          <span class="field-label">Model</span>
+          <input class="full-input mono" type="text" bind:value={settingsView.llm.model_name} placeholder="Model name" aria-label="LLM model name" />
+        </label>
+        <label class="field-block">
+          <span class="field-label">API Key (optional)</span>
+          <input class="full-input" type="password" bind:value={settingsView.llm.api_key} placeholder="Optional API key" aria-label="LLM API key" />
+        </label>
+      </div>
+      <div class="settings-subpanel-foot">
+        <span class="muted" style="font-size:11.5px;">{settingsView.llm.enabled ? 'Changes take effect after saving.' : 'Enable the toggle above and save to activate.'}</span>
+        <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-save-llm', { config: { ...settingsView.llm } })}>Save LLM Config</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card-panel">
+  <div class="settings-card-head">
+    <div class="min-w-0">
+      <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+        <h3 style="margin:0;">OCR &amp; Watermark Review Queue</h3>
+        <span class="badge" class:badge-active={settingsView.ocr.length > 0}>{settingsView.ocr.length} pending</span>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:3px;">Map watermark aliases to canonical creators and approve detected tags.</div>
+    </div>
+    <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+      <span class="badge">{settingsView.aliasCount} {settingsView.aliasCount === 1 ? 'alias' : 'aliases'}</span>
+      {#if settingsView.ocr.length}
+        <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-ocr-approve-all')}>Approve All Creator Tags</button>
+      {/if}
+    </div>
+  </div>
+
+  <div class="settings-alias-bar">
+    <input id="settings-alias-from" class="full-input" type="text" placeholder="OCR alias (e.g. @user_old)" />
+    <span class="settings-alias-arrow" aria-hidden="true">→</span>
+    <input id="settings-alias-to" class="full-input" type="text" placeholder="Canonical creator (e.g. UserName)" />
     <button class="btn btn-secondary btn-sm" type="button" onclick={() => {
       const from = document.getElementById('settings-alias-from');
       const to = document.getElementById('settings-alias-to');
       if (from instanceof HTMLInputElement && to instanceof HTMLInputElement) emit('ms-settings-add-alias', { alias: from.value, canonical: to.value });
-    }}>Save Creator Alias</button>
-    <span class="muted">{settingsView.aliasCount} aliases</span>
+    }}>Save Alias</button>
   </div>
-  <table class="table-simple">
-    <thead><tr><th>Text (Normalized)</th><th>Class</th><th>Conf / Freq</th><th>Suggested Tag</th><th>Review</th></tr></thead>
-    <tbody>
-      {#each settingsView.ocr as detection (detection.id)}
-        <tr>
-          <td>{detection.normalized_text}</td><td>{detection.classification}</td><td>{(detection.confidence * 100).toFixed(0)}% · {detection.frequency}×</td><td>{detection.suggested_creator_tag ?? '—'}</td>
-          <td><button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: true })}>Approve</button> <button class="btn btn-ghost btn-sm" type="button" onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: false })}>Reject</button></td>
-        </tr>
-      {/each}
-    </tbody>
-  </table>
+
+  {#if settingsView.ocr.length === 0}
+    <div class="settings-empty-inline">
+      No pending OCR or watermark detections to review.
+    </div>
+  {:else}
+    <div class="settings-table-wrap">
+      <table class="table-simple">
+        <thead><tr><th>Text (Normalized)</th><th>Class</th><th>Conf / Freq</th><th>Suggested Tag</th><th style="text-align:right;">Review</th></tr></thead>
+        <tbody>
+          {#each settingsView.ocr as detection (detection.id)}
+            <tr>
+              <td class="mono">{detection.normalized_text}</td>
+              <td><span class="badge">{detection.classification}</span></td>
+              <td class="tabular-nums">{(detection.confidence * 100).toFixed(0)}% · {detection.frequency}×</td>
+              <td>{detection.suggested_creator_tag ?? '—'}</td>
+              <td style="text-align:right;white-space:nowrap;">
+                <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: true })}>Approve</button>
+                <button class="btn btn-ghost btn-sm" type="button" onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: false })}>Reject</button>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
 </div>

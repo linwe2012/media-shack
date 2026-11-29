@@ -871,58 +871,6 @@ pub fn save_profile_from_queue(
 }
 
 #[tauri::command]
-pub fn rename_profile(
-    state: State<'_, AppState>,
-    profile_id: String,
-    new_name: String,
-) -> Result<Profile, String> {
-    let mut profile = state
-        .scheduler
-        .db
-        .list_profiles()?
-        .into_iter()
-        .find(|p| p.id == profile_id)
-        .ok_or_else(|| "Profile not found".to_string())?;
-    profile.name = new_name.trim().to_string();
-    profile.updated_at = Utc::now().timestamp();
-    state.scheduler.db.save_profile(&profile)?;
-    for mut q in state.scheduler.db.list_queues()? {
-        if q.profile_id.as_deref() == Some(&profile_id) {
-            q.profile_name = Some(profile.name.clone());
-            let _ = state.scheduler.db.upsert_queue(&q);
-        }
-    }
-    state.scheduler.emit_snapshot_changed();
-    Ok(profile)
-}
-
-#[tauri::command]
-pub fn duplicate_profile(
-    state: State<'_, AppState>,
-    profile_id: String,
-    new_name: String,
-) -> Result<Profile, String> {
-    let src = state
-        .scheduler
-        .db
-        .list_profiles()?
-        .into_iter()
-        .find(|p| p.id == profile_id)
-        .ok_or_else(|| "Profile not found".to_string())?;
-    let now = Utc::now().timestamp();
-    let copy = Profile {
-        id: Uuid::new_v4().to_string(),
-        name: new_name.trim().to_string(),
-        created_at: now,
-        updated_at: now,
-        ..src
-    };
-    state.scheduler.db.save_profile(&copy)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(copy)
-}
-
-#[tauri::command]
 pub fn delete_profile(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
     state.scheduler.db.delete_profile(&profile_id)?;
     state.scheduler.emit_snapshot_changed();
@@ -1938,69 +1886,6 @@ pub fn pause_after_current(state: State<'_, AppState>, queue_id: String) -> Resu
 }
 
 #[tauri::command]
-pub fn resume_queue(
-    state: State<'_, AppState>,
-    queue_id: String,
-    consent_confirmed: Option<bool>,
-) -> Result<StartQueueResponse, String> {
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    // Re-queue Interrupted jobs in this queue automatically on Resume
-    for j in state.scheduler.db.list_jobs_for_queue(&queue_id)? {
-        if j.status == JobStatus::Interrupted {
-            let _ = state.scheduler.retry_job_with_fresh_preflight(&j.id);
-        }
-    }
-    let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-    let ready_jobs: Vec<JobRecord> = jobs
-        .iter()
-        .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued))
-        .cloned()
-        .collect();
-    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && !ready_jobs.is_empty() {
-        let unconsented: Vec<JobRecord> = ready_jobs
-            .iter()
-            .filter(|j| j.consent_id.is_none())
-            .cloned()
-            .collect();
-        if !unconsented.is_empty() && consent_confirmed != Some(true) {
-            let total_bytes = unconsented.iter().map(|j| j.input_bytes).sum();
-            return Ok(StartQueueResponse {
-                started: false,
-                requires_cleanup_consent: true,
-                consent_batch_id: Some(Uuid::new_v4().to_string()),
-                consent_jobs: unconsented,
-                consent_total_bytes: total_bytes,
-                destination_root: q.destination_root.clone(),
-            });
-        }
-        if !unconsented.is_empty() && consent_confirmed == Some(true) {
-            let batch_id = Uuid::new_v4().to_string();
-            let ids: Vec<String> = unconsented.iter().map(|j| j.id.clone()).collect();
-            let _ = record_batch_cleanup_consent(&state.scheduler.db, &queue_id, &batch_id, &ids)?;
-        }
-    }
-    q.is_running = true;
-    q.is_paused = false;
-    q.pause_after_current = false;
-    q.waiting_reason = None;
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
-    Ok(StartQueueResponse {
-        started: true,
-        requires_cleanup_consent: false,
-        consent_batch_id: None,
-        consent_jobs: Vec::new(),
-        consent_total_bytes: 0,
-        destination_root: q.destination_root,
-    })
-}
-
-#[tauri::command]
 pub fn cancel_current_file(state: State<'_, AppState>, job_id: Option<String>) -> Result<(), String> {
     if let Ok(cf) = state.scheduler.active_cancel_flag.lock() {
         if let Some((active_id, flag)) = cf.as_ref() {
@@ -2478,21 +2363,6 @@ pub fn stop_live_preview(state: State<'_, AppState>) -> Result<(), String> {
     state.scheduler.previews.stop_live_preview();
     state.scheduler.emit_snapshot_changed();
     Ok(())
-}
-
-#[tauri::command]
-pub fn get_live_preview_frame(state: State<'_, AppState>) -> Result<Response, String> {
-    let guard = state
-        .scheduler
-        .previews
-        .latest_live_jpeg
-        .lock()
-        .map_err(|e| e.to_string())?;
-    if let Some((_, _, ref bytes)) = *guard {
-        Ok(Response::new(bytes.clone()))
-    } else {
-        Ok(Response::new(Vec::new()))
-    }
 }
 
 #[tauri::command]
@@ -3286,37 +3156,6 @@ fn make_tab_dedupe_item(j: &JobRecord, role: &str) -> TabDedupeItem {
 }
 
 #[tauri::command]
-pub fn set_tab_dedupe_role(
-    state: State<'_, AppState>,
-    queue_id: String,
-    group_id: String,
-    job_id: String,
-    role: String,
-) -> Result<(), String> {
-    let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = state
-        .scheduler
-        .db
-        .get_workspace_json("ws_tab_dedupe_groups")?;
-    if let Some(groups) = all_map.get_mut(&queue_id) {
-        for g in groups.iter_mut() {
-            if g.id == group_id {
-                for it in g.items.iter_mut() {
-                    if it.job_id == job_id {
-                        it.role = role.clone();
-                    }
-                }
-            }
-        }
-    }
-    state
-        .scheduler
-        .db
-        .set_workspace_json("ws_tab_dedupe_groups", &all_map)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn preview_tab_trash(
     state: State<'_, AppState>,
     queue_id: Option<String>,
@@ -3351,58 +3190,6 @@ pub async fn execute_tab_trash_plan(
     })
     .await
     .map_err(|e| format!("execute_tab_trash_plan task failed: {e}"))?
-}
-
-#[tauri::command]
-pub fn check_path_trash_support(path: String) -> Result<bool, String> {
-    crate::platform::check_trash_support(Path::new(&path)).map(|_| true)
-}
-
-#[tauri::command]
-pub async fn trash_tab_duplicates(state: State<'_, AppState>, queue_id: String) -> Result<usize, String> {
-    let sched = state.scheduler.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let all_map: HashMap<String, Vec<TabDedupeGroup>> =
-            sched.db.get_workspace_json_strict("ws_tab_dedupe_groups")?;
-        let mut item_ids = Vec::new();
-        if let Some(groups) = all_map.get(&queue_id) {
-            for g in groups {
-                for it in &g.items {
-                    if it.role == "trash" && !it.trashed {
-                        item_ids.push(it.job_id.clone());
-                    }
-                }
-            }
-        }
-        if item_ids.is_empty() {
-            return Ok(0);
-        }
-        let plan = crate::cleanup::preview_guarded_trash(
-            &sched.db,
-            Some(&queue_id),
-            &item_ids,
-            RemovalReason::QueueDuplicateGroup,
-        )?;
-        if !plan.trash_supported && plan.eligible_count == 0 {
-            if let Some(err) = plan.trash_support_error {
-                return Err(err);
-            }
-        }
-        let res = crate::cleanup::execute_guarded_trash_plan(&sched.db, &plan.plan_id)?;
-        sched.emit_snapshot_changed();
-        if res.moved_count == 0 && res.failed_count > 0 {
-            let first_err = res
-                .outcomes
-                .iter()
-                .find_map(|o| o.error.clone())
-                .unwrap_or_else(|| "Unable to move duplicates to Trash.".to_string());
-            return Err(first_err);
-        }
-        Ok(res.moved_count)
-    })
-    .await
-    .map_err(|e| format!("trash_tab_duplicates task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3631,51 +3418,10 @@ pub fn export_tab_repair_report(
 // ============================================================================
 
 #[tauri::command]
-pub fn get_hash_cache_stats(state: State<'_, AppState>) -> Result<HashCacheStats, String> {
-    state.scheduler.db.get_hash_cache_stats()
-}
-
-#[tauri::command]
 pub fn clear_hash_cache(state: State<'_, AppState>) -> Result<usize, String> {
     let deleted = state.scheduler.db.clear_hash_cache()?;
     state.scheduler.emit_snapshot_changed();
     Ok(deleted)
-}
-
-#[tauri::command]
-pub async fn trash_tab_specific_items(
-    state: State<'_, AppState>,
-    queue_id: String,
-    job_ids: Vec<String>,
-) -> Result<usize, String> {
-    let sched = state.scheduler.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard = sched.cleanup_lock.lock();
-        let plan = crate::cleanup::preview_guarded_trash(
-            &sched.db,
-            Some(&queue_id),
-            &job_ids,
-            RemovalReason::QueueSpecificItems,
-        )?;
-        if !plan.trash_supported && plan.eligible_count == 0 {
-            if let Some(err) = plan.trash_support_error {
-                return Err(err);
-            }
-        }
-        let res = crate::cleanup::execute_guarded_trash_plan(&sched.db, &plan.plan_id)?;
-        sched.emit_snapshot_changed();
-        if res.moved_count == 0 && res.failed_count > 0 {
-            let first_err = res
-                .outcomes
-                .iter()
-                .find_map(|o| o.error.clone())
-                .unwrap_or_else(|| "Unable to move items to Trash.".to_string());
-            return Err(first_err);
-        }
-        Ok(res.moved_count)
-    })
-    .await
-    .map_err(|e| format!("trash_tab_specific_items task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -5222,6 +4968,17 @@ pub fn set_window_material(
     {
         let _ = (&window, &mode, &glass_style);
         Ok("opaque".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn toggle_devtools(window: tauri::WebviewWindow) -> bool {
+    if window.is_devtools_open() {
+        window.close_devtools();
+        false
+    } else {
+        window.open_devtools();
+        true
     }
 }
 

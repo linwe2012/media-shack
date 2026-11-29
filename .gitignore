@@ -6,3 +6,5 @@ ui/dist/
 .DS_Store
 Thumbs.db
 *.log
+.release-trigger
+

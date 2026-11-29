@@ -30,6 +30,7 @@ import {
   type SettingsOcrDetection,
   type SettingsUpdateCheck,
   type SettingsUpdateProgress,
+  type ThemeMode,
   type WindowGlassStyle,
   type WindowMaterialMode,
 } from './settings-view.svelte';
@@ -305,7 +306,7 @@ export function startPlatform() {
   }
 
   function isEffectiveDark() {
-    if (state.theme === "dark") return true;
+    if (state.theme === "dark" || state.theme === "high-contrast") return true;
     if (state.theme === "light") return false;
     return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
   }
@@ -355,14 +356,14 @@ export function startPlatform() {
   }
   applyAccent(currentAccent);
 
-  // Theme management (auto / dark / light)
+  // Theme management (auto / dark / light / high-contrast)
   function applyTheme() {
-    if (state.theme === "dark" || state.theme === "light") {
+    if (state.theme === "dark" || state.theme === "light" || state.theme === "high-contrast") {
       document.documentElement.setAttribute("data-theme", state.theme);
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    updateSettingsView({ theme: state.theme as "auto" | "dark" | "light", autoUpdateCheck: state.autoUpdateCheck });
+    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
   }
   applyTheme();
@@ -1823,7 +1824,7 @@ export function startPlatform() {
       updateDownloading: state.updateDownloading,
       updateDownloadedPath: state.updateDownloadedPath,
       autoUpdateCheck: state.autoUpdateCheck,
-      theme: state.theme as "auto" | "dark" | "light",
+      theme: state.theme as ThemeMode,
       accent: currentAccent,
       customHex: currentCustomHex,
     });
@@ -1849,7 +1850,7 @@ export function startPlatform() {
 
   window.addEventListener("ms-settings-back", () => switchView("transcode"));
   window.addEventListener("ms-settings-theme", (event) => {
-    const { theme } = (event as CustomEvent<{ theme: "auto" | "dark" | "light" }>).detail;
+    const { theme } = (event as CustomEvent<{ theme: ThemeMode }>).detail;
     state.theme = theme;
     localStorage.setItem("ms_theme", theme);
     applyTheme();

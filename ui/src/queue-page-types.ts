@@ -16,6 +16,7 @@ export type QueuePageRow = {
   destinationPath: string;
   destinationName: string;
   sourceSize: string;
+  jobStatus: string;
   status: string;
   statusClass: string;
   progress: { percent: number; summary: string } | null;

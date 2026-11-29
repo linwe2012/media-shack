@@ -1,8 +1,8 @@
 <script lang="ts">
+  import CommandPalette from './CommandPalette.svelte';
   import Profiles from './Profiles.svelte';
   import TrashPlan from './TrashPlan.svelte';
   import ScanProgress from './ScanProgress.svelte';
-  import IconShowcase from './IconShowcase.svelte';
   import LivePreview from '../preview/LivePreview.svelte';
   import SamplePreview from '../preview/SamplePreview.svelte';
   import { chromeState, dismissToast } from './chrome.svelte';
@@ -84,8 +84,6 @@
                 </div>
                 <button type="submit" class="hidden">Save</button>
               </form>
-            {:else}
-              <IconShowcase />
             {/if}
           </div>
         {/if}
@@ -103,3 +101,5 @@
     {/if}
   </div>
 </div>
+
+<CommandPalette />

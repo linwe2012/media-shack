@@ -61,7 +61,10 @@
 
 <table bind:this={table} class="transcode-table tc-fixed">
   <thead><tr>
-    <th class="col-chk"><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+    <th class="col-chk" onclick={(event) => {
+      if (event.target instanceof Element && event.target.closest('input')) return;
+      if (master && !master.disabled) props.onToggleAll(!master.checked);
+    }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
     <th class="col-th">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th">Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
     <th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>
@@ -75,13 +78,16 @@
     {@const compression = compressionById.get(row.id) ?? row.compression}
     <tbody>
       <tr class="tc-row" hidden={!row.visible} data-job-id={row.id}>
-        <td class="col-chk"><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
+        <td class="col-chk" onclick={(event) => {
+          if (event.target instanceof Element && event.target.closest('input')) return;
+          if (!row.busy) props.onToggle(row.id, !row.checked);
+        }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
         <td class="tabular-nums"><div class="inline-row" style="gap:3px;"><span class="muted" style="min-width:18px;">{row.rank}</span>
           {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" style="padding:0 4px;" onclick={() => props.onAction(row.id, 'move-up')}>↑</button>{/if}
           {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" style="padding:0 4px;" onclick={() => props.onAction(row.id, 'move-down')}>↓</button>{/if}
         </div></td>
         <td class="min-w-0"><div class="inline-row" style="gap:6px;">
-          <span class="job-status-icon" class:running={['encoding','verifying','publishing'].includes(row.status)} class:done={row.status === 'completed' || row.statusClass === 'ok'} class:failed={['failed','needs_attention'].includes(row.status) || row.statusClass === 'err'} class:paused={['interrupted','canceled'].includes(row.status) || row.statusClass === 'warn'}>{row.statusClass === 'ok' ? '✓' : row.statusClass === 'err' ? '!' : row.statusClass === 'active' && progress ? '◌' : '◷'}</span>
+          <span class="job-status-icon" class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)} class:done={row.jobStatus === 'completed'} class:failed={['failed','needs_attention'].includes(row.jobStatus)} class:paused={['interrupted','canceled'].includes(row.jobStatus)}>{row.jobStatus === 'completed' ? '✓' : ['failed','needs_attention'].includes(row.jobStatus) ? '!' : ['probing','encoding','verifying','publishing'].includes(row.jobStatus) && progress ? '◌' : '◷'}</span>
           <div class="min-w-0" style="flex:1;">
             <div class="truncate"><strong title={row.sourcePath}>{row.name}</strong></div>
             <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
@@ -113,7 +119,7 @@
           {/if}
         </div></td>
       </tr>
-      {#if row.error}<tr class="tc-subrow"><td colspan="8"><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style="font-size:11.5px;color:var(--warn);"><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
+      {#if row.error}<tr class="tc-subrow" hidden={!row.visible}><td colspan="8"><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style="font-size:11.5px;color:var(--warn);"><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
         {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" onclick={() => props.onAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
       </div></div></td></tr>{/if}
     </tbody>

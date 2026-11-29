@@ -57,7 +57,6 @@ export interface ModalButton {
 }
 
 export type ModalBody = HTMLElement
-  | { kind: "icon" }
   | { kind: "trashPlan"; plan: TrashPreviewPlan }
   | { kind: "scan"; queueName: string; progress: ImportProgress | null }
   | { kind: "prompt"; label: string; value: string; submit: () => Promise<void> }
@@ -75,7 +74,6 @@ export interface ModalView {
 
 export interface ActionBarView {
   mode: WorkspaceMode | null;
-  showPreview: boolean;
   forwardDisabled: boolean;
   forwardCount: number;
   reviewCount: number;
@@ -129,7 +127,6 @@ interface ChromeState {
 export function defaultActions(): ActionBarView {
   return {
     mode: null,
-    showPreview: false,
     forwardDisabled: true,
     forwardCount: 0,
     reviewCount: 0,
@@ -140,7 +137,7 @@ export function defaultActions(): ActionBarView {
     statsActive: false,
     queueActive: false,
     pauseLabel: "",
-    startLabel: "Select Videos to Queue",
+    startLabel: "Start",
     startHidden: false,
     startDisabled: true,
   };

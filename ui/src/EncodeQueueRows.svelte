@@ -132,13 +132,25 @@
   }
 
 
-  function statusLabel(row: EncodeQueueRow): string {
-    return row.status;
+  export function updateMasterSelection(all: boolean, some: boolean): void {
+    flushSync(() => {
+      allChecked = all;
+      someChecked = some;
+    });
   }
 
   function onTableClick(event: MouseEvent) {
     if (!(event.target instanceof Element)) return;
     const target = event.target;
+    const chkCell = target.closest<HTMLTableCellElement>('td.col-chk');
+    if (chkCell && !target.closest('input')) {
+      const chk = chkCell.querySelector<HTMLInputElement>('input.job-chk');
+      const rowId = chkCell.closest<HTMLTableRowElement>('tr[data-job-id]')?.dataset.jobId;
+      if (chk && !chk.disabled && rowId) {
+        props.onToggleSelection(rowId, !chk.checked);
+      }
+      return;
+    }
     const row = target.closest<HTMLTableRowElement>('tr[data-job-id], tr[data-detail-job-id]');
     const id = row?.dataset.jobId ?? row?.dataset.detailJobId;
     if (!id) return;
@@ -172,7 +184,10 @@
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact}>
   <thead>
     <tr>
-      <th style="width:36px;"><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+      <th class="col-chk" style="width:36px;" onclick={(event) => {
+        if (event.target instanceof Element && event.target.closest('input')) return;
+        if (masterInput && !masterInput.disabled) props.onToggleAll(!masterInput.checked);
+      }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
       {#each columns.filter(([key]) => compact || key !== 'target') as [key, label] (key)}
         <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
           <span class="col-th-inner">
@@ -195,7 +210,7 @@
       {@const row = state.data}
       {@const progress = row.progress}
       <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} data-job-id={row.id}>
-        <td><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
+        <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
         <td data-col="file" class="min-w-0" class:tc-compact-file={compact}>
           {#if compact}
             <button type="button" class="job-chevron" class:open={row.expanded} aria-expanded={row.expanded} title="Toggle stream tracks" aria-label={row.expanded ? 'Hide stream tracks' : 'Show stream tracks'} data-row-action="details">›</button>
@@ -238,7 +253,14 @@
               <div style="font-size:11px;font-weight:600;color:var(--accent-text);">{progress.summary}</div>
               <div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div>
             </div>
-          {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'}>{statusLabel(row)}</span>{/if}
+          {:else}
+            <span class="badge"
+              class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
+              class:badge-ok={row.statusClass === 'ok'}
+              class:badge-warn={row.statusClass === 'warn'}
+              class:badge-err={row.statusClass === 'err'}
+            >{row.selectionBadge ? (state.checked ? 'Selected' : 'Ready') : row.status}</span>
+          {/if}
         </td>
         <td data-col="actions" class:tc-compact-actions={compact} style="text-align:right;">
           {#if compact}

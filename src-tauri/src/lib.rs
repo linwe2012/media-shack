@@ -149,6 +149,13 @@ pub fn run() {
                 _instance_lock: Arc::new(Mutex::new(Some(instance_lock))),
             });
 
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(menu) = build_macos_menu(app.handle()) {
+                    let _ = app.set_menu(menu);
+                }
+            }
+
             if let Some(main_window) = app.get_webview_window("main") {
                 let _ = main_window.create_overlay_titlebar();
                 #[cfg(target_os = "macos")]
@@ -159,6 +166,25 @@ pub fn run() {
             }
 
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            match event.id().as_ref() {
+                "toggle_devtools" => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        if win.is_devtools_open() {
+                            win.close_devtools();
+                        } else {
+                            win.open_devtools();
+                        }
+                    }
+                }
+                "open_command_palette" => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.emit("ms-open-command-palette", ());
+                    }
+                }
+                _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -180,8 +206,6 @@ pub fn run() {
             commands::save_named_preset,
             commands::delete_named_preset,
             commands::save_profile_from_queue,
-            commands::rename_profile,
-            commands::duplicate_profile,
             commands::delete_profile,
             commands::select_profile_for_queue,
             commands::start_import_scan,
@@ -196,7 +220,6 @@ pub fn run() {
             commands::dequeue_jobs,
             commands::start_all_ready_queues,
             commands::pause_after_current,
-            commands::resume_queue,
             commands::cancel_current_file,
             commands::retry_jobs,
             commands::reveal_output,
@@ -211,7 +234,6 @@ pub fn run() {
             commands::get_comparison_frame,
             commands::start_live_preview,
             commands::stop_live_preview,
-            commands::get_live_preview_frame,
             commands::get_live_comparison_bundle,
             commands::seek_live_preview,
             commands::get_sample_comparison_pair,
@@ -295,17 +317,12 @@ pub fn run() {
             commands::set_job_decision,
             commands::forward_resources_to_tab,
             commands::run_tab_dedupe_scan,
-            commands::set_tab_dedupe_role,
-            commands::trash_tab_duplicates,
             commands::run_tab_repair_diagnosis,
             commands::run_tab_repair_execute,
             commands::export_tab_repair_report,
-            commands::get_hash_cache_stats,
             commands::clear_hash_cache,
-            commands::trash_tab_specific_items,
             commands::preview_tab_trash,
             commands::execute_tab_trash_plan,
-            commands::check_path_trash_support,
             commands::read_local_media_preview,
             commands::tab_get_organize_overview,
             commands::tab_extract_watermarks,
@@ -325,9 +342,96 @@ pub fn run() {
             commands::batch_resolve_staged_publish,
             commands::get_window_material_info,
             commands::set_window_material,
+            commands::toggle_devtools,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Media Shack");
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    let app_name = app.package_info().name.clone();
+    let app_menu = Submenu::with_items(
+        app,
+        app_name,
+        true,
+        &[
+            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+
+    let file_menu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[&PredefinedMenuItem::close_window(app, None)?],
+    )?;
+
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let cmd_palette_item = MenuItem::with_id(
+        app,
+        "open_command_palette",
+        "Command Palette…",
+        true,
+        Some("CmdOrCtrl+P"),
+    )?;
+    let devtools_item = MenuItem::with_id(
+        app,
+        "toggle_devtools",
+        "Toggle Developer Tools",
+        true,
+        Some("CmdOrCtrl+Alt+I"),
+    )?;
+    let view_menu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[
+            &cmd_palette_item,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &devtools_item,
+        ],
+    )?;
+
+    let window_menu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu])
 }
 
 fn clamp_window_to_work_area(window: &tauri::WebviewWindow) {

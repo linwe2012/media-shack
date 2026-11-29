@@ -9,7 +9,6 @@ import { flushSync, mount, unmount } from "svelte";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta } from "./app-domain";
-import { renderQueueProgress } from './queue-progress';
 import EncodeQueueRows from './EncodeQueueRows.svelte';
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
 import QueuePageRows from './QueuePageRows.svelte';
@@ -20,7 +19,7 @@ export function startApp() {
   const invoke = core.invoke;
   type AppControlMap = {
     "enc-search-input": HTMLInputElement; "sel-explore-sort": HTMLSelectElement;
-    "fr-size-val": HTMLInputElement; "fr-mbps-val": HTMLInputElement; "fr-res-val": HTMLInputElement; "fr-dur-val": HTMLInputElement;
+    "fr-rule-val": HTMLInputElement; "fr-size-val": HTMLInputElement; "fr-mbps-val": HTMLInputElement; "fr-res-val": HTMLInputElement; "fr-dur-val": HTMLInputElement;
     "col-pop-regex-inp": HTMLInputElement; "col-pop-sinv": HTMLInputElement; "col-pop-res-slider": HTMLInputElement;
     "col-pop-search": HTMLInputElement; "col-pop-num-val": HTMLInputElement; "col-pop-num-unit": HTMLSelectElement; "col-pop-num-apply": HTMLButtonElement;
     "fr-act-add": HTMLButtonElement; "fr-act-deselect": HTMLButtonElement;
@@ -83,11 +82,20 @@ export function startApp() {
   const isJobDecision = (value: string | null): value is JobDecision =>
     value === "unreviewed" || value === "protected" || value === "compress_balanced" || value === "compress_compact" || value === "repair";
   type SearchMode = "name" | "path" | "regex";
+  type TextFilterRule = {
+    id: string;
+    action: "include" | "exclude";
+    target: "any" | "name" | "path";
+    mode: "text" | "regex";
+    value: string;
+  };
   type EncodeColumn = "file" | "codec" | "res" | "duration" | "size" | "bitrate" | "target" | "status";
   type EncodeFilters = {
     search: string;
     searchMode: SearchMode;
     searchInvert: boolean;
+    textRules: TextFilterRule[];
+    textIncludeMatch: "all" | "any";
     codec: string;
     selectedCodecs: Set<string>;
     resOp: "ge" | "lt"; resHeight: number;
@@ -105,11 +113,10 @@ export function startApp() {
   // of scanning every job in every other tab during each table render.
   let protectedSourceSet = new Set<string>();
   let sharedSourceQueue = new Map<string, Map<string, string>>();
-  let encodeRowNodes = new Map<string, HTMLTableRowElement>();
   let encodeJobsById = new Map<string, JobRecord>();
   let renderedEncodeJobs: JobRecord[] = [];
   let renderedEncodeAllJobs: JobRecord[] = [];
-  let encodeRowsController: { update: (next: EncodeQueueSurfaceState) => void; updateVisibility: (visibleIds: Set<string>, state: EncodeQueueSurfaceState) => void; updateSelection: (id: string, checked: boolean) => void; updateSelected: (id: string) => void; updateRow: (id: string, patch: Partial<EncodeQueueRow>) => void; getTable: () => HTMLTableElement | null; updateProgress: (id: string, progress: EncodeQueueRow['progress']) => void } | null = null;
+  let encodeRowsController: { update: (next: EncodeQueueSurfaceState) => void; updateVisibility: (visibleIds: Set<string>, state: EncodeQueueSurfaceState) => void; updateSelection: (id: string, checked: boolean) => void; updateMasterSelection: (all: boolean, some: boolean) => void; updateSelected: (id: string) => void; updateRow: (id: string, patch: Partial<EncodeQueueRow>) => void; getTable: () => HTMLTableElement | null; updateProgress: (id: string, progress: EncodeQueueRow['progress']) => void } | null = null;
   let encodeRowsQueueId: string | null = null;
   let encodeRowsCompact: boolean | null = null;
   let encodeRowsCache: { snapshotJobs: JobRecord[] | null; queueId: string; compact: boolean; sortKey: string; rows: EncodeQueueRow[] } | null = null;
@@ -155,6 +162,8 @@ export function startApp() {
     search: "",
     searchMode: "name", // "name" | "path" | "regex"
     searchInvert: false,
+    textRules: [],
+    textIncludeMatch: "all",
     codec: "all",
     selectedCodecs: new Set<string>(),
     resOp: "ge",
@@ -169,6 +178,13 @@ export function startApp() {
     minMbps: 0,
     target: "all",
     status: "all",
+  };
+  let nextTextRuleSeq = 1;
+  const frRuleDraft: { action: "include" | "exclude"; target: "any" | "name" | "path"; mode: "text" | "regex"; value: string } = {
+    action: "include",
+    target: "any",
+    mode: "text",
+    value: "",
   };
   let activeColPopover: HTMLElement | null = null;
   let dedupeAlsoSha256 = true;
@@ -222,6 +238,8 @@ export function startApp() {
   let exploreViewMode: "list" | "stats" = "list";
   let queuePageFilter: "all" | "active" | "completed" | "failed" = "all";
   let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null } | null = null;
+  let queuePageRowsMountTarget: HTMLDivElement | null = null;
+  let queuePageRowsQueueId: string | null = null;
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
@@ -546,7 +564,6 @@ export function startApp() {
       if (isUiInteractionBusy()) {
         deferredFullRender = true;
         renderTabs();
-        renderQueueBadges();
         renderActionBar();
         renderLineageBar();
       } else {
@@ -598,7 +615,6 @@ export function startApp() {
   function renderAll() {
     if (!snapshot) return;
     renderTabs();
-    renderQueueBadges();
     renderActionBar();
     renderLineageBar();
     renderWorkspace();
@@ -775,7 +791,6 @@ export function startApp() {
     const jobs = activeQueueJobs();
     const actions = defaultActions();
     actions.mode = mode;
-    actions.showPreview = (mode === "explore" || mode === "encode") && jobs.length > 0;
     actions.forwardCount = getDefaultForwardPlan(q, jobs).jobIds.length;
     actions.forwardDisabled = actions.forwardCount === 0;
 
@@ -1250,22 +1265,6 @@ export function startApp() {
     }
   }
 
-  function jobStatusIconHtml(status) {
-    if (["encoding", "verifying", "publishing"].includes(status)) {
-      return `<span class="job-status-icon running"><svg class="ms-spinner" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round"/></svg></span>`;
-    }
-    if (status === "completed") {
-      return `<span class="job-status-icon done"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></span>`;
-    }
-    if (["failed", "needs_attention"].includes(status)) {
-      return `<span class="job-status-icon failed"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></span>`;
-    }
-    if (["interrupted", "canceled"].includes(status)) {
-      return `<span class="job-status-icon paused"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="10" y1="15" x2="10" y2="9"/><line x1="14" y1="15" x2="14" y2="9"/></svg></span>`;
-    }
-    return `<span class="job-status-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></span>`;
-  }
-
   function isModernCodec(codecUpper) {
     return ["HEVC", "H265", "AV1"].includes((codecUpper || "").toUpperCase());
   }
@@ -1288,10 +1287,6 @@ export function startApp() {
     return !isQueuedJob(j) && ["listed", "canceled"].includes(j.status);
   }
 
-  function renderQueueBadges() {
-    // Queue badges now render per-tab in the tab strip and in the active tab's action bar.
-  }
-
   function closeColFilterPopover() {
     if (activeColPopover) {
       activeColPopover.remove();
@@ -1305,6 +1300,8 @@ export function startApp() {
         search: encodeFilters.search || "",
         searchMode: encodeFilters.searchMode || "name",
         searchInvert: Boolean(encodeFilters.searchInvert),
+        textRules: encodeFilters.textRules.map(({ action, target, mode, value }) => ({ action, target, mode, value })),
+        textIncludeMatch: encodeFilters.textIncludeMatch || "all",
         codec: encodeFilters.codec || "all",
         selectedCodecs: Array.from(encodeFilters.selectedCodecs || []),
         resOp: encodeFilters.resOp || "ge",
@@ -1341,6 +1338,18 @@ export function startApp() {
       encodeFilters.search = typeof f.search === "string" ? f.search : "";
       encodeFilters.searchMode = isOneOf(f.searchMode, ["name", "path", "regex"]) ? f.searchMode : "name";
       encodeFilters.searchInvert = f.searchInvert === true;
+      encodeFilters.textRules = Array.isArray(f.textRules)
+        ? f.textRules
+            .filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.value === "string" && item.value.trim().length > 0)
+            .map((item) => ({
+              id: `tr_${nextTextRuleSeq++}`,
+              action: isOneOf(item.action, ["include", "exclude"]) ? item.action : "include",
+              target: isOneOf(item.target, ["any", "name", "path"]) ? item.target : "any",
+              mode: isOneOf(item.mode, ["text", "regex"]) ? item.mode : "text",
+              value: String(item.value).trim(),
+            }))
+        : [];
+      encodeFilters.textIncludeMatch = isOneOf(f.textIncludeMatch, ["all", "any"]) ? f.textIncludeMatch : "all";
       encodeFilters.codec = typeof f.codec === "string" ? f.codec : "all";
       encodeFilters.selectedCodecs = new Set(Array.isArray(f.selectedCodecs) ? f.selectedCodecs.filter((codec): codec is string => typeof codec === "string") : []);
       encodeFilters.resOp = isOneOf(f.resOp, ["ge", "lt"]) ? f.resOp : "ge";
@@ -1393,6 +1402,9 @@ export function startApp() {
     encodeFilters.search = "";
     encodeFilters.searchMode = "name";
     encodeFilters.searchInvert = false;
+    encodeFilters.textRules = [];
+    encodeFilters.textIncludeMatch = "all";
+    frRuleDraft.value = "";
     encodeFilters.codec = "all";
     encodeFilters.selectedCodecs.clear();
     encodeFilters.resOp = "ge";
@@ -1418,9 +1430,50 @@ export function startApp() {
     return raw;
   }
 
+  function compileSingleTextRule(rule: TextFilterRule) {
+    const raw = rule.value.trim();
+    const getHaystack = (j: JobRecord) => {
+      if (rule.target === "name") return jobFileName(j);
+      if (rule.target === "path") return `${j.source_path || ""} ${j.source_rel_path || ""}`;
+      return `${j.source_path || ""} ${j.source_rel_path || ""} ${jobFileName(j)}`;
+    };
+    if (rule.mode === "regex") {
+      try {
+        const re = new RegExp(raw, "i");
+        return { rule, valid: true, error: null as string | null, test: (j: JobRecord) => re.test(getHaystack(j)) };
+      } catch (err) {
+        return { rule, valid: false, error: err instanceof Error ? err.message : "Invalid regex", test: (_j: JobRecord) => false };
+      }
+    }
+    const qLower = raw.toLowerCase();
+    return { rule, valid: true, error: null as string | null, test: (j: JobRecord) => getHaystack(j).toLowerCase().includes(qLower) };
+  }
+
   function compileEncodeSearchMatcher() {
+    const compiledRules = encodeFilters.textRules.map(compileSingleTextRule);
+    const ruleErrors = new Map<string, string>();
+    for (const cr of compiledRules) {
+      if (!cr.valid && cr.error) ruleErrors.set(cr.rule.id, cr.error);
+    }
+    const includeRules = compiledRules.filter((cr) => cr.valid && cr.rule.action === "include");
+    const excludeRules = compiledRules.filter((cr) => cr.valid && cr.rule.action === "exclude");
+    const includeAny = encodeFilters.textIncludeMatch === "any";
+    const testTextRules = (j: JobRecord) => {
+      for (const cr of excludeRules) {
+        if (cr.test(j)) return false;
+      }
+      if (includeRules.length > 0) {
+        return includeAny
+          ? includeRules.some((cr) => cr.test(j))
+          : includeRules.every((cr) => cr.test(j));
+      }
+      return true;
+    };
+
     const raw = encodeFilters.search.trim();
-    if (!raw) return { active: false, valid: true, error: null, test: () => true };
+    if (!raw) {
+      return { active: false, valid: true, error: null, ruleErrors, hasTextRules: compiledRules.length > 0, test: () => true, testTextRules };
+    }
     const mode = encodeFilters.searchMode || "name";
     const inv = !!encodeFilters.searchInvert;
     if (mode === "regex") {
@@ -1430,14 +1483,17 @@ export function startApp() {
           active: true,
           valid: true,
           error: null,
-          test: (j) => {
+          ruleErrors,
+          hasTextRules: compiledRules.length > 0,
+          test: (j: JobRecord) => {
             const hay = `${j.source_path || ""} ${j.source_rel_path || ""} ${jobFileName(j)}`;
             const matched = re.test(hay);
             return inv ? !matched : matched;
           },
+          testTextRules,
         };
       } catch (err) {
-        return { active: true, valid: false, error: err instanceof Error ? err.message : "Invalid regex", test: () => false };
+        return { active: true, valid: false, error: err instanceof Error ? err.message : "Invalid regex", ruleErrors, hasTextRules: compiledRules.length > 0, test: () => false, testTextRules };
       }
     }
     const qLower = raw.toLowerCase();
@@ -1445,13 +1501,16 @@ export function startApp() {
       active: true,
       valid: true,
       error: null,
-      test: (j) => {
+      ruleErrors,
+      hasTextRules: compiledRules.length > 0,
+      test: (j: JobRecord) => {
         const hay = mode === "path"
           ? `${j.source_path || ""} ${j.source_rel_path || ""}`.toLowerCase()
           : jobFileName(j).toLowerCase();
         const matched = hay.includes(qLower);
         return inv ? !matched : matched;
       },
+      testTextRules,
     };
   }
 
@@ -1459,6 +1518,7 @@ export function startApp() {
     const info = jobVideoInfo(j);
     const sm = searchMatcher || compileEncodeSearchMatcher();
     if (sm.active && !sm.test(j)) return false;
+    if (sm.hasTextRules && !sm.testTextRules(j)) return false;
     const codec = (info.codec || "").toUpperCase();
     if (encodeFilters.selectedCodecs.size > 0) {
       const canon = canonicalCodecLabel(j);
@@ -1560,11 +1620,6 @@ export function startApp() {
     });
   }
 
-  const SIZE_FILTER_PRESETS = [0, 100, 500, 1024, 2048, 5120];
-  const DUR_FILTER_PRESETS = [0, 60, 300, 900, 3600];
-  const BITRATE_FILTER_PRESETS = [0, 5, 10, 20, 50];
-  const RES_FILTER_PRESETS = [0, 480, 720, 1080, 1440, 2160];
-
   function opSym(op) {
     return op === "lt" ? "<" : "≥";
   }
@@ -1613,12 +1668,24 @@ export function startApp() {
       b.classList.toggle("active", b.getAttribute("data-search-mode") === encodeFilters.searchMode);
     });
 
-    const chips = [];
+    const chips: { key: string; col: string; label: string; tone?: "exclude" | "error" }[] = [];
     if (encodeFilters.search.trim()) {
       const modeLbl = encodeFilters.searchMode === "path" ? "Path" : encodeFilters.searchMode === "regex" ? "Regex" : "Name";
       const opLbl = encodeFilters.searchInvert ? " ≠ " : ": ";
       const errTag = !sm.valid ? " (invalid regex)" : "";
       chips.push({ key: "search", col: "file", label: `${modeLbl}${opLbl}"${encodeFilters.search.trim()}"${errTag}` });
+    }
+    for (const r of encodeFilters.textRules) {
+      const scopeLbl = r.target === "path" ? "Path" : r.target === "name" ? "Name" : "Text";
+      const prefix = r.action === "exclude" ? "Exclude" : "Include";
+      const valTxt = r.mode === "regex" ? `/${r.value}/` : `"${r.value}"`;
+      const hasErr = sm.ruleErrors?.has(r.id);
+      chips.push({
+        key: `textRule:${r.id}`,
+        col: "textRule",
+        label: `${prefix} ${scopeLbl}: ${valTxt}${hasErr ? " (invalid regex)" : ""}`,
+        tone: hasErr ? "error" : r.action === "exclude" ? "exclude" : undefined,
+      });
     }
     if (encodeFilters.selectedCodecs.size > 0) {
       chips.push({ key: "selectedCodecs", col: "codec", label: `Codec: ${Array.from(encodeFilters.selectedCodecs).join(", ")}` });
@@ -1646,7 +1713,7 @@ export function startApp() {
     const chipsEl = $("enc-active-chips");
     if (chipsEl) {
       chipsEl.innerHTML = chips.map((c) => `
-        <span class="enc-chip">
+        <span class="enc-chip ${c.tone === "exclude" ? "is-exclude" : c.tone === "error" ? "is-error" : ""}">
           <button type="button" class="enc-chip-edit" data-edit-chip="${c.col}" title="Click to change filter">
             <span>${escapeHtml(c.label)}</span>
             <span class="enc-chip-caret" aria-hidden="true">▾</span>
@@ -1658,6 +1725,18 @@ export function startApp() {
         btn.onclick = (e) => {
           e.stopPropagation();
           const col = btn.getAttribute("data-edit-chip");
+          if (col === "textRule") {
+            closeColFilterPopover();
+            const dr = $("encode-more-filter-drawer");
+            if (dr && dr.classList.contains("hidden")) {
+              dr.classList.remove("hidden");
+              $("btn-more-filters")?.setAttribute("aria-expanded", "true");
+              syncEncodeFilterControls();
+              renderFilterRulesDrawer();
+            }
+            $("fr-rule-val")?.focus();
+            return;
+          }
           if (activeColPopover && activeColPopover.dataset?.chipCol === col) {
             closeColFilterPopover();
             return;
@@ -1670,10 +1749,13 @@ export function startApp() {
         btn.onclick = (e) => {
           e.stopPropagation();
           closeColFilterPopover();
-          const k = btn.getAttribute("data-clear-chip");
+          const k = btn.getAttribute("data-clear-chip") || "";
           if (k === "search") {
             encodeFilters.search = "";
             encodeFilters.searchInvert = false;
+          } else if (k.startsWith("textRule:")) {
+            const rid = k.slice("textRule:".length);
+            encodeFilters.textRules = encodeFilters.textRules.filter((r) => r.id !== rid);
           } else if (k === "selectedCodecs") {
             encodeFilters.selectedCodecs.clear();
           } else if (k === "resHeight") {
@@ -1733,9 +1815,9 @@ export function startApp() {
     const bitrate20Active = encodeFilters.bitrateOp === "ge" && encodeFilters.minMbps === 20;
     const modernOnlyActive = encodeFilters.codec === "modern_only" && encodeFilters.selectedCodecs.size === 0;
 
-    // Preserve active numeric input if user is currently typing inside the drawer
+    // Preserve active input if user is currently typing inside the drawer
     const activeId = document.activeElement && dr.contains(document.activeElement) ? document.activeElement.id : null;
-    if (activeId && ["fr-size-val", "fr-mbps-val", "fr-res-val", "fr-dur-val"].includes(activeId)) {
+    if (activeId && ["fr-rule-val", "fr-size-val", "fr-mbps-val", "fr-res-val", "fr-dur-val"].includes(activeId)) {
       const statEl = queryHtml(dr, "#fr-match-stat");
       if (statEl) {
         statEl.innerHTML = `<span class="fr-match-dot"></span><span><strong>${selectableMatches.length}</strong> match${selectableMatches.length === 1 ? "" : "es"} (${fmtBytes(matchBytes)})</span>` +
@@ -1752,6 +1834,16 @@ export function startApp() {
       if (deBtn) deBtn.disabled = selectableMatches.length === 0;
       return;
     }
+
+    const includeCount = encodeFilters.textRules.filter((r) => r.action === "include").length;
+    const ruleTargetLabel = frRuleDraft.target === "path" ? "Path" : frRuleDraft.target === "name" ? "File Name" : "Path & Name";
+    const rulePlaceholder = frRuleDraft.mode === "regex"
+      ? `${frRuleDraft.action === "exclude" ? "Exclude" : "Include"} regex pattern (e.g. sample|trailer)…`
+      : frRuleDraft.target === "path"
+        ? `${frRuleDraft.action === "exclude" ? "Exclude" : "Include"} folder or path text (e.g. /Archive/)…`
+        : frRuleDraft.target === "name"
+          ? `${frRuleDraft.action === "exclude" ? "Exclude" : "Include"} text in file name (e.g. 1080p, sample)…`
+          : `${frRuleDraft.action === "exclude" ? "Exclude" : "Include"} path or text in video (Enter to add)…`;
 
     const sizeUnit = encodeFilters.sizeUnit === "MB" ? "MB" : "GB";
     const sizeValStr = encodeFilters.minMb > 0
@@ -1777,6 +1869,48 @@ export function startApp() {
         <button type="button" class="fr-smart-pill ${exclModernActive ? "active" : ""}" data-fr-smart="non_modern">Exclude HEVC &amp; AV1</button>
         <button type="button" class="fr-smart-pill ${bitrate20Active ? "active" : ""}" data-fr-smart="bitrate_20">Bitrate ≥20 Mbps</button>
         <button type="button" class="fr-smart-pill is-amber ${modernOnlyActive ? "active" : ""}" data-fr-smart="modern_only">HEVC / AV1 Only</button>
+      </div>
+
+      <div class="fr-divider"></div>
+
+      <div>
+        <div class="fr-sec-head">
+          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><circle cx="11.5" cy="12.5" r="2.5"/><path d="m13.3 14.3 1.7 1.7"/></svg>Path &amp; Text Rules</span>
+          ${includeCount > 1 ? `
+            <div class="fr-quick-links">
+              <span>Include match:</span>
+              <button type="button" class="fr-qlink ${encodeFilters.textIncludeMatch === "all" ? "active" : ""}" data-fr-inc-match="all">All</button>
+              <span>·</span>
+              <button type="button" class="fr-qlink ${encodeFilters.textIncludeMatch === "any" ? "active" : ""}" data-fr-inc-match="any">Any</button>
+            </div>
+          ` : `<span class="muted" style="font-size:11px;">Stack multiple include &amp; exclude rules</span>`}
+        </div>
+        <div class="fr-rule-builder">
+          <div class="fr-compound-input fr-rule-input-bar">
+            <button type="button" id="fr-rule-action" class="fr-op-toggle fr-rule-action-btn ${frRuleDraft.action === "exclude" ? "is-exclude" : "is-include"}" title="Click to toggle Include / Exclude">${frRuleDraft.action === "exclude" ? "− Exclude" : "+ Include"}</button>
+            <button type="button" id="fr-rule-target" class="fr-unit-toggle fr-rule-target-btn" title="Click to switch Path &amp; Name / Path / File Name">${ruleTargetLabel}</button>
+            <input id="fr-rule-val" class="fr-num-input" type="text" autocomplete="off" placeholder="${escapeHtml(rulePlaceholder)}" value="${escapeHtml(frRuleDraft.value)}" />
+            <button type="button" id="fr-rule-regex" class="fr-unit-toggle fr-rule-regex-btn ${frRuleDraft.mode === "regex" ? "active" : ""}" title="Toggle Regular Expression mode">.*</button>
+          </div>
+          <button type="button" id="fr-rule-add" class="btn btn-sm btn-secondary fr-rule-add-btn">Add Rule</button>
+        </div>
+        ${encodeFilters.textRules.length > 0 ? `
+          <div class="fr-rule-list">
+            ${encodeFilters.textRules.map((r) => {
+              const scopeTxt = r.target === "path" ? "Path" : r.target === "name" ? "Name" : "Path & Name";
+              const valTxt = r.mode === "regex" ? `/${r.value}/` : `"${r.value}"`;
+              const errMsg = sm.ruleErrors?.get(r.id);
+              return `
+                <span class="fr-rule-pill ${r.action === "exclude" ? "is-exclude" : "is-include"} ${errMsg ? "is-error" : ""}" ${errMsg ? `title="Invalid regex: ${escapeHtml(errMsg)}"` : ""}>
+                  <button type="button" class="fr-rule-pill-flip" data-fr-rule-flip="${r.id}" title="Click to switch Include / Exclude">${r.action === "exclude" ? "− Exclude" : "+ Include"}</button>
+                  <span class="fr-rule-pill-scope">${scopeTxt}</span>
+                  <span class="fr-rule-pill-val">${escapeHtml(valTxt)}${errMsg ? " (invalid)" : ""}</span>
+                  <button type="button" class="fr-rule-pill-del" data-fr-rule-del="${r.id}" title="Remove rule">×</button>
+                </span>
+              `;
+            }).join("")}
+          </div>
+        ` : ""}
       </div>
 
       <div class="fr-divider"></div>
@@ -1918,6 +2052,82 @@ export function startApp() {
     queryHtml(dr, "#fr-clear-all")?.addEventListener("click", () => {
       resetAllEncodeFilters();
       refreshAll();
+    });
+
+    const addTextFilterRule = (refocus = false) => {
+      const val = (queryHtml(dr, "#fr-rule-val")?.value ?? frRuleDraft.value).trim();
+      if (!val) {
+        queryHtml(dr, "#fr-rule-val")?.focus();
+        return;
+      }
+      const dup = encodeFilters.textRules.some((r) =>
+        r.action === frRuleDraft.action && r.target === frRuleDraft.target && r.mode === frRuleDraft.mode && r.value.toLowerCase() === val.toLowerCase()
+      );
+      if (!dup) {
+        encodeFilters.textRules.push({
+          id: `tr_${nextTextRuleSeq++}`,
+          action: frRuleDraft.action,
+          target: frRuleDraft.target,
+          mode: frRuleDraft.mode,
+          value: val,
+        });
+      }
+      frRuleDraft.value = "";
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      refreshAll();
+      if (refocus) $("fr-rule-val")?.focus();
+    };
+    queryHtml(dr, "#fr-rule-action")?.addEventListener("click", () => {
+      frRuleDraft.action = frRuleDraft.action === "include" ? "exclude" : "include";
+      renderFilterRulesDrawer();
+      $("fr-rule-val")?.focus();
+    });
+    queryHtml(dr, "#fr-rule-target")?.addEventListener("click", () => {
+      const order: ("any" | "path" | "name")[] = ["any", "path", "name"];
+      frRuleDraft.target = order[(order.indexOf(frRuleDraft.target) + 1) % order.length];
+      renderFilterRulesDrawer();
+      $("fr-rule-val")?.focus();
+    });
+    queryHtml(dr, "#fr-rule-regex")?.addEventListener("click", () => {
+      frRuleDraft.mode = frRuleDraft.mode === "regex" ? "text" : "regex";
+      renderFilterRulesDrawer();
+      $("fr-rule-val")?.focus();
+    });
+    queryHtml(dr, "#fr-rule-val")?.addEventListener("input", (e) => {
+      frRuleDraft.value = controlValue(e);
+    });
+    queryHtml(dr, "#fr-rule-val")?.addEventListener("keydown", (e: KeyboardEvent) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addTextFilterRule(true);
+      }
+    });
+    queryHtml(dr, "#fr-rule-add")?.addEventListener("click", () => addTextFilterRule(true));
+    queryHtmlAll(dr, "[data-fr-inc-match]").forEach((btn) => {
+      btn.onclick = () => {
+        const m = btn.getAttribute("data-fr-inc-match");
+        if (m === "all" || m === "any") {
+          encodeFilters.textIncludeMatch = m;
+          refreshAll();
+        }
+      };
+    });
+    queryHtmlAll(dr, "[data-fr-rule-flip]").forEach((btn) => {
+      btn.onclick = () => {
+        const rid = btn.getAttribute("data-fr-rule-flip");
+        const rule = encodeFilters.textRules.find((r) => r.id === rid);
+        if (rule) {
+          rule.action = rule.action === "include" ? "exclude" : "include";
+          refreshAll();
+        }
+      };
+    });
+    queryHtmlAll(dr, "[data-fr-rule-del]").forEach((btn) => {
+      btn.onclick = () => {
+        const rid = btn.getAttribute("data-fr-rule-del");
+        encodeFilters.textRules = encodeFilters.textRules.filter((r) => r.id !== rid);
+        refreshAll();
+      };
     });
 
     queryHtmlAll(dr, "[data-fr-smart]").forEach((btn) => {
@@ -2610,30 +2820,6 @@ export function startApp() {
     });
   }
 
-  function renderJobStatusBadgeHtml(j, info) {
-    const listKnownOut = knownJobOutputBytes(j);
-    const isChecked = checkedJobIds.has(j.id);
-    if (j.status === "completed" && listKnownOut > 0) {
-      return `<span class="badge badge-ok">Done ${fmtRatio(j.input_bytes, listKnownOut)} · ${fmtBytes(listKnownOut)}</span>`;
-    }
-    if (["verifying", "publishing"].includes(j.status)) {
-      return `<span class="badge badge-active">${escapeHtml(statusLabel(j.status))}</span>`;
-    }
-    if (info.isPendingStats) {
-      return `<span class="badge">Computing stats…</span>`;
-    }
-    if (["ready", "queued"].includes(j.status)) {
-      return `<span class="badge badge-active">In Queue</span>`;
-    }
-    if (j.status === "listed" || (j.status === "canceled" && j.status_reason === "Not selected")) {
-      return isChecked ? `<span class="badge badge-active">Selected</span>` : `<span class="badge">Ready</span>`;
-    }
-    if (listKnownOut > 0) {
-      return `<span class="badge ${statusBadgeClass(j.status)}">${escapeHtml(statusLabel(j.status))} · ${fmtRatio(j.input_bytes, listKnownOut)} · ${fmtBytes(listKnownOut)}</span>`;
-    }
-    return `<span class="badge ${statusBadgeClass(j.status)}">${escapeHtml(statusLabel(j.status))}</span>`;
-  }
-
   function patchSingleEncodeRowStats(updatedJob) {
     if (!updatedJob || !snapshot) return;
     const idx = (snapshot.jobs || []).findIndex((j) => j.id === updatedJob.id);
@@ -2684,6 +2870,7 @@ export function startApp() {
       iconKind: ["encoding", "verifying", "publishing"].includes(updatedJob.status) ? "running" : updatedJob.status === "completed" ? "done" : ["failed", "needs_attention"].includes(updatedJob.status) ? "failed" : ["interrupted", "canceled"].includes(updatedJob.status) ? "paused" : "waiting",
       selectable: isEncodeSelectableJob(updatedJob),
       status: rowStatus,
+      selectionBadge: selectedStatus && !info.isPendingStats,
       statusClass,
       progress,
     });
@@ -2699,17 +2886,6 @@ export function startApp() {
     }
   }
 
-  function getEncodeRowNode(id: string): HTMLTableRowElement | null {
-    const cached = encodeRowNodes.get(id);
-    if (cached?.isConnected) return cached;
-    const table = encodeRowsController?.getTable();
-    if (!table) return null;
-    for (const row of table.querySelectorAll<HTMLTableRowElement>("tr.tc-row[data-job-id]")) {
-      const rowId = row.dataset.jobId;
-      if (rowId) encodeRowNodes.set(rowId, row);
-    }
-    return encodeRowNodes.get(id) || null;
-  }
 
   let statsTopMode: "largest" | "bitrate" = "largest";
 
@@ -3292,7 +3468,7 @@ export function startApp() {
         checked: isChecked, selectable: isSelectable, selected: job.id === selectedJobId,
         expanded: expandedJobIds.has(job.id), visible: visibleIds.has(job.id),
         progress: progressEvent ? { percent, summary: progressParts.join(" · ") } : null,
-        status, statusClass, actions, error, details,
+        status, statusClass, selectionBadge: isSelectedStatus && !info.isPendingStats, actions, error, details,
       };
     });
   }
@@ -3307,7 +3483,7 @@ export function startApp() {
     const selectableVisible = visibleJobs.filter(isEncodeSelectableJob);
     const checkedVisible = selectableVisible.filter((job) => checkedJobIds.has(job.id)).length;
     const activeFilters = {
-      file: Boolean(encodeFilters.search.trim()), codec: encodeFilters.codec !== "all" || encodeFilters.selectedCodecs.size > 0,
+      file: Boolean(encodeFilters.search.trim()) || encodeFilters.textRules.length > 0, codec: encodeFilters.codec !== "all" || encodeFilters.selectedCodecs.size > 0,
       res: encodeFilters.resHeight > 0, duration: encodeFilters.durSecs > 0,
       size: encodeFilters.minMb > 0, bitrate: encodeFilters.minMbps > 0,
       target: encodeFilters.target !== "all", status: encodeFilters.status !== "all",
@@ -3332,7 +3508,6 @@ export function startApp() {
     if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact) {
       if (encodeRowsController) unmount(encodeRowsController);
       rowsEl.replaceChildren();
-      encodeRowNodes = new Map();
       encodeRowsController = mount(EncodeQueueRows, {
         renderer: undefined,
         target: rowsEl,
@@ -3403,24 +3578,7 @@ export function startApp() {
       if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v2", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches) encodeRowsController.updateVisibility(visibleIds, surfaceState);
-      else { encodeRowNodes.clear(); encodeRowsController.update(surfaceState); }
-    }
-  }
-
-  function syncEncodeRowSelection(job, checked) {
-    encodeRowsController?.updateSelection(job.id, checked);
-    const row = getEncodeRowNode(job.id);
-    if (!row) return;
-    row.classList.toggle("tc-unchecked", !checked);
-    const checkbox = row.querySelector<HTMLInputElement>(".job-chk");
-    if (checkbox) checkbox.checked = checked;
-    const status = row.querySelector<HTMLElement>("[data-status-cell]");
-    const showSelection = job.status === "listed" || (job.status === "canceled" && job.status_reason === "Not selected");
-    if (status && showSelection && !jobVideoInfo(job).isPendingStats) {
-      const label = checked ? "Selected" : "Ready";
-      if (status.textContent !== label) {
-        status.innerHTML = `<span class="badge${checked ? " badge-active" : ""}">${label}</span>`;
-      }
+      else encodeRowsController.update(surfaceState);
     }
   }
 
@@ -3440,7 +3598,7 @@ export function startApp() {
       selectableVisible++;
       const checked = checkedJobIds.has(job.id);
       if (checked) checkedVisible++;
-      if (!changedId || job.id === changedId) syncEncodeRowSelection(job, checked);
+      if (!changedId || job.id === changedId) encodeRowsController?.updateSelection(job.id, checked);
     }
     const pill = $("lbl-encode-sel-pill");
     if (pill) {
@@ -3448,45 +3606,10 @@ export function startApp() {
       pill.classList.toggle("hidden", checkedCount === 0);
     }
     $("btn-desel-all")?.classList.toggle("hidden", checkedCount === 0);
-    const master = $("tc-chk-master") as HTMLInputElement | null;
-    if (master) {
-      master.checked = selectableVisible > 0 && checkedVisible === selectableVisible;
-      master.indeterminate = checkedVisible > 0 && checkedVisible < selectableVisible;
-    }
-  }
-
-  function buildInlineProgressHtml(job, prog, detailed = true) {
-    const dur = prog.duration_secs || 1;
-    const pct = Math.min(100, (prog.out_time_secs / dur) * 100);
-    const outSz = prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B";
-    const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
-    const savedPct = ratio ? Math.round((1 - 1 / ratio) * 100) : null;
-    const ratioStr = ratio ? `${ratio.toFixed(2)}:1 (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})` : null;
-    const spStr = prog.speed ? `${prog.speed.toFixed(2)}x` : null;
-    const topParts = [`${pct.toFixed(1)}%`];
-    if (spStr) topParts.push(spStr);
-    topParts.push(outSz);
-    if (ratioStr) topParts.push(ratioStr);
-    topParts.push(`ETA ${prog.eta_secs ? fmtDuration(prog.eta_secs) : "—"}`);
-    return `<div class="tabular-nums" style="min-width:${detailed ? 210 : 185}px;"><div style="font-size:11px;font-weight:600;color:var(--accent-text);">${topParts.join(" · ")}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div></div>`;
-  }
-
-  function updateInlineProgressCell(cell, prog, detailed) {
-    const dur = prog.duration_secs || 1;
-    const pct = Math.min(100, Math.max(0, (prog.out_time_secs / dur) * 100));
-    const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
-    const savedPct = ratio ? Math.round((1 - 1 / ratio) * 100) : null;
-    const parts = [`${pct.toFixed(1)}%`];
-    if (prog.speed) parts.push(`${prog.speed.toFixed(2)}x`);
-    parts.push(prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B");
-    if (ratio) parts.push(`${ratio.toFixed(2)}:1 (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})`);
-    parts.push(`ETA ${prog.eta_secs ? fmtDuration(prog.eta_secs) : "—"}`);
-    const id = cell.closest("tr")?.dataset.jobId;
-    if (id && encodeRowsController) {
-      encodeRowsController.updateProgress(id, { percent: pct, summary: parts.join(" · ") });
-    } else {
-      renderQueueProgress(cell, { percent: pct, summary: parts.join(" · "), detailed });
-    }
+    encodeRowsController?.updateMasterSelection(
+      selectableVisible > 0 && checkedVisible === selectableVisible,
+      checkedVisible > 0 && checkedVisible < selectableVisible,
+    );
   }
 
   function updateEncodeProgressRow(id, prog, _detailed) {
@@ -3504,48 +3627,6 @@ export function startApp() {
     if (ratio) parts.push(`${ratio.toFixed(2)}:1 (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})`);
     parts.push(`ETA ${prog.eta_secs ? fmtDuration(prog.eta_secs) : "—"}`);
     return { percent: pct, summary: parts.join(" · ") };
-  }
-
-  function buildQueueCompressionCellHtml(job, prog) {
-    const knownOut = knownJobOutputBytes(job);
-    if (job.status === "completed" && knownOut > 0) {
-      const ratio = job.input_bytes > 0 ? job.input_bytes / knownOut : null;
-      const savedPct = ratio && ratio > 0 ? Math.round((1 - 1 / ratio) * 100) : null;
-      return `
-        <div class="tabular-nums">
-          <div style="font-weight:600;color:var(--ok);">${escapeHtml(fmtRatio(job.input_bytes, knownOut))}${savedPct !== null ? ` <span class="muted" style="font-weight:500;">(${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})</span>` : ""}</div>
-          <div class="mono muted" style="font-size:10.5px;">Out ${fmtBytes(knownOut)}</div>
-        </div>
-      `;
-    }
-    if (prog && prog.job_id === job.id) {
-      const outSz = prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B";
-      const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
-      const savedPct = ratio ? Math.round((1 - 1 / ratio) * 100) : null;
-      const estFinal = ratio && job.input_bytes > 0 ? Math.round(job.input_bytes / ratio) : null;
-      const etaStr = prog.eta_secs ? fmtDuration(prog.eta_secs) : "—";
-      return `
-        <div class="tabular-nums">
-          <div style="font-weight:600;color:var(--accent-text);">${ratio ? `${ratio.toFixed(2)}:1 (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})` : "Estimating…"}</div>
-          <div class="mono muted" style="font-size:10.5px;">Now ${outSz}${estFinal ? ` → ~${fmtBytes(estFinal)}` : ""} · ETA ${etaStr}</div>
-        </div>
-      `;
-    }
-    if (knownOut > 0) {
-      const ratio = job.input_bytes > 0 ? job.input_bytes / knownOut : null;
-      const savedPct = ratio && ratio > 0 ? Math.round((1 - 1 / ratio) * 100) : null;
-      const prefix = job.staged_path ? "Staged" : "Out";
-      return `
-        <div class="tabular-nums">
-          <div style="font-weight:600;color:var(--warn, #f59e0b);">${escapeHtml(fmtRatio(job.input_bytes, knownOut))}${savedPct !== null ? ` <span class="muted" style="font-weight:500;">(${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})</span>` : ""}</div>
-          <div class="mono muted" style="font-size:10.5px;">${prefix} ${fmtBytes(knownOut)}</div>
-        </div>
-      `;
-    }
-    if (["encoding", "verifying", "publishing"].includes(job.status)) {
-      return `<span class="muted" style="font-size:11px;">Starting…</span>`;
-    }
-    return `<span class="muted">—</span>`;
   }
 
   function buildQueueCompressionView(job: JobRecord, prog: JobProgressEvent | null) : QueuePageRow['compression'] {
@@ -4239,6 +4320,7 @@ export function startApp() {
         target: job.recipe.family === "remux" ? `Remux · ${job.recipe.container.toUpperCase()}` : `${job.recipe.codec.toUpperCase()} CRF ${job.recipe.crf} · ${job.recipe.container.toUpperCase()}`,
         destinationPath: job.destination_path, destinationName: job.destination_path.split(/[/\\]/).pop() || "",
         sourceSize: fmtBytes(job.input_bytes), status, statusClass,
+        jobStatus: job.status,
         progress: active ? buildProgressSummary(active, true) : null,
         compression: buildQueueCompressionView(job, active), actions, overflowActions,
         error: ["failed", "needs_attention"].includes(job.status) && job.error_message ? { message: job.error_message, recoverable, sameCount } : null,
@@ -4249,7 +4331,15 @@ export function startApp() {
   function renderTabQueueView(q, tabJobs) {
     const el = $("tab-encode-queue-view");
     if (!el || !q || !snapshot) return;
-    queuePageRowsController?.getTable()?.remove();
+    const existingTableWrap = queryHtmlAs<HTMLDivElement>(el, "#qp-table-wrap");
+    if (queuePageRowsController && (queuePageRowsMountTarget !== existingTableWrap || queuePageRowsQueueId !== q.id)) {
+      unmount(queuePageRowsController);
+      queuePageRowsController = null;
+      queuePageRowsMountTarget = null;
+      queuePageRowsQueueId = null;
+    }
+    // Keep the Svelte target and its mounted component intact while refreshing the legacy shell.
+    existingTableWrap?.remove();
     persistActiveTabFiltersIfChanged(q);
 
     const allQueued = (tabJobs || [])
@@ -4359,8 +4449,13 @@ export function startApp() {
           <p class="muted" style="font-size:12px;margin:6px 0 12px;">${allQueued.length === 0 ? "Select videos in this tab's Video List and click \"Add to Queue\" — they enter here and begin processing right away." : "Switch filter pills above to inspect other queued items."}</p>
           ${allQueued.length === 0 ? `<button type="button" id="qp-empty-back" class="btn btn-sm btn-primary">Browse Videos in This Tab</button>` : ""}
         </div>
-      ` : `<div id="qp-table-wrap" class="transcode-table-wrap"></div>`}
+      ` : ""}
+      ${visible.length > 0 ? `<div id="qp-table-wrap" class="transcode-table-wrap"></div>` : ""}
     `;
+
+    const tableWrapSlot = queryHtmlAs<HTMLDivElement>(el, "#qp-table-wrap");
+    if (visible.length > 0 && existingTableWrap && tableWrapSlot) tableWrapSlot.replaceWith(existingTableWrap);
+    const wrap = visible.length > 0 ? existingTableWrap || tableWrapSlot : null;
 
     if (!el.dataset.telBound) {
       el.dataset.telBound = "1";
@@ -4468,8 +4563,13 @@ export function startApp() {
       showToast(`Cleared ${finishedIds.length} finished item(s) from Queue.`, "info");
     });
 
-    const wrap = queryHtml(el, "#qp-table-wrap");
-    if (!wrap) return;
+    if (!wrap) {
+      if (queuePageRowsController) unmount(queuePageRowsController);
+      queuePageRowsController = null;
+      queuePageRowsMountTarget = null;
+      queuePageRowsQueueId = null;
+      return;
+    }
 
     queuePageVisibleIds = new Set(visible.map((job) => job.id));
     queuePageAllJobs = allQueued;
@@ -4495,11 +4595,13 @@ export function startApp() {
         renderSidebar();
       },
       onAction: async (id: string, action: string) => {
+        const currentQueue = activeQueue();
+        if (!currentQueue || currentQueue.id !== q.id) return;
         const job = queueJobsById.get(id);
         if (!job) return;
         if (action === "live") { openLivePreviewModal(id); return; }
         if (action === "show") { await invoke("reveal_output", { path: job.destination_path }); return; }
-        if (action === "requeue") { await requeueJobsWithCurrentSetup(q, [id]); return; }
+        if (action === "requeue") { await requeueJobsWithCurrentSetup(currentQueue, [id]); return; }
         if (action === "replace-orig") { await replaceOriginalWithCompletedJob(job); return; }
         if (action === "resolve") { openResolveStagedModal(id); return; }
         if (action === "retry") { await invoke("retry_jobs", { jobIds: [id] }); return; }
@@ -4536,29 +4638,13 @@ export function startApp() {
 
     if (!queuePageRowsController) {
       queuePageRowsController = mount(QueuePageRows, { renderer: undefined, target: wrap, props });
+      queuePageRowsMountTarget = wrap;
+      queuePageRowsQueueId = q.id;
       const table = queuePageRowsController.getTable();
       if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v2", (next) => { queueColWidths = next; });
     } else {
-      const table = queuePageRowsController.getTable();
-      if (table) wrap.appendChild(table);
       queuePageRowsController.update(tableState);
     }
-  }
-
-  function renderExpandedMediaHtml(j) {
-    if (!j.probe) return `<p class="muted">No ffprobe stream details cached yet.</p>`;
-    const f = j.probe.format;
-    const summary = `Container: <strong>${escapeHtml(f.format_long_name || f.format_name || "—")}</strong> · Size: <strong>${fmtBytes(j.input_bytes)}</strong> · Duration: <strong>${fmtDuration(f.duration_secs)}</strong> · Bitrate: <strong>${f.bit_rate ? Math.round(f.bit_rate / 1000) + " kbps" : "—"}</strong>`;
-    let rows = "";
-    for (const s of j.probe.streams) {
-      const specs = s.codec_type === "video"
-        ? `${s.width || "?"}×${s.height || "?"} · ${s.r_frame_rate || s.avg_frame_rate || "—"} fps · ${s.pix_fmt || "—"}`
-        : s.codec_type === "audio"
-          ? `${s.channel_layout || (s.channels ? s.channels + " ch" : "—")} · ${s.sample_rate ? s.sample_rate + " Hz" : "—"}`
-          : (s.title || "—");
-      rows += `<tr><td>#${s.index}</td><td>${escapeHtml(s.codec_type)}</td><td>${escapeHtml(s.codec_name)}</td><td>${escapeHtml(s.language || "—")}</td><td>${escapeHtml(specs)}</td></tr>`;
-    }
-    return `<div>${summary}</div><table class="media-tracks-table"><thead><tr><th>#</th><th>Type</th><th>Codec</th><th>Lang</th><th>Specs</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
 
   function imageMimeFromPath(p) {
@@ -6258,9 +6344,6 @@ export function startApp() {
     if (["needs_attention", "interrupted", "below_savings_target"].includes(st)) return "badge-warn";
     return "";
   }
-  function cleanupOutcomeLabel(co) {
-    return { none: "Original kept", kept: "Original kept", pending: "Pending review", trashed: "Moved to Trash", skipped: "Cleanup skipped", declined: "Kept by user", uncertain: "Review cleanup", failed: "Cleanup failed" }[co] || co;
-  }
 
   // Shared Modal Utilities + Preview / Review / Live / Tools / Profiles
   function openModal(title: string, html: string, buttons: readonly ModalButton[], opts?: { wide?: boolean }) {
@@ -6355,17 +6438,6 @@ export function startApp() {
       },
       { label: "Close", cls: "btn", onClick: closeModal },
     ]);
-  }
-
-  function openCleanupConsentModal(q, resp, selectedJobIds = null) {
-    openModal(
-      "Confirm Batch Source Cleanup",
-      `<p><strong>Automatic Trash is enabled for this queue.</strong> Move ${resp.consent_jobs.length} verified originals (${fmtBytes(resp.consent_total_bytes)}) to OS Trash after full decode verification?</p>`,
-      [
-        { label: "Keep originals (recommended)", cls: "btn btn-primary", onClick: async () => { await patchActiveQueueSettings((p) => { p.cleanup_policy = "keep_originals"; }); closeModal(); await invoke("start_queue", { queueId: q.id, consentConfirmed: false, selectedJobIds }); } },
-        { label: `Trash ${resp.consent_jobs.length} verified originals`, cls: "btn btn-danger", onClick: async () => { closeModal(); await invoke("start_queue", { queueId: q.id, consentConfirmed: true, selectedJobIds }); } },
-      ]
-    );
   }
 
   async function openReviewOriginalsModal(queueId: string) {

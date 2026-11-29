@@ -42,11 +42,12 @@ export interface SettingsOcrDetection {
   suggested_creator_tag: string | null;
 }
 
+export type ThemeMode = 'auto' | 'dark' | 'light' | 'high-contrast';
 export type WindowMaterialMode = 'opaque' | 'blur' | 'liquid_glass';
 export type WindowGlassStyle = 'regular' | 'clear';
 
 export interface SettingsViewState {
-  theme: 'auto' | 'dark' | 'light';
+  theme: ThemeMode;
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
   customHex: string;
   windowMaterial: WindowMaterialMode;
