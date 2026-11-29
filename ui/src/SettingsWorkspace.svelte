@@ -148,6 +148,7 @@
               max="100"
               step="1"
               class="crf-range-full"
+              style={`--range-pct:${settingsView.titlebarTransparency}%`}
               value={settingsView.titlebarTransparency}
               aria-label="Title bar transparency percentage"
               oninput={(event) => emit('ms-settings-transparency', { titlebarTransparency: Number(event.currentTarget.value) })}
@@ -164,6 +165,7 @@
               max="100"
               step="1"
               class="crf-range-full"
+              style={`--range-pct:${settingsView.bgTransparency}%`}
               value={settingsView.bgTransparency}
               aria-label="Background transparency percentage"
               oninput={(event) => emit('ms-settings-transparency', { bgTransparency: Number(event.currentTarget.value) })}

@@ -193,7 +193,7 @@
           </span>
           <input id="inp-crf" class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} />
         </div>
-        <input id="rng-crf" type="range" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" />
+        <input id="rng-crf" type="range" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
         <div class="crf-hints"><span>Higher quality</span><span>Smaller file</span></div>
         <div id="help-crf-box" class="help-tip-box" class:hidden={!help["help-crf-box"]}>
           {#if av1}
