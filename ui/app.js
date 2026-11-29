@@ -5247,6 +5247,19 @@
         <span class="setup-kicker">FFmpeg Command</span>
         <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:0;">${escapeHtml(j.plan?.printable_command || "Will be planned before encode")}</pre>
       </div>
+
+      ${j.error_message || j.diagnostics ? `
+        <div class="setup-card">
+          <span class="setup-kicker">Error &amp; FFmpeg Log</span>
+          ${j.error_message ? `<div style="font-size:11.5px;color:var(--err);word-break:break-word;margin-bottom:6px;">${escapeHtml(j.error_message)}</div>` : ""}
+          ${j.diagnostics ? `
+            <details>
+              <summary class="btn-link" style="font-size:11px;cursor:pointer;">Show full FFmpeg output</summary>
+              <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:6px 0 0;max-height:220px;overflow:auto;">${escapeHtml(j.diagnostics.split("\n").slice(-80).join("\n"))}</pre>
+            </details>
+          ` : ""}
+        </div>
+      ` : ""}
     `;
 
     el.querySelector("#jd-preview").onclick = () => openSamplePreviewModal(j);

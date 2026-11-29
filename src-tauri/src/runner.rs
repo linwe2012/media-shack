@@ -551,24 +551,12 @@ pub fn run_ffmpeg_attempt_with_pid(
             diagnostics,
         },
         Some(st) => {
-            let tail = diagnostics
-                .lines()
-                .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join(" | ");
+            let tail = summarize_ffmpeg_error(&diagnostics, st.code());
             let _ = std::fs::remove_file(params.partial_path);
             let _ = std::fs::remove_dir_all(params.staging_dir);
             EncodeRunOutcome::Failed {
                 exit_code: st.code(),
-                error_message: if tail.is_empty() {
-                    format!("FFmpeg exited with status {:?}", st.code())
-                } else {
-                    tail
-                },
+                error_message: tail,
                 diagnostics,
             }
         }
@@ -581,5 +569,85 @@ pub fn run_ffmpeg_attempt_with_pid(
                 diagnostics,
             }
         }
+    }
+}
+
+fn is_encoder_info_noise(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with("x265 [info]:")
+        || trimmed.starts_with("Svt[info]:")
+        || trimmed.starts_with("SVT [info]:")
+        || (lower.starts_with("encoded ") && lower.contains(" frames in "))
+        || ((lower.starts_with("[libx265") || lower.starts_with("[libsvtav1")) && lower.contains("[info]"))
+        || (trimmed.starts_with("frame=") && lower.contains("fps="))
+    {
+        return true;
+    }
+    false
+}
+
+pub fn summarize_ffmpeg_error(diagnostics: &str, exit_code: Option<i32>) -> String {
+    let specific: Vec<&str> = diagnostics
+        .lines()
+        .map(str::trim)
+        .filter(|line| !is_encoder_info_noise(line) && !line.eq_ignore_ascii_case("Conversion failed!"))
+        .collect();
+
+    if !specific.is_empty() {
+        let len = specific.len();
+        return specific[len.saturating_sub(4)..].join(" | ");
+    }
+
+    let non_empty: Vec<&str> = diagnostics
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !non_empty.is_empty() {
+        let len = non_empty.len();
+        return non_empty[len.saturating_sub(4)..].join(" | ");
+    }
+
+    format!("FFmpeg exited with status {:?}", exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize_ffmpeg_error;
+
+    #[test]
+    fn filters_x265_info_and_summary_lines() {
+        let log = "\
+[matroska @ 0x123] Can't write packet with unknown timestamp
+av_interleaved_write_frame(): Invalid argument
+Error writing trailer of out.mkv.ffq.part: Invalid argument
+x265 [info]: frame I: 42, Avg QP:18.0
+x265 [info]: Weighted P-Frames: Y:0.2% UV:0.0%
+
+encoded 7780 frames in 466.57s (16.67 fps), 3186.92 kb/s, Avg QP:24.01
+Conversion failed!
+";
+        let summary = summarize_ffmpeg_error(log, Some(1));
+        assert!(summary.contains("Error writing trailer"));
+        assert!(!summary.contains("x265 [info]"));
+        assert!(!summary.contains("encoded 7780 frames"));
+    }
+
+    #[test]
+    fn filters_svt_av1_info_lines_and_keeps_error() {
+        let log = "\
+Svt[info]: SVT [version]: SVT-AV1 Encoder Lib v2.3.0
+Svt[info]: Number of logical cores available: 16
+Svt[error]: Instance 1: Source height must be a multiple of 2
+Error opening output files: Invalid argument
+Conversion failed!
+";
+        let summary = summarize_ffmpeg_error(log, Some(234));
+        assert!(summary.contains("Svt[error]: Instance 1"));
+        assert!(summary.contains("Error opening output files"));
+        assert!(!summary.contains("Svt[info]:"));
     }
 }
