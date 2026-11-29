@@ -3,6 +3,80 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStatIdentity {
+    pub volume_id: String,
+    pub file_id: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub link_count: u64,
+}
+
+/// Captures physical identity and filesystem metadata without reading media
+/// bytes. This is only suitable for deciding whether a catalog row needs a
+/// full fingerprint; callers must use capture_file_identity_impl for changes.
+#[cfg(unix)]
+pub fn capture_file_stat_identity_impl(path: &Path) -> Result<FileStatIdentity, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    // lstat obtains the inode and counters in one metadata call and does not
+    // open or read the media. This is an optimization hint only; any mismatch
+    // still goes through the full no-follow descriptor fingerprint path.
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("Target must be a regular non-symlink file.".to_string());
+    }
+    let mtime_ns = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64).unwrap_or(0);
+    Ok(FileStatIdentity {
+        volume_id: format!("dev:{}", meta.dev()),
+        file_id: format!("dev:{}:ino:{}", meta.dev(), meta.ino()),
+        size_bytes: meta.len(),
+        mtime_ns,
+        link_count: meta.nlink(),
+    })
+}
+
+#[cfg(windows)]
+pub fn capture_file_stat_identity_impl(path: &Path) -> Result<FileStatIdentity, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let sym = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
+    if sym.file_type().is_symlink()
+        || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !sym.file_type().is_file()
+    {
+        return Err("Target must be a regular non-symlink file.".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(format!("GetFileInformationByHandle failed: {}", std::io::Error::last_os_error()));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("File became a reparse point.".to_string());
+    }
+    let size_bytes = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let mtime_ns = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64).unwrap_or(0);
+    Ok(FileStatIdentity {
+        volume_id: format!("vol:{:08x}", info.dwVolumeSerialNumber),
+        file_id: format!("vol:{:08x}:idx:{file_index}", info.dwVolumeSerialNumber),
+        size_bytes,
+        mtime_ns,
+        link_count: info.nNumberOfLinks as u64,
+    })
+}
+
 pub fn verify_no_symlink_ancestors_impl(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("Path must be absolute for identity verification.".to_string());

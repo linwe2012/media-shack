@@ -629,6 +629,12 @@ fn test_v1_migration_and_10k_catalog_scale() {
     let rep = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
     assert_eq!(rep.discovered_files, 10_000);
 
+    let warm_started = std::time::Instant::now();
+    let warm = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+    assert_eq!(warm.unchanged_files, 10_000);
+    assert_eq!(warm.added_files, 0);
+    println!("PERF_10K_WARM: {}ms", warm_started.elapsed().as_millis());
+
     // Ensure query_catalog exceeds the old 5,000 cap when asked
     let all_page = query_catalog(
         &db,

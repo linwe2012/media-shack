@@ -24,8 +24,6 @@ extern "C" {
 
 // IOKit & CoreFoundation FFI for power assertion (allows display sleep, prevents idle system sleep)
 #[link(name = "IOKit", kind = "framework")]
-#[link(name = "CoreFoundation", kind = "framework")]
-#[link(name = "Foundation", kind = "framework")]
 extern "C" {
     fn IOPMAssertionCreateWithName(
         assertion_type: *const c_void,
@@ -34,14 +32,20 @@ extern "C" {
         assertion_id: *mut u32,
     ) -> i32;
     fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+}
 
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
     fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const libc::c_char,
         encoding: u32,
     ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+}
 
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {
     fn objc_getClass(name: *const libc::c_char) -> *const c_void;
     fn sel_registerName(name: *const libc::c_char) -> *const c_void;
     fn objc_msgSend();

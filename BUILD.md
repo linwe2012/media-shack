@@ -8,6 +8,12 @@ Media Shack is built with **Tauri 2**, **Rust**, and a static **HTML/CSS/JavaScr
 - **Tauri CLI:** `cargo-tauri 2.12.6`
 - **Dependencies:** pinned in `src-tauri/Cargo.lock`
 
+## Application Icon
+
+The macOS bundle uses the square artwork in `src-tauri/icons/icon.icns`. Windows uses the transparent artwork in `src-tauri/icons/icon.ico`; the PNG icons are transparent as well. The in-app showcase and SVG download use `ui/icons/media-shack.svg`.
+
+The source artwork variants are in `src-tauri/icons/source/`. To regenerate after editing them, run `cargo tauri icon` on each SVG into separate temporary directories, then copy `icon.icns` from the macOS output and `icon.ico`, `icon.png`, `32x32.png`, `64x64.png`, `128x128.png`, and `128x128@2x.png` from the transparent output into `src-tauri/icons/`.
+
 ## macOS Clean-Machine Build Recipe (arm64 and x86_64)
 
 1. Install Xcode Command Line Tools:

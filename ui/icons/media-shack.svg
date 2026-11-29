@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+          <defs>
+            <linearGradient id="fs4-d-bg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#202422"/>
+              <stop offset="100%" stop-color="#0E1110"/>
+            </linearGradient>
+            <linearGradient id="fs4-d-body" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#3B4540"/>
+              <stop offset="100%" stop-color="#252D29"/>
+            </linearGradient>
+            <linearGradient id="fs4-d-roof" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#6EE7B7"/>
+              <stop offset="100%" stop-color="#10B981"/>
+            </linearGradient>
+            <linearGradient id="fs4-d-play" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#F8FAFC"/>
+              <stop offset="100%" stop-color="#D6DED9"/>
+            </linearGradient>
+          </defs>
+          <!-- Shack Silhouette Soft Drop Shadow -->
+          <path d="M242 104 C250 98 262 98 270 104 L408 212 C416 219 420 229 420 239 L420 378 C420 402 400 422 376 422 L136 422 C112 422 92 402 92 378 L92 239 C92 229 96 219 104 212 Z" fill="#000000" opacity="0.38" transform="translate(0, 10)"/>
+          <!-- Unified Pentagon Shack Body -->
+          <path d="M242 104 C250 98 262 98 270 104 L408 212 C416 219 420 229 420 239 L420 378 C420 402 400 422 376 422 L136 422 C112 422 92 402 92 378 L92 239 C92 229 96 219 104 212 Z" fill="url(#fs4-d-body)" stroke="#D1FAE5" stroke-opacity="0.30" stroke-width="5.5"/>
+          <!-- Film-Strip Sprockets Left & Right -->
+          <g fill="#A7F3D0" opacity="0.27">
+            <rect x="118" y="252" width="22" height="30" rx="7"/>
+            <rect x="118" y="300" width="22" height="30" rx="7"/>
+            <rect x="118" y="348" width="22" height="30" rx="7"/>
+            <rect x="372" y="252" width="22" height="30" rx="7"/>
+            <rect x="372" y="300" width="22" height="30" rx="7"/>
+            <rect x="372" y="348" width="22" height="30" rx="7"/>
+          </g>
+          <!-- Open Play Mark (No black box) -->
+          <path d="M218 264 C218 251 232 243 244 250 L318 296 C329 303 329 319 318 326 L244 372 C232 379 218 371 218 358 Z" fill="#000000" opacity="0.28" transform="translate(0, 7)"/>
+          <path d="M218 264 C218 251 232 243 244 250 L318 296 C329 303 329 319 318 326 L244 372 C232 379 218 371 218 358 Z" fill="url(#fs4-d-play)"/>
+          <!-- Thick Architectural Roof Hat -->
+          
+            <path d="M76 226 L256 88 L436 226" fill="none" stroke="#000000" stroke-opacity="0.38" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" transform="translate(0, 10)"/>
+            <path d="M76 226 L256 88 L436 226" fill="none" stroke="url(#fs4-d-roof)" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M94 212 L256 88 L418 212" fill="none" stroke="#FFFFFF" stroke-opacity="0.4" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" transform="translate(0, -8)"/>
+          
+        </svg>

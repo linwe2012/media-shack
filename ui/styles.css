@@ -3729,6 +3729,50 @@ input[type="radio"] {
   border-bottom: 1px solid var(--border);
 }
 
+/* Compact all-record list used by very large tabs. Rows stay in the DOM for
+   native find, keyboard focus, and filtering while the browser skips offscreen
+   row paint/layout work. */
+.tc-compact-table {
+  display: block;
+  min-width: 1160px;
+  table-layout: fixed;
+}
+.tc-compact-table thead,
+.tc-compact-table tbody { display: block; }
+.tc-compact-table thead tr,
+.tc-compact-table tbody tr.tc-row {
+  display: grid;
+  grid-template-columns: 38px minmax(250px, 1.8fr) minmax(76px, .55fr) minmax(90px, .65fr) minmax(78px, .5fr) minmax(96px, .65fr) minmax(90px, .6fr) minmax(150px, 1fr) minmax(130px, .85fr) minmax(122px, .8fr);
+  align-items: center;
+}
+.tc-compact-table .tc-compact-group {
+  content-visibility: auto;
+  contain-intrinsic-block-size: var(--tc-estimated-group-height, 8400px);
+}
+.tc-compact-table tbody tr.tc-row { height: 48px; box-sizing: border-box; transition: none; }
+.tc-compact-table tr[hidden],
+.tc-compact-table tbody[hidden] { display: none !important; }
+.tc-compact-table th,
+.tc-compact-table td { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tc-compact-table td { padding: 6px 8px; }
+.tc-compact-file { display: grid; grid-template-columns: 20px minmax(0, 1fr); grid-template-rows: auto auto auto; column-gap: 5px; align-items: center; }
+.tc-compact-file .job-chevron { grid-row: 1 / 3; width: 18px; height: 20px; padding: 0; color: var(--muted); }
+.tc-compact-file .job-chevron.open { transform: rotate(90deg); }
+.tc-compact-file-text { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
+.tc-compact-file .job-name { min-width: 0; font-weight: 600; }
+.tc-compact-file .tc-compact-path { min-width: 0; font-size: 10px; }
+.tc-compact-shared { align-self: flex-start; font-size: 9px; padding: 1px 4px; }
+.tc-compact-codec,.tc-compact-recipe { font-size: 11px; line-height: 1.35; }
+.tc-compact-res,.tc-compact-duration,.tc-compact-bitrate { font-size: 11px; white-space: nowrap; }
+.tc-compact-size { text-align: right; font-weight: 600; white-space: nowrap; }
+.tc-compact-actions { text-align: right; white-space: nowrap; }
+.tc-compact-actions .btn { min-width: 27px; padding-inline: 5px; }
+.tc-compact-error td { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.tc-compact-error-message { color: var(--warn); font-size: 11px; }
+.tc-compact-error-actions { display: flex; gap: 5px; }
+.tc-compact-detail { display: block; }
+.tc-compact-detail td { display: block; }
+
 .enc-filter-bar {
   display: flex;
   align-items: center;

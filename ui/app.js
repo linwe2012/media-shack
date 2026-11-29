@@ -6,24 +6,7 @@
   // =========================================================================
   // 1. STATE & CONSTANTS
   // =========================================================================
-  const APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
-    <defs>
-      <linearGradient id="icBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#272726"/><stop offset="55%" stop-color="#191918"/><stop offset="100%" stop-color="#0F0F0E"/></linearGradient>
-      <radialGradient id="icGlow" cx="62%" cy="48%" r="52%"><stop offset="0%" stop-color="#F59E0B" stop-opacity="0.22"/><stop offset="55%" stop-color="#D97706" stop-opacity="0.07"/><stop offset="100%" stop-color="#141414" stop-opacity="0"/></radialGradient>
-      <linearGradient id="icBack" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#A3A3A3" stop-opacity="0.34"/><stop offset="100%" stop-color="#525252" stop-opacity="0.14"/></linearGradient>
-      <linearGradient id="icMid" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#D4D4D4" stop-opacity="0.46"/><stop offset="100%" stop-color="#737373" stop-opacity="0.20"/></linearGradient>
-      <linearGradient id="icPlay" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FAFAFA"/><stop offset="55%" stop-color="#E5E5E5"/><stop offset="100%" stop-color="#C8C4BC"/></linearGradient>
-      <linearGradient id="icMoon" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FDE68A"/><stop offset="100%" stop-color="#F59E0B"/></linearGradient>
-    </defs>
-    <rect width="512" height="512" fill="url(#icBg)"/>
-    <rect width="512" height="512" fill="url(#icGlow)"/>
-    <path d="M0 0 H512 V180 Q256 240 0 155 Z" fill="#FFFFFF" opacity="0.035"/>
-    <rect x="86" y="138" width="166" height="236" rx="34" fill="url(#icBack)" stroke="#A3A3A3" stroke-opacity="0.28" stroke-width="5"/>
-    <rect x="142" y="156" width="166" height="200" rx="32" fill="url(#icMid)" stroke="#E5E5E5" stroke-opacity="0.38" stroke-width="5"/>
-    <path d="M236 154 C236 135 256 124 272 134 L414 222 C430 232 430 256 414 266 L272 354 C256 364 236 353 236 334 Z" transform="translate(0, 12)" fill="url(#icPlay)"/>
-    <path d="M244 166 C244 152 258 144 270 151 L396 229 C408 236 408 252 396 259 L270 337 C258 344 244 336 244 322 Z" transform="translate(0, 12)" fill="none" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="4"/>
-    <path d="M394 102 A36 36 0 1 1 352 144 A28 28 0 1 0 394 102 Z" fill="url(#icMoon)" opacity="0.95"/>
-  </svg>`;
+  const APP_ICON_PATH = "icons/media-shack.svg";
 
   const MODE_META = {
     explore: {
@@ -61,6 +44,7 @@
   let encodeJobsById = new Map();
   let renderedEncodeJobs = [];
   let renderedEncodeAllJobs = [];
+  let compactEncodeView = null;
   let selectedJobId = null;
   let sidebarOpen = true;
   let sidebarMode = "setup"; // "setup" | "job"
@@ -1584,7 +1568,8 @@
   function sortEncodeJobs(list) {
     if (!encodeSort.col) return list;
     const mul = encodeSort.dir === "asc" ? 1 : -1;
-    const cmpText = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }) * mul;
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+    const cmpText = (a, b) => collator.compare(a, b) * mul;
     const cmpNum = (a, b) => (a - b) * mul;
     return list.sort((a, b) => {
       const ia = jobVideoInfo(a);
@@ -2899,7 +2884,9 @@
   function renderQueueList(q, allJobs) {
     persistActiveTabFiltersIfChanged(q);
     const searchMatcher = compileEncodeSearchMatcher();
-    let jobs = sortEncodeJobs(allJobs.filter((j) => encodeFilterColumnMatch(j, searchMatcher)));
+    const useCompactList = allJobs.length >= 2500;
+    const matchingJobs = allJobs.filter((job) => encodeFilterColumnMatch(job, searchMatcher));
+    const jobs = useCompactList ? matchingJobs : sortEncodeJobs(matchingJobs);
 
     const totalBytes = allJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
     const visibleBytes = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
@@ -2935,6 +2922,14 @@
     const hasFinished = allJobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status));
     $("btn-retry-failed").classList.toggle("hidden", !hasRetryable);
     $("btn-clear-completed").classList.toggle("hidden", !hasFinished);
+
+    // Large queues use a keyed, compact full-DOM table. The row nodes survive
+    // filtering and progress ticks; only their visibility or changed cells move.
+    if (useCompactList) {
+      renderCompactEncodeList(q, allJobs, jobs);
+      return;
+    }
+    compactEncodeView = null;
 
     const rowsEl = $("queue-rows");
     rowsEl.innerHTML = "";
@@ -3028,7 +3023,7 @@
       if (!id) return;
       if (e.target.checked) checkedJobIds.add(id);
       else checkedJobIds.delete(id);
-      syncEncodeSelectionUi();
+      syncEncodeSelectionUi(id);
       renderActionBar();
       renderSidebar();
     });
@@ -3233,7 +3228,294 @@
     });
   }
 
-  function syncEncodeSelectionUi() {
+  function renderCompactEncodeList(q, allJobs, visibleJobs) {
+    const rowsEl = $("queue-rows");
+    const visibleIds = new Set(visibleJobs.map((j) => j.id));
+    const sameQueue = compactEncodeView?.queueId === q.id;
+    let state = sameQueue ? compactEncodeView : null;
+    if (!state) {
+      rowsEl.replaceChildren();
+      encodeRowNodes = new Map();
+      const tbl = document.createElement("table");
+      tbl.className = "transcode-table tc-compact-table";
+      const funnelSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>';
+      const hdr = (key, label, filtered = false) => `<th class="col-th"><span class="col-th-inner"><button type="button" class="col-sort-btn ${encodeSort.col === key ? "is-sorted" : ""}" data-col-sort="${key}"><span>${label}</span><span class="col-sort-icon">${encodeSort.col === key ? (encodeSort.dir === "asc" ? "↑" : "↓") : "⇅"}</span></button><button type="button" class="col-flt-btn ${filtered ? "is-filtered" : ""}" data-col-flt="${key}" title="Filter ${label}">${funnelSvg}</button></span></th>`;
+      tbl.innerHTML = `<thead><tr>
+        <th><input type="checkbox" id="tc-chk-master" title="Toggle all visible selectable files" /></th>
+        ${hdr("file", "File", Boolean(encodeFilters.search.trim()))}${hdr("codec", "Codec", encodeFilters.codec !== "all")}${hdr("res", "Resolution", encodeFilters.resHeight > 0)}${hdr("duration", "Duration", encodeFilters.durSecs > 0)}
+        ${hdr("size", "Size", encodeFilters.minMb > 0)}${hdr("bitrate", "Bitrate", encodeFilters.minMbps > 0)}${hdr("target", "Target Recipe", encodeFilters.target !== "all")}${hdr("status", "Status", encodeFilters.status !== "all")}<th>Actions</th>
+      </tr></thead>`;
+      rowsEl.appendChild(tbl);
+      state = { queueId: q.id, table: tbl, groups: [], rows: new Map(), details: new Map(), errors: new Map(), order: [] };
+      compactEncodeView = state;
+      const body = state.table;
+      body.addEventListener("click", (event) => {
+        const row = event.target.closest("tr.tc-row") || event.target.closest("tr.tc-compact-error")?.previousElementSibling;
+        if (!row) return;
+        const job = encodeJobsById.get(row.dataset.jobId);
+        if (!job) return;
+        const action = event.target.closest("[data-row-action]")?.dataset.rowAction;
+        if (action === "details") {
+          const disclosure = event.target.closest(".job-chevron");
+          const expanded = !expandedJobIds.has(job.id);
+          if (expanded) {
+            expandedJobIds.add(job.id);
+            const detail = document.createElement("tr");
+            detail.className = "tc-subrow tc-compact-detail";
+            detail.innerHTML = `<td colspan="10">${renderExpandedMediaHtml(job)}</td>`;
+            state.details.set(job.id, detail);
+            (state.errors.get(job.id) || row).after(detail);
+          } else {
+            expandedJobIds.delete(job.id);
+            state.details.get(job.id)?.remove();
+            state.details.delete(job.id);
+          }
+          disclosure.setAttribute("aria-expanded", String(expanded));
+          disclosure.classList.toggle("open", expanded);
+          return;
+        }
+        if (action === "live") { openLivePreviewModal(job.id); return; }
+        if (action === "show") { invoke("reveal_output", { path: job.destination_path }); return; }
+        if (action === "retry") { invoke("retry_jobs", { jobIds: [job.id] }); return; }
+        if (action === "repair") { openForwardModal([job.id], "repair", "file needing repair", false); return; }
+        if (action === "fix-mkv") { invoke("update_pending_job", { jobId: job.id, patch: { recipe: { ...job.recipe, container: "mkv" } } }); return; }
+        if (action === "remove") {
+          checkedJobIds.delete(job.id);
+          if (isQueuedJob(job)) invoke("dequeue_jobs", { jobIds: [job.id] });
+          else invoke("remove_pending_jobs", { jobIds: [job.id] });
+          return;
+        }
+        if (event.target.closest("button, input")) return;
+        encodeRowNodes.get(selectedJobId)?.classList.remove("selected");
+        selectedJobId = job.id;
+        row.classList.add("selected");
+        sidebarMode = "job";
+        sidebarOpen = true;
+        renderSidebar();
+      });
+      body.addEventListener("change", (event) => {
+        if (!event.target.matches(".job-chk")) return;
+        const row = event.target.closest("tr.tc-row");
+        if (!row) return;
+        event.target.checked ? checkedJobIds.add(row.dataset.jobId) : checkedJobIds.delete(row.dataset.jobId);
+        syncEncodeSelectionUi(row.dataset.jobId);
+        renderActionBar();
+        renderSidebar();
+      });
+      tbl.querySelector("#tc-chk-master").addEventListener("change", (event) => {
+        for (const job of renderedEncodeJobs) {
+          if (!isEncodeSelectableJob(job)) continue;
+          event.target.checked ? checkedJobIds.add(job.id) : checkedJobIds.delete(job.id);
+        }
+        syncEncodeSelectionUi();
+        renderActionBar();
+        renderSidebar();
+      });
+      tbl.querySelectorAll("[data-col-sort]").forEach((button) => button.addEventListener("click", () => {
+        const col = button.dataset.colSort;
+        const numFirst = ["res", "duration", "size", "bitrate"].includes(col);
+        if (encodeSort.col !== col) encodeSort = { col, dir: numFirst ? "desc" : "asc" };
+        else if (encodeSort.dir === (numFirst ? "desc" : "asc")) encodeSort = { col, dir: numFirst ? "asc" : "desc" };
+        else encodeSort = { col: null, dir: "desc" };
+        renderQueueList(activeQueue(), activeQueueJobs());
+      }));
+      tbl.querySelectorAll("[data-col-flt]").forEach((button) => button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const col = button.dataset.colFlt;
+        if (activeColPopover && activeColPopover.dataset?.col === col) closeColFilterPopover();
+        else { openColFilterPopover(col, button); if (activeColPopover) activeColPopover.dataset.col = col; }
+      }));
+    }
+
+    const sameJobs = state.sourceJobs === snapshot.jobs;
+    const nextSort = encodeSort.col + ":" + encodeSort.dir;
+    const sameOrder = sameJobs && state.sortKey === nextSort;
+    const orderedJobs = sameOrder ? state.orderedJobs : sortEncodeJobs([...allJobs]);
+    if (!sameJobs) encodeJobsById = new Map(allJobs.map((job) => [job.id, job]));
+    renderedEncodeAllJobs = allJobs;
+    renderedEncodeJobs = orderedJobs.filter((job) => visibleIds.has(job.id));
+    const selectableVisible = visibleJobs.filter(isEncodeSelectableJob);
+    const checkedVisible = selectableVisible.filter((job) => checkedJobIds.has(job.id)).length;
+    const master = state.table.querySelector("#tc-chk-master");
+    master.checked = selectableVisible.length > 0 && checkedVisible === selectableVisible.length;
+    master.indeterminate = checkedVisible > 0 && checkedVisible < selectableVisible.length;
+    const activeFilters = {
+      file: Boolean(encodeFilters.search.trim()), codec: encodeFilters.codec !== "all",
+      res: encodeFilters.resHeight > 0, duration: encodeFilters.durSecs > 0,
+      size: encodeFilters.minMb > 0, bitrate: encodeFilters.minMbps > 0,
+      target: encodeFilters.target !== "all", status: encodeFilters.status !== "all",
+    };
+    for (const button of state.table.querySelectorAll("[data-col-sort]")) {
+      const sorted = button.dataset.colSort === encodeSort.col;
+      button.classList.toggle("is-sorted", sorted);
+      button.querySelector(".col-sort-icon").textContent = sorted ? (encodeSort.dir === "asc" ? "↑" : "↓") : "⇅";
+    }
+    for (const button of state.table.querySelectorAll("[data-col-flt]")) {
+      button.classList.toggle("is-filtered", activeFilters[button.dataset.colFlt]);
+    }
+
+    if (sameJobs) {
+      for (const [id, row] of state.rows) {
+        const hidden = !visibleIds.has(id);
+        if (row.hidden === hidden) continue;
+        row.hidden = hidden;
+        const job = encodeJobsById.get(id);
+        if (!hidden && isEncodeSelectableJob(job)) syncEncodeRowSelection(job, checkedJobIds.has(id));
+        if (state.errors.has(id)) state.errors.get(id).hidden = hidden;
+        if (state.details.has(id)) state.details.get(id).hidden = hidden;
+      }
+    } else {
+      for (const [id, row] of state.rows) {
+        if (!encodeJobsById.has(id)) { row.remove(); state.rows.delete(id); encodeRowNodes.delete(id); state.details.get(id)?.remove(); state.details.delete(id); state.errors.get(id)?.remove(); state.errors.delete(id); }
+      }
+
+      for (const job of allJobs) {
+        let row = state.rows.get(job.id);
+        if (!row) {
+          row = document.createElement("tr");
+          row.className = "tc-row tc-compact-row";
+          row.dataset.jobId = job.id;
+          row.innerHTML = `<td><input type="checkbox" class="job-chk"></td>
+            <td class="tc-compact-file"><button type="button" class="job-chevron" data-row-action="details" title="Show media details" aria-label="Show details">›</button><div class="tc-compact-file-text"><span class="job-name truncate"></span><small class="tc-compact-path mono muted truncate"></small><span class="tc-compact-shared badge badge-warn hidden"></span></div></td>
+            <td class="tc-compact-codec"></td><td class="tc-compact-res tabular-nums muted"></td><td class="tc-compact-duration tabular-nums muted"></td>
+            <td class="tc-compact-size tabular-nums"></td><td class="tc-compact-bitrate tabular-nums muted"></td><td class="tc-compact-recipe muted"></td>
+            <td class="tc-compact-status" data-status-cell></td><td class="tc-compact-actions"></td>`;
+          row._compact = {
+            checkbox: row.querySelector(".job-chk"), name: row.querySelector(".job-name"), path: row.querySelector(".tc-compact-path"),
+            codec: row.querySelector(".tc-compact-codec"), res: row.querySelector(".tc-compact-res"), duration: row.querySelector(".tc-compact-duration"), size: row.querySelector(".tc-compact-size"), bitrate: row.querySelector(".tc-compact-bitrate"), recipe: row.querySelector(".tc-compact-recipe"), shared: row.querySelector(".tc-compact-shared"),
+            status: row.querySelector("[data-status-cell]"), actions: row.querySelector(".tc-compact-actions"), details: row.querySelector(".job-chevron"),
+          };
+          state.rows.set(job.id, row);
+          encodeRowNodes.set(job.id, row);
+        }
+        const refs = row._compact;
+        const fileName = jobFileName(job), info = jobVideoInfo(job);
+        const setText = (el, value) => { if (el && el.textContent !== value) el.textContent = value; };
+        setText(refs.name, fileName);
+        setText(refs.path, job.source_rel_path || job.source_path || "");
+        if (refs.name.title !== (job.source_path || "")) refs.name.title = job.source_path || "";
+        setText(refs.codec, info.codec);
+        setText(refs.res, info.res);
+        setText(refs.duration, info.dur > 0 ? fmtDuration(info.dur) : "—");
+        setText(refs.size, fmtBytes(job.input_bytes));
+        setText(refs.bitrate, info.mbps > 0 ? `${info.mbps} Mbps` : "—");
+        const targetDesc = job.recipe.family === "remux" ? `Remux · ${job.recipe.container.toUpperCase()}` : `${job.recipe.codec.toUpperCase()} CRF ${job.recipe.crf} · ${job.recipe.container.toUpperCase()}`;
+        setText(refs.recipe, targetDesc);
+        const sharedName = sharedQueueName(job);
+        setText(refs.shared, sharedName || ""); refs.shared.classList.toggle("hidden", !sharedName);
+        const box = refs.checkbox;
+        box.disabled = !isEncodeSelectableJob(job); box.checked = checkedJobIds.has(job.id);
+        row.classList.toggle("tc-unchecked", isEncodeSelectableJob(job) && !box.checked);
+        row.classList.toggle("selected", job.id === selectedJobId);
+        refs.details.classList.toggle("open", expandedJobIds.has(job.id));
+        refs.details.setAttribute("aria-expanded", String(expandedJobIds.has(job.id)));
+        const statusCell = refs.status;
+        const progress = snapshot.active_progress?.job_id === job.id ? snapshot.active_progress : null;
+        const statusHtml = progress ? buildInlineProgressHtml(job, progress, false)
+          : job.status === "completed" && job.output_bytes ? `<span class="badge badge-ok">Done ${fmtRatio(job.input_bytes, job.output_bytes)}</span>`
+          : info.isPendingStats ? '<span class="badge">Computing stats…</span>'
+          : ["ready", "queued"].includes(job.status) ? '<span class="badge badge-active">In Queue</span>'
+          : job.status === "listed" || (job.status === "canceled" && job.status_reason === "Not selected") ? `<span class="badge ${box.checked ? "badge-active" : ""}">${box.checked ? "Selected" : "Ready"}</span>`
+          : `<span class="badge ${statusBadgeClass(job.status)}">${escapeHtml(statusLabel(job.status))}</span>`;
+        if (statusCell.innerHTML !== statusHtml) statusCell.innerHTML = statusHtml;
+        const actions = refs.actions;
+        const actionSpec = [];
+        if (job.status === "encoding") actionSpec.push(["live", "Live"]);
+        if (job.status === "completed") actionSpec.push(["show", "Show"]);
+        if (["failed", "interrupted", "needs_attention"].includes(job.status) || (job.status === "canceled" && job.status_reason !== "Not selected")) actionSpec.push(["retry", "Retry"]);
+        if (isEncodeSelectableJob(job) || ["ready", "queued", "needs_attention", "interrupted", "failed", "completed", "below_savings_target"].includes(job.status)) actionSpec.push(["remove", "×"]);
+        const actionKey = actionSpec.map((item) => item[0]).join(",");
+        if (actions.dataset.action !== actionKey) {
+          actions.dataset.action = actionKey;
+          actions.innerHTML = actionSpec.map(([action, label]) => `<button type="button" class="btn btn-ghost btn-sm" data-row-action="${action}" title="${action === "remove" ? (isQueuedJob(job) ? "Remove from Queue" : "Remove from tab") : label}">${label}</button>`).join("");
+        }
+        row.hidden = !visibleIds.has(job.id);
+        if (job.status === "needs_attention" && job.error_message) {
+          let errorRow = state.errors.get(job.id);
+          if (!errorRow) {
+            errorRow = document.createElement("tr"); errorRow.className = "tc-subrow tc-compact-error";
+            state.errors.set(job.id, errorRow);
+          }
+          const canMkv = job.plan?.issues?.some((issue) => issue.can_use_mkv);
+          const errorCell = errorRow.firstElementChild || errorRow.appendChild(document.createElement("td"));
+          errorCell.colSpan = 10;
+          errorCell.textContent = "";
+          const label = document.createElement("strong"); label.textContent = job.error_message; label.className = "tc-compact-error-message"; errorCell.appendChild(label);
+          const actionsEl = document.createElement("span"); actionsEl.className = "tc-compact-error-actions";
+          const repair = document.createElement("button"); repair.className = "btn btn-sm btn-secondary"; repair.type = "button"; repair.dataset.rowAction = "repair"; repair.textContent = "Send to Repair"; actionsEl.appendChild(repair);
+          if (canMkv) { const mkv = document.createElement("button"); mkv.className = "btn btn-sm btn-primary"; mkv.type = "button"; mkv.dataset.rowAction = "fix-mkv"; mkv.textContent = "Use MKV"; actionsEl.appendChild(mkv); }
+          errorCell.appendChild(actionsEl); errorRow.hidden = !visibleIds.has(job.id); row.after(errorRow);
+        } else { state.errors.get(job.id)?.remove(); state.errors.delete(job.id); }
+        if (expandedJobIds.has(job.id)) {
+          let detail = state.details.get(job.id);
+          if (!detail) {
+            detail = document.createElement("tr"); detail.className = "tc-subrow tc-compact-detail";
+            detail.innerHTML = `<td colspan="10">${renderExpandedMediaHtml(job)}</td>`;
+            state.details.set(job.id, detail);
+            (state.errors.get(job.id) || row).after(detail);
+          }
+          detail.hidden = !visibleIds.has(job.id);
+        } else { state.details.get(job.id)?.remove(); state.details.delete(job.id); }
+      }
+    }
+    const orderChanged = state.order.length !== orderedJobs.length ||
+      orderedJobs.some((job, index) => job.id !== state.order[index]);
+    if (orderChanged) {
+      const fragment = document.createDocumentFragment();
+      const groupSize = 200;
+      state.groups.forEach((group) => group.remove());
+      state.groups = [];
+      for (let index = 0; index < orderedJobs.length; index += groupSize) {
+        const group = document.createElement("tbody");
+        group.className = "tc-compact-group";
+        for (const job of orderedJobs.slice(index, index + groupSize)) {
+          group.appendChild(state.rows.get(job.id));
+          const error = state.errors.get(job.id);
+          if (error) group.appendChild(error);
+          const detail = state.details.get(job.id);
+          if (detail) group.appendChild(detail);
+        }
+        state.groups.push(group);
+        fragment.appendChild(group);
+      }
+      state.table.appendChild(fragment);
+      state.order = orderedJobs.map((job) => job.id);
+    }
+    const groupCounts = new Map();
+    for (const job of visibleJobs) {
+      const group = state.rows.get(job.id)?.parentElement;
+      if (group) groupCounts.set(group, (groupCounts.get(group) || 0) + 1);
+    }
+    for (const group of state.groups) {
+      const count = groupCounts.get(group) || 0;
+      group.hidden = count === 0;
+      if (String(count) !== group.dataset.visibleCount) {
+        group.style.setProperty("--tc-estimated-group-height", `${count * 48}px`);
+        group.dataset.visibleCount = String(count);
+      }
+    }
+    state.sourceJobs = snapshot.jobs;
+    state.orderedJobs = orderedJobs;
+    state.sortKey = nextSort;
+  }
+
+  function syncEncodeRowSelection(job, checked) {
+    const row = encodeRowNodes.get(job.id);
+    if (!row) return;
+    row.classList.toggle("tc-unchecked", !checked);
+    const checkbox = row._compact?.checkbox || row.querySelector(".job-chk");
+    if (checkbox) checkbox.checked = checked;
+    const status = row._compact?.status || row.querySelector("[data-status-cell]");
+    const showSelection = job.status === "listed" || (job.status === "canceled" && job.status_reason === "Not selected");
+    if (status && showSelection && !jobVideoInfo(job).isPendingStats) {
+      const label = checked ? "Selected" : "Ready";
+      if (status.textContent !== label) {
+        status.innerHTML = `<span class="badge${checked ? " badge-active" : ""}">${label}</span>`;
+      }
+    }
+  }
+
+  function syncEncodeSelectionUi(changedId) {
     let checkedCount = 0;
     let checkedBytes = 0;
     let selectableVisible = 0;
@@ -3249,15 +3531,7 @@
       selectableVisible++;
       const checked = checkedJobIds.has(job.id);
       if (checked) checkedVisible++;
-      const row = encodeRowNodes.get(job.id);
-      if (!row) continue;
-      row.classList.toggle("tc-unchecked", !checked);
-      const box = row.querySelector(".job-chk");
-      if (box) box.checked = checked;
-      const status = row.querySelector("[data-status-cell]");
-      if (status && (job.status === "listed" || (job.status === "canceled" && job.status_reason === "Not selected"))) {
-        status.innerHTML = checked ? '<span class="badge badge-active">Selected</span>' : '<span class="badge">Ready</span>';
-      }
+      if (!changedId || job.id === changedId) syncEncodeRowSelection(job, checked);
     }
     const pill = $("lbl-encode-sel-pill");
     if (pill) {
@@ -6000,29 +6274,26 @@
     wrap.innerHTML = `
       <div class="seg-pair-grid">
         <div style="border-radius:14px;background:#121212;border:1px solid rgba(255,255,255,0.1);padding:20px;display:flex;flex-direction:column;align-items:center;gap:10px;">
-          <div style="width:96px;height:96px;border-radius:22px;overflow:hidden;box-shadow:0 12px 28px rgba(0,0,0,0.5);">${APP_ICON_SVG}</div>
-          <span style="font-size:11px;color:#A1A1AA;">Dark Dock</span>
+          <div style="width:96px;height:96px;display:flex;align-items:center;justify-content:center;"><img src="${APP_ICON_PATH}" alt="Media Shack" style="width:100%;height:100%;object-fit:contain;" /></div>
+          <span style="font-size:11px;color:#A1A1AA;">In-app · dark</span>
         </div>
         <div style="border-radius:14px;background:#F4F4F2;border:1px solid #E4E4E2;padding:20px;display:flex;flex-direction:column;align-items:center;gap:10px;">
-          <div style="width:96px;height:96px;border-radius:22px;overflow:hidden;box-shadow:0 12px 28px rgba(0,0,0,0.14);">${APP_ICON_SVG}</div>
-          <span style="font-size:11px;color:#52525B;">Light Desktop</span>
+          <div style="width:96px;height:96px;display:flex;align-items:center;justify-content:center;"><img src="${APP_ICON_PATH}" alt="Media Shack" style="width:100%;height:100%;object-fit:contain;" /></div>
+          <span style="font-size:11px;color:#52525B;">In-app · light</span>
         </div>
       </div>
       <div class="setup-row-between" style="padding:10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);">
-        <span class="muted" style="font-size:12px;">Media Shack vector app icon (SVG)</span>
+        <span class="muted" style="font-size:12px;">Transparent Media Shack mark (SVG)</span>
         <button type="button" id="ic-dl-btn" class="btn btn-sm btn-primary">Save SVG…</button>
       </div>
     `;
     wrap.querySelector("#ic-dl-btn").onclick = async () => {
-      const blob = new Blob([APP_ICON_SVG], { type: "image/svg+xml;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = url;
+      a.href = APP_ICON_PATH;
       a.download = "media-shack-icon.svg";
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
       showToast("Saved media-shack-icon.svg", "success");
     };
     openModalEl("Media Shack — App Icon", wrap, [{ label: "Done", cls: "btn btn-primary", onClick: closeModal }]);
@@ -7833,14 +8104,14 @@
         count++;
       }
     }
-    renderQueueList(activeQueue(), jobs);
+    syncEncodeSelectionUi();
     renderActionBar();
     renderSidebar();
     showToast(`Selected ${count} non-HEVC/AV1 file${count === 1 ? "" : "s"}.`, "info");
   };
   $("btn-desel-all").onclick = () => {
     checkedJobIds.clear();
-    renderQueueList(activeQueue(), activeQueueJobs());
+    syncEncodeSelectionUi();
     renderActionBar();
     renderSidebar();
   };

@@ -312,12 +312,11 @@ impl Scheduler {
                         sched.release_power_assertion();
                         let (lock, cv) = &*sched.notify_pair;
                         if let Ok(mut signaled) = lock.lock() {
-                            while !*signaled {
+                            if !*signaled {
                                 let (g, _) = cv
                                     .wait_timeout(signaled, std::time::Duration::from_secs(2))
                                     .unwrap_or_else(|e| e.into_inner());
                                 signaled = g;
-                                break;
                             }
                             *signaled = false;
                         }

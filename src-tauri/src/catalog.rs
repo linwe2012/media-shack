@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::models::ProbeResult;
 use crate::planner::{is_blocked_input_path, probe_file};
-use crate::platform::{capture_file_identity, disk_space_for_path};
+use crate::platform::{capture_file_identity, capture_file_stat_identity, disk_space_for_path};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -226,6 +226,16 @@ pub struct ScanLibraryReport {
     pub probed_files: usize,
     pub canceled: bool,
     pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone)]
+struct RootEntryCache {
+    location_id: String,
+    file_key: String,
+    os_file_id: String,
+    size_bytes: u64,
+    mtime_ns: i64,
+    analysis_level: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -791,6 +801,27 @@ pub fn scan_library_root(
     let now = Utc::now().timestamp();
     let mut seen_current_paths: HashSet<String> = HashSet::with_capacity(discovered_paths.len());
     let mut newly_needing_probe: Vec<(String, PathBuf)> = Vec::new();
+    let mut warm_observations: Vec<(String, String, String, u64)> = Vec::new();
+    let known_root_entries: HashMap<String, RootEntryCache> = {
+        let conn = db.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT fl.location_id, fl.path, mf.file_key, mf.os_file_id, mf.size_bytes, mf.mtime_ns, mf.analysis_level
+             FROM file_locations fl JOIN media_files mf ON mf.file_key = fl.file_key
+             WHERE fl.root_id = ?1 AND fl.is_current = 1",
+        ).map_err(|e| e.to_string())?;
+        let entries = stmt.query_map(params![root_id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i32>(6)?,
+        )))
+            .map_err(|e| e.to_string())?
+            .map(|row| row.map(|(location_id, path, key, fid, size, mtime, level)| (path, RootEntryCache {
+                location_id, file_key: key, os_file_id: fid, size_bytes: size as u64, mtime_ns: mtime,
+                analysis_level: level,
+            })))
+            .collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|e| e.to_string())?;
+        entries
+    };
 
     for abs_path in &discovered_paths {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -803,6 +834,22 @@ pub fn scan_library_root(
 
         let norm_path = normalize_display_path(abs_path);
         seen_current_paths.insert(norm_path.clone());
+
+        // The common case for a routine rescan: use physical stat metadata to
+        // avoid reading even the head/tail fingerprint bytes. A full safe
+        // fingerprint remains mandatory for every new or changed entry.
+        if let Some(cached) = known_root_entries.get(&norm_path) {
+            if let Ok(st) = capture_file_stat_identity(abs_path) {
+                if cached.os_file_id == st.file_id && cached.size_bytes == st.size_bytes && cached.mtime_ns == st.mtime_ns {
+                    warm_observations.push((cached.location_id.clone(), norm_path.clone(), cached.file_key.clone(), st.link_count));
+                    unchanged_files += 1;
+                    if cached.analysis_level < 1 && analysis_goal >= 1 {
+                        newly_needing_probe.push((cached.file_key.clone(), abs_path.clone()));
+                    }
+                    continue;
+                }
+            }
+        }
 
         let fp = match capture_file_identity(abs_path) {
             Ok(f) => f,
@@ -847,6 +894,10 @@ pub fn scan_library_root(
         if needs_probe && analysis_goal >= 1 {
             newly_needing_probe.push((file_key, abs_path.clone()));
         }
+    }
+
+    if !warm_observations.is_empty() {
+        touch_unchanged_root_entries(db, root_id, &warm_observations, now)?;
     }
 
     // Reconcile vanished locations under this root (only if scan was not canceled)
@@ -973,6 +1024,35 @@ pub fn scan_library_root(
         canceled: cancel_flag.load(Ordering::Relaxed),
         elapsed_ms: started.elapsed().as_millis(),
     })
+}
+
+fn touch_unchanged_root_entries(
+    db: &Database,
+    root_id: &str,
+    observations: &[(String, String, String, u64)],
+    now: i64,
+) -> Result<(), String> {
+    for batch in observations.chunks(1_000) {
+        let mut conn = db.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut location = tx.prepare(
+                "UPDATE file_locations SET is_online = 1, last_seen_at = ?1
+                 WHERE location_id = ?2 AND root_id = ?3 AND path = ?4 AND file_key = ?5 AND is_current = 1",
+            ).map_err(|e| e.to_string())?;
+            let mut media = tx.prepare(
+                "UPDATE media_files SET is_online = 1, link_count = ?1, last_seen_at = ?2 WHERE file_key = ?3",
+            ).map_err(|e| e.to_string())?;
+            for (location_id, path, file_key, link_count) in batch {
+                let changed = location.execute(params![now, location_id, root_id, path, file_key]).map_err(|e| e.to_string())?;
+                if changed == 1 {
+                    media.execute(params![*link_count as i64, now, file_key]).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn wait_while_paused(pause_flag: Option<&Arc<AtomicBool>>, cancel_flag: &Arc<AtomicBool>) {
