@@ -7005,6 +7005,7 @@ export function startApp() {
         curWin.startDragging?.().catch(() => {});
       });
       header.addEventListener("dblclick", (e) => {
+        if (asElement(e.target)?.hasAttribute("data-tauri-drag-region")) return;
         if (asElement(e.target)?.closest?.(interactiveSel)) return;
         curWin.toggleMaximize?.().catch(() => {});
       });
