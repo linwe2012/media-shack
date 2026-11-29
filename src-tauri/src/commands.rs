@@ -729,7 +729,7 @@ fn apply_queue_config_to_job(
             } else {
                 job.status = JobStatus::NeedsAttention;
                 job.error_stage = Some("planning".to_string());
-                job.error_message = plan.blocking_reason.clone();
+                job.error_message = plan.issues.first().map(|i| i.summary.clone());
             }
             job.probe = Some(probe);
             job.plan = Some(plan);
@@ -1546,7 +1546,7 @@ pub fn enqueue_jobs(
         apply_queue_config_to_job(&q, &mut updated, &mut reserved, ffprobe_opt.as_ref(), true)?;
         if updated.status == JobStatus::Ready && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
             staged_candidates.push(updated);
-        } else if let Some(reason) = updated.error_message.or_else(|| updated.plan.as_ref().and_then(|p| p.blocking_reason.clone())) {
+        } else if let Some(reason) = updated.error_message.or_else(|| updated.plan.as_ref().and_then(|p| p.issues.first().map(|i| i.summary.clone()))) {
             blocked_reasons.push(reason);
         }
     }
