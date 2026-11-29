@@ -480,6 +480,7 @@ export function startApp() {
   let snapshotPending = false;
   let snapshotDebounceTimer = null;
   let didStartupProbeResume = false;
+  let pendingActiveQueueId: string | null = null;
 
   function scheduleRefreshSnapshot(delayMs = 180) {
     if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer);
@@ -503,6 +504,15 @@ export function startApp() {
     snapshotInFlight = true;
     try {
       snapshot = await invoke<AppSnapshot>("get_snapshot");
+      if (pendingActiveQueueId) {
+        if (snapshot.active_queue_id === pendingActiveQueueId) {
+          pendingActiveQueueId = null;
+        } else if (snapshot.queues.some((q) => q.id === pendingActiveQueueId)) {
+          snapshot.active_queue_id = pendingActiveQueueId;
+        } else {
+          pendingActiveQueueId = null;
+        }
+      }
       const ap = snapshot.active_progress;
       const srvHist = snapshot.active_speed_history || [];
       if (ap?.job_id) {
@@ -636,12 +646,27 @@ export function startApp() {
         busy,
         count,
         progress: encBusy ? (computeDualProgressMetrics(q, qJobs, progress)?.totPct ?? 0) : null,
-        select: async () => {
+        select: () => {
           if (currentPlatformView !== "transcode") {
             window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
           }
-          if (q.id !== snapshot?.active_queue_id) {
-            await invoke("select_queue_tab", { queueId: q.id });
+          if (snapshot && q.id !== snapshot.active_queue_id) {
+            pendingActiveQueueId = q.id;
+            snapshot.active_queue_id = q.id;
+            rebuildSourceLookups();
+            const qJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
+            if (!selectedJobId || !qJobs.some((j) => j.id === selectedJobId)) {
+              selectedJobId = qJobs[0]?.id || null;
+            }
+            applySavedTabFilters(q.id);
+            renderAll();
+            if (activeMode(q) === "organize") {
+              loadOrganizeOverview(q.id, false);
+            }
+            invoke("select_queue_tab", { queueId: q.id }).catch((err) => {
+              if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
+              showToast(String(err), "warn");
+            });
           } else {
             renderTabs();
           }
@@ -2297,15 +2322,65 @@ export function startApp() {
 
   function initResizableTable(tbl, colKeys, widthsMap, defaultsMap, storageKey, onUpdate) {
     if (!tbl) return;
+    tbl.querySelectorAll(":scope > colgroup").forEach((existing) => existing.remove());
     const colgroup = document.createElement("colgroup");
     colKeys.forEach((key) => {
       const col = document.createElement("col");
       col.dataset.colKey = key;
-      const w = Math.max(key === "chk" ? 34 : 56, Number(widthsMap[key] || defaultsMap[key] || 110));
-      col.style.width = `${w}px`;
       colgroup.appendChild(col);
     });
     tbl.insertBefore(colgroup, tbl.firstChild);
+
+    function applyFittedWidths(lockedKey?: string) {
+      const wrap = tbl.parentElement;
+      const avail = wrap ? Math.floor(wrap.clientWidth) : 0;
+      const raw: Record<string, number> = {};
+      for (const k of colKeys) {
+        raw[k] = k === "chk" ? 34 : Math.max(56, Number(widthsMap[k] || defaultsMap[k] || 110));
+      }
+      if (avail <= 240) {
+        colKeys.forEach((k) => {
+          const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
+          if (col) col.style.width = `${raw[k]}px`;
+        });
+        return;
+      }
+      const fixedKeys = new Set<string>(["chk"]);
+      if (lockedKey && lockedKey !== "chk") fixedKeys.add(lockedKey);
+      let fixedSum = 0;
+      for (const k of fixedKeys) {
+        if (k in raw) fixedSum += raw[k];
+      }
+      const flexKeys = colKeys.filter((k) => !fixedKeys.has(k));
+      const flexRawSum = flexKeys.reduce((acc, k) => acc + raw[k], 0);
+      const targetFlex = Math.max(flexKeys.length * 48, avail - fixedSum);
+      const scale = flexRawSum > 0 ? targetFlex / flexRawSum : 1;
+
+      let assigned = fixedSum;
+      colKeys.forEach((k) => {
+        const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
+        if (!col) return;
+        let w: number;
+        if (fixedKeys.has(k)) {
+          w = raw[k];
+        } else if (k === flexKeys[flexKeys.length - 1]) {
+          w = Math.max(48, avail - assigned);
+        } else {
+          w = Math.max(48, Math.round(raw[k] * scale));
+          assigned += w;
+        }
+        col.style.width = `${w}px`;
+      });
+    }
+
+    applyFittedWidths();
+    if (typeof ResizeObserver !== "undefined" && tbl.parentElement) {
+      const ro = new ResizeObserver(() => {
+        if (!tbl.isConnected) { ro.disconnect(); return; }
+        if (!isColResizing) applyFittedWidths();
+      });
+      ro.observe(tbl.parentElement);
+    }
 
     const thead = tbl.tHead;
     if (thead) {
@@ -2325,10 +2400,7 @@ export function startApp() {
         const next = { ...defaultsMap };
         onUpdate(next);
         saveColWidths(storageKey, next);
-        colKeys.forEach((k) => {
-          const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
-          if (col) col.style.width = `${next[k]}px`;
-        });
+        applyFittedWidths();
       });
 
       handle.addEventListener("mousedown", (ev) => {
@@ -2347,9 +2419,9 @@ export function startApp() {
         document.body.style.cursor = "col-resize";
 
         const onMove = (mv) => {
-          const nextW = Math.max(60, Math.min(820, Math.round(startWidth + (mv.clientX - startX))));
-          col.style.width = `${nextW}px`;
+          const nextW = Math.max(56, Math.min(820, Math.round(startWidth + (mv.clientX - startX))));
           widthsMap[key] = nextW;
+          applyFittedWidths(key);
         };
         const onUp = () => {
           window.removeEventListener("mousemove", onMove);

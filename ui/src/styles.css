@@ -2897,11 +2897,11 @@ body {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
   height: 34px;
   min-width: 132px;
   max-width: 215px;
-  padding: 0 8px 0 11px;
+  padding: 0;
   border-radius: 10px 10px 0 0;
   border: none;
   background: transparent;
@@ -2910,6 +2910,7 @@ body {
   font-weight: 500;
   flex-shrink: 0;
   cursor: pointer;
+  -webkit-app-region: no-drag;
   transition: background 120ms ease, color 120ms ease;
 }
 
@@ -2964,15 +2965,21 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  height: 100%;
   background: transparent;
   border: none;
   color: inherit;
   font: inherit;
   cursor: pointer;
-  padding: 0;
+  padding: 0 8px 0 11px;
   flex: 1;
   min-width: 0;
   text-align: left;
+  -webkit-app-region: no-drag;
+}
+
+.tab-item.chrome-tab .tab-close {
+  margin-right: 6px;
 }
 
 .tab-mode-icon {
@@ -3658,9 +3665,14 @@ input[type="radio"] {
 
 .transcode-table-wrap {
   width: 100%;
-  overflow-x: auto;
+  overflow: visible;
   background: transparent;
   border: none;
+}
+
+.transcode-table-wrap:has(.tc-compact-table) {
+  overflow-x: auto;
+  overflow-y: visible;
 }
 
 .transcode-table {
@@ -5058,22 +5070,20 @@ body.os-windows .window-controls-slot:empty {
   display: flex;
   flex-direction: column;
   flex: 1;
-  min-height: 520px;
+  min-height: 0;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .org-embedded-panel > .panel-workspace {
-  overflow-y: auto;
-  max-height: calc(100vh - 230px);
+  overflow: visible;
 }
 
 .org-embedded-panel > .library-workspace,
 .org-embedded-panel > .split-workspace {
-  min-height: 460px;
-  max-height: calc(100vh - 230px);
+  min-height: 360px;
 }
 
 /* Spacious, Expandable & Resizable Preview / Delta Comparison Modals */

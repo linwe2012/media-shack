@@ -19,7 +19,7 @@
       class:chrome-tab-inactive={!tab.active}
       class:hide-divider={tab.hideDivider}
     >
-      <button type="button" role="tab" class="tab-select-btn" aria-selected={tab.active} onclick={tab.select} ondblclick={tab.rename}>
+      <button type="button" role="tab" class="tab-select-btn" aria-selected={tab.active} onmousedown={(e) => e.stopPropagation()} onclick={tab.select} ondblclick={tab.rename}>
         <span class="tab-mode-icon" style:color={tab.highlightIcon ? '#F59E0B' : undefined} title={tab.modeLabel}>
           {#if tab.busy}<span class="dot pulse" style:margin-right="2px"></span>{/if}
           <svg aria-hidden="true" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -37,7 +37,7 @@
       </button>
 
       {#if tab.close}
-        <button type="button" class="tab-close" title="Close tab" onclick={tab.close}>
+        <button type="button" class="tab-close" title="Close tab" onmousedown={(e) => e.stopPropagation()} onclick={tab.close}>
           {@render closeIcon()}
         </button>
       {/if}
@@ -51,12 +51,17 @@
 
   {#if chromeState.settings}
     {@const settings = chromeState.settings}
-    <div class="tab-item chrome-tab" class:active={settings.active} class:chrome-tab-active={settings.active} class:chrome-tab-inactive={!settings.active}>
-      <button type="button" role="tab" class="tab-select-btn" aria-selected={settings.active} onclick={settings.select}>
+    <div
+      class="tab-item chrome-tab"
+      class:active={settings.active}
+      class:chrome-tab-active={settings.active}
+      class:chrome-tab-inactive={!settings.active}
+    >
+      <button type="button" role="tab" class="tab-select-btn" aria-selected={settings.active} onmousedown={(e) => e.stopPropagation()} onclick={settings.select}>
         <SettingsIcon size={13} />
         <span class="tab-label">Settings</span>
       </button>
-      <button type="button" class="tab-close" title="Close Settings tab" onclick={settings.close}>
+      <button type="button" class="tab-close" title="Close Settings tab" onmousedown={(e) => e.stopPropagation()} onclick={settings.close}>
         {@render closeIcon()}
       </button>
     </div>
