@@ -525,6 +525,7 @@
       const meta = MODE_META[mode] || MODE_META.encode;
 
       const item = document.createElement("div");
+      item.dataset.tabQid = q.id;
       item.className = "tab-item chrome-tab " + (isResourceActive ? "active chrome-tab-active" : "chrome-tab-inactive") + (beforeActive ? " hide-divider" : "");
 
       const btn = document.createElement("button");
@@ -532,6 +533,10 @@
       btn.role = "tab";
       btn.className = "tab-select-btn";
       btn.setAttribute("aria-selected", String(isResourceActive));
+
+      const tabProg = encBusy
+        ? computeDualProgressMetrics(q, qJobs, snapshot?.active_progress?.queue_id === q.id ? snapshot.active_progress : null)
+        : null;
 
       const iconWrap = document.createElement("span");
       iconWrap.className = "tab-mode-icon";
@@ -547,10 +552,19 @@
       label.textContent = q.name;
       btn.appendChild(label);
 
-      const pill = document.createElement("span");
-      pill.className = "tab-count-pill";
-      pill.textContent = String(count);
-      btn.appendChild(pill);
+      if (tabProg) {
+        const progPill = document.createElement("span");
+        progPill.className = "tab-prog-pill";
+        progPill.setAttribute("data-tab-prog-pct", "");
+        progPill.textContent = `${Math.round(tabProg.totPct)}%`;
+        progPill.title = `${count} items · Total queue progress ${tabProg.totPct.toFixed(1)}%`;
+        btn.appendChild(progPill);
+      } else {
+        const pill = document.createElement("span");
+        pill.className = "tab-count-pill";
+        pill.textContent = String(count);
+        btn.appendChild(pill);
+      }
 
       btn.addEventListener("click", async () => {
         if (currentPlatformView !== "transcode") {
@@ -580,6 +594,18 @@
           requestCloseTab(q, count, encBusy || repairBusy);
         });
         item.appendChild(close);
+      }
+
+      if (encBusy) {
+        const track = document.createElement("div");
+        track.className = "tab-prog-track";
+        const fill = document.createElement("div");
+        fill.className = "tab-prog-fill";
+        fill.setAttribute("data-tab-prog-fill", "");
+        const tabPct = computeDualProgressMetrics(q, qJobs, snapshot?.active_progress?.queue_id === q.id ? snapshot.active_progress : null)?.totPct || 0;
+        fill.style.width = `${Math.max(2, tabPct).toFixed(1)}%`;
+        track.appendChild(fill);
+        item.appendChild(track);
       }
 
       strip.appendChild(item);
@@ -7840,10 +7866,26 @@
     patchSingleEncodeRowStats(updatedJob);
   });
   event.listen("snapshot_changed", () => scheduleRefreshSnapshot(180));
+  function updateTabProgressDom(prog) {
+    if (!prog?.queue_id || !snapshot) return;
+    const tabEl = document.querySelector(`#tabs-strip [data-tab-qid="${CSS.escape(prog.queue_id)}"]`);
+    if (!tabEl) return;
+    const q = (snapshot.queues || []).find((x) => x.id === prog.queue_id);
+    if (!q) return;
+    const qJobs = (snapshot.jobs || []).filter((j) => j.queue_id === q.id);
+    const m = computeDualProgressMetrics(q, qJobs, prog);
+    if (!m) return;
+    const pctEl = tabEl.querySelector("[data-tab-prog-pct]");
+    if (pctEl) pctEl.textContent = `${Math.round(m.totPct)}%`;
+    const fillEl = tabEl.querySelector("[data-tab-prog-fill]");
+    if (fillEl) fillEl.style.width = `${Math.max(2, m.totPct).toFixed(1)}%`;
+  }
+
   event.listen("job_progress", (e) => {
     if (!snapshot) return;
     snapshot.active_progress = e.payload;
     recordLiveSpeedPoint(e.payload);
+    updateTabProgressDom(e.payload);
     const aq = activeQueue();
     if (aq && activeMode(aq) === "encode") {
       if (activeEncodeSubView(aq) === "queue" && e.payload?.queue_id === aq.id) {

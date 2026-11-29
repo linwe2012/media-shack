@@ -3010,6 +3010,36 @@ body {
   opacity: 0.9;
 }
 
+.tab-prog-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.tab-prog-track {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.tab-prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-solid, #3b82f6);
+  transition: width 180ms ease;
+}
+
 .tab-close {
   width: 16px;
   height: 16px;
@@ -4854,6 +4884,8 @@ body.os-windows .window-controls-slot:empty {
 
 /* Software Updates (GitHub Releases) */
 .update-pill-btn {
+  position: relative;
+  overflow: hidden;
   margin-bottom: 1px;
   gap: 5px;
   background: var(--accent-soft);
@@ -4862,8 +4894,67 @@ body.os-windows .window-controls-slot:empty {
   font-weight: 600;
 }
 
-.update-pill-btn:hover {
+.update-pill-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--accent-solid, #3b82f6) 28%, transparent);
+  pointer-events: none;
+  transition: width 140ms ease;
+}
+
+.update-pill-btn:hover:not(:disabled) {
   filter: brightness(1.06);
+}
+
+.update-pill-btn.is-downloading {
+  cursor: progress;
+  opacity: 0.95;
+}
+
+.update-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.update-more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  min-width: 185px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.update-more-item {
+  all: unset;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.update-more-item:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.update-more-item:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .update-release-notes {

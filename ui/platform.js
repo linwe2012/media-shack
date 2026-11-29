@@ -229,8 +229,7 @@
   const updatePillBtn = $("btn-update-pill");
   if (updatePillBtn) {
     updatePillBtn.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-open-settings-tab"));
-      switchView("settings");
+      startAppUpdate(true);
     });
   }
   if (openSettingsTabBtn) {
@@ -248,7 +247,12 @@
       el.classList.toggle("hidden", el.id !== `view-${next}`);
     });
     window.dispatchEvent(new CustomEvent("ms-view-changed", { detail: { view: next } }));
-    if (next === "settings") refreshSettingsView();
+    if (next === "settings") {
+      refreshSettingsView();
+      if (!state.updateDownloading) {
+        runUpdateCheck({ silent: false });
+      }
+    }
   }
 
   window.addEventListener("ms-request-switch-view", (e) => {
@@ -1711,13 +1715,90 @@
   function syncUpdatePill() {
     const pill = $("btn-update-pill");
     const lbl = $("lbl-update-pill");
+    const fill = $("update-pill-fill");
     if (!pill || !lbl) return;
     const upd = state.updateCheck;
+    const prog = state.updateProgress;
+    if (state.updateDownloading) {
+      const pct = prog?.percent != null ? Math.max(0, Math.min(100, prog.percent)) : null;
+      const barPct = prog?.status === "preparing" || prog?.status === "installing"
+        ? 100
+        : (pct != null ? Math.max(4, pct) : 25);
+      pill.classList.remove("hidden");
+      pill.classList.add("is-downloading");
+      pill.disabled = true;
+      if (fill) fill.style.width = `${barPct.toFixed(1)}%`;
+      lbl.textContent = prog?.status === "preparing"
+        ? "Preparing…"
+        : prog?.status === "installing"
+          ? "Restarting…"
+          : pct != null
+            ? `Updating ${Math.round(pct)}%`
+            : "Updating…";
+      pill.title = "Downloading & installing update…";
+      return;
+    }
+
+    pill.classList.remove("is-downloading");
+    pill.disabled = false;
+    if (fill) fill.style.width = "0%";
     if (upd && upd.update_available) {
-      lbl.textContent = `Update ${upd.tag_name || `v${upd.latest_version}`}`;
+      const ver = upd.tag_name || (upd.latest_version ? `v${upd.latest_version}` : "");
+      lbl.textContent = "Update & Restart";
+      pill.title = ver ? `Download ${ver}, install, and restart Media Shack` : "Download, install, and restart Media Shack";
       pill.classList.remove("hidden");
     } else {
       pill.classList.add("hidden");
+    }
+  }
+
+  async function startAppUpdate(autoInstall = true) {
+    if (state.updateDownloading || !state.updateCheck?.asset_url || !state.updateCheck?.asset_name) return;
+    state.updateDownloading = true;
+    state.updateError = null;
+    state.updateStatusMessage = null;
+    state.updateProgress = { downloaded_bytes: 0, total_bytes: state.updateCheck.asset_size || null, percent: 0, status: "downloading" };
+    syncUpdatePill();
+    if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
+
+    const runInvoke = (forceQuitActive) => invoke("download_and_install_update", {
+      assetUrl: state.updateCheck.asset_url,
+      assetName: state.updateCheck.asset_name,
+      autoLaunch: true,
+      autoInstall,
+      forceQuitActive,
+    });
+
+    try {
+      let res;
+      try {
+        res = await runInvoke(false);
+      } catch (err) {
+        const msg = String(err);
+        if (autoInstall && msg.toLowerCase().includes("currently running")) {
+          const ok = window.confirm(
+            "An encode or active queue is currently running. Pause active encodes and install the update & restart now?"
+          );
+          if (!ok) {
+            state.updateError = msg;
+            return;
+          }
+          res = await runInvoke(true);
+        } else {
+          throw err;
+        }
+      }
+      state.updateDownloadedPath = res.downloaded_path;
+      if (res.message) state.updateStatusMessage = res.message;
+    } catch (e) {
+      state.updateError = String(e);
+      if (state.currentView !== "settings") {
+        alert(`Update failed: ${state.updateError}`);
+      }
+    } finally {
+      state.updateDownloading = false;
+      syncUpdatePill();
+      if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
     }
   }
 
@@ -1741,10 +1822,10 @@
   function renderUpdatesCardHtml() {
     const upd = state.updateCheck;
     const prog = state.updateProgress;
-    const curVer = upd?.current_version || "0.3.18";
+    const curVer = upd?.current_version || "0.3.19";
     const pct = prog?.percent != null ? Math.max(0, Math.min(100, prog.percent)) : null;
 
-    let statusLine = `<span class="muted">Check GitHub Releases for newer builds.</span>`;
+    let statusLine = `<span class="muted">Checking GitHub Releases…</span>`;
     if (state.updateChecking) {
       statusLine = `<span>Checking GitHub Releases…</span>`;
     } else if (state.updateError) {
@@ -1758,14 +1839,12 @@
       statusLine = `<span style="color:var(--ok);">You are up to date (v${esc(curVer)}).</span>`;
     }
 
-    const downloadBtn = upd && upd.update_available && upd.asset_url && upd.asset_name
-      ? `<button id="btn-download-update" class="btn btn-primary btn-sm" type="button" ${state.updateDownloading ? "disabled" : ""}>${state.updateDownloading ? "Updating…" : "Download, Install &amp; Relaunch"}</button>`
-      : "";
-    const dlOnlyBtn = upd && upd.update_available && upd.asset_url && upd.asset_name && !state.updateDownloading
-      ? `<button id="btn-download-only" class="btn btn-ghost btn-sm" type="button" title="Download & open installer without auto-replacing">Open Installer</button>`
-      : "";
-    const revealBtn = state.updateDownloadedPath
-      ? `<button id="btn-reveal-update" class="btn btn-secondary btn-sm" type="button">Reveal Installer</button>`
+    const canDownload = Boolean(upd && upd.update_available && upd.asset_url && upd.asset_name);
+    const updateBtnLabel = state.updateDownloading
+      ? (prog?.status === "installing" ? "Restarting…" : prog?.status === "preparing" ? "Preparing…" : pct != null ? `Updating ${Math.round(pct)}%` : "Updating…")
+      : "Update &amp; Restart";
+    const downloadBtn = canDownload
+      ? `<button id="btn-download-update" class="btn btn-primary btn-sm" type="button" ${state.updateDownloading ? "disabled" : ""}>${updateBtnLabel}</button>`
       : "";
     const progStageTxt = prog?.status === "preparing"
       ? `Preparing bundle &amp; stripping quarantine attributes for ${esc(upd?.asset_name || "")}…`
@@ -1788,7 +1867,7 @@
     return `
       <div class="inline-row" style="justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
         <div>
-          <h3 style="margin:0;">Software Updates (GitHub Releases)</h3>
+          <h3 style="margin:0;">Software Updates</h3>
           <div class="muted" style="font-size:12px;">Installed: <span class="mono">v${esc(curVer)}</span> · ${esc(upd?.platform_label || "Desktop Release")}</div>
         </div>
         <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
@@ -1796,11 +1875,16 @@
             <input id="chk-auto-update" type="checkbox" ${state.autoUpdateCheck ? "checked" : ""} />
             <span>Check on launch</span>
           </label>
-          <button id="btn-check-updates" class="btn btn-secondary btn-sm" type="button" ${state.updateChecking ? "disabled" : ""}>${state.updateChecking ? "Checking…" : "Check for Updates"}</button>
           ${downloadBtn}
-          ${dlOnlyBtn}
-          ${revealBtn}
-          <button id="btn-open-releases" class="btn btn-ghost btn-sm" type="button">GitHub Releases</button>
+          <div class="update-more-wrap">
+            <button id="btn-update-more" class="btn btn-secondary btn-sm" type="button" aria-expanded="false">More ▾</button>
+            <div id="menu-update-more" class="update-more-menu hidden" role="menu">
+              <button id="btn-check-updates" class="update-more-item" type="button" role="menuitem" ${state.updateChecking ? "disabled" : ""}>${state.updateChecking ? "Checking…" : "Check Now"}</button>
+              ${canDownload && !state.updateDownloading ? `<button id="btn-download-only" class="update-more-item" type="button" role="menuitem">Open Installer</button>` : ""}
+              ${state.updateDownloadedPath ? `<button id="btn-reveal-update" class="update-more-item" type="button" role="menuitem">Reveal Installer</button>` : ""}
+              <button id="btn-open-releases" class="update-more-item" type="button" role="menuitem">GitHub Releases ↗</button>
+            </div>
+          </div>
         </div>
       </div>
       <div>${statusLine}</div>
@@ -1810,7 +1894,12 @@
     `;
   }
 
+  let closeUpdateMoreMenuFn = null;
   function bindUpdatesCardEvents() {
+    if (closeUpdateMoreMenuFn) {
+      document.removeEventListener("click", closeUpdateMoreMenuFn);
+      closeUpdateMoreMenuFn = null;
+    }
     const chk = $("chk-auto-update");
     if (chk) {
       chk.onchange = (e) => {
@@ -1818,48 +1907,52 @@
         localStorage.setItem("ms_auto_update_check", state.autoUpdateCheck ? "true" : "false");
       };
     }
+    const moreBtn = $("btn-update-more");
+    const moreMenu = $("menu-update-more");
+    const closeMenu = () => {
+      if (moreMenu) moreMenu.classList.add("hidden");
+      if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
+    };
+    closeUpdateMoreMenuFn = closeMenu;
+    document.addEventListener("click", closeMenu);
+    if (moreBtn && moreMenu) {
+      moreBtn.onclick = (e) => {
+        e.stopPropagation();
+        const isOpen = !moreMenu.classList.toggle("hidden");
+        moreBtn.setAttribute("aria-expanded", String(isOpen));
+      };
+      moreMenu.onclick = (e) => e.stopPropagation();
+    }
     const btnCheck = $("btn-check-updates");
     if (btnCheck) {
-      btnCheck.onclick = () => runUpdateCheck({ silent: false });
+      btnCheck.onclick = () => {
+        closeMenu();
+        runUpdateCheck({ silent: false });
+      };
     }
     const btnRel = $("btn-open-releases");
     if (btnRel) {
       btnRel.onclick = () => {
+        closeMenu();
         const url = state.updateCheck?.html_url || "https://github.com/linwe2012/media-shack/releases";
         invoke("open_external_url", { url }).catch((e) => alert(String(e)));
       };
     }
-    const startUpdate = async (autoInstall) => {
-      if (state.updateDownloading || !state.updateCheck?.asset_url || !state.updateCheck?.asset_name) return;
-      state.updateDownloading = true;
-      state.updateError = null;
-      state.updateStatusMessage = null;
-      state.updateProgress = { downloaded_bytes: 0, total_bytes: state.updateCheck.asset_size || null, percent: 0, status: "downloading" };
-      refreshSettingsCardUpdatesOnly();
-      try {
-        const res = await invoke("download_and_install_update", {
-          assetUrl: state.updateCheck.asset_url,
-          assetName: state.updateCheck.asset_name,
-          autoLaunch: true,
-          autoInstall,
-          forceQuitActive: false,
-        });
-        state.updateDownloadedPath = res.downloaded_path;
-        if (res.message) state.updateStatusMessage = res.message;
-      } catch (e) {
-        state.updateError = String(e);
-      } finally {
-        state.updateDownloading = false;
-        refreshSettingsCardUpdatesOnly();
-      }
-    };
     const btnDl = $("btn-download-update");
-    if (btnDl) btnDl.onclick = () => startUpdate(true);
+    if (btnDl) btnDl.onclick = () => startAppUpdate(true);
     const btnDlOnly = $("btn-download-only");
-    if (btnDlOnly) btnDlOnly.onclick = () => startUpdate(false);
+    if (btnDlOnly) {
+      btnDlOnly.onclick = () => {
+        closeMenu();
+        startAppUpdate(false);
+      };
+    }
     const btnRev = $("btn-reveal-update");
     if (btnRev && state.updateDownloadedPath) {
-      btnRev.onclick = () => invoke("reveal_output", { path: state.updateDownloadedPath }).catch((e) => alert(String(e)));
+      btnRev.onclick = () => {
+        closeMenu();
+        invoke("reveal_output", { path: state.updateDownloadedPath }).catch((e) => alert(String(e)));
+      };
     }
   }
 
@@ -2070,6 +2163,7 @@
   event.listen("tasks_changed", () => { refreshTasksView(); });
   event.listen("update_download_progress", (e) => {
     state.updateProgress = e.payload;
+    syncUpdatePill();
     if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
   });
 
