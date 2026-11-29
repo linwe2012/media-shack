@@ -346,6 +346,8 @@ pub fn run() {
             commands::set_app_icon_theme,
             commands::create_mock_organize_stress_tab,
             commands::get_tab_jobs_page,
+            commands::get_tab_job_rows_page,
+            commands::get_job_detail,
             commands::get_tab_dedupe_page,
             commands::get_tab_dedupe_recommended_ids,
         ])

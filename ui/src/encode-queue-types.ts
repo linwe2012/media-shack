@@ -25,6 +25,8 @@ export type EncodeQueueRow = {
   overflowActions: { id: string; label: string; title: string; className: string }[];
   error: { message: string; recoverable: boolean; canMkv: boolean; sameCount: number } | null;
   details: { summary: string; tracks: { index: string; type: string; codec: string; language: string; specs: string }[] } | null;
+  placeholder?: boolean;
+  slotIndex?: number;
 };
 
 export type EncodeQueueSurfaceState = {
@@ -35,4 +37,6 @@ export type EncodeQueueSurfaceState = {
   activeFilters: Record<string, boolean>;
   allChecked: boolean;
   someChecked: boolean;
+  virtualTopPx?: number;
+  virtualBottomPx?: number;
 };

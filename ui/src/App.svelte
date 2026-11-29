@@ -545,6 +545,14 @@
       <div class="status-bar-left">
         <span id="lbl-power-status">{chromeState.footer.powerStatus}</span>
         <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">☀ Keep Awake</span>
+        {#if chromeState.footer.bgLoadingText}
+          <span id="footer-bg-loading" class="footer-loading-pill tabular-nums" title="Loading remaining items from SQLite cache in background">
+            <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
+            </svg>
+            <span>{chromeState.footer.bgLoadingText}</span>
+          </span>
+        {/if}
       </div>
       <div class="status-bar-right">
         <span id="lbl-scheduler-status" class="muted">{chromeState.footer.schedulerStatus}</span>

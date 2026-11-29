@@ -55,6 +55,8 @@
   let activeFilters = $state(untrack(() => props.activeFilters));
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
+  let virtualTopPx = $state(untrack(() => props.virtualTopPx ?? 0));
+  let virtualBottomPx = $state(untrack(() => props.virtualBottomPx ?? 0));
   let openMenuRowId = $state<string | null>(null);
   let masterInput: HTMLInputElement;
   let tableElement: HTMLTableElement;
@@ -79,6 +81,8 @@
     activeFilters = next.activeFilters;
     allChecked = next.allChecked;
     someChecked = next.someChecked;
+    virtualTopPx = next.virtualTopPx ?? 0;
+    virtualBottomPx = next.virtualBottomPx ?? 0;
   }
 
   export function update(next: EncodeQueueSurfaceState): void {
@@ -220,11 +224,38 @@
       {#if compact}<th>Actions</th>{:else}<th style="width:132px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
+  {#if virtualTopPx > 0}
+    <tbody class="tc-virtual-spacer" aria-hidden="true">
+      <tr style:height={`${virtualTopPx}px`}><td colspan={compact ? 10 : 9}></td></tr>
+    </tbody>
+  {/if}
   {#each rowGroups as group, groupIndex (groupIndex)}
     <tbody class:tc-compact-group={compact} style={compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined}>
     {#each group as state (state.id)}
       {@const row = state.data}
       {@const progress = row.progress}
+      {#if row.placeholder}
+      <tr class="tc-row tc-placeholder-row" class:tc-compact-row={compact} aria-hidden="true">
+        <td class="col-chk"><span class="ms-skel-box"></span></td>
+        <td data-col="file" class="min-w-0">
+          <div class="inline-row" style="gap:8px;min-width:0;">
+            <span class="muted tabular-nums" style="font-size:11px;min-width:44px;">{row.name}</span>
+            <div class="min-w-0" style="flex:1;display:flex;flex-direction:column;gap:4px;">
+              <span class="ms-skel-bar" style="width:58%;height:11px;"></span>
+              <span class="ms-skel-bar" style="width:38%;height:9px;"></span>
+            </div>
+          </div>
+        </td>
+        <td data-col="codec"><span class="ms-skel-bar" style="width:44px;height:14px;"></span></td>
+        <td data-col="res"><span class="ms-skel-bar" style="width:52px;height:12px;"></span></td>
+        <td data-col="duration"><span class="ms-skel-bar" style="width:40px;height:12px;"></span></td>
+        <td data-col="size" style="text-align:right;"><span class="ms-skel-bar" style="width:54px;height:12px;margin-left:auto;"></span></td>
+        <td data-col="bitrate" style="text-align:right;"><span class="ms-skel-bar" style="width:46px;height:12px;margin-left:auto;"></span></td>
+        {#if compact}<td><span class="ms-skel-bar" style="width:60px;height:12px;"></span></td>{/if}
+        <td data-col="status"><span class="ms-skel-bar" style="width:52px;height:16px;border-radius:999px;"></span></td>
+        <td data-col="actions" style="text-align:right;"><span class="ms-skel-bar" style="width:42px;height:18px;margin-left:auto;"></span></td>
+      </tr>
+      {:else}
       <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id} data-job-id={row.id}>
         <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
         <td data-col="file" class="min-w-0" class:tc-compact-file={compact}>
@@ -327,7 +358,13 @@
           </tbody></table>
         </td></tr>
       {/if}
+      {/if}
     {/each}
     </tbody>
   {/each}
+  {#if virtualBottomPx > 0}
+    <tbody class="tc-virtual-spacer" aria-hidden="true">
+      <tr style:height={`${virtualBottomPx}px`}><td colspan={compact ? 10 : 9}></td></tr>
+    </tbody>
+  {/if}
 </table>

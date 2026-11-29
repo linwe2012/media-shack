@@ -43,7 +43,9 @@
     } else items.push('Waiting for first decodable frame…');
 
     if (progress?.bytes_written) items.push(`Output ${formatBytes(progress.bytes_written)}`);
-    if (progress?.est_final_ratio) items.push(`Est. Ratio ${progress.est_final_ratio.toFixed(2)}:1`);
+    if (progress?.est_final_ratio && progress.est_final_ratio > 0) {
+      items.push(`Est. Size ${(100 / progress.est_final_ratio).toFixed(0)}% of orig`);
+    }
     if (progress?.speed) items.push(`${progress.speed.toFixed(2)}x${progress.fps ? ` (${progress.fps.toFixed(1)} fps)` : ''}`);
     if (showDelta && bundle?.mae_pct != null) {
       items.push(`MAE ${bundle.mae_pct.toFixed(2)}% · PSNR ${bundle.psnr_db?.toFixed(1) ?? '—'} dB`);

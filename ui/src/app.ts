@@ -8,7 +8,7 @@ import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrom
 import { flushSync, mount, unmount } from "svelte";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
-import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage } from "./app-domain";
+import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import EncodeQueueRows from './EncodeQueueRows.svelte';
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
 import QueuePageRows from './QueuePageRows.svelte';
@@ -283,6 +283,559 @@ export function startApp() {
     if (isEncode) encodeLoadMoreObserver = obs;
     else activeLoadMoreObserver = obs;
   }
+
+  const scrollPosBySubtab = new Map<string, number>();
+  let lastScrollKey: string | null = null;
+  let isRestoringScroll = false;
+  let scrollTrackerBound = false;
+
+  function currentScrollKey(q: QueueTab | null): string | null {
+    if (!q) return null;
+    const mode = activeMode(q);
+    if (mode === "encode") return `${q.id}:encode:${activeEncodeSubView(q)}`;
+    if (mode === "organize") return `${q.id}:organize:${organizeSideTab}`;
+    if (mode === "explore") return `${q.id}:explore:${exploreViewMode}`;
+    return `${q.id}:${mode}`;
+  }
+
+  const ENCODE_VIRTUAL_ROW_H = 48;
+  const ENCODE_VIRTUAL_OVERSCAN = 15;
+  const ORG_LARGEST_ROW_H = 68;
+  const ORG_LARGEST_OVERSCAN = 10;
+  let virtualScrollRaf: number | null = null;
+  let virtualForceNext = false;
+  let lastEncodeVirtualRange: { queueId: string; start: number; end: number; total: number } | null = null;
+  let lastOrgLargestVirtualRange: { queueId: string; start: number; end: number; total: number } | null = null;
+
+  function scheduleVirtualWindowRender(force = false) {
+    if (force) virtualForceNext = true;
+    if (virtualScrollRaf !== null) return;
+    virtualScrollRaf = requestAnimationFrame(() => {
+      virtualScrollRaf = null;
+      const doForce = virtualForceNext;
+      virtualForceNext = false;
+      updateActiveVirtualWindow(doForce);
+    });
+  }
+
+  function bindWorkspaceScrollTracker() {
+    if (scrollTrackerBound) return;
+    const wsMain = document.querySelector<HTMLElement>(".ws-main");
+    if (!wsMain) return;
+    scrollTrackerBound = true;
+    wsMain.addEventListener(
+      "scroll",
+      () => {
+        if (!isRestoringScroll && lastScrollKey) {
+          scrollPosBySubtab.set(lastScrollKey, wsMain.scrollTop);
+        }
+        scheduleVirtualWindowRender(false);
+      },
+      { passive: true }
+    );
+  }
+
+  function saveCurrentSubtabScroll() {
+    if (isRestoringScroll || !lastScrollKey) return;
+    const wsMain = document.querySelector<HTMLElement>(".ws-main");
+    if (!wsMain) return;
+    scrollPosBySubtab.set(lastScrollKey, wsMain.scrollTop);
+  }
+
+  function restoreSubtabScrollIfChanged(q: QueueTab | null) {
+    bindWorkspaceScrollTracker();
+    const nextKey = currentScrollKey(q);
+    if (!nextKey || nextKey === lastScrollKey) return;
+    lastScrollKey = nextKey;
+    const targetTop = scrollPosBySubtab.get(nextKey) ?? 0;
+    const wsMain = document.querySelector<HTMLElement>(".ws-main");
+    if (!wsMain) return;
+    isRestoringScroll = true;
+    wsMain.scrollTop = targetTop;
+    scheduleVirtualWindowRender(true);
+    requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(".ws-main");
+      if (el && lastScrollKey === nextKey) el.scrollTop = targetTop;
+      scheduleVirtualWindowRender(true);
+      requestAnimationFrame(() => {
+        const el2 = document.querySelector<HTMLElement>(".ws-main");
+        if (el2 && lastScrollKey === nextKey) el2.scrollTop = targetTop;
+        isRestoringScroll = false;
+        scheduleVirtualWindowRender(true);
+      });
+    });
+  }
+
+  type BgTabBuffer = {
+    queueId: string;
+    totalCount: number;
+    totalBytes: number;
+    jobs: JobRecord[];
+    jobsSlots: (JobRecord | undefined)[];
+    jobsLoadedCount: number;
+    jobsInFlightOffsets: Set<number>;
+    jobsById: Map<string, JobRecord>;
+    largestSorted: JobRecord[] | null;
+    largestSlots: (JobRecord | undefined)[];
+    largestLoadedCount: number;
+    largestInFlightOffsets: Set<number>;
+    dedupeGroups: TabDedupeGroup[];
+    dedupeById: Set<string>;
+    totalDedupeGroups: number;
+    dedupeRecommendedCount: number;
+    dedupeRecommendedBytes: number;
+    jobsDone: boolean;
+    dedupeDone: boolean;
+    running: boolean;
+    cancelled: boolean;
+  };
+  const bgBuffersByQueue = new Map<string, BgTabBuffer>();
+  const displayLimitByKey = new Map<string, number>();
+
+  function getDisplayLimit(key: string, defaultLimit: number): number {
+    return displayLimitByKey.get(key) ?? defaultLimit;
+  }
+
+  function bumpDisplayLimit(key: string, defaultLimit: number, step: number, maxLimit: number): number {
+    const cur = displayLimitByKey.get(key) ?? defaultLimit;
+    const next = Math.min(maxLimit, cur + step);
+    displayLimitByKey.set(key, next);
+    return next;
+  }
+
+  function getLoadedJobsFromBuffer(buf: BgTabBuffer): JobRecord[] {
+    const out: JobRecord[] = [];
+    for (let i = 0; i < buf.jobsSlots.length; i++) {
+      const it = buf.jobsSlots[i];
+      if (it) out.push(it);
+    }
+    return out;
+  }
+
+  type LightweightJobRecord = JobRecord & { _lightweight?: boolean };
+  const jobDetailInFlight = new Set<string>();
+
+  function hydrateJobListRow(r: JobListRow): LightweightJobRecord {
+    const hasProbe = Boolean(r.video_codec || r.video_width || r.video_height || (r.duration_secs && r.duration_secs > 0) || (r.bitrate_bps && r.bitrate_bps > 0));
+    const probe = hasProbe ? {
+      format: {
+        format_name: "",
+        duration_secs: r.duration_secs ?? null,
+        size_bytes: r.input_bytes,
+        bit_rate: r.bitrate_bps ?? null,
+        tags: {},
+      },
+      streams: r.video_codec || r.video_width || r.video_height ? [{
+        index: 0,
+        codec_type: "video",
+        codec_name: r.video_codec || "",
+        width: r.video_width ?? null,
+        height: r.video_height ?? null,
+        duration_secs: r.duration_secs ?? null,
+        bit_rate: r.bitrate_bps ?? null,
+        disposition: { attached_pic: false },
+        tags: {},
+      }] : [],
+      chapters: [],
+    } : null;
+    return {
+      id: r.id,
+      queue_id: r.queue_id,
+      batch_id: r.batch_id,
+      position: r.position,
+      source_path: r.source_path,
+      source_rel_path: r.source_rel_path,
+      destination_path: r.destination_path,
+      status: r.status,
+      status_reason: r.status_reason ?? null,
+      input_bytes: r.input_bytes,
+      output_bytes: r.output_bytes ?? null,
+      error_stage: r.error_stage ?? null,
+      error_message: r.error_message ?? null,
+      encode_elapsed_secs: r.encode_elapsed_secs ?? null,
+      probe,
+      recipe: null,
+      compat_overrides: {},
+      _lightweight: true,
+    } as unknown as LightweightJobRecord;
+  }
+
+  async function ensureFullJobDetailLoaded(jobId: string) {
+    if (!jobId || jobDetailInFlight.has(jobId)) return;
+    const q = activeQueue();
+    const buf = q ? bgBuffersByQueue.get(q.id) : null;
+    const existing = (encodeJobsById.get(jobId) || buf?.jobsById.get(jobId)) as LightweightJobRecord | undefined;
+    if (!existing || !existing._lightweight) return;
+    jobDetailInFlight.add(jobId);
+    try {
+      const full = await invoke<JobRecord | null>("get_job_detail", { jobId });
+      if (!full) return;
+      encodeJobsById.set(jobId, full);
+      if (buf) {
+        buf.jobsById.set(jobId, full);
+        for (let i = 0; i < buf.jobsSlots.length; i++) {
+          if (buf.jobsSlots[i]?.id === jobId) { buf.jobsSlots[i] = full; break; }
+        }
+        for (let i = 0; i < buf.largestSlots.length; i++) {
+          if (buf.largestSlots[i]?.id === jobId) { buf.largestSlots[i] = full; break; }
+        }
+      }
+      if (selectedJobId === jobId) renderSidebar();
+      if (expandedJobIds.has(jobId)) scheduleVirtualWindowRender(true);
+    } catch {
+      // Ignore transient detail fetch error.
+    } finally {
+      jobDetailInFlight.delete(jobId);
+    }
+  }
+
+  function storeJobRowsPageInBuffer(buf: BgTabBuffer, offset: number, page: TabJobRowsPage) {
+    buf.totalCount = page.total_count;
+    buf.totalBytes = page.total_bytes;
+    if (buf.jobsSlots.length !== page.total_count) {
+      buf.jobsSlots.length = page.total_count;
+    }
+    let added = 0;
+    for (let i = 0; i < page.items.length; i++) {
+      const idx = offset + i;
+      const raw = page.items[i];
+      const prev = buf.jobsById.get(raw.id) as LightweightJobRecord | undefined;
+      const it = prev && !prev._lightweight ? prev : hydrateJobListRow(raw);
+      if (idx < buf.totalCount) {
+        if (buf.jobsSlots[idx] === undefined) {
+          buf.jobsLoadedCount++;
+          added++;
+        }
+        buf.jobsSlots[idx] = it;
+      }
+      if (!prev) {
+        buf.jobs.push(it);
+      }
+      buf.jobsById.set(it.id, it);
+    }
+    if (added > 0) {
+      buf.largestSorted = null;
+    }
+    if (buf.totalCount === 0 || buf.jobsLoadedCount >= buf.totalCount) {
+      buf.jobsDone = true;
+    }
+  }
+
+  function storeLargestRowsPageInBuffer(buf: BgTabBuffer, offset: number, page: TabJobRowsPage) {
+    buf.totalCount = page.total_count;
+    buf.totalBytes = page.total_bytes;
+    if (buf.largestSlots.length !== page.total_count) {
+      buf.largestSlots.length = page.total_count;
+    }
+    for (let i = 0; i < page.items.length; i++) {
+      const idx = offset + i;
+      const raw = page.items[i];
+      const prev = buf.jobsById.get(raw.id) as LightweightJobRecord | undefined;
+      const it = prev && !prev._lightweight ? prev : hydrateJobListRow(raw);
+      if (idx < buf.totalCount) {
+        if (buf.largestSlots[idx] === undefined) {
+          buf.largestLoadedCount++;
+        }
+        buf.largestSlots[idx] = it;
+      }
+      buf.jobsById.set(it.id, it);
+    }
+  }
+
+  function currentBgLoadingText(): string {
+    const q = activeQueue();
+    if (!q || !snapshot?.jobs_paged || q.id !== snapshot.active_queue_id) return "";
+    const buf = bgBuffersByQueue.get(q.id);
+    if (!buf || buf.cancelled) return "";
+    if (!buf.jobsDone && buf.jobsLoadedCount < buf.totalCount) {
+      return `Loading ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()} items…`;
+    }
+    if (!buf.dedupeDone && buf.dedupeGroups.length < buf.totalDedupeGroups) {
+      return `Loading ${buf.dedupeGroups.length.toLocaleString()} / ${buf.totalDedupeGroups.toLocaleString()} duplicate groups…`;
+    }
+    return "";
+  }
+
+  function updateBgLoadingIndicator() {
+    const text = currentBgLoadingText();
+    if (chromeState.footer.bgLoadingText !== text) {
+      chromeState.footer.bgLoadingText = text;
+    }
+    const q = activeQueue();
+    if (!q) return;
+    const buf = bgBuffersByQueue.get(q.id);
+    if (!buf) return;
+    const encMeta = $("encode-bg-meta");
+    if (encMeta) {
+      encMeta.textContent = buf.jobsDone
+        ? `All ${buf.jobsLoadedCount.toLocaleString()} cached in memory`
+        : `Loading in background: ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()}`;
+    }
+    const orgMeta = $("org-bg-meta");
+    if (orgMeta) {
+      if (organizeSideTab === "duplicates") {
+        orgMeta.textContent = buf.dedupeDone
+          ? `All ${buf.dedupeGroups.length.toLocaleString()} cached in memory`
+          : `Loading in background: ${buf.dedupeGroups.length.toLocaleString()} / ${buf.totalDedupeGroups.toLocaleString()}`;
+      } else {
+        orgMeta.textContent = buf.jobsDone
+          ? `All ${buf.jobsLoadedCount.toLocaleString()} cached in memory`
+          : `Loading in background: ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()}`;
+      }
+    }
+  }
+
+  async function ensureJobsWindowLoaded(buf: BgTabBuffer, startIdx: number, endIdx: number) {
+    if (buf.cancelled || buf.jobsDone) return;
+    const pageSize = 500;
+    const firstPage = Math.floor(Math.max(0, startIdx) / pageSize) * pageSize;
+    const lastPage = Math.floor(Math.max(0, endIdx - 1) / pageSize) * pageSize;
+    for (let pageStart = firstPage; pageStart <= lastPage; pageStart += pageSize) {
+      if (pageStart >= buf.totalCount || buf.jobsInFlightOffsets.has(pageStart)) continue;
+      const pageEnd = Math.min(buf.totalCount, pageStart + pageSize);
+      let hasMissing = false;
+      for (let i = pageStart; i < pageEnd; i++) {
+        if (buf.jobsSlots[i] === undefined) { hasMissing = true; break; }
+      }
+      if (!hasMissing) continue;
+      buf.jobsInFlightOffsets.add(pageStart);
+      void (async () => {
+        try {
+          const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
+            queueId: buf.queueId,
+            sortBy: "position",
+            sortDesc: false,
+            search: null,
+            offset: pageStart,
+            limit: pageSize,
+          });
+          if (buf.cancelled) return;
+          storeJobRowsPageInBuffer(buf, pageStart, page);
+          updateBgLoadingIndicator();
+          scheduleVirtualWindowRender(true);
+        } catch {
+          // Ignore transient IPC error; user can scroll again or background prefetch will retry.
+        } finally {
+          buf.jobsInFlightOffsets.delete(pageStart);
+        }
+      })();
+    }
+  }
+
+  async function ensureLargestWindowLoaded(buf: BgTabBuffer, startIdx: number, endIdx: number) {
+    if (buf.cancelled || buf.largestLoadedCount >= buf.totalCount) return;
+    const pageSize = 500;
+    const firstPage = Math.floor(Math.max(0, startIdx) / pageSize) * pageSize;
+    const lastPage = Math.floor(Math.max(0, endIdx - 1) / pageSize) * pageSize;
+    for (let pageStart = firstPage; pageStart <= lastPage; pageStart += pageSize) {
+      if (pageStart >= buf.totalCount || buf.largestInFlightOffsets.has(pageStart)) continue;
+      const pageEnd = Math.min(buf.totalCount, pageStart + pageSize);
+      let hasMissing = false;
+      for (let i = pageStart; i < pageEnd; i++) {
+        if (buf.largestSlots[i] === undefined) { hasMissing = true; break; }
+      }
+      if (!hasMissing) continue;
+      buf.largestInFlightOffsets.add(pageStart);
+      void (async () => {
+        try {
+          const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
+            queueId: buf.queueId,
+            sortBy: "size",
+            sortDesc: true,
+            search: null,
+            offset: pageStart,
+            limit: pageSize,
+          });
+          if (buf.cancelled) return;
+          storeLargestRowsPageInBuffer(buf, pageStart, page);
+          scheduleVirtualWindowRender(true);
+        } catch {
+          // Ignore transient IPC error.
+        } finally {
+          buf.largestInFlightOffsets.delete(pageStart);
+        }
+      })();
+    }
+  }
+
+  async function startBackgroundPrefetch(buf: BgTabBuffer) {
+    if (buf.running || buf.cancelled) return;
+    buf.running = true;
+    updateBgLoadingIndicator();
+    try {
+      const batchSize = 5000;
+      let cursor = 0;
+      while (!buf.cancelled && !buf.jobsDone && cursor < buf.totalCount) {
+        const batchEnd = Math.min(buf.totalCount, cursor + batchSize);
+        let hasMissing = false;
+        for (let i = cursor; i < batchEnd; i++) {
+          if (buf.jobsSlots[i] === undefined) { hasMissing = true; break; }
+        }
+        if (!hasMissing) {
+          cursor = batchEnd;
+          continue;
+        }
+        const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
+          queueId: buf.queueId,
+          sortBy: "position",
+          sortDesc: false,
+          search: null,
+          offset: cursor,
+          limit: batchSize,
+        });
+        if (buf.cancelled) break;
+        storeJobRowsPageInBuffer(buf, cursor, page);
+        updateBgLoadingIndicator();
+        if (lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === buf.queueId && cursor < lastEncodeVirtualRange.end && batchEnd > lastEncodeVirtualRange.start) {
+          scheduleVirtualWindowRender(true);
+        }
+        if (page.items.length === 0) {
+          buf.jobsDone = true;
+          break;
+        }
+        cursor = batchEnd;
+        if (!buf.jobsDone && !buf.cancelled) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      }
+      if (!buf.cancelled && buf.jobsLoadedCount >= buf.totalCount) {
+        buf.jobsDone = true;
+      }
+      if (!buf.cancelled && buf.jobsDone && buf.largestLoadedCount < buf.totalCount) {
+        const sorted = getLoadedJobsFromBuffer(buf).sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
+        buf.largestSorted = sorted;
+        buf.largestSlots = sorted;
+        buf.largestLoadedCount = sorted.length;
+        if (lastOrgLargestVirtualRange && lastOrgLargestVirtualRange.queueId === buf.queueId) {
+          scheduleVirtualWindowRender(true);
+        }
+      }
+      while (!buf.cancelled && !buf.dedupeDone) {
+        if (buf.dedupeGroups.length >= buf.totalDedupeGroups) {
+          buf.dedupeDone = true;
+          break;
+        }
+        const page = await invoke<TabDedupePage>("get_tab_dedupe_page", {
+          queueId: buf.queueId,
+          offset: buf.dedupeGroups.length,
+          limit: 500,
+        });
+        if (buf.cancelled) break;
+        for (const g of page.groups) {
+          if (!buf.dedupeById.has(g.id)) {
+            buf.dedupeGroups.push(g);
+            buf.dedupeById.add(g.id);
+          }
+        }
+        buf.totalDedupeGroups = page.total_groups;
+        buf.dedupeRecommendedCount = page.recommended_count;
+        buf.dedupeRecommendedBytes = page.recommended_bytes;
+        if (page.groups.length === 0 || buf.dedupeGroups.length >= page.total_groups) {
+          buf.dedupeDone = true;
+        }
+        updateBgLoadingIndicator();
+        if (!buf.dedupeDone && !buf.cancelled) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+    } catch {
+      // Silently pause background prefetch on transient IPC errors; on-demand paging remains available.
+    } finally {
+      buf.running = false;
+      updateBgLoadingIndicator();
+    }
+  }
+
+  function syncBgBufferFromSnapshot() {
+    if (!snapshot || !snapshot.jobs_paged) {
+      for (const b of bgBuffersByQueue.values()) {
+        b.cancelled = true;
+      }
+      updateBgLoadingIndicator();
+      return;
+    }
+    const qId = snapshot.active_queue_id;
+    if (!qId) {
+      updateBgLoadingIndicator();
+      return;
+    }
+    for (const b of bgBuffersByQueue.values()) {
+      if (b.queueId !== qId) b.cancelled = true;
+    }
+    const snapJobs = snapshot.jobs.filter((j) => j.queue_id === qId);
+    const summary = snapshot.tab_job_summaries?.[qId];
+    const totalCount = summary ? summary.total_count : snapJobs.length;
+    const totalBytes = summary ? summary.total_bytes : snapJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+    const snapDedupe = snapshot.tab_dedupe_groups?.[qId] ?? [];
+    const totalDedupeGroups = snapshot.dedupe_group_count ?? snapDedupe.length;
+    const dedupeRecommendedCount = snapshot.dedupe_recommended_count ?? 0;
+    const dedupeRecommendedBytes = snapshot.dedupe_recommended_bytes ?? 0;
+
+    let buf = bgBuffersByQueue.get(qId);
+    if (buf && !buf.cancelled && buf.totalCount === totalCount && buf.totalBytes === totalBytes) {
+      for (let i = 0; i < snapJobs.length; i++) {
+        const j = snapJobs[i];
+        const existing = buf.jobsById.get(j.id);
+        if (existing) {
+          Object.assign(existing, j);
+        } else {
+          if (i < buf.totalCount && buf.jobsSlots[i] === undefined) {
+            buf.jobsSlots[i] = j;
+            buf.jobsLoadedCount++;
+          }
+          buf.jobs.push(j);
+          buf.jobsById.set(j.id, j);
+          buf.largestSorted = null;
+        }
+      }
+      if (totalDedupeGroups !== buf.totalDedupeGroups) {
+        buf.totalDedupeGroups = totalDedupeGroups;
+        buf.dedupeDone = buf.dedupeGroups.length >= totalDedupeGroups;
+      }
+      buf.dedupeRecommendedCount = dedupeRecommendedCount;
+      buf.dedupeRecommendedBytes = dedupeRecommendedBytes;
+    } else {
+      const jobsCopy = snapJobs.slice();
+      const jobsSlots = new Array<JobRecord | undefined>(totalCount);
+      for (let i = 0; i < jobsCopy.length && i < totalCount; i++) {
+        jobsSlots[i] = jobsCopy[i];
+      }
+      const largestSlots = new Array<JobRecord | undefined>(totalCount);
+      const jobsById = new Map<string, JobRecord>(jobsCopy.map((j) => [j.id, j]));
+      const dedupeCopy = snapDedupe.slice();
+      const dedupeById = new Set<string>(dedupeCopy.map((g) => g.id));
+      buf = {
+        queueId: qId,
+        totalCount,
+        totalBytes,
+        jobs: jobsCopy,
+        jobsSlots,
+        jobsLoadedCount: Math.min(jobsCopy.length, totalCount),
+        jobsInFlightOffsets: new Set<number>(),
+        jobsById,
+        largestSorted: null,
+        largestSlots,
+        largestLoadedCount: 0,
+        largestInFlightOffsets: new Set<number>(),
+        dedupeGroups: dedupeCopy,
+        dedupeById,
+        totalDedupeGroups,
+        dedupeRecommendedCount,
+        dedupeRecommendedBytes,
+        jobsDone: jobsCopy.length >= totalCount,
+        dedupeDone: dedupeCopy.length >= totalDedupeGroups,
+        running: false,
+        cancelled: false,
+      };
+      bgBuffersByQueue.set(qId, buf);
+      lastEncodeVirtualRange = null;
+      lastOrgLargestVirtualRange = null;
+    }
+    updateBgLoadingIndicator();
+    if (!buf.running && (!buf.jobsDone || !buf.dedupeDone)) {
+      void startBackgroundPrefetch(buf);
+    }
+  }
   let latestTasksCount = 0;
   let catalogFacesEnabled = false;
   const EMBEDDED_ORG_PANELS = {
@@ -373,6 +926,7 @@ export function startApp() {
 
   function setActiveEncodeSubView(q: QueueTab | null, subView: "list" | "stats" | "queue") {
     if (!q) return;
+    saveCurrentSubtabScroll();
     const next = ["queue", "stats"].includes(subView) ? subView : "list";
     encodeSubViewByTab.set(q.id, next);
   }
@@ -637,6 +1191,7 @@ export function startApp() {
           }
         }
       }
+      syncBgBufferFromSnapshot();
       const ap = snapshot.active_progress;
       const srvHist = snapshot.active_speed_history || [];
       if (ap?.job_id) {
@@ -794,9 +1349,11 @@ export function startApp() {
             window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
           }
           if (snapshot && q.id !== snapshot.active_queue_id) {
+            saveCurrentSubtabScroll();
             pendingActiveQueueId = q.id;
             snapshot.active_queue_id = q.id;
             resetPagedCachesForSnapshot();
+            updateBgLoadingIndicator();
             rebuildSourceLookups();
             const qJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
             if (!selectedJobId || !qJobs.some((j) => j.id === selectedJobId)) {
@@ -821,10 +1378,13 @@ export function startApp() {
           if (currentPlatformView !== "transcode") {
             window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
           }
+          saveCurrentSubtabScroll();
           setActiveEncodeSubView(q, "queue");
           if (snapshot && q.id !== snapshot.active_queue_id) {
             pendingActiveQueueId = q.id;
             snapshot.active_queue_id = q.id;
+            resetPagedCachesForSnapshot();
+            updateBgLoadingIndicator();
             rebuildSourceLookups();
             const tabJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
             if (!selectedJobId || !tabJobs.some((j) => j.id === selectedJobId)) {
@@ -1060,6 +1620,7 @@ export function startApp() {
     if (jobs.length === 0 && mode !== "organize") {
       $("empty-drop-state").classList.remove("hidden");
       renderEmptyState(q, mode);
+      restoreSubtabScrollIfChanged(q);
       return;
     }
     $("empty-drop-state").classList.add("hidden");
@@ -1096,11 +1657,13 @@ export function startApp() {
         renderQueueList(q, jobs);
       }
     }
+    restoreSubtabScrollIfChanged(q);
   }
 
   async function switchQueueModeOptimistic(q: QueueTab, nextMode: WorkspaceMode, showModeToast = false) {
     const prevMode = activeMode(q);
     if (prevMode === nextMode) return;
+    saveCurrentSubtabScroll();
     const t0 = performance.now();
     pendingTabTypeByQueue.set(q.id, nextMode);
     q.tab_type = nextMode;
@@ -1195,8 +1758,10 @@ export function startApp() {
       },
       detach: (id) => removePendingJobs({ jobIds: [id] }),
       changeDisplay: (display) => {
+        saveCurrentSubtabScroll();
         exploreViewMode = display;
         renderExploreView(q, jobs);
+        restoreSubtabScrollIfChanged(q);
       },
       changeFilter: (filter) => {
         exploreFilterMode = filter;
@@ -3564,9 +4129,12 @@ export function startApp() {
     });
   }
 
-  function renderEncodeLoadMoreBar(q: QueueTab, cache: PagedJobsCache | null) {
+  function renderEncodeLoadMoreBar(q: QueueTab, cache: PagedJobsCache | null, bgInfo?: { buf: BgTabBuffer; limitKey: string; shown: number } | null) {
     const existing = $("encode-load-more-bar");
-    if (!cache || cache.items.length >= cache.totalCount) {
+    const shownCount = bgInfo ? bgInfo.shown : (cache ? cache.items.length : 0);
+    const totalCount = bgInfo ? bgInfo.buf.totalCount : (cache ? cache.totalCount : 0);
+    const totalBytes = bgInfo ? bgInfo.buf.totalBytes : (cache ? cache.totalBytes : 0);
+    if ((!bgInfo && !cache) || shownCount >= totalCount) {
       if (existing) existing.remove();
       if (encodeLoadMoreObserver) {
         encodeLoadMoreObserver.disconnect();
@@ -3584,14 +4152,69 @@ export function startApp() {
       bar.style.cssText = "justify-content:space-between;padding:8px 12px;margin-top:8px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:12px;";
       rowsEl.parentElement.appendChild(bar);
     }
-    const remaining = Math.max(0, cache.totalCount - cache.items.length);
+    const remaining = Math.max(0, totalCount - shownCount);
     const step = Math.min(200, remaining);
+    const isLoading = Boolean(cache?.loading);
+    const bgMetaText = bgInfo
+      ? (bgInfo.buf.jobsDone
+          ? `All ${bgInfo.buf.jobs.length.toLocaleString()} cached in memory`
+          : `Loading in background: ${bgInfo.buf.jobs.length.toLocaleString()} / ${bgInfo.buf.totalCount.toLocaleString()}`)
+      : "from SQLite cache";
     bar.innerHTML = `
-      <span class="muted tabular-nums">Loaded <strong>${cache.items.length.toLocaleString()}</strong> of <strong>${cache.totalCount.toLocaleString()}</strong> videos (${fmtBytes(cache.totalBytes)}) · from SQLite cache</span>
-      <button type="button" id="btn-encode-load-more" class="btn btn-sm btn-secondary" ${cache.loading ? "disabled" : ""}>${cache.loading ? "Loading…" : `Load +${step} more`}</button>
+      <span class="muted tabular-nums">Showing <strong>${shownCount.toLocaleString()}</strong> of <strong>${totalCount.toLocaleString()}</strong> videos (${fmtBytes(totalBytes)}) · <span id="encode-bg-meta">${bgMetaText}</span></span>
+      <button type="button" id="btn-encode-load-more" class="btn btn-sm btn-secondary" ${isLoading ? "disabled" : ""}>${isLoading ? "Loading…" : `Show +${step} more`}</button>
     `;
     const loadNext = async () => {
-      if (cache.loading || cache.exhausted || cache.items.length >= cache.totalCount) return;
+      if (bgInfo) {
+        const { buf, limitKey } = bgInfo;
+        if (shownCount >= buf.totalCount) return;
+        if (shownCount < buf.jobs.length) {
+          bumpDisplayLimit(limitKey, 200, 200, buf.totalCount);
+          encodeRowsCache = null;
+          const aq = activeQueue();
+          if (aq && aq.id === q.id && activeMode(aq) === "encode" && activeEncodeSubView(aq) === "list") {
+            renderQueueList(aq, activeQueueJobs());
+          }
+          return;
+        }
+        if (buf.jobsDone) return;
+        const btnEl = queryHtml(bar, "#btn-encode-load-more") as HTMLButtonElement | null;
+        if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+        try {
+          const page = await invoke<TabJobsPage>("get_tab_jobs_page", {
+            queueId: q.id,
+            sortBy: "position",
+            sortDesc: false,
+            search: null,
+            offset: buf.jobs.length,
+            limit: 200,
+          });
+          for (const it of page.items) {
+            if (!buf.jobsById.has(it.id)) {
+              buf.jobs.push(it);
+              buf.jobsById.set(it.id, it);
+              buf.largestSorted = null;
+            }
+          }
+          buf.totalCount = page.total_count;
+          buf.totalBytes = page.total_bytes;
+          if (page.items.length === 0 || buf.jobs.length >= page.total_count) {
+            buf.jobsDone = true;
+          }
+          bumpDisplayLimit(limitKey, 200, 200, buf.totalCount);
+          encodeRowsCache = null;
+          updateBgLoadingIndicator();
+        } catch (err) {
+          showToast(String(err), "warn");
+        } finally {
+          const aq = activeQueue();
+          if (aq && aq.id === q.id && activeMode(aq) === "encode" && activeEncodeSubView(aq) === "list") {
+            renderQueueList(aq, activeQueueJobs());
+          }
+        }
+        return;
+      }
+      if (!cache || cache.loading || cache.exhausted || cache.items.length >= cache.totalCount) return;
       cache.loading = true;
       renderEncodeLoadMoreBar(q, cache);
       try {
@@ -3630,29 +4253,179 @@ export function startApp() {
     attachLoadMoreObserver(bar, () => { void loadNext(); }, true);
   }
 
+  function hasActiveEncodeFilterOrSort(): boolean {
+    return Boolean(
+      encodeSort.col
+      || encodeFilters.search.trim()
+      || encodeFilters.textRules.length > 0
+      || encodeFilters.codec !== "all"
+      || encodeFilters.selectedCodecs.size > 0
+      || encodeFilters.resHeight > 0
+      || encodeFilters.durSecs > 0
+      || encodeFilters.minMb > 0
+      || encodeFilters.minMbps > 0
+      || encodeFilters.target !== "all"
+      || encodeFilters.status !== "all"
+    );
+  }
+
+  function makeEncodePlaceholderRow(idx: number): EncodeQueueRow {
+    return {
+      id: `__placeholder_${idx}`,
+      placeholder: true,
+      slotIndex: idx,
+      name: `#${(idx + 1).toLocaleString()}`,
+      sourcePath: "",
+      relativePath: "Loading from cache…",
+      shared: "",
+      codec: "",
+      modernCodec: false,
+      iconKind: "waiting",
+      resolution: "",
+      duration: "",
+      size: "",
+      bitrate: "",
+      recipe: "",
+      visible: true,
+      checked: false,
+      selectable: false,
+      selected: false,
+      expanded: false,
+      progress: null,
+      status: "",
+      statusClass: "",
+      selectionBadge: false,
+      actions: [],
+      overflowActions: [],
+      error: null,
+      details: null,
+    };
+  }
+
+  function renderEncodeVirtualWindow(q: QueueTab, buf: BgTabBuffer, force = false): void {
+    const rowsEl = $("queue-rows");
+    if (!rowsEl) return;
+    const wsMain = document.querySelector<HTMLElement>(".ws-main");
+    const tableOffsetTop = wsMain
+      ? Math.max(0, rowsEl.getBoundingClientRect().top - wsMain.getBoundingClientRect().top + wsMain.scrollTop)
+      : 0;
+    const relScrollTop = Math.max(0, (wsMain?.scrollTop || 0) - tableOffsetTop);
+    const viewportH = wsMain?.clientHeight || 720;
+    const total = buf.totalCount;
+    const start = Math.max(0, Math.floor(relScrollTop / ENCODE_VIRTUAL_ROW_H) - ENCODE_VIRTUAL_OVERSCAN);
+    const end = Math.min(total, Math.ceil((relScrollTop + viewportH) / ENCODE_VIRTUAL_ROW_H) + ENCODE_VIRTUAL_OVERSCAN);
+    if (!force && lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === q.id && lastEncodeVirtualRange.start === start && lastEncodeVirtualRange.end === end && lastEncodeVirtualRange.total === total) {
+      return;
+    }
+    lastEncodeVirtualRange = { queueId: q.id, start, end, total };
+
+    const loadedSlice: JobRecord[] = [];
+    let hasMissing = false;
+    for (let i = start; i < end; i++) {
+      const job = buf.jobsSlots[i];
+      if (job) loadedSlice.push(job);
+      else hasMissing = true;
+    }
+    const visibleIds = new Set(loadedSlice.map((j) => j.id));
+    const builtRows = buildEncodeQueueRows(q, loadedSlice, loadedSlice, visibleIds, false);
+    const builtById = new Map<string, EncodeQueueRow>(builtRows.map((r) => [r.id, r]));
+    const windowRows: EncodeQueueRow[] = [];
+    for (let i = start; i < end; i++) {
+      const job = buf.jobsSlots[i];
+      if (job) {
+        const r = builtById.get(job.id);
+        if (r) windowRows.push(r);
+      } else {
+        windowRows.push(makeEncodePlaceholderRow(i));
+      }
+    }
+    const virtualTopPx = start * ENCODE_VIRTUAL_ROW_H;
+    const virtualBottomPx = Math.max(0, (total - end) * ENCODE_VIRTUAL_ROW_H);
+    renderEncodeRowsSurfaceVirtual(q, loadedSlice, windowRows, virtualTopPx, virtualBottomPx);
+    if (hasMissing) {
+      void ensureJobsWindowLoaded(buf, start, end);
+    }
+  }
+
+  function updateActiveVirtualWindow(force = false): void {
+    const q = activeQueue();
+    if (!q || !snapshot?.jobs_paged || q.id !== snapshot.active_queue_id) return;
+    const buf = bgBuffersByQueue.get(q.id);
+    if (!buf || buf.totalCount === 0) return;
+    const mode = activeMode(q);
+    if (mode === "encode" && activeEncodeSubView(q) === "list" && !hasActiveEncodeFilterOrSort()) {
+      renderEncodeVirtualWindow(q, buf, force);
+    } else if (mode === "organize" && organizeSideTab === "largest") {
+      renderOrgLargestVirtualWindow(q, buf, force);
+    }
+  }
+
   function renderQueueList(q, allJobs) {
     persistActiveTabFiltersIfChanged(q);
     const isPaged = Boolean(snapshot?.jobs_paged && q && q.id === snapshot.active_queue_id);
-    let encodeCache: PagedJobsCache | null = null;
-    if (isPaged && q) {
-      const key = `encode:${q.id}`;
-      encodeCache = pagedJobsByKey.get(key) || null;
-      if (!encodeCache) {
-        const summary = snapshot?.tab_job_summaries?.[q.id];
-        encodeCache = {
-          queueId: q.id,
-          sortBy: "position",
-          sortDesc: false,
-          search: "",
-          items: [...allJobs],
-          totalCount: summary ? summary.total_count : allJobs.length,
-          totalBytes: summary ? summary.total_bytes : allJobs.reduce((a, b) => a + (b.input_bytes || 0), 0),
-          loading: false,
-          exhausted: summary ? allJobs.length >= summary.total_count : true,
-        };
-        pagedJobsByKey.set(key, encodeCache);
+    const bgBuf = isPaged && q ? (bgBuffersByQueue.get(q.id) ?? null) : null;
+    const useVirtualEncode = Boolean(isPaged && q && bgBuf && bgBuf.totalCount > 0 && !hasActiveEncodeFilterOrSort());
+
+    if (useVirtualEncode && bgBuf) {
+      const loadedJobs = getLoadedJobsFromBuffer(bgBuf);
+      const searchMatcher = compileEncodeSearchMatcher();
+      const checkedJobs = loadedJobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j));
+      const checkedBytes = checkedJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+      const filterLbl = $("lbl-queue-filter-bar");
+      if (filterLbl) filterLbl.classList.add("hidden");
+      if ($("lbl-encode-sel-pill")) {
+        $("lbl-encode-sel-pill").textContent = `${checkedJobs.length} selected (${fmtBytes(checkedBytes)})`;
+        $("lbl-encode-sel-pill").classList.toggle("hidden", checkedJobs.length === 0);
       }
-      allJobs = encodeCache.items;
+      if ($("btn-desel-all")) {
+        $("btn-desel-all").classList.toggle("hidden", checkedJobs.length === 0);
+      }
+      syncEncodeFilterControls(searchMatcher);
+      renderFilterRulesDrawer(loadedJobs, loadedJobs);
+
+      const alreadyHevc = loadedJobs.filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec));
+      const skipBtn = $("btn-triage-skip-hevc");
+      skipBtn.classList.toggle("hidden", alreadyHevc.length === 0);
+      if (alreadyHevc.length > 0) skipBtn.textContent = `Remove ${alreadyHevc.length} HEVC/AV1`;
+
+      const hasEncoding = loadedJobs.some((j) => j.status === "encoding");
+      $("btn-live-monitor").classList.toggle("hidden", !hasEncoding);
+      const hasRetryable = loadedJobs.some((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
+      const hasFinished = loadedJobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status));
+      $("btn-retry-failed").classList.toggle("hidden", !hasRetryable);
+      $("btn-clear-completed").classList.toggle("hidden", !hasFinished);
+
+      renderEncodeLoadMoreBar(q, null, null);
+      renderEncodeVirtualWindow(q, bgBuf, true);
+      return;
+    }
+
+    lastEncodeVirtualRange = null;
+    let encodeCache: PagedJobsCache | null = null;
+    let encodeBgInfo: { buf: BgTabBuffer; limitKey: string; shown: number } | null = null;
+    if (isPaged && q) {
+      if (bgBuf && bgBuf.jobsLoadedCount > 0) {
+        allJobs = getLoadedJobsFromBuffer(bgBuf);
+      } else {
+        const key = `encode:${q.id}`;
+        encodeCache = pagedJobsByKey.get(key) || null;
+        if (!encodeCache) {
+          const summary = snapshot?.tab_job_summaries?.[q.id];
+          encodeCache = {
+            queueId: q.id,
+            sortBy: "position",
+            sortDesc: false,
+            search: "",
+            items: [...allJobs],
+            totalCount: summary ? summary.total_count : allJobs.length,
+            totalBytes: summary ? summary.total_bytes : allJobs.reduce((a, b) => a + (b.input_bytes || 0), 0),
+            loading: false,
+            exhausted: summary ? allJobs.length >= summary.total_count : true,
+          };
+          pagedJobsByKey.set(key, encodeCache);
+        }
+        allJobs = encodeCache.items;
+      }
     }
     const searchMatcher = compileEncodeSearchMatcher();
     const useCompactList = allJobs.length >= 2500;
@@ -3697,12 +4470,12 @@ export function startApp() {
     // filtering and progress ticks; only their visibility or changed cells move.
     if (useCompactList) {
       renderCompactEncodeList(q, allJobs, jobs);
-      renderEncodeLoadMoreBar(q, encodeCache);
+      renderEncodeLoadMoreBar(q, encodeCache, encodeBgInfo);
       return;
     }
 
     renderEncodeRowsSurface(q, allJobs, jobs, false);
-    renderEncodeLoadMoreBar(q, encodeCache);
+    renderEncodeLoadMoreBar(q, encodeCache, encodeBgInfo);
   }
 
   function renderCompactEncodeList(q, allJobs, visibleJobs) {
@@ -3834,6 +4607,8 @@ export function startApp() {
       rows, compact, sortColumn: encodeSort.col, sortDirection: encodeSort.dir,
       activeFilters, allChecked: selectableVisible.length > 0 && checkedVisible === selectableVisible.length,
       someChecked: checkedVisible > 0 && checkedVisible < selectableVisible.length,
+      virtualTopPx: 0,
+      virtualBottomPx: 0,
     };
     if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact) {
       if (encodeRowsController) unmount(encodeRowsController);
@@ -3858,6 +4633,7 @@ export function startApp() {
           onSelect: (id) => {
             selectedJobId = id; sidebarMode = "job"; sidebarOpen = true;
             encodeRowsController?.updateSelected(id); renderSidebar();
+            void ensureFullJobDetailLoaded(id);
           },
           onSort: (col) => {
             if (Date.now() < suppressSortClickUntil) return;
@@ -3878,7 +4654,9 @@ export function startApp() {
             if (action === "details") {
               expandedJobIds.has(id) ? expandedJobIds.delete(id) : expandedJobIds.add(id);
               encodeRowsCache = null;
-              renderQueueList(activeQueue(), activeQueueJobs()); return;
+              renderQueueList(activeQueue(), activeQueueJobs());
+              if (expandedJobIds.has(id)) void ensureFullJobDetailLoaded(id);
+              return;
             }
             if (action === "live") { openLivePreviewModal(id); return; }
             if (action === "show") { invoke("reveal_output", { path: job.destination_path }); return; }
@@ -3909,6 +4687,36 @@ export function startApp() {
       if (cacheMatches) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
     }
+  }
+
+  function renderEncodeRowsSurfaceVirtual(q: QueueTab, loadedJobs: JobRecord[], windowRows: EncodeQueueRow[], virtualTopPx: number, virtualBottomPx: number): void {
+    const rowsEl = $("queue-rows");
+    if (!rowsEl) return;
+    renderedEncodeAllJobs = loadedJobs;
+    renderedEncodeJobs = loadedJobs;
+    for (const j of loadedJobs) encodeJobsById.set(j.id, j);
+
+    const selectableVisible = loadedJobs.filter(isEncodeSelectableJob);
+    const checkedVisible = selectableVisible.filter((job) => checkedJobIds.has(job.id)).length;
+    const activeFilters = {
+      file: false, codec: false, res: false, duration: false,
+      size: false, bitrate: false, target: false, status: false,
+    };
+    const surfaceState = {
+      rows: windowRows,
+      compact: false,
+      sortColumn: encodeSort.col,
+      sortDirection: encodeSort.dir,
+      activeFilters,
+      allChecked: selectableVisible.length > 0 && checkedVisible === selectableVisible.length,
+      someChecked: checkedVisible > 0 && checkedVisible < selectableVisible.length,
+      virtualTopPx,
+      virtualBottomPx,
+    };
+    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false) {
+      renderEncodeRowsSurface(q, loadedJobs, loadedJobs, false);
+    }
+    encodeRowsController?.update(surfaceState);
   }
 
   function syncEncodeSelectionUi(changedId?: string) {
@@ -4087,23 +4895,26 @@ export function startApp() {
       (p) => p && typeof p.speed === "number" && p.speed > 0 && typeof p.est_final_ratio === "number" && p.est_final_ratio > 0
     );
     if (valid.length < 2) {
-      return `<div class="muted" style="font-size:11px;padding:18px 0;text-align:center;">Collecting simultaneous Speed &amp; Ratio samples… comparison renders once 2+ ratio ticks arrive.</div>`;
+      return `<div class="muted" style="font-size:11px;padding:18px 0;text-align:center;">Collecting simultaneous Speed &amp; Est. Size samples… comparison renders once 2+ progress ticks arrive.</div>`;
     }
     const minT = valid[0].elapsed_secs || 0;
     const maxT = Math.max(minT + 1, valid[valid.length - 1].elapsed_secs || 0);
     const maxSp = Math.max(0.25, Math.max(...valid.map((p) => p.speed)) * 1.15);
-    const maxR = Math.max(1.5, Math.max(...valid.map((p) => p.est_final_ratio)) * 1.15);
+    const sizePct = (p) => 100 / p.est_final_ratio;
+    const maxPct = Math.max(110, Math.max(...valid.map(sizePct)) * 1.1);
 
     const xPct = (t) => ((t - minT) / (maxT - minT)) * 100;
     const ySp = (v) => 100 - (Math.min(v, maxSp) / maxSp) * 100;
-    const yRa = (v) => 100 - (Math.min(v, maxR) / maxR) * 100;
+    const ySz = (v) => 100 - (Math.min(v, maxPct) / maxPct) * 100;
 
     const spPath = `M ${valid.map((p) => `${xPct(p.elapsed_secs).toFixed(2)},${ySp(p.speed).toFixed(2)}`).join(" L ")}`;
-    const raPath = `M ${valid.map((p) => `${xPct(p.elapsed_secs).toFixed(2)},${yRa(p.est_final_ratio).toFixed(2)}`).join(" L ")}`;
+    const szPath = `M ${valid.map((p) => `${xPct(p.elapsed_secs).toFixed(2)},${ySz(sizePct(p)).toFixed(2)}`).join(" L ")}`;
     const last = valid[valid.length - 1];
+    const lastSz = sizePct(last);
     const midT = (minT + maxT) * 0.5;
     const fmtSp = (v) => `${v.toFixed(v >= 2 ? 1 : 2)}x`;
-    const fmtRa = (v) => `${v.toFixed(2)}:1`;
+    const fmtSz = (v) => `${Math.round(v)}%`;
+    const ref100Y = ySz(100);
 
     return `
       <div class="qp-chart-layout">
@@ -4118,11 +4929,12 @@ export function startApp() {
               <line x1="0" y1="0.5" x2="100" y2="0.5" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke" />
               <line x1="0" y1="50" x2="100" y2="50" stroke="currentColor" stroke-opacity="0.12" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke" />
               <line x1="0" y1="99.5" x2="100" y2="99.5" stroke="currentColor" stroke-opacity="0.14" stroke-width="1" stroke-dasharray="3 3" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="${ref100Y.toFixed(2)}" x2="100" y2="${ref100Y.toFixed(2)}" stroke="var(--ok, #10b981)" stroke-opacity="0.28" stroke-width="1" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" />
               <path d="${spPath}" fill="none" stroke="var(--accent-text, #3b82f6)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />
-              <path d="${raPath}" fill="none" stroke="var(--ok, #10b981)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 2.5" vector-effect="non-scaling-stroke" />
+              <path d="${szPath}" fill="none" stroke="var(--ok, #10b981)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 2.5" vector-effect="non-scaling-stroke" />
             </svg>
             <span class="qp-dot-marker qp-dot-cur" style="left:${xPct(last.elapsed_secs).toFixed(2)}%;top:${ySp(last.speed).toFixed(2)}%;background:var(--accent-text, #3b82f6);" title="Speed ${last.speed.toFixed(2)}x"></span>
-            <span class="qp-dot-marker qp-dot-cur" style="left:${xPct(last.elapsed_secs).toFixed(2)}%;top:${yRa(last.est_final_ratio).toFixed(2)}%;background:var(--ok, #10b981);" title="Ratio ${last.est_final_ratio.toFixed(2)}:1"></span>
+            <span class="qp-dot-marker qp-dot-cur" style="left:${xPct(last.elapsed_secs).toFixed(2)}%;top:${ySz(lastSz).toFixed(2)}%;background:var(--ok, #10b981);" title="Est. Size ${lastSz.toFixed(1)}% of original"></span>
           </div>
           <div class="qp-x-axis">
             <span>${fmtDuration(minT)}</span>
@@ -4131,9 +4943,9 @@ export function startApp() {
           </div>
         </div>
         <div class="qp-y-axis qp-y-ratio">
-          <span>${fmtRa(maxR)}</span>
-          <span>${fmtRa(maxR * 0.5)}</span>
-          <span>0:1</span>
+          <span>${fmtSz(maxPct)}</span>
+          <span>${fmtSz(maxPct * 0.5)}</span>
+          <span>0%</span>
         </div>
       </div>
     `;
@@ -4151,7 +4963,7 @@ export function startApp() {
             codec: (j.recipe?.codec || "").toUpperCase(),
             bytesIn: j.input_bytes || 0,
             bytesOut: j.input_bytes ? Math.round(j.input_bytes / liveRatio) : 0,
-            ratio: liveRatio,
+            sizePct: 100 / liveRatio,
             isLive: true,
           });
         } else if (j.status === "completed" && j.input_bytes > 0 && j.output_bytes > 0) {
@@ -4161,7 +4973,7 @@ export function startApp() {
             codec: (j.recipe?.codec || "").toUpperCase(),
             bytesIn: j.input_bytes,
             bytesOut: j.output_bytes,
-            ratio: j.input_bytes / j.output_bytes,
+            sizePct: (j.output_bytes / j.input_bytes) * 100,
             isLive: false,
           });
         }
@@ -4178,28 +4990,28 @@ export function startApp() {
         scopeLabel = "Workspace Files";
       }
     }
-    entries.sort((a, b) => b.ratio - a.ratio);
+    entries.sort((a, b) => a.sizePct - b.sizePct);
 
     if (entries.length === 0) {
       return `
         <div class="qp-dist-section">
           <div class="qp-dist-head">
-            <strong>Compression Ratio Distribution Across Files</strong>
-            <span class="muted">No completed or estimated file ratios yet</span>
+            <strong>Output Size Distribution (% of Original)</strong>
+            <span class="muted">No completed or estimated file sizes yet</span>
           </div>
         </div>`;
     }
 
-    const avgRatio = entries.reduce((s, e) => s + e.ratio, 0) / entries.length;
-    const minRatio = entries[entries.length - 1].ratio;
-    const maxRatio = entries[0].ratio;
-    const scaleMax = Math.max(1.5, maxRatio * 1.08);
+    const avgPct = entries.reduce((s, e) => s + e.sizePct, 0) / entries.length;
+    const minPct = entries[0].sizePct;
+    const maxPct = entries[entries.length - 1].sizePct;
+    const scaleMax = Math.max(100, maxPct * 1.05);
 
     const buckets = [
-      { label: "< 1.5:1", count: entries.filter((e) => e.ratio < 1.5).length },
-      { label: "1.5 – 2.5:1", count: entries.filter((e) => e.ratio >= 1.5 && e.ratio < 2.5).length },
-      { label: "2.5 – 4.0:1", count: entries.filter((e) => e.ratio >= 2.5 && e.ratio < 4.0).length },
-      { label: "4.0:1+", count: entries.filter((e) => e.ratio >= 4.0).length },
+      { label: "< 25% of orig", count: entries.filter((e) => e.sizePct < 25).length },
+      { label: "25 – 50%", count: entries.filter((e) => e.sizePct >= 25 && e.sizePct < 50).length },
+      { label: "50 – 75%", count: entries.filter((e) => e.sizePct >= 50 && e.sizePct < 75).length },
+      { label: "75%+", count: entries.filter((e) => e.sizePct >= 75).length },
     ];
 
     const bucketsHtml = buckets.map((b) => {
@@ -4215,10 +5027,10 @@ export function startApp() {
     }).join("");
 
     const barsHtml = entries.map((e) => {
-      const savedPct = Math.round((1 - 1 / e.ratio) * 100);
-      const wPct = Math.min(100, (e.ratio / scaleMax) * 100);
+      const savedPct = Math.round(100 - e.sizePct);
+      const wPct = Math.min(100, (e.sizePct / scaleMax) * 100);
       return `
-        <div class="qp-dist-row ${e.isLive ? "is-live" : ""}" title="${escapeHtml(e.name)} · ${fmtBytes(e.bytesIn)} → ${fmtBytes(e.bytesOut)}">
+        <div class="qp-dist-row ${e.isLive ? "is-live" : ""}" title="${escapeHtml(e.name)} · ${fmtBytes(e.bytesIn)} → ${fmtBytes(e.bytesOut)} (${e.sizePct.toFixed(1)}% of original)">
           <div class="qp-dist-name truncate">
             ${e.isLive ? `<span class="qp-live-tag">LIVE</span>` : ""}
             <span>${escapeHtml(e.name)}</span>
@@ -4226,15 +5038,15 @@ export function startApp() {
           <div class="qp-dist-bar-track">
             <div class="qp-dist-bar-fill ${e.isLive ? "is-live" : ""}" style="width:${wPct.toFixed(1)}%"></div>
           </div>
-          <div class="qp-dist-val tabular-nums">${e.ratio.toFixed(2)}:1 <span class="muted">(${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})</span></div>
+          <div class="qp-dist-val tabular-nums">${e.sizePct.toFixed(0)}% <span class="muted">(${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})</span></div>
         </div>`;
     }).join("");
 
     return `
       <div class="qp-dist-section">
         <div class="qp-dist-head">
-          <strong>Compression Ratio Distribution · ${escapeHtml(scopeLabel)}</strong>
-          <span class="muted tabular-nums">${entries.length} file${entries.length === 1 ? "" : "s"} · Avg ${avgRatio.toFixed(2)}:1 · Range ${minRatio.toFixed(2)}–${maxRatio.toFixed(2)}:1</span>
+          <strong>Output Size Distribution (% of Original) · ${escapeHtml(scopeLabel)}</strong>
+          <span class="muted tabular-nums">${entries.length} file${entries.length === 1 ? "" : "s"} · Avg ${avgPct.toFixed(0)}% · Range ${minPct.toFixed(0)}–${maxPct.toFixed(0)}%</span>
         </div>
         <div class="qp-dist-buckets">${bucketsHtml}</div>
         <div class="qp-dist-list">${barsHtml}</div>
@@ -4251,7 +5063,8 @@ export function startApp() {
     const bytesOut = p?.bytes_written || 0;
     const ratio = p?.est_final_ratio || null;
     const estFinalBytes = ratio && ratio > 0 ? Math.round(job.input_bytes / ratio) : null;
-    const savedPct = ratio && ratio > 0 ? Math.round((1 - 1 / ratio) * 100) : null;
+    const estSizePct = ratio && ratio > 0 ? 100 / ratio : null;
+    const savedPct = estSizePct !== null ? Math.round(100 - estSizePct) : null;
     const outMbps = outTime > 1 && bytesOut > 0 ? ((bytesOut * 8) / outTime / 1_000_000).toFixed(2) : null;
 
     const pts = (history || []).filter((x) => typeof x.speed === "number" && x.speed > 0);
@@ -4259,19 +5072,22 @@ export function startApp() {
     const avgSpeed = pts.length ? pts.reduce((s, x) => s + x.speed, 0) / pts.length : curSpeed;
     const peakSpeed = pts.length ? Math.max(...pts.map((x) => x.speed)) : curSpeed;
 
-    const ratioPts = pts.filter((x) => typeof x.est_final_ratio === "number" && x.est_final_ratio > 0);
-    const curRatio = ratio ?? (ratioPts.length ? ratioPts[ratioPts.length - 1].est_final_ratio : null);
-    const avgRatio = ratioPts.length ? ratioPts.reduce((s, x) => s + x.est_final_ratio, 0) / ratioPts.length : curRatio;
-    const peakRatio = ratioPts.length ? Math.max(...ratioPts.map((x) => x.est_final_ratio)) : curRatio;
+    const sizePctPts = pts
+      .filter((x) => typeof x.est_final_ratio === "number" && x.est_final_ratio > 0)
+      .map((x) => 100 / x.est_final_ratio);
+    const curRatio = ratio ?? (pts.length ? [...pts].reverse().find((x) => typeof x.est_final_ratio === "number" && x.est_final_ratio > 0)?.est_final_ratio ?? null : null);
+    const curSizePct = estSizePct ?? (sizePctPts.length ? sizePctPts[sizePctPts.length - 1] : null);
+    const avgSizePct = sizePctPts.length ? sizePctPts.reduce((s, v) => s + v, 0) / sizePctPts.length : curSizePct;
+    const minSizePct = sizePctPts.length ? Math.min(...sizePctPts) : curSizePct;
 
-    const ratioIsLarger = savedPct !== null && savedPct < 0;
-    const ratioMain = ratio ? `${ratio.toFixed(2)}:1` : "Estimating…";
+    const ratioIsLarger = estSizePct !== null && estSizePct > 100;
+    const ratioMain = estSizePct !== null ? `${estSizePct.toFixed(1)}%` : "Estimating…";
     const ratioDeltaText = savedPct !== null
       ? (savedPct >= 0 ? `${savedPct}% smaller` : `+${Math.abs(savedPct)}% larger`)
       : "";
-    const ratioSub = ratio
+    const ratioSub = estSizePct !== null
       ? `${ratioDeltaText} · Est. ${fmtBytes(estFinalBytes)}${dur > 0 && outTime / dur < 0.10 ? " (early)" : ""}`
-      : (outTime > 0 ? "Waiting for ≥2s output data" : `Source: ${fmtBytes(job.input_bytes)}`);
+      : (outTime > 0 ? "Waiting for ≥2s output data" : `Original: 100% (${fmtBytes(job.input_bytes)})`);
 
     const outMain = bytesOut > 0 ? fmtBytes(bytesOut) : "0 B";
     const outSub = `of ${fmtBytes(job.input_bytes)}${outMbps ? ` · ~${outMbps} Mbps out` : ""}`;
@@ -4292,23 +5108,23 @@ export function startApp() {
     let chartBody = "";
 
     if (telemetryChartMetric === "ratio") {
-      chartTitle = "Compression Ratio Over Time & File Distribution";
-      chartLegend = `Peak ${peakRatio ? peakRatio.toFixed(2) + ":1" : "—"} · Avg ${avgRatio ? avgRatio.toFixed(2) + ":1" : "—"}`;
+      chartTitle = "Est. Output Size (% of Original) Over Time";
+      chartLegend = `Now ${curSizePct !== null ? curSizePct.toFixed(1) + "%" : "—"} · Avg ${avgSizePct !== null ? avgSizePct.toFixed(1) + "%" : "—"} · Min ${minSizePct !== null ? minSizePct.toFixed(1) + "%" : "—"}`;
       chartBody = renderSingleMetricChartSvg(pts, {
-        getVal: (x) => x.est_final_ratio,
-        emptyText: "Collecting compression ratio samples… curve renders once 2+ progress ticks arrive.",
-        fmtTick: (v) => `${v.toFixed(2)}:1`,
-        fmtDotTitle: (v) => `${v.toFixed(2)}:1`,
-        refValue: 1.0,
-        refLabel: "1.00:1 same size",
+        getVal: (x) => (typeof x.est_final_ratio === "number" && x.est_final_ratio > 0 ? 100 / x.est_final_ratio : null),
+        emptyText: "Collecting estimated output size samples… curve renders once 2+ progress ticks arrive.",
+        fmtTick: (v) => `${Math.round(v)}%`,
+        fmtDotTitle: (v) => `${v.toFixed(1)}% of original`,
+        refValue: 100,
+        refLabel: "100% original",
         gradId: "qpRatioGrad",
         strokeColor: "var(--ok, #10b981)",
         stopColor: "var(--ok, #10b981)",
-        minScaleFloor: 1.5,
+        minScaleFloor: 110,
       }) + renderCompressionDistributionHtml(job, curRatio);
     } else if (telemetryChartMetric === "compare") {
-      chartTitle = "Speed vs. Compression Ratio";
-      chartLegend = `<span style="color:var(--accent-text, #3b82f6);">━ Speed ${curSpeed ? curSpeed.toFixed(2) + "x" : "—"}</span> · <span style="color:var(--ok, #10b981);">┅ Ratio ${curRatio ? curRatio.toFixed(2) + ":1" : "—"}</span>`;
+      chartTitle = "Speed vs. Est. Output Size (%)";
+      chartLegend = `<span style="color:var(--accent-text, #3b82f6);">━ Speed ${curSpeed ? curSpeed.toFixed(2) + "x" : "—"}</span> · <span style="color:var(--ok, #10b981);">┅ Est. Size ${curSizePct !== null ? curSizePct.toFixed(1) + "%" : "—"}</span>`;
       chartBody = renderCompareSpeedRatioSvg(pts);
     } else {
       chartBody = renderSingleMetricChartSvg(pts, {
@@ -4373,8 +5189,8 @@ export function startApp() {
         </div>
 
         <div class="qp-tel-grid">
-          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to inspect Compression Ratio chart & file distribution">
-            <div class="qp-tel-label">Est. Compression Ratio</div>
+          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to inspect Est. Output Size (%) chart & file distribution (original = 100%)">
+            <div class="qp-tel-label">Est. Output Size</div>
             <div class="qp-tel-value ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-main>${escapeHtml(s.ratioMain)}</div>
             <div class="qp-tel-sub ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-sub title="${escapeHtml(s.ratioSub)}">${escapeHtml(s.ratioSub)}</div>
           </button>
@@ -4401,8 +5217,8 @@ export function startApp() {
               <strong data-tel-chart-title>${escapeHtml(s.chartTitle)}</strong>
               <div class="qp-metric-seg" role="group" aria-label="Telemetry chart metric">
                 <button type="button" class="qp-metric-btn ${telemetryChartMetric === "speed" ? "active" : ""}" data-tel-metric="speed">Speed</button>
-                <button type="button" class="qp-metric-btn ${telemetryChartMetric === "ratio" ? "active" : ""}" data-tel-metric="ratio">Ratio + Files</button>
-                <button type="button" class="qp-metric-btn ${telemetryChartMetric === "compare" ? "active" : ""}" data-tel-metric="compare">Speed vs Ratio</button>
+                <button type="button" class="qp-metric-btn ${telemetryChartMetric === "ratio" ? "active" : ""}" data-tel-metric="ratio">Est. Size % + Files</button>
+                <button type="button" class="qp-metric-btn ${telemetryChartMetric === "compare" ? "active" : ""}" data-tel-metric="compare">Speed vs Size %</button>
               </div>
             </div>
             <span class="muted tabular-nums" data-tel-chart-legend>${s.chartLegend}</span>
@@ -5104,6 +5920,175 @@ export function startApp() {
     `;
   }
 
+  function renderOrgLargestCardHtml(j: JobRecord, rank: number, maxBytes: number, orgSel: Set<string>, jobTags: Record<string, string[]>): string {
+    const name = jobFileName(j);
+    const info = jobVideoInfo(j);
+    const isImg = isImagePath(j.source_path);
+    const prot = isProtectedSource(j.source_path);
+    const tags = jobTags?.[j.id] || [];
+    const pct = Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100));
+    const subLine = isImg ? "Photo / Image" : `${fmtDuration(info.dur)}${info.mbps > 0 ? ` · ${info.mbps} Mbps` : ""}`;
+    return `
+      <article class="org-largest-row ${selectedJobId === j.id ? "selected" : ""}" data-org-job-card="${escapeHtml(j.id)}">
+        <div class="org-size-fill" style="width:${pct}%"></div>
+        <div class="org-largest-inner">
+          <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} ${prot ? "disabled" : ""} />
+          <div class="org-largest-meta">
+            <div class="org-largest-line1">
+              <span class="muted tabular-nums" style="font-size:11px;font-weight:700;flex-shrink:0;">#${rank.toLocaleString()}</span>
+              <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
+              <span class="badge" style="flex-shrink:0;">${isImg ? "Image" : escapeHtml(info.res)}</span>
+              ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
+              ${renderJobTagsHtml(j.id, tags, true)}
+            </div>
+            <div class="mono muted truncate" style="font-size:11px;" title="${escapeHtml(j.source_path)}">${escapeHtml(j.source_path)}</div>
+          </div>
+          <div class="org-largest-right">
+            <div class="org-largest-stats">
+              <div style="font-size:13px;font-weight:700;">${fmtBytes(j.input_bytes)}</div>
+              <div class="muted" style="font-size:11px;">${escapeHtml(subLine)}</div>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderOrgLargestPlaceholderHtml(rank: number): string {
+    return `
+      <article class="org-largest-row is-placeholder" aria-hidden="true">
+        <div class="org-largest-inner">
+          <span class="ms-skel-box"></span>
+          <div class="org-largest-meta">
+            <div class="org-largest-line1" style="gap:8px;">
+              <span class="muted tabular-nums" style="font-size:11px;font-weight:700;min-width:44px;">#${rank.toLocaleString()}</span>
+              <span class="ms-skel-bar" style="width:46%;height:12px;"></span>
+              <span class="ms-skel-bar" style="width:44px;height:14px;"></span>
+            </div>
+            <span class="ms-skel-bar" style="width:68%;height:10px;margin-top:4px;"></span>
+          </div>
+          <div class="org-largest-right">
+            <div class="org-largest-stats" style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
+              <span class="ms-skel-bar" style="width:58px;height:12px;"></span>
+              <span class="ms-skel-bar" style="width:72px;height:10px;"></span>
+            </div>
+            <span class="ms-skel-bar" style="width:56px;height:24px;border-radius:6px;"></span>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderOrgLargestVirtualWindow(q: QueueTab, buf: BgTabBuffer, force = false): void {
+    const listEl = $("org-largest-virtual");
+    const vtop = $("org-largest-vtop");
+    const vitems = $("org-largest-vitems");
+    const vbottom = $("org-largest-vbottom");
+    if (!listEl || !vtop || !vitems || !vbottom) return;
+    const wsMain = document.querySelector<HTMLElement>(".ws-main");
+    const listOffsetTop = wsMain
+      ? Math.max(0, listEl.getBoundingClientRect().top - wsMain.getBoundingClientRect().top + wsMain.scrollTop)
+      : 0;
+    const relScrollTop = Math.max(0, (wsMain?.scrollTop || 0) - listOffsetTop);
+    const viewportH = wsMain?.clientHeight || 720;
+    const total = buf.totalCount;
+    const start = Math.max(0, Math.floor(relScrollTop / ORG_LARGEST_ROW_H) - ORG_LARGEST_OVERSCAN);
+    const end = Math.min(total, Math.ceil((relScrollTop + viewportH) / ORG_LARGEST_ROW_H) + ORG_LARGEST_OVERSCAN);
+    if (!force && lastOrgLargestVirtualRange && lastOrgLargestVirtualRange.queueId === q.id && lastOrgLargestVirtualRange.start === start && lastOrgLargestVirtualRange.end === end && lastOrgLargestVirtualRange.total === total) {
+      return;
+    }
+    lastOrgLargestVirtualRange = { queueId: q.id, start, end, total };
+    vtop.style.height = `${start * ORG_LARGEST_ROW_H}px`;
+    vbottom.style.height = `${Math.max(0, (total - end) * ORG_LARGEST_ROW_H)}px`;
+
+    const orgSel = getOrgSelectedSet(q.id);
+    const jobTags = (organizeOverview && organizeOverviewQueueId === q.id ? organizeOverview.job_tags : {}) || {};
+    const maxBytes = buf.largestSlots[0]?.input_bytes || 1;
+    const localJobById = new Map<string, JobRecord>();
+    let hasMissing = false;
+    const parts: string[] = [];
+    for (let i = start; i < end; i++) {
+      const j = buf.largestSlots[i];
+      if (j) {
+        localJobById.set(j.id, j);
+        parts.push(renderOrgLargestCardHtml(j, i + 1, maxBytes, orgSel, jobTags));
+      } else {
+        hasMissing = true;
+        parts.push(renderOrgLargestPlaceholderHtml(i + 1));
+      }
+    }
+    vitems.innerHTML = parts.join("");
+
+    queryHtmlAll(vitems, ".org-del-chk").forEach((chk) => {
+      chk.onchange = () => {
+        const jid = chk.getAttribute("data-org-del-id");
+        if (!jid) return;
+        const s = getOrgSelectedSet(q.id);
+        const itemBytesMap = getOrgItemBytesMap(q.id);
+        const rawBytes = Number(chk.getAttribute("data-org-del-bytes") || 0);
+        const knownBytes = localJobById.get(jid)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(jid) || 0));
+        if (knownBytes > 0) itemBytesMap.set(jid, knownBytes);
+        const curBulk = orgBulkBytesByQueue.get(q.id);
+        if (chk.checked) {
+          s.add(jid);
+          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, curBulk + knownBytes);
+        } else {
+          s.delete(jid);
+          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - knownBytes));
+        }
+        if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
+        renderOrganizeView(q, activeQueueJobs());
+        renderActionBar();
+      };
+    });
+    queryHtmlAll(vitems, "[data-preview-job]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const jid = btn.getAttribute("data-preview-job");
+        const j = (jid && (localJobById.get(jid) || buf.jobsById.get(jid))) || null;
+        if (j) openMediaPreviewModal(j);
+      };
+    });
+    queryHtmlAll(vitems, "[data-org-job-card]").forEach((card) => {
+      card.onclick = (ev) => {
+        if (asElement(ev.target)?.closest("button, input")) return;
+        selectedJobId = card.getAttribute("data-org-job-card");
+        renderOrgLargestVirtualWindow(q, buf, true);
+        renderSidebar();
+      };
+    });
+    queryHtmlAll(vitems, "[data-untag]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.stopPropagation();
+        const [jobId, ...rest] = (btn.getAttribute("data-untag") || "").split("::");
+        const tag = rest.join("::");
+        if (!jobId || !tag) return;
+        try {
+          await invoke("remove_job_tag", { jobId, tag });
+          await loadOrganizeOverview(q.id, true);
+        } catch (err) {
+          showToast(String(err), "warn");
+        }
+      };
+    });
+    queryHtmlAll(vitems, "[data-add-tag-job]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const jobId = btn.getAttribute("data-add-tag-job");
+        if (!jobId) return;
+        openPromptModal("Add Tag", "Tag name (e.g. creator, vacation, favorite):", "", async (tag: string) => {
+          await invoke("add_job_tag", { jobId, tag });
+          await loadOrganizeOverview(q.id, true);
+        });
+      };
+    });
+
+    if (hasMissing) {
+      void ensureLargestWindowLoaded(buf, start, end);
+    }
+  }
+
   function renderOrganizeView(q: QueueTab, jobs: JobRecord[]) {
     const el = $("mode-view-organize");
     const sideRail = $("org-side-rail");
@@ -5202,6 +6187,7 @@ export function startApp() {
       btn.onclick = () => {
         const nextTool = btn.getAttribute("data-org-side");
         if (!isOneOf(nextTool, ["largest", "duplicates", "watermarks", "faces", "folder", "library", "catalog_dups", "batch", "catalog_people", "integrity", "tasks"])) return;
+        saveCurrentSubtabScroll();
         if (nextTool === organizeSideTab && EMBEDDED_ORG_PANELS[nextTool]) {
           activeEmbeddedTool = null;
         }
@@ -5227,6 +6213,7 @@ export function startApp() {
       if (toolChanged) {
         window.dispatchEvent(new CustomEvent("ms-org-tool-activated", { detail: { tool: organizeSideTab } }));
       }
+      restoreSubtabScrollIfChanged(q);
       return;
     }
 
@@ -5251,6 +6238,7 @@ export function startApp() {
       `;
       queryHtml(tabPane, "#org-empty-folder")?.addEventListener("click", () => $("btn-add-folder")?.click());
       queryHtml(tabPane, "#org-empty-files")?.addEventListener("click", () => $("btn-add-files")?.click());
+      restoreSubtabScrollIfChanged(q);
       return;
     }
 
@@ -5282,17 +6270,28 @@ export function startApp() {
     };
     let mainHtml = "";
     let onOrgLoadMore: (() => Promise<void>) | null = null;
-    const renderLoadMoreSentinel = (loaded: number, total: number, step: number, unit: string, loading: boolean) => {
+    const bgBuf = isPaged ? (bgBuffersByQueue.get(q.id) ?? null) : null;
+    const renderLoadMoreSentinel = (loaded: number, total: number, step: number, unit: string, loading: boolean, isDedupe = false) => {
       if (loaded >= total) return "";
       const nextStep = Math.min(step, total - loaded);
+      const bgMetaText = bgBuf
+        ? (isDedupe
+            ? (bgBuf.dedupeDone
+                ? `All ${bgBuf.dedupeGroups.length.toLocaleString()} cached in memory`
+                : `Loading in background: ${bgBuf.dedupeGroups.length.toLocaleString()} / ${bgBuf.totalDedupeGroups.toLocaleString()}`)
+            : (bgBuf.jobsDone
+                ? `All ${bgBuf.jobs.length.toLocaleString()} cached in memory`
+                : `Loading in background: ${bgBuf.jobs.length.toLocaleString()} / ${bgBuf.totalCount.toLocaleString()}`))
+        : "from SQLite cache";
       return `
         <div id="org-load-more-sentinel" class="inline-row" style="justify-content:space-between;padding:8px 12px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:12px;">
-          <span class="muted tabular-nums">Loaded <strong>${loaded.toLocaleString()}</strong> of <strong>${total.toLocaleString()}</strong> ${unit} · from SQLite cache</span>
-          <button type="button" id="org-load-more-btn" class="btn btn-sm btn-secondary" ${loading ? "disabled" : ""}>${loading ? "Loading…" : `Load +${nextStep} more`}</button>
+          <span class="muted tabular-nums">Showing <strong>${loaded.toLocaleString()}</strong> of <strong>${total.toLocaleString()}</strong> ${unit} · <span id="org-bg-meta">${bgMetaText}</span></span>
+          <button type="button" id="org-load-more-btn" class="btn btn-sm btn-secondary" ${loading ? "disabled" : ""}>${loading ? "Loading…" : `Show +${nextStep} more`}</button>
         </div>
       `;
     };
 
+    let useVirtualOrgLargest = false;
     if (organizeSideTab === "largest") {
       let visibleSorted: JobRecord[] = [];
       let totalFilesCount = jobs.length;
@@ -5301,69 +6300,19 @@ export function startApp() {
       let rankOffset = 0;
       let pagerHtml = "";
       let sentinelHtml = "";
-      let isInitialLoading = false;
 
-      if (isPaged) {
-        const key = `org_largest:${q.id}`;
-        let cache = pagedJobsByKey.get(key);
-        const fetchNextLargest = async (targetCache: PagedJobsCache) => {
-          if (targetCache.loading || targetCache.exhausted) return;
-          targetCache.loading = true;
-          try {
-            const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
-              queueId: q.id,
-              sortBy: "size",
-              sortDesc: true,
-              search: null,
-              offset: targetCache.items.length,
-              limit: 100,
-            });
-            const seen = new Set(targetCache.items.map((j) => j.id));
-            for (const it of pageRes.items) {
-              if (!seen.has(it.id)) {
-                targetCache.items.push(it);
-                seen.add(it.id);
-              }
-            }
-            targetCache.totalCount = pageRes.total_count;
-            targetCache.totalBytes = pageRes.total_bytes;
-            if (pageRes.items.length === 0 || targetCache.items.length >= pageRes.total_count) {
-              targetCache.exhausted = true;
-            }
-          } catch (err) {
-            showToast(String(err), "warn");
-          } finally {
-            targetCache.loading = false;
-            const aq = activeQueue();
-            if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "largest") {
-              renderOrganizeView(aq, activeQueueJobs());
-            }
-          }
-        };
-        if (!cache) {
-          cache = {
-            queueId: q.id,
-            sortBy: "size",
-            sortDesc: true,
-            search: "",
-            items: [],
-            totalCount: totalTabCount,
-            totalBytes: totalTabBytes,
-            loading: false,
-            exhausted: false,
-          };
-          pagedJobsByKey.set(key, cache);
-          void fetchNextLargest(cache);
+      if (isPaged && bgBuf && bgBuf.totalCount > 0) {
+        useVirtualOrgLargest = true;
+        totalFilesCount = bgBuf.totalCount;
+        totalBytes = bgBuf.totalBytes;
+        if (bgBuf.jobsDone && bgBuf.largestLoadedCount < bgBuf.totalCount) {
+          const sorted = getLoadedJobsFromBuffer(bgBuf).sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
+          bgBuf.largestSorted = sorted;
+          bgBuf.largestSlots = sorted;
+          bgBuf.largestLoadedCount = sorted.length;
         }
-        for (const it of cache.items) jobById.set(it.id, it);
-        visibleSorted = cache.items;
-        totalFilesCount = cache.totalCount;
-        totalBytes = cache.totalBytes;
-        maxBytes = cache.items[0]?.input_bytes || 1;
-        isInitialLoading = cache.items.length === 0 && cache.loading;
-        sentinelHtml = renderLoadMoreSentinel(cache.items.length, cache.totalCount, 100, "files", cache.loading);
-        onOrgLoadMore = () => fetchNextLargest(cache!);
       } else {
+        lastOrgLargestVirtualRange = null;
         const sorted = [...jobs].sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
         maxBytes = sorted[0]?.input_bytes || 1;
         totalBytes = sorted.reduce((a, b) => a + (b.input_bytes || 0), 0);
@@ -5387,47 +6336,15 @@ export function startApp() {
           </div>
         </div>
         ${pagerHtml}
-        ${isInitialLoading ? `
-          <div class="setup-card" style="padding:20px;text-align:center;">
-            <strong style="font-size:13px;">Loading largest files from SQLite cache…</strong>
+        ${useVirtualOrgLargest ? `
+          <div id="org-largest-virtual" class="sidebar-panel-stack">
+            <div id="org-largest-vtop" style="height:0px;"></div>
+            <div id="org-largest-vitems" class="sidebar-panel-stack"></div>
+            <div id="org-largest-vbottom" style="height:0px;"></div>
           </div>
         ` : `
           <div class="sidebar-panel-stack">
-            ${visibleSorted.map((j, idx) => {
-              const rank = rankOffset + idx + 1;
-              const name = jobFileName(j);
-              const info = jobVideoInfo(j);
-              const isImg = isImagePath(j.source_path);
-              const prot = isProtectedSource(j.source_path);
-              const tags = ov.job_tags?.[j.id] || [];
-              const pct = Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100));
-              const subLine = isImg ? "Photo / Image" : `${fmtDuration(info.dur)}${info.mbps > 0 ? ` · ${info.mbps} Mbps` : ""}`;
-              return `
-                <article class="org-largest-row ${selectedJobId === j.id ? "selected" : ""}" data-org-job-card="${escapeHtml(j.id)}">
-                  <div class="org-size-fill" style="width:${pct}%"></div>
-                  <div class="org-largest-inner">
-                    <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} ${prot ? "disabled" : ""} />
-                    <div class="org-largest-meta">
-                      <div class="org-largest-line1">
-                        <span class="muted tabular-nums" style="font-size:11px;font-weight:700;flex-shrink:0;">#${rank}</span>
-                        <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
-                        <span class="badge" style="flex-shrink:0;">${isImg ? "Image" : escapeHtml(info.res)}</span>
-                        ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
-                        ${renderJobTagsHtml(j.id, tags, true)}
-                      </div>
-                      <div class="mono muted truncate" style="font-size:11px;" title="${escapeHtml(j.source_path)}">${escapeHtml(j.source_path)}</div>
-                    </div>
-                    <div class="org-largest-right">
-                      <div class="org-largest-stats">
-                        <div style="font-size:13px;font-weight:700;">${fmtBytes(j.input_bytes)}</div>
-                        <div class="muted" style="font-size:11px;">${escapeHtml(subLine)}</div>
-                      </div>
-                      <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
-                    </div>
-                  </div>
-                </article>
-              `;
-            }).join("")}
+            ${visibleSorted.map((j, idx) => renderOrgLargestCardHtml(j, rankOffset + idx + 1, maxBytes, orgSel, ov.job_tags || {})).join("")}
           </div>
         `}
         ${pagerHtml}
@@ -5443,57 +6360,107 @@ export function startApp() {
       let sentinelHtml = "";
 
       if (isPaged) {
-        if (!pagedDedupeCache || pagedDedupeCache.queueId !== q.id) {
-          pagedDedupeCache = {
-            queueId: q.id,
-            groups: [...groups],
-            totalGroups: currentSnapshot.dedupe_group_count ?? groups.length,
-            recommendedCount: currentSnapshot.dedupe_recommended_count ?? recommendedCount,
-            recommendedBytes: currentSnapshot.dedupe_recommended_bytes ?? 0,
-            loading: false,
-            exhausted: groups.length >= (currentSnapshot.dedupe_group_count ?? groups.length),
-          };
-        }
-        const dCache = pagedDedupeCache;
-        activeGroups = dCache.groups;
-        totalGroupsCount = dCache.totalGroups;
-        recommendedCount = dCache.recommendedCount;
-        const fetchNextDedupe = async () => {
-          if (dCache.loading || dCache.exhausted) return;
-          dCache.loading = true;
-          const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
-          if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
-          try {
-            const pageRes = await invoke<TabDedupePage>("get_tab_dedupe_page", {
-              queueId: q.id,
-              offset: dCache.groups.length,
-              limit: 50,
-            });
-            const seen = new Set(dCache.groups.map((g) => g.id));
-            for (const g of pageRes.groups) {
-              if (!seen.has(g.id)) {
-                dCache.groups.push(g);
-                seen.add(g.id);
+        const key = `org_dedupe:${q.id}`;
+        if (bgBuf && bgBuf.dedupeGroups.length > 0) {
+          const limit = getDisplayLimit(key, 50);
+          activeGroups = bgBuf.dedupeGroups.slice(0, limit);
+          totalGroupsCount = bgBuf.totalDedupeGroups;
+          recommendedCount = bgBuf.dedupeRecommendedCount;
+          sentinelHtml = renderLoadMoreSentinel(activeGroups.length, totalGroupsCount, 50, "duplicate groups", false, true);
+          onOrgLoadMore = async () => {
+            if (activeGroups.length < bgBuf.dedupeGroups.length) {
+              bumpDisplayLimit(key, 50, 50, bgBuf.totalDedupeGroups);
+              const aq = activeQueue();
+              if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "duplicates") {
+                renderOrganizeView(aq, activeQueueJobs());
+              }
+              return;
+            }
+            if (bgBuf.dedupeDone) return;
+            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
+            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+            try {
+              const pageRes = await invoke<TabDedupePage>("get_tab_dedupe_page", {
+                queueId: q.id,
+                offset: bgBuf.dedupeGroups.length,
+                limit: 50,
+              });
+              for (const g of pageRes.groups) {
+                if (!bgBuf.dedupeById.has(g.id)) {
+                  bgBuf.dedupeGroups.push(g);
+                  bgBuf.dedupeById.add(g.id);
+                }
+              }
+              bgBuf.totalDedupeGroups = pageRes.total_groups;
+              bgBuf.dedupeRecommendedCount = pageRes.recommended_count;
+              bgBuf.dedupeRecommendedBytes = pageRes.recommended_bytes;
+              if (pageRes.groups.length === 0 || bgBuf.dedupeGroups.length >= pageRes.total_groups) {
+                bgBuf.dedupeDone = true;
+              }
+              bumpDisplayLimit(key, 50, 50, bgBuf.totalDedupeGroups);
+              updateBgLoadingIndicator();
+            } catch (err) {
+              showToast(String(err), "warn");
+            } finally {
+              const aq = activeQueue();
+              if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "duplicates") {
+                renderOrganizeView(aq, activeQueueJobs());
               }
             }
-            dCache.totalGroups = pageRes.total_groups;
-            dCache.recommendedCount = pageRes.recommended_count;
-            dCache.recommendedBytes = pageRes.recommended_bytes;
-            if (pageRes.groups.length === 0 || dCache.groups.length >= pageRes.total_groups) {
-              dCache.exhausted = true;
-            }
-          } catch (err) {
-            showToast(String(err), "warn");
-          } finally {
-            dCache.loading = false;
-            const aq = activeQueue();
-            if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "duplicates") {
-              renderOrganizeView(aq, activeQueueJobs());
-            }
+          };
+        } else {
+          if (!pagedDedupeCache || pagedDedupeCache.queueId !== q.id) {
+            pagedDedupeCache = {
+              queueId: q.id,
+              groups: [...groups],
+              totalGroups: currentSnapshot.dedupe_group_count ?? groups.length,
+              recommendedCount: currentSnapshot.dedupe_recommended_count ?? recommendedCount,
+              recommendedBytes: currentSnapshot.dedupe_recommended_bytes ?? 0,
+              loading: false,
+              exhausted: groups.length >= (currentSnapshot.dedupe_group_count ?? groups.length),
+            };
           }
-        };
-        sentinelHtml = renderLoadMoreSentinel(dCache.groups.length, dCache.totalGroups, 50, "duplicate groups", dCache.loading);
-        onOrgLoadMore = fetchNextDedupe;
+          const dCache = pagedDedupeCache;
+          activeGroups = dCache.groups;
+          totalGroupsCount = dCache.totalGroups;
+          recommendedCount = dCache.recommendedCount;
+          const fetchNextDedupe = async () => {
+            if (dCache.loading || dCache.exhausted) return;
+            dCache.loading = true;
+            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
+            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+            try {
+              const pageRes = await invoke<TabDedupePage>("get_tab_dedupe_page", {
+                queueId: q.id,
+                offset: dCache.groups.length,
+                limit: 50,
+              });
+              const seen = new Set(dCache.groups.map((g) => g.id));
+              for (const g of pageRes.groups) {
+                if (!seen.has(g.id)) {
+                  dCache.groups.push(g);
+                  seen.add(g.id);
+                }
+              }
+              dCache.totalGroups = pageRes.total_groups;
+              dCache.recommendedCount = pageRes.recommended_count;
+              dCache.recommendedBytes = pageRes.recommended_bytes;
+              if (pageRes.groups.length === 0 || dCache.groups.length >= pageRes.total_groups) {
+                dCache.exhausted = true;
+              }
+            } catch (err) {
+              showToast(String(err), "warn");
+            } finally {
+              dCache.loading = false;
+              const aq = activeQueue();
+              if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "duplicates") {
+                renderOrganizeView(aq, activeQueueJobs());
+              }
+            }
+          };
+          sentinelHtml = renderLoadMoreSentinel(dCache.groups.length, dCache.totalGroups, 50, "duplicate groups", dCache.loading, true);
+          onOrgLoadMore = fetchNextDedupe;
+        }
       }
 
       const selectedCount = orgSel.size;
@@ -5594,60 +6561,110 @@ export function startApp() {
       let wmSentinelHtml = "";
       if (isPaged) {
         const key = `org_watermarks:${q.id}`;
-        let wmCache = pagedJobsByKey.get(key);
-        if (!wmCache) {
-          wmCache = {
-            queueId: q.id,
-            sortBy: "position",
-            sortDesc: false,
-            search: "",
-            items: [...jobs],
-            totalCount: totalTabCount,
-            totalBytes: totalTabBytes,
-            loading: false,
-            exhausted: jobs.length >= totalTabCount,
+        if (bgBuf && bgBuf.jobs.length > 0) {
+          const limit = getDisplayLimit(key, 100);
+          wmSourceJobs = bgBuf.jobs.slice(0, limit);
+          for (const it of wmSourceJobs) jobById.set(it.id, it);
+          wmSentinelHtml = renderLoadMoreSentinel(wmSourceJobs.length, bgBuf.totalCount, 100, "files", false, false);
+          onOrgLoadMore = async () => {
+            if (wmSourceJobs.length < bgBuf.jobs.length) {
+              bumpDisplayLimit(key, 100, 100, bgBuf.totalCount);
+              const aq = activeQueue();
+              if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "watermarks") {
+                renderOrganizeView(aq, activeQueueJobs());
+              }
+              return;
+            }
+            if (bgBuf.jobsDone) return;
+            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
+            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+            try {
+              const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
+                queueId: q.id,
+                sortBy: "position",
+                sortDesc: false,
+                search: null,
+                offset: bgBuf.jobs.length,
+                limit: 100,
+              });
+              for (const it of pageRes.items) {
+                if (!bgBuf.jobsById.has(it.id)) {
+                  bgBuf.jobs.push(it);
+                  bgBuf.jobsById.set(it.id, it);
+                  bgBuf.largestSorted = null;
+                }
+              }
+              bgBuf.totalCount = pageRes.total_count;
+              if (pageRes.items.length === 0 || bgBuf.jobs.length >= pageRes.total_count) {
+                bgBuf.jobsDone = true;
+              }
+              bumpDisplayLimit(key, 100, 100, bgBuf.totalCount);
+              updateBgLoadingIndicator();
+            } catch (err) {
+              showToast(String(err), "warn");
+            } finally {
+              const aq = activeQueue();
+              if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "watermarks") {
+                renderOrganizeView(aq, activeQueueJobs());
+              }
+            }
           };
-          pagedJobsByKey.set(key, wmCache);
-        }
-        for (const it of wmCache.items) jobById.set(it.id, it);
-        wmSourceJobs = wmCache.items;
-        const fetchNextWm = async () => {
-          if (wmCache!.loading || wmCache!.exhausted) return;
-          wmCache!.loading = true;
-          const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
-          if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
-          try {
-            const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
+        } else {
+          let wmCache = pagedJobsByKey.get(key);
+          if (!wmCache) {
+            wmCache = {
               queueId: q.id,
               sortBy: "position",
               sortDesc: false,
-              search: null,
-              offset: wmCache!.items.length,
-              limit: 100,
-            });
-            const seen = new Set(wmCache!.items.map((j) => j.id));
-            for (const it of pageRes.items) {
-              if (!seen.has(it.id)) {
-                wmCache!.items.push(it);
-                seen.add(it.id);
+              search: "",
+              items: [...jobs],
+              totalCount: totalTabCount,
+              totalBytes: totalTabBytes,
+              loading: false,
+              exhausted: jobs.length >= totalTabCount,
+            };
+            pagedJobsByKey.set(key, wmCache);
+          }
+          for (const it of wmCache.items) jobById.set(it.id, it);
+          wmSourceJobs = wmCache.items;
+          const fetchNextWm = async () => {
+            if (wmCache!.loading || wmCache!.exhausted) return;
+            wmCache!.loading = true;
+            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
+            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+            try {
+              const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
+                queueId: q.id,
+                sortBy: "position",
+                sortDesc: false,
+                search: null,
+                offset: wmCache!.items.length,
+                limit: 100,
+              });
+              const seen = new Set(wmCache!.items.map((j) => j.id));
+              for (const it of pageRes.items) {
+                if (!seen.has(it.id)) {
+                  wmCache!.items.push(it);
+                  seen.add(it.id);
+                }
+              }
+              wmCache!.totalCount = pageRes.total_count;
+              if (pageRes.items.length === 0 || wmCache!.items.length >= pageRes.total_count) {
+                wmCache!.exhausted = true;
+              }
+            } catch (err) {
+              showToast(String(err), "warn");
+            } finally {
+              wmCache!.loading = false;
+              const aq = activeQueue();
+              if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "watermarks") {
+                renderOrganizeView(aq, activeQueueJobs());
               }
             }
-            wmCache!.totalCount = pageRes.total_count;
-            if (pageRes.items.length === 0 || wmCache!.items.length >= pageRes.total_count) {
-              wmCache!.exhausted = true;
-            }
-          } catch (err) {
-            showToast(String(err), "warn");
-          } finally {
-            wmCache!.loading = false;
-            const aq = activeQueue();
-            if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "watermarks") {
-              renderOrganizeView(aq, activeQueueJobs());
-            }
-          }
-        };
-        wmSentinelHtml = renderLoadMoreSentinel(wmCache.items.length, wmCache.totalCount, 100, "files", wmCache.loading);
-        onOrgLoadMore = fetchNextWm;
+          };
+          wmSentinelHtml = renderLoadMoreSentinel(wmCache.items.length, wmCache.totalCount, 100, "files", wmCache.loading, false);
+          onOrgLoadMore = fetchNextWm;
+        }
       }
       const jobByPath = new Map();
       for (const j of wmSourceJobs) jobByPath.set(j.source_path, j);
@@ -5846,6 +6863,10 @@ export function startApp() {
 
     tabPane.innerHTML = mainHtml;
 
+    if (useVirtualOrgLargest && bgBuf) {
+      renderOrgLargestVirtualWindow(q, bgBuf, true);
+    }
+
     const orgSentinel = queryHtml(tabPane, "#org-load-more-sentinel");
     if (orgSentinel && onOrgLoadMore) {
       const triggerMore = onOrgLoadMore;
@@ -5855,6 +6876,7 @@ export function startApp() {
       activeLoadMoreObserver.disconnect();
       activeLoadMoreObserver = null;
     }
+    restoreSubtabScrollIfChanged(q);
 
     queryHtmlAll(tabPane, "[data-org-page]").forEach((btn) => {
       btn.onclick = () => {
@@ -6676,6 +7698,7 @@ export function startApp() {
       keepAwake,
       powerStatus,
       schedulerStatus: snapshot.scheduler_busy_reason || "",
+      bgLoadingText: currentBgLoadingText(),
     };
   }
 

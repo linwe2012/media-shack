@@ -165,11 +165,17 @@ impl Database {
                     tool_versions TEXT,
                     current_attempt_id TEXT,
                     encode_elapsed_secs REAL,
+                    video_codec TEXT,
+                    video_width INTEGER,
+                    video_height INTEGER,
+                    duration_secs REAL,
+                    bitrate_bps INTEGER,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
                     completed_at INTEGER
                 );
                 CREATE INDEX idx_jobs_queue_pos ON jobs(queue_id, position);
+                CREATE INDEX idx_jobs_queue_size ON jobs(queue_id, input_bytes DESC, position ASC);
                 CREATE INDEX idx_jobs_status ON jobs(status);
                 CREATE TABLE job_attempts (
                     attempt_id TEXT PRIMARY KEY,
@@ -660,6 +666,65 @@ impl Database {
                 "ALTER TABLE jobs ADD COLUMN encode_elapsed_secs REAL;",
             )
             .map_err(|e| format!("Schema reconcile job encode_elapsed_secs failed: {e}"))?;
+        }
+        for (col_name, col_type) in [
+            ("video_codec", "TEXT"),
+            ("video_width", "INTEGER"),
+            ("video_height", "INTEGER"),
+            ("duration_secs", "REAL"),
+            ("bitrate_bps", "INTEGER"),
+        ] {
+            let has_col: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = ?1",
+                    params![col_name],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if has_col == 0 {
+                conn.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {col_name} {col_type};"))
+                    .map_err(|e| format!("Schema reconcile job {col_name} failed: {e}"))?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_queue_size ON jobs(queue_id, input_bytes DESC, position ASC);
+             CREATE INDEX IF NOT EXISTS idx_jobs_queue_codec ON jobs(queue_id, video_codec);",
+        )
+        .map_err(|e| format!("Schema reconcile jobs indexes failed: {e}"))?;
+
+        // One-time backfill of cached probe summary columns for existing rows.
+        let pending_backfill: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE probe_json IS NOT NULL AND video_codec IS NULL AND duration_secs IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if pending_backfill > 0 {
+            let rows_to_fix: Vec<(String, String)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, probe_json FROM jobs WHERE probe_json IS NOT NULL AND video_codec IS NULL AND duration_secs IS NULL")
+                    .map_err(|e| e.to_string())?;
+                let mapped = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                mapped.filter_map(|r| r.ok()).collect()
+            };
+            if !rows_to_fix.is_empty() {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                {
+                    let mut upd = tx
+                        .prepare("UPDATE jobs SET video_codec = ?1, video_width = ?2, video_height = ?3, duration_secs = ?4, bitrate_bps = ?5 WHERE id = ?6")
+                        .map_err(|e| e.to_string())?;
+                    for (id, probe_s) in rows_to_fix {
+                        let parsed = serde_json::from_str::<ProbeResult>(&probe_s).ok();
+                        let (codec, width, height, dur, br) = Self::extract_probe_summary(parsed.as_ref());
+                        let dur_marker = dur.or(Some(0.0));
+                        let _ = upd.execute(params![codec, width, height, dur_marker, br, id]);
+                    }
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
         }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS repair_sessions (
@@ -1278,6 +1343,127 @@ impl Database {
         Ok((items, total_count, total_bytes))
     }
 
+    fn extract_probe_summary(
+        probe: Option<&ProbeResult>,
+    ) -> (Option<String>, Option<i64>, Option<i64>, Option<f64>, Option<i64>) {
+        let Some(p) = probe else {
+            return (None, None, None, None, None);
+        };
+        let v = p
+            .streams
+            .iter()
+            .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0);
+        let video_codec = v.map(|s| s.codec_name.clone());
+        let video_width = v.and_then(|s| s.width).map(|w| w as i64);
+        let video_height = v.and_then(|s| s.height).map(|h| h as i64);
+        let duration_secs = p.format.duration_secs.or_else(|| v.and_then(|s| s.duration_secs));
+        let bitrate_bps = p
+            .format
+            .bit_rate
+            .or_else(|| v.and_then(|s| s.bit_rate))
+            .map(|b| b as i64);
+        (video_codec, video_width, video_height, duration_secs, bitrate_bps)
+    }
+
+    pub fn list_job_rows_for_queue_page(
+        &self,
+        queue_id: &str,
+        sort_by: &str,
+        sort_desc: bool,
+        search: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<JobListRow>, usize, u64), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let order_col = match sort_by {
+            "size" => "input_bytes",
+            "name" | "file" => "source_rel_path",
+            "status" => "status",
+            "codec" => "video_codec",
+            "duration" => "duration_secs",
+            "bitrate" => "bitrate_bps",
+            _ => "position",
+        };
+        let order_dir = if sort_desc { "DESC" } else { "ASC" };
+        let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
+
+        let (total_count, total_bytes): (usize, u64) = if let Some(q) = clean_search {
+            let pat = format!("%{}%", q.to_lowercase());
+            let (c, b): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(input_bytes), 0) FROM jobs
+                     WHERE queue_id = ?1 AND (LOWER(source_rel_path) LIKE ?2 OR LOWER(source_path) LIKE ?2)",
+                    params![queue_id, pat],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            (c.max(0) as usize, b.max(0) as u64)
+        } else {
+            let (c, b): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(input_bytes), 0) FROM jobs WHERE queue_id = ?1",
+                    params![queue_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            (c.max(0) as usize, b.max(0) as u64)
+        };
+
+        let select_cols = "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        destination_path, status, status_reason, input_bytes, output_bytes,
+                        error_stage, error_message, encode_elapsed_secs,
+                        video_codec, video_width, video_height, duration_secs, bitrate_bps
+                 FROM jobs";
+
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<JobListRow> {
+            let st_s: String = r.get(7)?;
+            Ok(JobListRow {
+                id: r.get(0)?,
+                queue_id: r.get(1)?,
+                batch_id: r.get(2)?,
+                position: r.get(3)?,
+                source_path: r.get(4)?,
+                source_rel_path: r.get(5)?,
+                destination_path: r.get(6)?,
+                status: JobStatus::from_str(&st_s),
+                status_reason: r.get(8)?,
+                input_bytes: r.get::<_, i64>(9)?.max(0) as u64,
+                output_bytes: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                error_stage: r.get(11)?,
+                error_message: r.get(12)?,
+                encode_elapsed_secs: r.get(13)?,
+                video_codec: r.get(14)?,
+                video_width: r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u32),
+                video_height: r.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u32),
+                duration_secs: r.get(17)?,
+                bitrate_bps: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+            })
+        };
+
+        let items = if let Some(q) = clean_search {
+            let pat = format!("%{}%", q.to_lowercase());
+            let sql = format!(
+                "{select_cols} WHERE queue_id = ?1 AND (LOWER(source_rel_path) LIKE ?2 OR LOWER(source_path) LIKE ?2) ORDER BY {order_col} {order_dir}, position ASC LIMIT ?3 OFFSET ?4"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![queue_id, pat, limit as i64, offset as i64], map_row)
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        } else {
+            let sql = format!(
+                "{select_cols} WHERE queue_id = ?1 ORDER BY {order_col} {order_dir}, position ASC LIMIT ?2 OFFSET ?3"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(params![queue_id, limit as i64, offset as i64], map_row)
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+
+        Ok((items, total_count, total_bytes))
+    }
+
     pub fn list_active_encoding_jobs(&self) -> Result<Vec<JobRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -1464,6 +1650,8 @@ impl Database {
             .trim_matches('"')
             .to_string();
 
+        let (video_codec, video_width, video_height, duration_secs, bitrate_bps) =
+            Self::extract_probe_summary(j.probe.as_ref());
         conn.execute(
             "INSERT INTO jobs (
                 id, queue_id, batch_id, position, source_path, source_rel_path,
@@ -1474,13 +1662,15 @@ impl Database {
                 error_message, diagnostics, cleanup_policy, cleanup_outcome,
                 cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
                 min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, encode_elapsed_secs, created_at,
-                updated_at, completed_at, output_fingerprint_json
+                updated_at, completed_at, output_fingerprint_json,
+                video_codec, video_width, video_height, duration_secs, bitrate_bps
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36, ?37, ?38
+                ?33, ?34, ?35, ?36, ?37, ?38,
+                ?39, ?40, ?41, ?42, ?43
             )
             ON CONFLICT(id) DO UPDATE SET
                 queue_id = excluded.queue_id,
@@ -1518,7 +1708,12 @@ impl Database {
                 encode_elapsed_secs = excluded.encode_elapsed_secs,
                 updated_at = excluded.updated_at,
                 completed_at = excluded.completed_at,
-                output_fingerprint_json = excluded.output_fingerprint_json",
+                output_fingerprint_json = excluded.output_fingerprint_json,
+                video_codec = excluded.video_codec,
+                video_width = excluded.video_width,
+                video_height = excluded.video_height,
+                duration_secs = excluded.duration_secs,
+                bitrate_bps = excluded.bitrate_bps",
             params![
                 j.id,
                 j.queue_id,
@@ -1558,6 +1753,11 @@ impl Database {
                 j.updated_at,
                 j.completed_at,
                 out_fp_s,
+                video_codec,
+                video_width,
+                video_height,
+                duration_secs,
+                bitrate_bps,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1589,13 +1789,15 @@ impl Database {
                         error_message, diagnostics, cleanup_policy, cleanup_outcome,
                         cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
                         min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, encode_elapsed_secs, created_at,
-                        updated_at, completed_at, output_fingerprint_json
+                        updated_at, completed_at, output_fingerprint_json,
+                        video_codec, video_width, video_height, duration_secs, bitrate_bps
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                         ?11, ?12,
                         ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                         ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                        ?33, ?34, ?35, ?36, ?37, ?38
+                        ?33, ?34, ?35, ?36, ?37, ?38,
+                        ?39, ?40, ?41, ?42, ?43
                     )
                     ON CONFLICT(id) DO UPDATE SET
                         queue_id = excluded.queue_id,
@@ -1633,10 +1835,17 @@ impl Database {
                         encode_elapsed_secs = excluded.encode_elapsed_secs,
                         updated_at = excluded.updated_at,
                         completed_at = excluded.completed_at,
-                        output_fingerprint_json = excluded.output_fingerprint_json",
+                        output_fingerprint_json = excluded.output_fingerprint_json,
+                        video_codec = excluded.video_codec,
+                        video_width = excluded.video_width,
+                        video_height = excluded.video_height,
+                        duration_secs = excluded.duration_secs,
+                        bitrate_bps = excluded.bitrate_bps",
                 )
                 .map_err(|e| e.to_string())?;
             for j in jobs {
+                let (video_codec, video_width, video_height, duration_secs, bitrate_bps) =
+                    Self::extract_probe_summary(j.probe.as_ref());
                 let fp_s = j
                     .source_fingerprint
                     .as_ref()
@@ -1706,6 +1915,11 @@ impl Database {
                     j.updated_at,
                     j.completed_at,
                     out_fp_s,
+                    video_codec,
+                    video_width,
+                    video_height,
+                    duration_secs,
+                    bitrate_bps,
                 ])
                 .map_err(|e| e.to_string())?;
             }

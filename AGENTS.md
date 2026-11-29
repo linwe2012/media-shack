@@ -34,3 +34,7 @@
   - Once a version has been live, prefer cutting a new **patch** version (e.g. `v0.3.1`) rather than re-tagging, because the in-app updater checks `is_newer_version(latest, current)` strictly.
   - Mark experimental/test builds as GitHub **prereleases** (or `-rc.1` tags) so the in-app updater ignores them.
 - **GitHub Actions workflow edits:** Pushing changes to `.github/workflows/*.yml` requires a token with `workflow` scope (`gh auth refresh -s workflow`) or SSH push access.
+
+## Host-Side Dev Executor & Release Watcher
+- **Running `cargo` / `gh` (and optional `release`) from a sandboxed agent:** If `cargo` or `gh` is unavailable in the agent shell, use the host-side allowlisted executor (`scripts/dev-executor.sh`, or `./scripts/dev-executor.sh -a` to also allow `release`). See `scripts/DEV_EXECUTOR.md` for how to check `.dev-executor/heartbeat` and `.dev-executor/capabilities`, write requests to `.dev-executor/request`, and read `.dev-executor/state` + `.dev-executor/response.log`.
+- **Standalone release watcher (optional):** Write release notes to `.release-trigger` if `scripts/release-watch.sh` is running separately (logs to `.release-watch.log`).

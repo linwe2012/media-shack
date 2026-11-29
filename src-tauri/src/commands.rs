@@ -5441,6 +5441,54 @@ pub async fn get_tab_jobs_page(
 }
 
 #[tauri::command]
+pub async fn get_tab_job_rows_page(
+    state: State<'_, AppState>,
+    queue_id: String,
+    sort_by: Option<String>,
+    sort_desc: Option<bool>,
+    search: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<TabJobRowsPage, String> {
+    let db = state.scheduler.db.clone();
+    let sort_col = sort_by.unwrap_or_else(|| "position".to_string());
+    let desc = sort_desc.unwrap_or(false);
+    let off = offset.unwrap_or(0);
+    let lim = limit.unwrap_or(1000).clamp(1, 5000);
+    tokio::task::spawn_blocking(move || {
+        let (items, total_count, total_bytes) = db.list_job_rows_for_queue_page(
+            &queue_id,
+            &sort_col,
+            desc,
+            search.as_deref(),
+            off,
+            lim,
+        )?;
+        Ok(TabJobRowsPage {
+            queue_id,
+            total_count,
+            total_bytes,
+            offset: off,
+            limit: lim,
+            items,
+        })
+    })
+    .await
+    .map_err(|e| format!("get_tab_job_rows_page task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_job_detail(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Option<JobRecord>, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || db.get_job(&job_id))
+        .await
+        .map_err(|e| format!("get_job_detail task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn get_tab_dedupe_page(
     state: State<'_, AppState>,
     queue_id: String,

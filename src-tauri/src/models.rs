@@ -1151,6 +1151,39 @@ pub struct TabJobsPage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobListRow {
+    pub id: String,
+    pub queue_id: String,
+    pub batch_id: String,
+    pub position: i64,
+    pub source_path: String,
+    pub source_rel_path: String,
+    pub destination_path: String,
+    pub status: JobStatus,
+    pub status_reason: Option<String>,
+    pub input_bytes: u64,
+    pub output_bytes: Option<u64>,
+    pub error_stage: Option<String>,
+    pub error_message: Option<String>,
+    pub encode_elapsed_secs: Option<f64>,
+    pub video_codec: Option<String>,
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
+    pub duration_secs: Option<f64>,
+    pub bitrate_bps: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabJobRowsPage {
+    pub queue_id: String,
+    pub total_count: usize,
+    pub total_bytes: u64,
+    pub offset: usize,
+    pub limit: usize,
+    pub items: Vec<JobListRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabDedupePage {
     pub queue_id: String,
     pub total_groups: usize,

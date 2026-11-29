@@ -257,6 +257,37 @@ export interface TabJobsPage {
   items: JobRecord[];
 }
 
+export interface JobListRow {
+  id: string;
+  queue_id: string;
+  batch_id: string;
+  position: number;
+  source_path: string;
+  source_rel_path: string;
+  destination_path: string;
+  status: string;
+  status_reason?: string | null;
+  input_bytes: number;
+  output_bytes?: number | null;
+  error_stage?: string | null;
+  error_message?: string | null;
+  encode_elapsed_secs?: number | null;
+  video_codec?: string | null;
+  video_width?: number | null;
+  video_height?: number | null;
+  duration_secs?: number | null;
+  bitrate_bps?: number | null;
+}
+
+export interface TabJobRowsPage {
+  queue_id: string;
+  total_count: number;
+  total_bytes: number;
+  offset: number;
+  limit: number;
+  items: JobListRow[];
+}
+
 export interface TabDedupePage {
   queue_id: string;
   total_groups: number;

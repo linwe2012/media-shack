@@ -7,4 +7,6 @@ ui/dist/
 Thumbs.db
 *.log
 .release-trigger
+.dev-executor/
+
 
