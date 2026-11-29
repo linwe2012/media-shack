@@ -241,10 +241,42 @@ export interface TabOrganizeOverview {
   hash_cache: HashCacheStats;
 }
 
+export interface TabJobSummary {
+  total_count: number;
+  total_bytes: number;
+  encoding_count: number;
+  active_count: number;
+}
+
+export interface TabJobsPage {
+  queue_id: string;
+  total_count: number;
+  total_bytes: number;
+  offset: number;
+  limit: number;
+  items: JobRecord[];
+}
+
+export interface TabDedupePage {
+  queue_id: string;
+  total_groups: number;
+  total_items: number;
+  recommended_count: number;
+  recommended_bytes: number;
+  offset: number;
+  limit: number;
+  groups: TabDedupeGroup[];
+}
+
 export interface AppSnapshot {
   queues: QueueTab[];
   active_queue_id: string;
   jobs: JobRecord[];
+  jobs_paged?: boolean;
+  dedupe_group_count?: number;
+  dedupe_recommended_count?: number;
+  dedupe_recommended_bytes?: number;
+  tab_job_summaries?: Record<string, TabJobSummary>;
   repair_sessions: RepairJobRecord[];
   tab_meta: Record<string, TabWorkspaceMeta>;
   job_decisions: Record<string, string>;

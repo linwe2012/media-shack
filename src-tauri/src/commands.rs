@@ -3784,22 +3784,41 @@ pub fn tab_get_organize_overview(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<TabOrganizeOverview, String> {
-    let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
     let hash_cache = state.scheduler.db.get_hash_cache_stats().unwrap_or_default();
-
-    // Map paths of jobs in this tab -> file_key & asset_id
-    let mut path_to_job: HashMap<String, String> = HashMap::new();
-    for j in &jobs {
-        path_to_job.insert(crate::catalog::normalize_display_path(Path::new(&j.source_path)), j.id.clone());
-        path_to_job.insert(j.source_path.clone(), j.id.clone());
-    }
-
     let mut job_tags: HashMap<String, Vec<String>> = HashMap::new();
     let mut avail_set: HashSet<String> = HashSet::new();
     let mut fkey_to_job: HashMap<String, String> = HashMap::new();
+    let mut path_to_job: HashMap<String, String> = HashMap::new();
 
     {
         let conn = state.scheduler.db.lock_conn()?;
+        let loc_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_locations WHERE is_current = 1", [], |r| r.get(0))
+            .unwrap_or(0);
+        if loc_count == 0 {
+            return Ok(TabOrganizeOverview {
+                job_tags,
+                available_tags: Vec::new(),
+                ocr_detections: Vec::new(),
+                face_groups: Vec::new(),
+                hash_cache,
+            });
+        }
+        let mut jstmt = conn
+            .prepare("SELECT id, source_path FROM jobs WHERE queue_id = ?1")
+            .map_err(|e| e.to_string())?;
+        for (jid, sp) in jstmt
+            .query_map(rusqlite::params![&queue_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            if !sp.starts_with("mock://") {
+                path_to_job.insert(crate::catalog::normalize_display_path(Path::new(&sp)), jid.clone());
+            }
+            path_to_job.insert(sp, jid);
+        }
+        drop(jstmt);
+
         let mut stmt = conn
             .prepare(
                 "SELECT fl.path, fl.file_key, mf.asset_id FROM file_locations fl
@@ -5315,6 +5334,14 @@ pub fn toggle_devtools(window: tauri::WebviewWindow) -> bool {
 static APP_ICON_DARK_PNG: &[u8] = include_bytes!("../icons/icon.png");
 static APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/icon-light.png");
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn decode_tauri_icon(bytes: &[u8]) -> Option<tauri::image::Image<'static>> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(tauri::image::Image::new_owned(rgba.into_raw(), width, height))
+}
+
 #[tauri::command]
 pub fn set_app_icon_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), String> {
     let bytes: &'static [u8] = if theme == "light" {
@@ -5355,10 +5382,137 @@ pub fn set_app_icon_theme(window: tauri::WebviewWindow, theme: String) -> Result
 
     #[cfg(not(target_os = "macos"))]
     {
-        if let Ok(img) = tauri::image::Image::from_bytes(bytes) {
+        if let Some(img) = decode_tauri_icon(bytes) {
             let _ = window.set_icon(img);
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_theme_icons_decode_to_rgba() {
+        for bytes in [APP_ICON_DARK_PNG, APP_ICON_LIGHT_PNG] {
+            let img = decode_tauri_icon(bytes).expect("bundled PNG icon should decode");
+            assert!(img.width() > 0 && img.height() > 0);
+            assert_eq!(img.rgba().len(), (img.width() * img.height() * 4) as usize);
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_tab_jobs_page(
+    state: State<'_, AppState>,
+    queue_id: String,
+    sort_by: Option<String>,
+    sort_desc: Option<bool>,
+    search: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<TabJobsPage, String> {
+    let db = state.scheduler.db.clone();
+    let sort_col = sort_by.unwrap_or_else(|| "position".to_string());
+    let desc = sort_desc.unwrap_or(false);
+    let off = offset.unwrap_or(0);
+    let lim = limit.unwrap_or(100).clamp(1, 1000);
+    tokio::task::spawn_blocking(move || {
+        let (items, total_count, total_bytes) = db.list_jobs_for_queue_page(
+            &queue_id,
+            &sort_col,
+            desc,
+            search.as_deref(),
+            off,
+            lim,
+        )?;
+        Ok(TabJobsPage {
+            queue_id,
+            total_count,
+            total_bytes,
+            offset: off,
+            limit: lim,
+            items,
+        })
+    })
+    .await
+    .map_err(|e| format!("get_tab_jobs_page task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_tab_dedupe_page(
+    state: State<'_, AppState>,
+    queue_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<TabDedupePage, String> {
+    let db = state.scheduler.db.clone();
+    let off = offset.unwrap_or(0);
+    let lim = limit.unwrap_or(50).clamp(1, 500);
+    tokio::task::spawn_blocking(move || {
+        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = db.get_workspace_json("ws_tab_dedupe_groups")?;
+        let groups = all_map.remove(&queue_id).unwrap_or_default();
+        let total_groups = groups.len();
+        let mut total_items = 0usize;
+        let mut recommended_count = 0usize;
+        let mut recommended_bytes = 0u64;
+        for g in &groups {
+            total_items += g.items.len();
+            if g.match_type.starts_with("Exact") {
+                for it in &g.items {
+                    if it.role == "trash" && !it.trashed {
+                        recommended_count += 1;
+                        recommended_bytes += it.input_bytes;
+                    }
+                }
+            }
+        }
+        let end = (off + lim).min(total_groups);
+        let slice = if off < end {
+            groups[off..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(TabDedupePage {
+            queue_id,
+            total_groups,
+            total_items,
+            recommended_count,
+            recommended_bytes,
+            offset: off,
+            limit: lim,
+            groups: slice,
+        })
+    })
+    .await
+    .map_err(|e| format!("get_tab_dedupe_page task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_tab_dedupe_recommended_ids(
+    state: State<'_, AppState>,
+    queue_id: String,
+) -> Result<(Vec<String>, u64), String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = db.get_workspace_json("ws_tab_dedupe_groups")?;
+        let groups = all_map.remove(&queue_id).unwrap_or_default();
+        let mut ids = Vec::new();
+        let mut total_bytes = 0u64;
+        for g in groups {
+            if g.match_type.starts_with("Exact") {
+                for it in g.items {
+                    if it.role == "trash" && !it.trashed {
+                        total_bytes += it.input_bytes;
+                        ids.push(it.job_id);
+                    }
+                }
+            }
+        }
+        Ok((ids, total_bytes))
+    })
+    .await
+    .map_err(|e| format!("get_tab_dedupe_recommended_ids task failed: {e}"))?
 }
 

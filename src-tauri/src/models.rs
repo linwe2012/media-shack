@@ -1131,11 +1131,52 @@ pub struct MoveByTagResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TabJobSummary {
+    pub total_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    pub encoding_count: usize,
+    pub active_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabJobsPage {
+    pub queue_id: String,
+    pub total_count: usize,
+    pub total_bytes: u64,
+    pub offset: usize,
+    pub limit: usize,
+    pub items: Vec<JobRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabDedupePage {
+    pub queue_id: String,
+    pub total_groups: usize,
+    pub total_items: usize,
+    pub recommended_count: usize,
+    pub recommended_bytes: u64,
+    pub offset: usize,
+    pub limit: usize,
+    pub groups: Vec<TabDedupeGroup>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub queues: Vec<QueueTab>,
     pub active_queue_id: String,
     pub jobs: Vec<JobRecord>,
+    #[serde(default)]
+    pub jobs_paged: bool,
+    #[serde(default)]
+    pub dedupe_group_count: usize,
+    #[serde(default)]
+    pub dedupe_recommended_count: usize,
+    #[serde(default)]
+    pub dedupe_recommended_bytes: u64,
+    #[serde(default)]
+    pub tab_job_summaries: HashMap<String, TabJobSummary>,
     #[serde(default)]
     pub repair_sessions: Vec<RepairJobRecord>,
     #[serde(default)]

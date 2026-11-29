@@ -1398,6 +1398,10 @@ impl Scheduler {
 
     pub fn build_morning_summary(&self, queue_id: &str) -> Result<MorningSummary, String> {
         let jobs = self.db.list_jobs_for_queue(queue_id)?;
+        Ok(self.build_morning_summary_from_jobs(queue_id, &jobs))
+    }
+
+    pub fn build_morning_summary_from_jobs(&self, queue_id: &str, jobs: &[JobRecord]) -> MorningSummary {
         let mut s = MorningSummary {
             queue_id: queue_id.to_string(),
             completed_count: 0,
@@ -1415,7 +1419,10 @@ impl Scheduler {
             recoverable_bytes_by_volume: HashMap::new(),
         };
 
-        for j in &jobs {
+        for j in jobs {
+            if j.queue_id != queue_id {
+                continue;
+            }
             match j.status {
                 JobStatus::Completed => {
                     s.completed_count += 1;
@@ -1443,10 +1450,10 @@ impl Scheduler {
                 _ => {}
             }
         }
-        Ok(s)
+        s
     }
 
-    pub fn collect_volume_infos(&self) -> Vec<VolumeSpaceInfo> {
+    pub fn collect_volume_infos(&self, queues: &[QueueTab], jobs: &[JobRecord]) -> Vec<VolumeSpaceInfo> {
         let mut seen: HashMap<String, VolumeSpaceInfo> = HashMap::new();
         let reserves: HashMap<String, u64> = self
             .db
@@ -1457,18 +1464,21 @@ impl Scheduler {
             .collect();
         let blocked = self.blocked_volumes.lock().ok().map(|b| b.clone()).unwrap_or_default();
 
-        let mut candidate_paths: Vec<PathBuf> = Vec::new();
-        if let Ok(queues) = self.db.list_queues() {
-            for q in queues {
-                if let Some(ref dr) = q.destination_root {
-                    candidate_paths.push(PathBuf::from(dr));
+        let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
+        for q in queues {
+            if let Some(ref dr) = q.destination_root {
+                if !dr.starts_with("mock://") {
+                    candidate_paths.insert(PathBuf::from(dr));
                 }
             }
         }
-        if let Ok(jobs) = self.db.list_all_jobs() {
-            for j in jobs {
-                if let Some(p) = Path::new(&j.destination_path).parent() {
-                    candidate_paths.push(p.to_path_buf());
+        for j in jobs {
+            if j.source_path.starts_with("mock://") || j.destination_path.starts_with("mock://") {
+                continue;
+            }
+            if let Some(p) = Path::new(&j.destination_path).parent() {
+                if !p.as_os_str().is_empty() {
+                    candidate_paths.insert(p.to_path_buf());
                 }
             }
         }
@@ -1492,6 +1502,11 @@ impl Scheduler {
     }
 
     pub fn build_snapshot(&self) -> Result<AppSnapshot, String> {
+        let t_total = std::time::Instant::now();
+        const SNAPSHOT_JOB_PAGE_THRESHOLD: usize = 500;
+        const SNAPSHOT_JOB_INITIAL_PAGE: usize = 200;
+        const SNAPSHOT_DEDUPE_INITIAL_PAGE: usize = 50;
+
         let queues = self.db.list_queues()?;
         let mut active_queue_id: String = self
             .db
@@ -1504,7 +1519,35 @@ impl Scheduler {
             }
         }
 
-        let jobs = self.db.list_all_jobs()?;
+        let t_summaries = std::time::Instant::now();
+        let tab_job_summaries = self.db.list_tab_job_summaries()?;
+        let summaries_ms = t_summaries.elapsed().as_secs_f64() * 1000.0;
+        let active_total_jobs = tab_job_summaries
+            .get(&active_queue_id)
+            .map(|s| s.total_count)
+            .unwrap_or(0);
+        let jobs_paged = active_total_jobs > SNAPSHOT_JOB_PAGE_THRESHOLD;
+        let t_jobs = std::time::Instant::now();
+        let mut jobs = if jobs_paged {
+            let (page_items, _, _) = self.db.list_jobs_for_queue_page(
+                &active_queue_id,
+                "position",
+                false,
+                None,
+                0,
+                SNAPSHOT_JOB_INITIAL_PAGE,
+            )?;
+            page_items
+        } else {
+            self.db.list_jobs_for_queue(&active_queue_id)?
+        };
+        let jobs_ms = t_jobs.elapsed().as_secs_f64() * 1000.0;
+        let active_encoding_jobs = self.db.list_active_encoding_jobs().unwrap_or_default();
+        for aj in active_encoding_jobs {
+            if aj.queue_id != active_queue_id && !jobs.iter().any(|j| j.id == aj.id) {
+                jobs.push(aj);
+            }
+        }
         let profiles = self.db.list_profiles()?;
         let named_presets = self.db.list_named_presets()?;
         let tools = self
@@ -1517,8 +1560,10 @@ impl Scheduler {
                 error: None,
                 repair_hint: None,
             });
-        let volumes = self.collect_volume_infos();
-        let morning_summary = self.build_morning_summary(&active_queue_id)?;
+        let t_volumes = std::time::Instant::now();
+        let volumes = self.collect_volume_infos(&queues, &jobs);
+        let volumes_ms = t_volumes.elapsed().as_secs_f64() * 1000.0;
+        let morning_summary = self.build_morning_summary_from_jobs(&active_queue_id, &jobs);
         let active_progress = self.active_progress.lock().ok().and_then(|g| g.clone());
         let active_speed_history = self
             .active_speed_history
@@ -1538,17 +1583,74 @@ impl Scheduler {
         let tab_meta: HashMap<String, TabWorkspaceMeta> = self.db.get_workspace_json("ws_tab_meta")?;
         let job_decisions: HashMap<String, String> = self.db.get_workspace_json("ws_job_decisions")?;
         let protected_sources: Vec<String> = self.db.get_workspace_json("ws_protected_sources")?;
-        let tab_dedupe_groups: HashMap<String, Vec<TabDedupeGroup>> =
-            self.db.get_workspace_json("ws_tab_dedupe_groups")?;
+        let active_is_organize = queues
+            .iter()
+            .find(|q| q.id == active_queue_id)
+            .map(|q| q.tab_type == TabType::Organize)
+            .unwrap_or(false);
+        let mut tab_dedupe_groups: HashMap<String, Vec<TabDedupeGroup>> = HashMap::new();
+        let mut dedupe_group_count: usize = 0;
+        let mut dedupe_recommended_count: usize = 0;
+        let mut dedupe_recommended_bytes: u64 = 0;
+        let t_dedupe = std::time::Instant::now();
+        if active_is_organize {
+            let mut all_dedupe: HashMap<String, Vec<TabDedupeGroup>> =
+                self.db.get_workspace_json("ws_tab_dedupe_groups")?;
+            if let Some(mut active_groups) = all_dedupe.remove(&active_queue_id) {
+                dedupe_group_count = active_groups.len();
+                for g in &active_groups {
+                    if g.match_type.starts_with("Exact") {
+                        for it in &g.items {
+                            if it.role == "trash" && !it.trashed {
+                                dedupe_recommended_count += 1;
+                                dedupe_recommended_bytes += it.input_bytes;
+                            }
+                        }
+                    }
+                }
+                if active_groups.len() > SNAPSHOT_DEDUPE_INITIAL_PAGE {
+                    active_groups.truncate(SNAPSHOT_DEDUPE_INITIAL_PAGE);
+                }
+                tab_dedupe_groups.insert(active_queue_id.clone(), active_groups);
+            }
+        }
+        let dedupe_ms = t_dedupe.elapsed().as_secs_f64() * 1000.0;
         let tab_repair_items: HashMap<String, TabRepairItemState> =
             self.db.get_workspace_json("ws_tab_repair_items")?;
         let hash_cache_stats = self.db.get_hash_cache_stats().unwrap_or_default();
         let ui_filters: serde_json::Value = self.db.get_workspace_json("ws_ui_filters")?;
+        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/media-shack-perf.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                f,
+                "[perf] build_snapshot active={} total_jobs={} sent_jobs={} paged={} dedupe_groups={} | summaries={:.1}ms jobs={:.1}ms volumes={:.1}ms dedupe={:.1}ms total={:.1}ms",
+                active_queue_id,
+                active_total_jobs,
+                jobs.len(),
+                jobs_paged,
+                dedupe_group_count,
+                summaries_ms,
+                jobs_ms,
+                volumes_ms,
+                dedupe_ms,
+                total_ms
+            );
+        }
 
         Ok(AppSnapshot {
             queues,
             active_queue_id,
             jobs,
+            jobs_paged,
+            dedupe_group_count,
+            dedupe_recommended_count,
+            dedupe_recommended_bytes,
+            tab_job_summaries,
             repair_sessions,
             tab_meta,
             job_decisions,

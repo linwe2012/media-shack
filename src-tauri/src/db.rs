@@ -704,7 +704,8 @@ impl Database {
                  error_message TEXT,
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (op_id, item_idx)
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_jobs_queue_bytes ON jobs(queue_id, input_bytes DESC);",
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;
 
@@ -1153,6 +1154,159 @@ impl Database {
                         min_savings_mb,
                         encode_elapsed_secs
                  FROM jobs ORDER BY queue_id ASC, position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        Self::collect_jobs(&mut stmt, [])
+    }
+
+    pub fn list_tab_job_summaries(&self) -> Result<std::collections::HashMap<String, TabJobSummary>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT queue_id,
+                        COUNT(*),
+                        COALESCE(SUM(input_bytes), 0),
+                        SUM(CASE WHEN status = 'encoding' THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN status IN ('encoding', 'verifying', 'publishing') THEN 1 ELSE 0 END)
+                 FROM jobs
+                 GROUP BY queue_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    TabJobSummary {
+                        total_count: r.get::<_, i64>(1)?.max(0) as usize,
+                        total_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                        encoding_count: r.get::<_, i64>(3)?.max(0) as usize,
+                        active_count: r.get::<_, i64>(4)?.max(0) as usize,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (qid, summary) = row.map_err(|e| e.to_string())?;
+            out.insert(qid, summary);
+        }
+        Ok(out)
+    }
+
+    pub fn list_jobs_for_queue_page(
+        &self,
+        queue_id: &str,
+        sort_by: &str,
+        sort_desc: bool,
+        search: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<JobRecord>, usize, u64), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let order_col = match sort_by {
+            "size" => "input_bytes",
+            "name" | "file" => "source_rel_path",
+            "status" => "status",
+            _ => "position",
+        };
+        let order_dir = if sort_desc { "DESC" } else { "ASC" };
+        let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
+
+        let (total_count, total_bytes): (usize, u64) = if let Some(q) = clean_search {
+            let pat = format!("%{}%", q.to_lowercase());
+            let (c, b): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(input_bytes), 0) FROM jobs
+                     WHERE queue_id = ?1 AND (LOWER(source_rel_path) LIKE ?2 OR LOWER(source_path) LIKE ?2)",
+                    params![queue_id, pat],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            (c.max(0) as usize, b.max(0) as u64)
+        } else {
+            let (c, b): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(input_bytes), 0) FROM jobs WHERE queue_id = ?1",
+                    params![queue_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            (c.max(0) as usize, b.max(0) as u64)
+        };
+
+        let select_cols = "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        COALESCE(
+                            (SELECT pi.staged_path FROM publish_intents pi
+                             WHERE pi.job_id = jobs.id
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                             ORDER BY pi.updated_at DESC LIMIT 1),
+                            (SELECT ja.partial_path FROM job_attempts ja
+                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             ORDER BY ja.started_at DESC LIMIT 1)
+                        ) AS active_staged_path,
+                        (SELECT pi.staged_size FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs";
+
+        let items = if let Some(q) = clean_search {
+            let pat = format!("%{}%", q.to_lowercase());
+            let sql = format!(
+                "{select_cols} WHERE queue_id = ?1 AND (LOWER(source_rel_path) LIKE ?2 OR LOWER(source_path) LIKE ?2) ORDER BY {order_col} {order_dir}, position ASC LIMIT ?3 OFFSET ?4"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            Self::collect_jobs(&mut stmt, params![queue_id, pat, limit as i64, offset as i64])?
+        } else {
+            let sql = format!(
+                "{select_cols} WHERE queue_id = ?1 ORDER BY {order_col} {order_dir}, position ASC LIMIT ?2 OFFSET ?3"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            Self::collect_jobs(&mut stmt, params![queue_id, limit as i64, offset as i64])?
+        };
+
+        Ok((items, total_count, total_bytes))
+    }
+
+    pub fn list_active_encoding_jobs(&self) -> Result<Vec<JobRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        COALESCE(
+                            (SELECT pi.staged_path FROM publish_intents pi
+                             WHERE pi.job_id = jobs.id
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                             ORDER BY pi.updated_at DESC LIMIT 1),
+                            (SELECT ja.partial_path FROM job_attempts ja
+                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             ORDER BY ja.started_at DESC LIMIT 1)
+                        ) AS active_staged_path,
+                        (SELECT pi.staged_size FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs WHERE status IN ('encoding', 'verifying', 'publishing') ORDER BY queue_id ASC, position ASC",
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, [])

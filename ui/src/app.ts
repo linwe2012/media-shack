@@ -8,7 +8,7 @@ import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrom
 import { flushSync, mount, unmount } from "svelte";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
-import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta } from "./app-domain";
+import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage } from "./app-domain";
 import EncodeQueueRows from './EncodeQueueRows.svelte';
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
 import QueuePageRows from './QueuePageRows.svelte';
@@ -197,6 +197,92 @@ export function startApp() {
   let organizeOverviewQueueId: string | null = null;
   let orgPageQueueId: string | null = null;
   const orgPageByTab: Record<string, number> = { largest: 0, duplicates: 0, watermarks: 0 };
+  type PagedJobsCache = {
+    queueId: string;
+    sortBy: string;
+    sortDesc: boolean;
+    search: string;
+    items: JobRecord[];
+    totalCount: number;
+    totalBytes: number;
+    loading: boolean;
+    exhausted: boolean;
+  };
+  const pagedJobsByKey = new Map<string, PagedJobsCache>();
+  type PagedDedupeCache = {
+    queueId: string;
+    groups: TabDedupeGroup[];
+    totalGroups: number;
+    recommendedCount: number;
+    recommendedBytes: number;
+    loading: boolean;
+    exhausted: boolean;
+  };
+  let pagedDedupeCache: PagedDedupeCache | null = null;
+  const orgBulkBytesByQueue = new Map<string, number>();
+  const orgItemBytesByQueue = new Map<string, Map<string, number>>();
+  let activeLoadMoreObserver: IntersectionObserver | null = null;
+  let encodeLoadMoreObserver: IntersectionObserver | null = null;
+
+  function resetPagedCachesForSnapshot() {
+    pagedJobsByKey.clear();
+    pagedDedupeCache = null;
+    if (activeLoadMoreObserver) {
+      activeLoadMoreObserver.disconnect();
+      activeLoadMoreObserver = null;
+    }
+    if (encodeLoadMoreObserver) {
+      encodeLoadMoreObserver.disconnect();
+      encodeLoadMoreObserver = null;
+    }
+  }
+
+  function getOrgItemBytesMap(qid = activeQueue()?.id): Map<string, number> {
+    if (!qid) return new Map<string, number>();
+    let m = orgItemBytesByQueue.get(qid);
+    if (!m) {
+      m = new Map<string, number>();
+      orgItemBytesByQueue.set(qid, m);
+    }
+    return m;
+  }
+
+  function computeOrgSelectedBytes(qid: string, orgSel: Set<string>, jobById: Map<string, JobRecord>): number {
+    if (orgSel.size === 0) return 0;
+    const bulk = orgBulkBytesByQueue.get(qid);
+    if (bulk !== undefined && bulk > 0) return bulk;
+    const itemBytes = getOrgItemBytesMap(qid);
+    let total = 0;
+    for (const jid of orgSel) {
+      total += jobById.get(jid)?.input_bytes ?? itemBytes.get(jid) ?? 0;
+    }
+    return total;
+  }
+
+  function attachLoadMoreObserver(sentinelEl: HTMLElement | null, onLoadMore: () => void, isEncode = false) {
+    if (isEncode) {
+      if (encodeLoadMoreObserver) {
+        encodeLoadMoreObserver.disconnect();
+        encodeLoadMoreObserver = null;
+      }
+    } else if (activeLoadMoreObserver) {
+      activeLoadMoreObserver.disconnect();
+      activeLoadMoreObserver = null;
+    }
+    if (!sentinelEl || typeof IntersectionObserver === "undefined") return;
+    const root = document.querySelector<HTMLElement>(".ws-main") || null;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          onLoadMore();
+        }
+      },
+      { root, rootMargin: "320px 0px" }
+    );
+    obs.observe(sentinelEl);
+    if (isEncode) encodeLoadMoreObserver = obs;
+    else activeLoadMoreObserver = obs;
+  }
   let latestTasksCount = 0;
   let catalogFacesEnabled = false;
   const EMBEDDED_ORG_PANELS = {
@@ -503,6 +589,7 @@ export function startApp() {
   let snapshotDebounceTimer = null;
   let didStartupProbeResume = false;
   let pendingActiveQueueId: string | null = null;
+  const pendingTabTypeByQueue = new Map<string, WorkspaceMode>();
 
   function scheduleRefreshSnapshot(delayMs = 180) {
     if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer);
@@ -524,8 +611,12 @@ export function startApp() {
       return;
     }
     snapshotInFlight = true;
+    const tStart = performance.now();
     try {
       snapshot = await invoke<AppSnapshot>("get_snapshot");
+      const ipcMs = performance.now() - tStart;
+      resetPagedCachesForSnapshot();
+      const tRenderStart = performance.now();
       if (pendingActiveQueueId) {
         if (snapshot.active_queue_id === pendingActiveQueueId) {
           pendingActiveQueueId = null;
@@ -533,6 +624,17 @@ export function startApp() {
           snapshot.active_queue_id = pendingActiveQueueId;
         } else {
           pendingActiveQueueId = null;
+        }
+      }
+      if (pendingTabTypeByQueue.size > 0) {
+        for (const qItem of snapshot.queues) {
+          const expected = pendingTabTypeByQueue.get(qItem.id);
+          if (!expected) continue;
+          if (qItem.tab_type === expected) {
+            pendingTabTypeByQueue.delete(qItem.id);
+          } else {
+            qItem.tab_type = expected;
+          }
         }
       }
       const ap = snapshot.active_progress;
@@ -573,6 +675,19 @@ export function startApp() {
         renderAll();
       }
       const q = activeQueue();
+      const renderMs = performance.now() - tRenderStart;
+      const totalMs = performance.now() - tStart;
+      const perfEntry = {
+        op: "refreshSnapshot",
+        tab: q?.name || "",
+        mode: q ? activeMode(q) : "",
+        sentJobs: snapshot.jobs.length,
+        paged: Boolean(snapshot.jobs_paged),
+        ipcMs: +ipcMs.toFixed(1),
+        renderMs: +renderMs.toFixed(1),
+        totalMs: +totalMs.toFixed(1),
+      };
+      console.log("[perf]", perfEntry);
       if (q && activeMode(q) === "organize" && !isUiInteractionBusy()) {
         loadOrganizeOverview(q.id, true);
       }
@@ -639,16 +754,24 @@ export function startApp() {
     chromeState.tabs = queues.map((q, idx) => {
       const mode = activeMode(q);
       const qJobs = jobsByQueue.get(q.id) ?? [];
+      const summary = current.tab_job_summaries?.[q.id];
+      const totalCount = summary ? summary.total_count : qJobs.length;
       const dedupeGroups = current.tab_dedupe_groups?.[q.id] ?? [];
-      const count = mode === "organize" && organizeSideTab === "duplicates" && dedupeGroups.length > 0
+      const isActivePaged = q.id === current.active_queue_id && Boolean(current.jobs_paged);
+      const count = !isActivePaged && mode === "organize" && organizeSideTab === "duplicates" && dedupeGroups.length > 0
         ? dedupeGroups.reduce((sum, group) => sum + group.items.length, 0)
-        : qJobs.length;
+        : totalCount;
       const repairBusy = mode === "repair" && qJobs.some((job) => {
         const status = current.tab_repair_items?.[job.id]?.status;
         return status === "diagnosing" || status === "recovering";
       });
-      const encBusy = mode === "encode" && q.is_running && !q.is_paused
-        && qJobs.some((job) => ["encoding", "verifying", "publishing"].includes(job.status));
+      const hasActiveEncode = summary
+        ? summary.active_count > 0
+        : qJobs.some((job) => ["encoding", "verifying", "publishing"].includes(job.status));
+      const hasEncoding = summary
+        ? summary.encoding_count > 0
+        : qJobs.some((job) => job.status === "encoding");
+      const encBusy = mode === "encode" && q.is_running && !q.is_paused && hasActiveEncode;
       const busy = repairBusy || encBusy;
       const meta = MODE_META[mode];
       const progress = current.active_progress?.queue_id === q.id ? current.active_progress : null;
@@ -662,7 +785,7 @@ export function startApp() {
         hideDivider: currentPlatformView === "transcode"
           ? idx === activeIdx - 1
           : settingsTabOpen && currentPlatformView === "settings" && idx === queues.length - 1,
-        highlightIcon: mode === "encode" && (encBusy || qJobs.some((job) => job.status === "encoding")),
+        highlightIcon: mode === "encode" && (encBusy || hasEncoding),
         busy,
         count,
         progress: encBusy ? (computeDualProgressMetrics(q, qJobs, progress)?.totPct ?? 0) : null,
@@ -673,6 +796,7 @@ export function startApp() {
           if (snapshot && q.id !== snapshot.active_queue_id) {
             pendingActiveQueueId = q.id;
             snapshot.active_queue_id = q.id;
+            resetPagedCachesForSnapshot();
             rebuildSourceLookups();
             const qJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
             if (!selectedJobId || !qJobs.some((j) => j.id === selectedJobId)) {
@@ -683,10 +807,12 @@ export function startApp() {
             if (activeMode(q) === "organize") {
               loadOrganizeOverview(q.id, false);
             }
-            invoke("select_queue_tab", { queueId: q.id }).catch((err) => {
-              if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
-              showToast(String(err), "warn");
-            });
+            invoke("select_queue_tab", { queueId: q.id })
+              .then(() => { void refreshSnapshot(); })
+              .catch((err) => {
+                if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
+                showToast(String(err), "warn");
+              });
           } else {
             renderTabs();
           }
@@ -706,10 +832,12 @@ export function startApp() {
             }
             applySavedTabFilters(q.id);
             renderAll();
-            invoke("select_queue_tab", { queueId: q.id }).catch((err) => {
-              if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
-              showToast(String(err), "warn");
-            });
+            invoke("select_queue_tab", { queueId: q.id })
+              .then(() => { void refreshSnapshot(); })
+              .catch((err) => {
+                if (pendingActiveQueueId === q.id) pendingActiveQueueId = null;
+                showToast(String(err), "warn");
+              });
           } else {
             renderWorkspace();
             renderActionBar();
@@ -894,13 +1022,18 @@ export function startApp() {
       return;
     }
     const meta = activeTabMeta(q);
-    const totalBytes = jobs.reduce((sum, job) => sum + (job.input_bytes || 0), 0);
+    const summary = snapshot?.tab_job_summaries?.[q.id];
+    const isPaged = Boolean(snapshot?.jobs_paged && q.id === snapshot.active_queue_id && summary);
+    const totalCount = isPaged && summary ? summary.total_count : jobs.length;
+    const totalBytes = isPaged && summary
+      ? summary.total_bytes
+      : jobs.reduce((sum, job) => sum + (job.input_bytes || 0), 0);
     const probe = statsProgressByQueue.get(q.id);
     const statsLabel = probe && probe.done < probe.total ? `Analyzing stats ${probe.done}/${probe.total}… · ` : "";
     chromeState.lineage = {
       forwardedFrom: meta.forwarded_from,
-      source: meta.resource_source || `${jobs.length} attached resource${jobs.length === 1 ? "" : "s"}`,
-      summary: `${statsLabel}${MODE_META[activeMode(q)].fullLabel} · ${jobs.length} items · ${fmtBytes(totalBytes)}`,
+      source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
+      summary: `${statsLabel}${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,
     };
     renderStatsProgressBanner(q, jobs);
   }
@@ -965,12 +1098,49 @@ export function startApp() {
     }
   }
 
+  async function switchQueueModeOptimistic(q: QueueTab, nextMode: WorkspaceMode, showModeToast = false) {
+    const prevMode = activeMode(q);
+    if (prevMode === nextMode) return;
+    const t0 = performance.now();
+    pendingTabTypeByQueue.set(q.id, nextMode);
+    q.tab_type = nextMode;
+    sidebarMode = nextMode === "explore" || nextMode === "repair" ? "job" : "setup";
+    renderTabs();
+    renderActionBar();
+    renderWorkspace();
+    renderSidebar();
+    const optimisticRenderMs = performance.now() - t0;
+    if (nextMode === "organize") {
+      loadOrganizeOverview(q.id, false);
+    }
+    if (showModeToast) {
+      showToast(`Switched "${q.name}" to ${(MODE_META[nextMode] || MODE_META.encode).fullLabel} mode`, "info");
+    }
+    try {
+      const tIpc = performance.now();
+      await invoke("set_queue_tab_type", { queueId: q.id, tabType: nextMode });
+      console.log("[perf]", {
+        op: "switchQueueMode",
+        tab: q.name,
+        from: prevMode,
+        to: nextMode,
+        optimisticRenderMs: +optimisticRenderMs.toFixed(1),
+        ipcMs: +(performance.now() - tIpc).toFixed(1),
+      });
+    } catch (err) {
+      pendingTabTypeByQueue.delete(q.id);
+      q.tab_type = prevMode;
+      renderAll();
+      showToast(String(err), "warn");
+    }
+  }
+
   function renderEmptyState(q: QueueTab, mode: WorkspaceMode) {
     chromeState.emptyWorkspace = {
       queueName: q.name,
       mode,
       select: async (nextMode) => {
-        await invoke("set_queue_tab_type", { queueId: q.id, tabType: nextMode });
+        await switchQueueModeOptimistic(q, nextMode, false);
       },
     };
   }
@@ -3394,14 +3564,101 @@ export function startApp() {
     });
   }
 
+  function renderEncodeLoadMoreBar(q: QueueTab, cache: PagedJobsCache | null) {
+    const existing = $("encode-load-more-bar");
+    if (!cache || cache.items.length >= cache.totalCount) {
+      if (existing) existing.remove();
+      if (encodeLoadMoreObserver) {
+        encodeLoadMoreObserver.disconnect();
+        encodeLoadMoreObserver = null;
+      }
+      return;
+    }
+    const rowsEl = $("queue-rows");
+    if (!rowsEl || !rowsEl.parentElement) return;
+    let bar = existing;
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "encode-load-more-bar";
+      bar.className = "inline-row";
+      bar.style.cssText = "justify-content:space-between;padding:8px 12px;margin-top:8px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:12px;";
+      rowsEl.parentElement.appendChild(bar);
+    }
+    const remaining = Math.max(0, cache.totalCount - cache.items.length);
+    const step = Math.min(200, remaining);
+    bar.innerHTML = `
+      <span class="muted tabular-nums">Loaded <strong>${cache.items.length.toLocaleString()}</strong> of <strong>${cache.totalCount.toLocaleString()}</strong> videos (${fmtBytes(cache.totalBytes)}) · from SQLite cache</span>
+      <button type="button" id="btn-encode-load-more" class="btn btn-sm btn-secondary" ${cache.loading ? "disabled" : ""}>${cache.loading ? "Loading…" : `Load +${step} more`}</button>
+    `;
+    const loadNext = async () => {
+      if (cache.loading || cache.exhausted || cache.items.length >= cache.totalCount) return;
+      cache.loading = true;
+      renderEncodeLoadMoreBar(q, cache);
+      try {
+        const page = await invoke<TabJobsPage>("get_tab_jobs_page", {
+          queueId: q.id,
+          sortBy: "position",
+          sortDesc: false,
+          search: null,
+          offset: cache.items.length,
+          limit: 200,
+        });
+        const seen = new Set(cache.items.map((j) => j.id));
+        for (const it of page.items) {
+          if (!seen.has(it.id)) {
+            cache.items.push(it);
+            seen.add(it.id);
+          }
+        }
+        cache.totalCount = page.total_count;
+        cache.totalBytes = page.total_bytes;
+        if (page.items.length === 0 || cache.items.length >= page.total_count) {
+          cache.exhausted = true;
+        }
+        encodeRowsCache = null;
+      } catch (err) {
+        showToast(String(err), "warn");
+      } finally {
+        cache.loading = false;
+        const aq = activeQueue();
+        if (aq && aq.id === q.id && activeMode(aq) === "encode" && activeEncodeSubView(aq) === "list") {
+          renderQueueList(aq, activeQueueJobs());
+        }
+      }
+    };
+    queryHtml(bar, "#btn-encode-load-more")?.addEventListener("click", () => { void loadNext(); });
+    attachLoadMoreObserver(bar, () => { void loadNext(); }, true);
+  }
+
   function renderQueueList(q, allJobs) {
     persistActiveTabFiltersIfChanged(q);
+    const isPaged = Boolean(snapshot?.jobs_paged && q && q.id === snapshot.active_queue_id);
+    let encodeCache: PagedJobsCache | null = null;
+    if (isPaged && q) {
+      const key = `encode:${q.id}`;
+      encodeCache = pagedJobsByKey.get(key) || null;
+      if (!encodeCache) {
+        const summary = snapshot?.tab_job_summaries?.[q.id];
+        encodeCache = {
+          queueId: q.id,
+          sortBy: "position",
+          sortDesc: false,
+          search: "",
+          items: [...allJobs],
+          totalCount: summary ? summary.total_count : allJobs.length,
+          totalBytes: summary ? summary.total_bytes : allJobs.reduce((a, b) => a + (b.input_bytes || 0), 0),
+          loading: false,
+          exhausted: summary ? allJobs.length >= summary.total_count : true,
+        };
+        pagedJobsByKey.set(key, encodeCache);
+      }
+      allJobs = encodeCache.items;
+    }
     const searchMatcher = compileEncodeSearchMatcher();
     const useCompactList = allJobs.length >= 2500;
     const matchingJobs = allJobs.filter((job) => encodeFilterColumnMatch(job, searchMatcher));
     const jobs = useCompactList ? matchingJobs : sortEncodeJobs(matchingJobs);
 
-    const totalBytes = allJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
     const visibleBytes = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
     const checkedJobs = allJobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j));
     const checkedBytes = checkedJobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
@@ -3440,10 +3697,12 @@ export function startApp() {
     // filtering and progress ticks; only their visibility or changed cells move.
     if (useCompactList) {
       renderCompactEncodeList(q, allJobs, jobs);
+      renderEncodeLoadMoreBar(q, encodeCache);
       return;
     }
 
     renderEncodeRowsSurface(q, allJobs, jobs, false);
+    renderEncodeLoadMoreBar(q, encodeCache);
   }
 
   function renderCompactEncodeList(q, allJobs, visibleJobs) {
@@ -3560,7 +3819,7 @@ export function startApp() {
       target: encodeFilters.target !== "all", status: encodeFilters.status !== "all",
     };
 
-    const sortKey = `${encodeSort.col || ""}:${encodeSort.dir}`;
+    const sortKey = `${encodeSort.col || ""}:${encodeSort.dir}:${allJobs.length}`;
     const cacheMatches = encodeRowsCache?.snapshotJobs === snapshot?.jobs && encodeRowsCache.queueId === q.id && encodeRowsCache.compact === compact && encodeRowsCache.sortKey === sortKey;
     let rows: EncodeQueueRow[];
     if (cacheMatches) {
@@ -4864,12 +5123,21 @@ export function startApp() {
     const cacheStats = ov.hash_cache;
     const groups = currentSnapshot.tab_dedupe_groups[q.id] ?? [];
     const jobById = new Map<string, JobRecord>(jobs.map((j) => [j.id, j]));
+    const tabSummary = currentSnapshot.tab_job_summaries?.[q.id];
+    const isPaged = Boolean(currentSnapshot.jobs_paged && q.id === currentSnapshot.active_queue_id);
+    const totalTabCount = isPaged && tabSummary ? tabSummary.total_count : jobs.length;
+    const totalTabBytes = isPaged && tabSummary
+      ? tabSummary.total_bytes
+      : jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+    const totalDedupeGroups = isPaged
+      ? (currentSnapshot.dedupe_group_count ?? groups.length)
+      : groups.length;
 
     const dedupeProg = tabDedupeProgressByQueue.get(q.id);
     const dedupeStatus = dedupeScanning
       ? { text: `Running ${Math.round(dedupeProg?.pct || 0)}%`, cls: "is-running" }
-      : groups.length > 0
-        ? { text: `${groups.length} grp`, cls: "is-done" }
+      : totalDedupeGroups > 0
+        ? { text: `${totalDedupeGroups.toLocaleString()} grp`, cls: "is-done" }
         : tabDedupeCompletedQueues.has(q.id)
           ? { text: "Clean · 0", cls: "is-done" }
           : { text: "Not started", cls: "is-idle" };
@@ -4902,7 +5170,7 @@ export function startApp() {
           : { text: "Not started", cls: "is-idle" };
 
     const tabSideItems = [
-      { id: "largest", label: "Largest Files", statusText: `${jobs.length}`, statusCls: "is-idle" },
+      { id: "largest", label: "Largest Files", statusText: `${totalTabCount.toLocaleString()}`, statusCls: "is-idle" },
       { id: "duplicates", label: "Duplicates & Similar", statusText: dedupeStatus.text, statusCls: dedupeStatus.cls },
       { id: "watermarks", label: "Watermarks & Tags", statusText: ocrStatus.text, statusCls: ocrStatus.cls },
       { id: "faces", label: "People & Faces", statusText: faceStatus.text, statusCls: faceStatus.cls },
@@ -5013,79 +5281,229 @@ export function startApp() {
       return { start, end, html };
     };
     let mainHtml = "";
+    let onOrgLoadMore: (() => Promise<void>) | null = null;
+    const renderLoadMoreSentinel = (loaded: number, total: number, step: number, unit: string, loading: boolean) => {
+      if (loaded >= total) return "";
+      const nextStep = Math.min(step, total - loaded);
+      return `
+        <div id="org-load-more-sentinel" class="inline-row" style="justify-content:space-between;padding:8px 12px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:12px;">
+          <span class="muted tabular-nums">Loaded <strong>${loaded.toLocaleString()}</strong> of <strong>${total.toLocaleString()}</strong> ${unit} · from SQLite cache</span>
+          <button type="button" id="org-load-more-btn" class="btn btn-sm btn-secondary" ${loading ? "disabled" : ""}>${loading ? "Loading…" : `Load +${nextStep} more`}</button>
+        </div>
+      `;
+    };
 
     if (organizeSideTab === "largest") {
-      const sorted = [...jobs].sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
-      const maxBytes = sorted[0]?.input_bytes || 1;
-      const totalBytes = sorted.reduce((a, b) => a + (b.input_bytes || 0), 0);
-      const selectedTrashBytes = sorted.filter((j) => orgSel.has(j.id)).reduce((a, b) => a + (b.input_bytes || 0), 0);
-      const page = sorted.length > 200 ? renderOrgPager("largest", sorted.length, 100, "files") : { start: 0, end: sorted.length, html: "" };
-      const visibleSorted = sorted.slice(page.start, page.end);
+      let visibleSorted: JobRecord[] = [];
+      let totalFilesCount = jobs.length;
+      let totalBytes = 0;
+      let maxBytes = 1;
+      let rankOffset = 0;
+      let pagerHtml = "";
+      let sentinelHtml = "";
+      let isInitialLoading = false;
+
+      if (isPaged) {
+        const key = `org_largest:${q.id}`;
+        let cache = pagedJobsByKey.get(key);
+        const fetchNextLargest = async (targetCache: PagedJobsCache) => {
+          if (targetCache.loading || targetCache.exhausted) return;
+          targetCache.loading = true;
+          try {
+            const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
+              queueId: q.id,
+              sortBy: "size",
+              sortDesc: true,
+              search: null,
+              offset: targetCache.items.length,
+              limit: 100,
+            });
+            const seen = new Set(targetCache.items.map((j) => j.id));
+            for (const it of pageRes.items) {
+              if (!seen.has(it.id)) {
+                targetCache.items.push(it);
+                seen.add(it.id);
+              }
+            }
+            targetCache.totalCount = pageRes.total_count;
+            targetCache.totalBytes = pageRes.total_bytes;
+            if (pageRes.items.length === 0 || targetCache.items.length >= pageRes.total_count) {
+              targetCache.exhausted = true;
+            }
+          } catch (err) {
+            showToast(String(err), "warn");
+          } finally {
+            targetCache.loading = false;
+            const aq = activeQueue();
+            if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "largest") {
+              renderOrganizeView(aq, activeQueueJobs());
+            }
+          }
+        };
+        if (!cache) {
+          cache = {
+            queueId: q.id,
+            sortBy: "size",
+            sortDesc: true,
+            search: "",
+            items: [],
+            totalCount: totalTabCount,
+            totalBytes: totalTabBytes,
+            loading: false,
+            exhausted: false,
+          };
+          pagedJobsByKey.set(key, cache);
+          void fetchNextLargest(cache);
+        }
+        for (const it of cache.items) jobById.set(it.id, it);
+        visibleSorted = cache.items;
+        totalFilesCount = cache.totalCount;
+        totalBytes = cache.totalBytes;
+        maxBytes = cache.items[0]?.input_bytes || 1;
+        isInitialLoading = cache.items.length === 0 && cache.loading;
+        sentinelHtml = renderLoadMoreSentinel(cache.items.length, cache.totalCount, 100, "files", cache.loading);
+        onOrgLoadMore = () => fetchNextLargest(cache!);
+      } else {
+        const sorted = [...jobs].sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
+        maxBytes = sorted[0]?.input_bytes || 1;
+        totalBytes = sorted.reduce((a, b) => a + (b.input_bytes || 0), 0);
+        const page = sorted.length > 200 ? renderOrgPager("largest", sorted.length, 100, "files") : { start: 0, end: sorted.length, html: "" };
+        visibleSorted = sorted.slice(page.start, page.end);
+        rankOffset = page.start;
+        pagerHtml = page.html;
+      }
+
+      const selectedTrashBytes = computeOrgSelectedBytes(q.id, orgSel, jobById);
 
       mainHtml = `
         <div class="summary-hero-card">
           <div>
             <strong style="font-size:14px;">Largest Files in Collection · ${fmtBytes(totalBytes)} Total</strong>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Sorted largest first across all ${jobs.length.toLocaleString()} videos &amp; images in this tab. Preview, apply tags, forward big videos to compress, or move unwanted files to Trash.</div>
+            <div class="muted" style="font-size:12px;margin-top:3px;">Sorted largest first across all ${totalFilesCount.toLocaleString()} videos &amp; images in this tab. Preview, apply tags, forward big videos to compress, or move unwanted files to Trash.</div>
           </div>
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            ${orgSel.size > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Move ${orgSel.size} (${fmtBytes(selectedTrashBytes)}) to Trash</button>` : ""}
-            <button type="button" id="org-fwd-largest" class="btn btn-sm btn-primary" ${jobs.length === 0 ? "disabled" : ""}>Forward Videos → Transcode</button>
+            ${orgSel.size > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Move ${orgSel.size.toLocaleString()} (${fmtBytes(selectedTrashBytes)}) to Trash</button>` : ""}
+            <button type="button" id="org-fwd-largest" class="btn btn-sm btn-primary" ${totalFilesCount === 0 ? "disabled" : ""}>Forward Videos → Transcode</button>
           </div>
         </div>
-        ${page.html}
-        <div class="sidebar-panel-stack">
-          ${visibleSorted.map((j, idx) => {
-            const rank = page.start + idx + 1;
-            const name = jobFileName(j);
-            const info = jobVideoInfo(j);
-            const isImg = isImagePath(j.source_path);
-            const prot = isProtectedSource(j.source_path);
-            const tags = ov.job_tags?.[j.id] || [];
-            const pct = Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100));
-            const subLine = isImg ? "Photo / Image" : `${fmtDuration(info.dur)}${info.mbps > 0 ? ` · ${info.mbps} Mbps` : ""}`;
-            return `
-              <article class="org-largest-row ${selectedJobId === j.id ? "selected" : ""}" data-org-job-card="${escapeHtml(j.id)}">
-                <div class="org-size-fill" style="width:${pct}%"></div>
-                <div class="org-largest-inner">
-                  <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" ${orgSel.has(j.id) ? "checked" : ""} ${prot ? "disabled" : ""} />
-                  <div class="org-largest-meta">
-                    <div class="org-largest-line1">
-                      <span class="muted tabular-nums" style="font-size:11px;font-weight:700;flex-shrink:0;">#${rank}</span>
-                      <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
-                      <span class="badge" style="flex-shrink:0;">${isImg ? "Image" : escapeHtml(info.res)}</span>
-                      ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
-                      ${renderJobTagsHtml(j.id, tags, true)}
+        ${pagerHtml}
+        ${isInitialLoading ? `
+          <div class="setup-card" style="padding:20px;text-align:center;">
+            <strong style="font-size:13px;">Loading largest files from SQLite cache…</strong>
+          </div>
+        ` : `
+          <div class="sidebar-panel-stack">
+            ${visibleSorted.map((j, idx) => {
+              const rank = rankOffset + idx + 1;
+              const name = jobFileName(j);
+              const info = jobVideoInfo(j);
+              const isImg = isImagePath(j.source_path);
+              const prot = isProtectedSource(j.source_path);
+              const tags = ov.job_tags?.[j.id] || [];
+              const pct = Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100));
+              const subLine = isImg ? "Photo / Image" : `${fmtDuration(info.dur)}${info.mbps > 0 ? ` · ${info.mbps} Mbps` : ""}`;
+              return `
+                <article class="org-largest-row ${selectedJobId === j.id ? "selected" : ""}" data-org-job-card="${escapeHtml(j.id)}">
+                  <div class="org-size-fill" style="width:${pct}%"></div>
+                  <div class="org-largest-inner">
+                    <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} ${prot ? "disabled" : ""} />
+                    <div class="org-largest-meta">
+                      <div class="org-largest-line1">
+                        <span class="muted tabular-nums" style="font-size:11px;font-weight:700;flex-shrink:0;">#${rank}</span>
+                        <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
+                        <span class="badge" style="flex-shrink:0;">${isImg ? "Image" : escapeHtml(info.res)}</span>
+                        ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
+                        ${renderJobTagsHtml(j.id, tags, true)}
+                      </div>
+                      <div class="mono muted truncate" style="font-size:11px;" title="${escapeHtml(j.source_path)}">${escapeHtml(j.source_path)}</div>
                     </div>
-                    <div class="mono muted truncate" style="font-size:11px;" title="${escapeHtml(j.source_path)}">${escapeHtml(j.source_path)}</div>
-                  </div>
-                  <div class="org-largest-right">
-                    <div class="org-largest-stats">
-                      <div style="font-size:13px;font-weight:700;">${fmtBytes(j.input_bytes)}</div>
-                      <div class="muted" style="font-size:11px;">${escapeHtml(subLine)}</div>
+                    <div class="org-largest-right">
+                      <div class="org-largest-stats">
+                        <div style="font-size:13px;font-weight:700;">${fmtBytes(j.input_bytes)}</div>
+                        <div class="muted" style="font-size:11px;">${escapeHtml(subLine)}</div>
+                      </div>
+                      <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
                     </div>
-                    <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
                   </div>
-                </div>
-              </article>
-            `;
-          }).join("")}
-        </div>
-        ${page.html}
+                </article>
+              `;
+            }).join("")}
+          </div>
+        `}
+        ${pagerHtml}
+        ${sentinelHtml}
       `;
     } else if (organizeSideTab === "duplicates") {
-      const redundant = groups
+      let activeGroups = groups;
+      let totalGroupsCount = groups.length;
+      let recommendedCount = groups
         .filter((g) => String(g.match_type || "").startsWith("Exact"))
         .flatMap((g) => g.items)
-        .filter((i) => i.role === "trash" && !i.trashed);
+        .filter((i) => i.role === "trash" && !i.trashed).length;
+      let sentinelHtml = "";
+
+      if (isPaged) {
+        if (!pagedDedupeCache || pagedDedupeCache.queueId !== q.id) {
+          pagedDedupeCache = {
+            queueId: q.id,
+            groups: [...groups],
+            totalGroups: currentSnapshot.dedupe_group_count ?? groups.length,
+            recommendedCount: currentSnapshot.dedupe_recommended_count ?? recommendedCount,
+            recommendedBytes: currentSnapshot.dedupe_recommended_bytes ?? 0,
+            loading: false,
+            exhausted: groups.length >= (currentSnapshot.dedupe_group_count ?? groups.length),
+          };
+        }
+        const dCache = pagedDedupeCache;
+        activeGroups = dCache.groups;
+        totalGroupsCount = dCache.totalGroups;
+        recommendedCount = dCache.recommendedCount;
+        const fetchNextDedupe = async () => {
+          if (dCache.loading || dCache.exhausted) return;
+          dCache.loading = true;
+          const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
+          if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+          try {
+            const pageRes = await invoke<TabDedupePage>("get_tab_dedupe_page", {
+              queueId: q.id,
+              offset: dCache.groups.length,
+              limit: 50,
+            });
+            const seen = new Set(dCache.groups.map((g) => g.id));
+            for (const g of pageRes.groups) {
+              if (!seen.has(g.id)) {
+                dCache.groups.push(g);
+                seen.add(g.id);
+              }
+            }
+            dCache.totalGroups = pageRes.total_groups;
+            dCache.recommendedCount = pageRes.recommended_count;
+            dCache.recommendedBytes = pageRes.recommended_bytes;
+            if (pageRes.groups.length === 0 || dCache.groups.length >= pageRes.total_groups) {
+              dCache.exhausted = true;
+            }
+          } catch (err) {
+            showToast(String(err), "warn");
+          } finally {
+            dCache.loading = false;
+            const aq = activeQueue();
+            if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "duplicates") {
+              renderOrganizeView(aq, activeQueueJobs());
+            }
+          }
+        };
+        sentinelHtml = renderLoadMoreSentinel(dCache.groups.length, dCache.totalGroups, 50, "duplicate groups", dCache.loading);
+        onOrgLoadMore = fetchNextDedupe;
+      }
+
       const selectedCount = orgSel.size;
-      const selectedBytes = Array.from(orgSel).reduce((acc, jid) => acc + (jobById.get(jid)?.input_bytes || 0), 0);
+      const selectedBytes = computeOrgSelectedBytes(q.id, orgSel, jobById);
 
       mainHtml = `
         <div class="org-cache-bar">
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
             <strong>SQLite Hash Cache:</strong>
-            <span class="tabular-nums">${cacheStats.entry_count || 0} files cached · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed · ${fmtBytes(cacheStats.cache_bytes_estimate || 0)} cache DB</span>
+            <span class="tabular-nums">${(cacheStats.entry_count || 0).toLocaleString()} files cached · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed · ${fmtBytes(cacheStats.cache_bytes_estimate || 0)} cache DB</span>
           </div>
           <div class="inline-row" style="gap:8px;">
             <button type="button" id="org-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""}>Delete Hash Cache</button>
@@ -5093,13 +5511,13 @@ export function startApp() {
         </div>
         <div class="summary-hero-card">
           <div>
-            <strong style="font-size:14px;">${groups.length} Exact / Similar Group${groups.length === 1 ? "" : "s"}</strong>
+            <strong style="font-size:14px;">${totalGroupsCount.toLocaleString()} Exact / Similar Group${totalGroupsCount === 1 ? "" : "s"}</strong>
             <div class="muted" style="font-size:12px;margin-top:3px;">Uses cached BLAKE3/SHA-256 + perceptual frame/image hashes in SQLite. Exact copies can be bulk-selected safely; visually similar clips require manual review before Trashing.</div>
           </div>
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            <button type="button" id="btn-tab-dedupe-scan" class="btn btn-sm btn-secondary" ${dedupeScanning || jobs.length < 2 ? "disabled" : ""}>${dedupeScanning ? `Scanning (${Math.round(dedupeProg?.pct || 0)}%)…` : "Scan Duplicates & Similar"}</button>
-            ${redundant.length > 0 ? `<button type="button" id="org-select-redundant" class="btn btn-sm btn-secondary">Select Recommended (${redundant.length})</button>` : ""}
-            ${selectedCount > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Review Trash (${selectedCount} · ${fmtBytes(selectedBytes)})</button>` : ""}
+            <button type="button" id="btn-tab-dedupe-scan" class="btn btn-sm btn-secondary" ${dedupeScanning || totalTabCount < 2 ? "disabled" : ""}>${dedupeScanning ? `Scanning (${Math.round(dedupeProg?.pct || 0)}%)…` : "Scan Duplicates & Similar"}</button>
+            ${recommendedCount > 0 ? `<button type="button" id="org-select-redundant" class="btn btn-sm btn-secondary">Select Recommended (${recommendedCount.toLocaleString()})</button>` : ""}
+            ${selectedCount > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Review Trash (${selectedCount.toLocaleString()} · ${fmtBytes(selectedBytes)})</button>` : ""}
           </div>
         </div>
         ${dedupeScanning ? `
@@ -5114,14 +5532,16 @@ export function startApp() {
             <div id="org-dedupe-prog-file" class="mono muted truncate" style="font-size:11px;">${escapeHtml(dedupeProg?.current_file || "Preparing…")}</div>
           </div>
         ` : ""}
-        ${groups.length === 0 ? `
+        ${totalGroupsCount === 0 ? `
           <div class="setup-card" style="padding:24px;text-align:center;">
-            <strong style="font-size:13px;">${jobs.length < 2 ? "Attach at least 2 videos or images to find duplicates" : "No exact or similar duplicates computed yet (or every file is unique)"}</strong>
+            <strong style="font-size:13px;">${totalTabCount < 2 ? "Attach at least 2 videos or images to find duplicates" : "No exact or similar duplicates computed yet (or every file is unique)"}</strong>
             <p class="muted" style="font-size:12px;margin:4px 0 0;">Click <strong>Scan Duplicates &amp; Similar</strong> above. File hashes are stored in SQLite so future scans skip re-hashing unchanged files.</p>
           </div>
         ` : (() => {
-          const dupPage = groups.length > 100 ? renderOrgPager("duplicates", groups.length, 50, "groups") : { start: 0, end: groups.length, html: "" };
-          const visibleGroups = groups.slice(dupPage.start, dupPage.end);
+          const dupPage = !isPaged && activeGroups.length > 100
+            ? renderOrgPager("duplicates", activeGroups.length, 50, "groups")
+            : { start: 0, end: activeGroups.length, html: "" };
+          const visibleGroups = activeGroups.slice(dupPage.start, dupPage.end);
           return `${dupPage.html}<div class="sidebar-panel-stack">
           ${visibleGroups.map((g) => {
             const isExact = String(g.match_type || "").startsWith("Exact");
@@ -5141,7 +5561,7 @@ export function startApp() {
                   return `
                     <div class="dedupe-member-row ${it.trashed ? "trashed" : ""}">
                       <div class="inline-row min-w-0" style="gap:10px;flex:1;">
-                        <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(it.job_id)}" ${checked ? "checked" : ""} ${it.trashed || prot ? "disabled" : ""} />
+                        <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(it.job_id)}" data-org-del-bytes="${it.input_bytes || 0}" ${checked ? "checked" : ""} ${it.trashed || prot ? "disabled" : ""} />
                         <div class="min-w-0" style="flex:1;">
                           <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
                             <strong style="font-size:12.5px;">${escapeHtml(it.name)}</strong>
@@ -5165,13 +5585,72 @@ export function startApp() {
             </section>
           `;
           }).join("")}
-        </div>${dupPage.html}`;
+        </div>${dupPage.html}${sentinelHtml}`;
         })()}
       `;
     } else if (organizeSideTab === "watermarks") {
       const hits = ov.ocr_detections || [];
+      let wmSourceJobs = jobs;
+      let wmSentinelHtml = "";
+      if (isPaged) {
+        const key = `org_watermarks:${q.id}`;
+        let wmCache = pagedJobsByKey.get(key);
+        if (!wmCache) {
+          wmCache = {
+            queueId: q.id,
+            sortBy: "position",
+            sortDesc: false,
+            search: "",
+            items: [...jobs],
+            totalCount: totalTabCount,
+            totalBytes: totalTabBytes,
+            loading: false,
+            exhausted: jobs.length >= totalTabCount,
+          };
+          pagedJobsByKey.set(key, wmCache);
+        }
+        for (const it of wmCache.items) jobById.set(it.id, it);
+        wmSourceJobs = wmCache.items;
+        const fetchNextWm = async () => {
+          if (wmCache!.loading || wmCache!.exhausted) return;
+          wmCache!.loading = true;
+          const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
+          if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+          try {
+            const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
+              queueId: q.id,
+              sortBy: "position",
+              sortDesc: false,
+              search: null,
+              offset: wmCache!.items.length,
+              limit: 100,
+            });
+            const seen = new Set(wmCache!.items.map((j) => j.id));
+            for (const it of pageRes.items) {
+              if (!seen.has(it.id)) {
+                wmCache!.items.push(it);
+                seen.add(it.id);
+              }
+            }
+            wmCache!.totalCount = pageRes.total_count;
+            if (pageRes.items.length === 0 || wmCache!.items.length >= pageRes.total_count) {
+              wmCache!.exhausted = true;
+            }
+          } catch (err) {
+            showToast(String(err), "warn");
+          } finally {
+            wmCache!.loading = false;
+            const aq = activeQueue();
+            if (aq && aq.id === q.id && activeMode(aq) === "organize" && organizeSideTab === "watermarks") {
+              renderOrganizeView(aq, activeQueueJobs());
+            }
+          }
+        };
+        wmSentinelHtml = renderLoadMoreSentinel(wmCache.items.length, wmCache.totalCount, 100, "files", wmCache.loading);
+        onOrgLoadMore = fetchNextWm;
+      }
       const jobByPath = new Map();
-      for (const j of jobs) jobByPath.set(j.source_path, j);
+      for (const j of wmSourceJobs) jobByPath.set(j.source_path, j);
 
       mainHtml = `
         <div class="summary-hero-card">
@@ -5180,7 +5659,7 @@ export function startApp() {
             <div class="muted" style="font-size:12px;margin-top:3px;">Scans corner &amp; frame regions on videos and images to extract channel handles, watermarks, and studio overlays into searchable SQLite tags.</div>
           </div>
           <div class="inline-row" style="gap:8px;">
-            <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${ocrScanning || jobs.length === 0 ? "disabled" : ""}>${ocrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
+            <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${ocrScanning || totalTabCount === 0 ? "disabled" : ""}>${ocrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
           </div>
         </div>
         ${hits.length > 0 ? `
@@ -5188,7 +5667,7 @@ export function startApp() {
             <span class="setup-kicker">Detected Watermarks &amp; Text (${hits.length})</span>
             <div class="sidebar-panel-stack" style="gap:8px;">
               ${hits.map((h) => {
-                const matchedJob = jobByPath.get(h.path) || jobs.find((x) => h.path.endsWith("/" + jobFileName(x)));
+                const matchedJob = jobByPath.get(h.path) || wmSourceJobs.find((x) => h.path.endsWith("/" + jobFileName(x)));
                 const suggested = h.suggested_creator_tag || h.normalized_text || h.raw_text;
                 return `
                   <div class="dedupe-member-row">
@@ -5217,21 +5696,23 @@ export function startApp() {
         `}
         <div class="setup-card">
           <div class="setup-row-between" style="flex-wrap:wrap;gap:8px;">
-            <span class="setup-kicker" style="margin:0;">Collection Files &amp; Tags (${jobs.length})</span>
+            <span class="setup-kicker" style="margin:0;">Collection Files &amp; Tags (${totalTabCount.toLocaleString()})</span>
             <div class="inline-row" style="gap:6px;">
               <input type="text" id="org-batch-tag-input" class="compact-sel" placeholder="Tag all / selected…" style="min-width:160px;" />
               <button type="button" id="org-batch-tag-btn" class="btn btn-sm btn-secondary">Apply Tag</button>
             </div>
           </div>
           ${(() => {
-            const wmPage = jobs.length > 200 ? renderOrgPager("watermarks", jobs.length, 100, "files") : { start: 0, end: jobs.length, html: "" };
-            const visibleWmJobs = jobs.slice(wmPage.start, wmPage.end);
+            const wmPage = !isPaged && wmSourceJobs.length > 200
+              ? renderOrgPager("watermarks", wmSourceJobs.length, 100, "files")
+              : { start: 0, end: wmSourceJobs.length, html: "" };
+            const visibleWmJobs = wmSourceJobs.slice(wmPage.start, wmPage.end);
             return `${wmPage.html}<div class="sidebar-panel-stack" style="gap:6px;margin-top:8px;">
             ${visibleWmJobs.map((j) => `
               <div class="inline-row" style="justify-content:space-between;padding:8px 10px;border-radius:9px;background:var(--surface-2);border:1px solid var(--border);gap:10px;">
                 <div class="min-w-0" style="flex:1;">
                   <div class="inline-row" style="gap:6px;">
-                    <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" ${orgSel.has(j.id) ? "checked" : ""} />
+                    <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} />
                     <strong style="font-size:12.5px;" class="truncate">${escapeHtml(jobFileName(j))}</strong>
                   </div>
                   ${renderJobTagsHtml(j.id, ov.job_tags?.[j.id] || [])}
@@ -5239,7 +5720,7 @@ export function startApp() {
                 <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
               </div>
             `).join("")}
-          </div>${wmPage.html}`;
+          </div>${wmPage.html}${wmSentinelHtml}`;
           })()}
         </div>
       `;
@@ -5365,6 +5846,16 @@ export function startApp() {
 
     tabPane.innerHTML = mainHtml;
 
+    const orgSentinel = queryHtml(tabPane, "#org-load-more-sentinel");
+    if (orgSentinel && onOrgLoadMore) {
+      const triggerMore = onOrgLoadMore;
+      queryHtml(tabPane, "#org-load-more-btn")?.addEventListener("click", () => { void triggerMore(); });
+      attachLoadMoreObserver(orgSentinel, () => { void triggerMore(); }, false);
+    } else if (activeLoadMoreObserver) {
+      activeLoadMoreObserver.disconnect();
+      activeLoadMoreObserver = null;
+    }
+
     queryHtmlAll(tabPane, "[data-org-page]").forEach((btn) => {
       btn.onclick = () => {
         const spec = btn.getAttribute("data-org-page") || "";
@@ -5382,9 +5873,21 @@ export function startApp() {
     queryHtmlAll(el, ".org-del-chk").forEach((chk) => {
       chk.onchange = () => {
         const jid = chk.getAttribute("data-org-del-id");
+        if (!jid) return;
         const s = getOrgSelectedSet(q.id);
-        if (chk.checked) s.add(jid);
-        else s.delete(jid);
+        const itemBytesMap = getOrgItemBytesMap(q.id);
+        const rawBytes = Number(chk.getAttribute("data-org-del-bytes") || 0);
+        const knownBytes = jobById.get(jid)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(jid) || 0));
+        if (knownBytes > 0) itemBytesMap.set(jid, knownBytes);
+        const curBulk = orgBulkBytesByQueue.get(q.id);
+        if (chk.checked) {
+          s.add(jid);
+          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, curBulk + knownBytes);
+        } else {
+          s.delete(jid);
+          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - knownBytes));
+        }
+        if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
         renderOrganizeView(q, jobs);
         renderActionBar();
       };
@@ -5437,16 +5940,28 @@ export function startApp() {
 
     queryHtml(el, "#org-trash-selected")?.addEventListener("click", () => trashOrgSelected(q));
 
-    queryHtml(el, "#org-select-redundant")?.addEventListener("click", () => {
+    queryHtml(el, "#org-select-redundant")?.addEventListener("click", async () => {
       const s = getOrgSelectedSet(q.id);
-      groups
-        .filter((g) => String(g.match_type || "").startsWith("Exact"))
-        .flatMap((g) => g.items)
-        .filter((i) => i.role === "trash" && !i.trashed)
-        .forEach((i) => {
-          const j = jobById.get(i.job_id);
-          if (j && !isProtectedSource(j.source_path)) s.add(i.job_id);
-        });
+      if (isPaged) {
+        try {
+          const [ids, totalBytes] = await invoke<[string[], number]>("get_tab_dedupe_recommended_ids", { queueId: q.id });
+          s.clear();
+          ids.forEach((id) => s.add(id));
+          orgBulkBytesByQueue.set(q.id, totalBytes);
+        } catch (err) {
+          showToast(String(err), "warn");
+          return;
+        }
+      } else {
+        groups
+          .filter((g) => String(g.match_type || "").startsWith("Exact"))
+          .flatMap((g) => g.items)
+          .filter((i) => i.role === "trash" && !i.trashed)
+          .forEach((i) => {
+            const j = jobById.get(i.job_id);
+            if (j && !isProtectedSource(j.source_path)) s.add(i.job_id);
+          });
+      }
       renderOrganizeView(q, jobs);
       renderActionBar();
     });
@@ -6229,7 +6744,13 @@ export function startApp() {
     let selectedNewMode = destMode;
     const defaultNewName = (m: string) => m === "encode" ? `${q.name} · Compress` : m === "repair" ? `${q.name} · Repair` : m === "organize" ? `${q.name} · Organize` : `${q.name} · Explore`;
     const tabJobCounts = new Map<string, number>();
-    for (const j of snapshot.jobs) tabJobCounts.set(j.queue_id, (tabJobCounts.get(j.queue_id) || 0) + 1);
+    if (snapshot.tab_job_summaries) {
+      for (const [qid, sum] of Object.entries(snapshot.tab_job_summaries)) {
+        tabJobCounts.set(qid, sum.total_count);
+      }
+    } else {
+      for (const j of snapshot.jobs) tabJobCounts.set(j.queue_id, (tabJobCounts.get(j.queue_id) || 0) + 1);
+    }
 
     const wrap = document.createElement("div");
     wrap.className = "sidebar-panel-stack";
@@ -7317,8 +7838,12 @@ export function startApp() {
         try {
           const res = await invoke<TrashBatchResult>("execute_tab_trash_plan", { planId: plan.plan_id });
           for (const o of res.outcomes || []) {
-            if (o.moved) selSet.delete(o.item_id);
+            if (o.moved) {
+              selSet.delete(o.item_id);
+              orgItemBytesByQueue.get(q.id)?.delete(o.item_id);
+            }
           }
+          orgBulkBytesByQueue.delete(q.id);
           const firstErr = (res.outcomes || []).find((o) => !o.moved && o.error)?.error;
           if (res.moved_count > 0) {
             showToast(
@@ -7579,14 +8104,12 @@ export function startApp() {
   $<HTMLButtonElement>("sidebar-tab-job").onclick = () => { sidebarMode = "job"; renderSidebar(); };
 
   queryHtmlAll(document, "#tab-mode-switcher .tab-mode-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const q = activeQueue();
       if (!q) return;
       const nextMode = btn.getAttribute("data-tab-mode");
       if (!nextMode || !isWorkspaceMode(nextMode) || activeMode(q) === nextMode) return;
-      sidebarMode = nextMode === "explore" || nextMode === "repair" ? "job" : "setup";
-      await invoke("set_queue_tab_type", { queueId: q.id, tabType: nextMode });
-      showToast(`Switched "${q.name}" to ${(MODE_META[nextMode] || MODE_META.encode).fullLabel} mode`, "info");
+      void switchQueueModeOptimistic(q, nextMode, true);
     });
   });
 
