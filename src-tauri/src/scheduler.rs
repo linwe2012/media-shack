@@ -713,6 +713,7 @@ impl Scheduler {
         let previews_for_cb = self.previews.clone();
         let sink_arc = self.event_sink.clone();
         let preview_pipe_dir = self.previews.preview_dir.clone();
+        let encode_started = std::time::Instant::now();
 
         let outcome = run_ffmpeg_attempt_with_pid(RunEncodeParams {
             ffmpeg_path: &ffmpeg_path,
@@ -819,6 +820,7 @@ impl Scheduler {
                 partial_path,
                 diagnostics,
             } => {
+                job.encode_elapsed_secs = Some(encode_started.elapsed().as_secs_f64());
                 let _ = self.db.record_attempt_finish(&attempt_id, Some(0), "encoded");
                 self.verify_and_publish(
                     &mut queue,

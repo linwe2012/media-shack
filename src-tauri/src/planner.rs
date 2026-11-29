@@ -1300,8 +1300,8 @@ pub fn resolve_destination_path_with_config(
 
     let input_canon = input_path.canonicalize().ok();
 
-    for n in 1u32..10_000 {
-        let file_name = if n == 1 {
+    for n in 0u32..10_000 {
+        let file_name = if n == 0 {
             format!("{base_name}.{ext}")
         } else {
             format!("{base_name} ({n}).{ext}")

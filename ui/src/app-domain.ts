@@ -103,6 +103,7 @@ export interface JobRecord {
   min_savings_mb: number;
   tool_versions: string | null;
   current_attempt_id: string | null;
+  encode_elapsed_secs?: number | null;
   created_at: number;
   updated_at: number;
   completed_at: number | null;

@@ -164,6 +164,7 @@ impl Database {
                     min_savings_pct REAL NOT NULL DEFAULT 15.0,
                     tool_versions TEXT,
                     current_attempt_id TEXT,
+                    encode_elapsed_secs REAL,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
                     completed_at INTEGER
@@ -647,6 +648,19 @@ impl Database {
             )
             .map_err(|e| format!("Schema reconcile job min_savings_mb failed: {e}"))?;
         }
+        let has_job_encode_elapsed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'encode_elapsed_secs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_job_encode_elapsed == 0 {
+            conn.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN encode_elapsed_secs REAL;",
+            )
+            .map_err(|e| format!("Schema reconcile job encode_elapsed_secs failed: {e}"))?;
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS repair_sessions (
                  queue_id TEXT PRIMARY KEY REFERENCES queues(id) ON DELETE CASCADE,
@@ -1102,7 +1116,8 @@ impl Database {
                          WHERE pi.job_id = jobs.id
                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
                          ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb
+                        min_savings_mb,
+                        encode_elapsed_secs
                  FROM jobs WHERE queue_id = ?1 ORDER BY position ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -1135,7 +1150,8 @@ impl Database {
                          WHERE pi.job_id = jobs.id
                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
                          ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb
+                        min_savings_mb,
+                        encode_elapsed_secs
                  FROM jobs ORDER BY queue_id ASC, position ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -1168,7 +1184,8 @@ impl Database {
                          WHERE pi.job_id = jobs.id
                            AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
                          ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
-                        min_savings_mb
+                        min_savings_mb,
+                        encode_elapsed_secs
                  FROM jobs WHERE id = ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -1193,6 +1210,7 @@ impl Database {
                 let staged_raw: Option<String> = r.get(36)?;
                 let staged_sz_raw: Option<i64> = r.get(37)?;
                 let min_savings_mb: f64 = r.get::<_, Option<f64>>(38)?.unwrap_or(0.0);
+                let encode_elapsed_secs: Option<f64> = r.get(39)?;
                 let staged_fs_len = staged_raw
                     .as_deref()
                     .and_then(|p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()));
@@ -1249,6 +1267,7 @@ impl Database {
                     min_savings_mb,
                     tool_versions: r.get(28)?,
                     current_attempt_id: r.get(29)?,
+                    encode_elapsed_secs,
                     created_at: r.get(30)?,
                     updated_at: r.get(31)?,
                     completed_at: r.get(32)?,
@@ -1300,14 +1319,14 @@ impl Database {
                 probe_json, plan_json, input_bytes, output_bytes, error_stage,
                 error_message, diagnostics, cleanup_policy, cleanup_outcome,
                 cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
-                min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, created_at,
+                min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, encode_elapsed_secs, created_at,
                 updated_at, completed_at, output_fingerprint_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
                 ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-                ?33, ?34, ?35, ?36, ?37
+                ?33, ?34, ?35, ?36, ?37, ?38
             )
             ON CONFLICT(id) DO UPDATE SET
                 queue_id = excluded.queue_id,
@@ -1342,6 +1361,7 @@ impl Database {
                 min_savings_mb = excluded.min_savings_mb,
                 tool_versions = excluded.tool_versions,
                 current_attempt_id = excluded.current_attempt_id,
+                encode_elapsed_secs = excluded.encode_elapsed_secs,
                 updated_at = excluded.updated_at,
                 completed_at = excluded.completed_at,
                 output_fingerprint_json = excluded.output_fingerprint_json",
@@ -1379,6 +1399,7 @@ impl Database {
                 j.min_savings_mb,
                 j.tool_versions,
                 j.current_attempt_id,
+                j.encode_elapsed_secs,
                 j.created_at,
                 j.updated_at,
                 j.completed_at,

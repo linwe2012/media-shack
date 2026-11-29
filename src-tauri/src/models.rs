@@ -166,13 +166,7 @@ impl EncodeRecipe {
     pub fn filename_tag(&self) -> String {
         match self.family {
             PresetFamily::Remux => "remux".to_string(),
-            PresetFamily::Archive => {
-                let v = match self.variant {
-                    PresetVariant::Best => "best",
-                    PresetVariant::Balanced => "balanced",
-                };
-                format!("archive-{}.{}", v, self.codec.short_tag())
-            }
+            PresetFamily::Archive => self.codec.short_tag().to_string(),
         }
     }
 }
@@ -747,6 +741,8 @@ pub struct JobRecord {
     pub min_savings_mb: f64,
     pub tool_versions: Option<String>,
     pub current_attempt_id: Option<String>,
+    #[serde(default)]
+    pub encode_elapsed_secs: Option<f64>,
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,

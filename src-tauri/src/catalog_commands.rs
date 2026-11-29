@@ -914,6 +914,7 @@ pub fn transcode_enqueue_from_catalog(
             min_savings_mb: q.min_savings_mb,
             tool_versions: None,
             current_attempt_id: None,
+            encode_elapsed_secs: None,
             created_at: now,
             updated_at: now,
             completed_at: None,

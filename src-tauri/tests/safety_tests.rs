@@ -94,6 +94,7 @@ fn make_job(
         min_savings_mb: 0.0,
         tool_versions: None,
         current_attempt_id: None,
+        encode_elapsed_secs: None,
         created_at: 0,
         updated_at: 0,
         completed_at: None,

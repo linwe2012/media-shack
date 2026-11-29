@@ -224,8 +224,8 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 34, file: 315, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 165, actions: 112 };
-  const QUEUE_COL_DEFAULTS = { chk: 34, rank: 76, video: 280, recipe: 185, source: 92, compression: 195, status: 165, actions: 140 };
+  const ENCODE_COL_DEFAULTS = { chk: 34, file: 300, codec: 86, res: 100, duration: 86, size: 96, bitrate: 102, status: 185, actions: 185 };
+  const QUEUE_COL_DEFAULTS = { chk: 34, rank: 76, video: 270, recipe: 180, source: 92, compression: 205, status: 175, actions: 195 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -306,6 +306,53 @@ export function startApp() {
     if (!out || out <= 0) return "—";
     const pct = Math.round((1 - out / inp) * 100);
     return `${(inp / out).toFixed(2)}:1 · ${pct}% smaller`;
+  }
+
+  function fmtEncodeTime(job: JobRecord): string {
+    const secs = job.encode_elapsed_secs;
+    if (secs === null || secs === undefined || !Number.isFinite(secs) || secs < 0) return "";
+    return secs < 60 ? `${secs.toFixed(1)}s` : fmtDuration(secs);
+  }
+
+  async function requeueJobsWithCurrentSetup(q: QueueTab, jobIds: string[]) {
+    if (!jobIds.length) return;
+    try {
+      const resp = await invoke<StartQueueResponse>("enqueue_jobs", {
+        queueId: q.id,
+        jobIds,
+        startNow: true,
+        consentConfirmed: null,
+      });
+      if (resp && resp.requires_cleanup_consent) {
+        openEnqueueConsentModal(q, resp, jobIds);
+      } else {
+        jobIds.forEach((id) => {
+          checkedJobIds.delete(id);
+          queueCheckedIds.delete(id);
+        });
+        showToast(
+          `Added ${jobIds.length} video${jobIds.length === 1 ? "" : "s"} to the Encode Queue with current setup.`,
+          "success"
+        );
+      }
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  }
+
+  async function replaceOriginalWithCompletedJob(job: JobRecord) {
+    const srcName = job.source_path.split(/[\\/]/).pop() || jobFileName(job);
+    const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
+    const ok = window.confirm(
+      `Replace original "${srcName}" with encoded "${destName}"?\n\nThe original file will be moved to Trash and this output will become the replacement in the original folder.`
+    );
+    if (!ok) return;
+    try {
+      await invoke("replace_original_with_completed_output", { jobId: job.id });
+      showToast(`Replaced original "${srcName}" with "${destName}".`, "success");
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
   }
 
   function jobFileName(j: JobRecord): string {
@@ -659,8 +706,8 @@ export function startApp() {
 
   function updateEncodeStartControl(jobs: JobRecord[]) {
     const selected = jobs.filter((job) => checkedJobIds.has(job.id) && isEncodeSelectableJob(job));
-    const ready = selected.filter((job) => job.plan?.is_ready).length;
-    const probing = selected.filter((job) => !job.plan).length;
+    const ready = selected.filter((job) => job.plan?.is_ready || ["completed", "below_savings_target"].includes(job.status)).length;
+    const probing = selected.filter((job) => !job.plan && !["completed", "below_savings_target"].includes(job.status)).length;
     return {
       startDisabled: ready === 0,
       startLabel: ready > 0
@@ -1137,7 +1184,9 @@ export function startApp() {
   }
 
   function isEncodeSelectableJob(j) {
-    return !isQueuedJob(j) && ["listed", "canceled"].includes(j.status) && !j.error_message;
+    if (!j || j.error_message) return false;
+    if (["completed", "below_savings_target"].includes(j.status)) return true;
+    return !isQueuedJob(j) && ["listed", "canceled"].includes(j.status);
   }
 
   function renderQueueBadges() {
@@ -2375,7 +2424,11 @@ export function startApp() {
     let rowStatus = statusLabel(updatedJob.status);
     let statusClass = "";
     if (progress) rowStatus = "Encoding";
-    else if (updatedJob.status === "completed" && knownOut > 0) { rowStatus = `Done ${fmtRatio(updatedJob.input_bytes, knownOut)} · ${fmtBytes(knownOut)}`; statusClass = "ok"; }
+    else if (updatedJob.status === "completed" && knownOut > 0) {
+      const timeStr = fmtEncodeTime(updatedJob);
+      rowStatus = `Done ${fmtRatio(updatedJob.input_bytes, knownOut)} · ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`;
+      statusClass = "ok";
+    }
     else if (["verifying", "publishing", "ready", "queued"].includes(updatedJob.status)) statusClass = "active";
     else if (info.isPendingStats) rowStatus = "Computing stats…";
     else if (selectedStatus) { rowStatus = checkedJobIds.has(updatedJob.id) ? "Selected" : "Ready"; statusClass = checkedJobIds.has(updatedJob.id) ? "active" : ""; }
@@ -2785,7 +2838,8 @@ export function startApp() {
       let statusClass = "";
       if (progressEvent) status = "Encoding";
       else if (job.status === "completed" && knownOut > 0) {
-        status = `Done ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}`;
+        const timeStr = fmtEncodeTime(job);
+        status = `Done ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`;
         statusClass = "ok";
       } else if (["verifying", "publishing", "ready", "queued"].includes(job.status)) {
         statusClass = "active";
@@ -2802,7 +2856,15 @@ export function startApp() {
 
       const actions: EncodeQueueRow['actions'] = [];
       if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Live", className: "btn btn-sm btn-secondary" });
-      if (job.status === "completed") actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
+      if (job.status === "completed") {
+        actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
+        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
+        if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
+          actions.push({ id: "replace-orig", label: "Replace Orig", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
+        }
+      } else if (job.status === "below_savings_target") {
+        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
+      }
       if (["failed", "interrupted", "needs_attention"].includes(job.status) || (job.status === "canceled" && job.status_reason !== "Not selected")) {
         if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
         else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-secondary" });
@@ -2929,6 +2991,8 @@ export function startApp() {
             }
             if (action === "live") { openLivePreviewModal(id); return; }
             if (action === "show") { invoke("reveal_output", { path: job.destination_path }); return; }
+            if (action === "requeue") { void requeueJobsWithCurrentSetup(q, [id]); return; }
+            if (action === "replace-orig") { void replaceOriginalWithCompletedJob(job); return; }
             if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }); return; }
             if (action === "resolve") { openResolveStagedModal(id); return; }
             if (action === "repair") { openForwardModal([id] as never, "repair", "file needing repair", false); return; }
@@ -3103,7 +3167,16 @@ export function startApp() {
     if (job.status === "completed" && knownOut > 0) {
       const ratio = job.input_bytes > 0 ? job.input_bytes / knownOut : null;
       const saved = ratio ? Math.round((1 - 1 / ratio) * 100) : null;
-      return { label: fmtRatio(job.input_bytes, knownOut), detail: `${saved !== null ? `(${saved >= 0 ? `-${saved}%` : `+${Math.abs(saved)}%`}) · ` : ""}Out ${fmtBytes(knownOut)}`, kind: "done" };
+      const timeStr = fmtEncodeTime(job);
+      const dur = job.probe?.format?.duration_secs;
+      const speedStr = (dur && dur > 0 && job.encode_elapsed_secs && job.encode_elapsed_secs > 0)
+        ? ` (${(dur / job.encode_elapsed_secs).toFixed(2)}x)`
+        : "";
+      return {
+        label: fmtRatio(job.input_bytes, knownOut),
+        detail: `${saved !== null ? `(${saved >= 0 ? `-${saved}%` : `+${Math.abs(saved)}%`}) · ` : ""}Out ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}${speedStr}` : ""}`,
+        kind: "done",
+      };
     }
     if (prog?.job_id === job.id) {
       const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
@@ -3712,7 +3785,7 @@ export function startApp() {
       const isBusy = ["probing", "encoding", "verifying", "publishing"].includes(job.status);
       const active = progress?.job_id === job.id ? progress : null;
       let status = job.status === "completed" && job.output_bytes
-        ? `Done ${fmtRatio(job.input_bytes, job.output_bytes)} · ${fmtBytes(job.output_bytes)}`
+        ? `Done ${fmtRatio(job.input_bytes, job.output_bytes)} · ${fmtBytes(job.output_bytes)}${fmtEncodeTime(job) ? ` · ${fmtEncodeTime(job)}` : ""}`
         : active ? "Encoding"
           : ["encoding", "verifying", "publishing", "probing"].includes(job.status) ? statusLabel(job.status)
             : ["ready", "queued"].includes(job.status) ? (q.is_paused ? "Paused" : "Queued") : statusLabel(job.status);
@@ -3724,7 +3797,15 @@ export function startApp() {
 
       const actions: QueuePageRow['actions'] = [];
       if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Open live preview", className: "btn btn-sm btn-secondary" });
-      if (job.status === "completed") actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
+      if (job.status === "completed") {
+        actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
+        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
+        if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
+          actions.push({ id: "replace-orig", label: "Replace Orig", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
+        }
+      } else if (job.status === "below_savings_target") {
+        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
+      }
       if (isPublishRecoverableJob(job)) {
         if (job.staged_path || job.error_stage === "confirm_replace") actions.push({ id: "compare", label: "Compare", title: "Compare staged output", className: "btn btn-sm btn-secondary" });
         actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
@@ -3783,6 +3864,9 @@ export function startApp() {
     const checkedRemovable = allQueued.filter((j) =>
       queueCheckedIds.has(j.id) && !["probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
+    const checkedRequeueable = checkedRemovable.filter((j) =>
+      ["completed", "below_savings_target", "failed", "interrupted", "canceled", "needs_attention"].includes(j.status)
+    );
     const allChecked = removableVisible.length > 0 && removableVisible.every((j) => queueCheckedIds.has(j.id));
     const someChecked = removableVisible.some((j) => queueCheckedIds.has(j.id)) && !allChecked;
 
@@ -3822,6 +3906,7 @@ export function startApp() {
             ? `<button type="button" id="qp-batch-resolve" class="btn btn-sm btn-primary">Batch Resolve (${checkedRecoverable.length})…</button>`
             : (allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : "")}
           ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-secondary">Retry Failed (${retryableIds.length})</button>` : ""}
+          ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-primary" title="Re-queue checked items using the current Queue Setup">Re-queue Checked (${checkedRequeueable.length})</button>` : ""}
           ${checkedRemovable.length > 0 ? `<button type="button" id="qp-remove-checked" class="btn btn-sm btn-danger-outline">Remove ${checkedRemovable.length} from Queue</button>` : ""}
           ${finishedIds.length > 0 ? `<button type="button" id="qp-clear-finished" class="btn btn-sm btn-ghost">Clear Finished (${finishedIds.length})</button>` : ""}
         </div>
@@ -3935,6 +4020,10 @@ export function startApp() {
     queryHtml(el, "#qp-retry-all")?.addEventListener("click", () => {
       if (retryableIds.length > 0) invoke("retry_jobs", { jobIds: retryableIds });
     });
+    queryHtml(el, "#qp-requeue-checked")?.addEventListener("click", async () => {
+      const ids = checkedRequeueable.map((j) => j.id);
+      await requeueJobsWithCurrentSetup(q, ids);
+    });
     queryHtml(el, "#qp-remove-checked")?.addEventListener("click", async () => {
       const ids = checkedRemovable.map((j) => j.id);
       if (!ids.length) return;
@@ -3980,6 +4069,8 @@ export function startApp() {
         if (!job) return;
         if (action === "live") { openLivePreviewModal(id); return; }
         if (action === "show") { await invoke("reveal_output", { path: job.destination_path }); return; }
+        if (action === "requeue") { await requeueJobsWithCurrentSetup(q, [id]); return; }
+        if (action === "replace-orig") { await replaceOriginalWithCompletedJob(job); return; }
         if (action === "resolve") { openResolveStagedModal(id); return; }
         if (action === "retry") { await invoke("retry_jobs", { jobIds: [id] }); return; }
         if (action === "remove") {
@@ -6826,21 +6917,11 @@ export function startApp() {
       return;
     }
 
-    const selectedIds = jobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j) && j.plan?.is_ready).map((j) => j.id);
+    const selectedIds = jobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j) && (j.plan?.is_ready || ["completed", "below_savings_target"].includes(j.status))).map((j) => j.id);
     if (selectedIds.length === 0) {
       return showToast("Check at least one video in the list before adding to the Queue.", "warn");
     }
-    try {
-      const resp = await invoke<StartQueueResponse>("enqueue_jobs", { queueId: q.id, jobIds: selectedIds, startNow: true, consentConfirmed: null });
-      if (resp && resp.requires_cleanup_consent) {
-        openEnqueueConsentModal(q, resp, selectedIds);
-      } else {
-        selectedIds.forEach((id) => checkedJobIds.delete(id));
-        showToast(`Added ${selectedIds.length} video${selectedIds.length === 1 ? "" : "s"} to the Encode Queue — processing started.`, "success");
-      }
-    } catch (err) {
-      showToast(String(err), "warn");
-    }
+    await requeueJobsWithCurrentSetup(q, selectedIds);
   };
 
   $<HTMLButtonElement>("btn-view-encode-stats")?.addEventListener("click", () => {
@@ -6903,7 +6984,7 @@ export function startApp() {
     let count = 0;
     for (const j of jobs) {
       const info = jobVideoInfo(j);
-      if (isEncodeSelectableJob(j) && j.probe && !isModernCodec(info.codec)) {
+      if (isEncodeSelectableJob(j) && ["listed", "canceled"].includes(j.status) && j.probe && !isModernCodec(info.codec)) {
         checkedJobIds.add(j.id);
         count++;
       }

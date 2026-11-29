@@ -1,6 +1,7 @@
 use crate::cleanup::{
     build_cleanup_candidates, execute_cleanup_for_job_with_options, record_batch_cleanup_consent,
 };
+use crate::db::Database;
 use crate::models::*;
 use crate::planner::{
     apply_output_regex_to_stem, build_track_plan, derive_destination_root_from_job, probe_file,
@@ -661,8 +662,11 @@ fn apply_queue_config_to_job(
     reserved: &mut HashSet<String>,
     ffprobe_opt: Option<&PathBuf>,
     force_ready_on_ok: bool,
+    preserve_existing_dest_reservation: bool,
 ) -> Result<(), String> {
-    reserved.remove(&job.destination_path.to_ascii_lowercase());
+    if !preserve_existing_dest_reservation {
+        reserved.remove(&job.destination_path.to_ascii_lowercase());
+    }
     job.recipe = q.recipe.clone();
     job.output_mode = q.output_config.mode;
     job.replace_behavior = q.output_config.replace_behavior;
@@ -781,7 +785,7 @@ pub async fn apply_queue_settings_to_waiting(
                     continue;
                 }
             }
-            apply_queue_config_to_job(&q, &mut job, &mut reserved, ffprobe_opt.as_ref(), false)?;
+            apply_queue_config_to_job(&q, &mut job, &mut reserved, ffprobe_opt.as_ref(), false, false)?;
             sched.previews.mark_sample_stale_if_matching(&job.id);
             job.updated_at = Utc::now().timestamp();
             sched.db.upsert_job(&job)?;
@@ -1169,6 +1173,7 @@ pub fn commit_staged_import(
             min_savings_mb: queue.min_savings_mb,
             tool_versions: None,
             current_attempt_id: None,
+            encode_elapsed_secs: None,
             created_at: now,
             updated_at: now,
             completed_at: None,
@@ -1483,75 +1488,107 @@ pub fn start_queue(
 /// Add ONLY the explicitly selected video items from a tab's Video List to the Encode Queue,
 /// and immediately ensure the ongoing Queue processor starts running them.
 /// Unselected items stay untouched in the Video List (`JobStatus::Listed`).
-#[tauri::command]
-pub fn enqueue_jobs(
-    state: State<'_, AppState>,
-    queue_id: String,
-    job_ids: Vec<String>,
-    start_now: Option<bool>,
+pub fn enqueue_jobs_in_db(
+    db: &Database,
+    ffprobe_opt: Option<&PathBuf>,
+    queue_id: &str,
+    job_ids: &[String],
     consent_confirmed: Option<bool>,
-) -> Result<StartQueueResponse, String> {
-    let _ = start_now; // Queue is always an ongoing process; adding items starts processing automatically.
-    let _guard = state.scheduler.cleanup_lock.lock();
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
+) -> Result<(StartQueueResponse, Vec<String>), String> {
+    let mut q = db
+        .get_queue(queue_id)?
         .ok_or_else(|| "Tab not found".to_string())?;
-    let mut jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
+    let mut jobs = db.list_jobs_for_queue(queue_id)?;
     let sel_set: HashSet<String> = job_ids.iter().cloned().collect();
     if sel_set.is_empty() {
         return Err("Select at least one video to add to the Queue.".to_string());
     }
 
     // Reject cross-tab IDs cleanly
-    for jid in &job_ids {
+    for jid in job_ids {
         if !jobs.iter().any(|j| &j.id == jid) {
             return Err(format!("Selected item '{jid}' does not belong to this tab."));
         }
     }
 
     apply_output_regex_to_stem("check", &q.output_config)?;
-    let ffprobe_opt = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
-    let all_jobs = state.scheduler.db.list_all_jobs()?;
+    let all_jobs = db.list_all_jobs()?;
     let mut reserved: HashSet<String> = all_jobs
         .iter()
         .map(|j| j.destination_path.to_ascii_lowercase())
         .collect();
 
+    let now = Utc::now().timestamp();
     // Always snapshot the tab's CURRENT Queue Setup settings onto each selected item as it enters the Queue.
-    let mut staged_candidates: Vec<JobRecord> = Vec::new();
+    // Finished items (`Completed` / `BelowSavingsTarget`) are cloned into new jobs so the previous run
+    // stays intact for size, format, and encode-time comparison.
+    let mut staged_candidates: Vec<(String, JobRecord)> = Vec::new();
     let mut blocked_reasons: Vec<String> = Vec::new();
-    for jid in &job_ids {
+    for jid in job_ids {
         let Some(existing) = jobs.iter().find(|j| &j.id == jid) else {
             continue;
         };
-        if !matches!(
+        let is_done_clone = matches!(
             existing.status,
-            JobStatus::Listed
-                | JobStatus::Canceled
-                | JobStatus::Failed
-                | JobStatus::Interrupted
-                | JobStatus::BelowSavingsTarget
-                | JobStatus::NeedsAttention
-        ) {
+            JobStatus::Completed | JobStatus::BelowSavingsTarget
+        );
+        if !is_done_clone
+            && !matches!(
+                existing.status,
+                JobStatus::Listed
+                    | JobStatus::Canceled
+                    | JobStatus::Failed
+                    | JobStatus::Interrupted
+                    | JobStatus::NeedsAttention
+            )
+        {
             continue;
         }
         let mut updated = existing.clone();
-        apply_queue_config_to_job(&q, &mut updated, &mut reserved, ffprobe_opt.as_ref(), true)?;
+        if is_done_clone {
+            if !Path::new(&existing.source_path).is_file() {
+                blocked_reasons.push(format!(
+                    "Source file missing: {} (cannot re-queue without original).",
+                    existing.source_rel_path
+                ));
+                continue;
+            }
+            updated.id = Uuid::new_v4().to_string();
+            updated.compat_overrides = CompatOverrides::default();
+            updated.status = JobStatus::Listed;
+            updated.status_reason = None;
+            updated.error_stage = None;
+            updated.error_message = None;
+            updated.diagnostics = None;
+            updated.staged_path = None;
+            updated.staged_bytes = None;
+            updated.output_bytes = None;
+            updated.output_fingerprint = None;
+            updated.encode_elapsed_secs = None;
+            updated.cleanup_outcome = CleanupOutcome::None;
+            updated.cleanup_error = None;
+            updated.consent_id = None;
+            updated.full_decode_verified = false;
+            updated.current_attempt_id = None;
+            updated.created_at = now;
+            updated.completed_at = None;
+        }
+        apply_queue_config_to_job(
+            &q,
+            &mut updated,
+            &mut reserved,
+            ffprobe_opt,
+            true,
+            is_done_clone,
+        )?;
         if updated.status == JobStatus::Ready && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
-            staged_candidates.push(updated);
+            staged_candidates.push((jid.clone(), updated));
         } else if let Some(reason) = updated.error_message.or_else(|| updated.plan.as_ref().and_then(|p| p.issues.first().map(|i| i.summary.clone()))) {
             blocked_reasons.push(reason);
         }
     }
 
-    let candidate_ids: Vec<String> = staged_candidates.iter().map(|j| j.id.clone()).collect();
+    let candidate_ids: Vec<String> = staged_candidates.iter().map(|(_, j)| j.id.clone()).collect();
     if candidate_ids.is_empty()
         && !jobs
             .iter()
@@ -1565,61 +1602,69 @@ pub fn enqueue_jobs(
     // Check TrashAfterEachFile batch consent BEFORE moving Listed items into the Queue so
     // dismissing the prompt leaves them unselected in the Video List.
     if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed != Some(true) {
-        let mut unconsented: Vec<JobRecord> = staged_candidates
+        let mut unconsented: Vec<(String, JobRecord)> = staged_candidates
             .iter()
-            .filter(|j| j.consent_id.is_none())
+            .filter(|(_, j)| j.consent_id.is_none())
             .cloned()
             .chain(
                 jobs.iter()
                     .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none())
-                    .cloned(),
+                    .map(|j| (j.id.clone(), j.clone())),
             )
             .collect();
         if !unconsented.is_empty() {
             // Preserve selection order
-            unconsented.sort_by_key(|j| {
+            unconsented.sort_by_key(|(orig_id, _)| {
                 job_ids
                     .iter()
-                    .position(|id| id == &j.id)
+                    .position(|id| id == orig_id)
                     .unwrap_or(usize::MAX)
             });
-            let total_bytes = unconsented.iter().map(|j| j.input_bytes).sum();
-            return Ok(StartQueueResponse {
-                started: false,
-                requires_cleanup_consent: true,
-                consent_batch_id: Some(Uuid::new_v4().to_string()),
-                consent_jobs: unconsented,
-                consent_total_bytes: total_bytes,
-                destination_root: q.destination_root,
-            });
+            let consent_jobs: Vec<JobRecord> = unconsented.into_iter().map(|(_, j)| j).collect();
+            let total_bytes = consent_jobs.iter().map(|j| j.input_bytes).sum();
+            return Ok((
+                StartQueueResponse {
+                    started: false,
+                    requires_cleanup_consent: true,
+                    consent_batch_id: Some(Uuid::new_v4().to_string()),
+                    consent_jobs,
+                    consent_total_bytes: total_bytes,
+                    destination_root: q.destination_root,
+                },
+                Vec::new(),
+            ));
         }
     }
 
-    let mut next_pos = state.scheduler.db.next_job_position(&queue_id)?;
-    let now = Utc::now().timestamp();
+    let mut next_pos = db.next_job_position(queue_id)?;
 
     let preflight_targets: Vec<&JobRecord> = staged_candidates
         .iter()
+        .map(|(_, j)| j)
         .chain(jobs.iter().filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued)))
         .collect();
     validate_preflight_before_run(&q, &preflight_targets)?;
 
     // Preserve explicit selection order when appending to Queue
-    for mut updated in staged_candidates {
+    let mut updated_ids = Vec::with_capacity(staged_candidates.len());
+    for (_, mut updated) in staged_candidates {
         updated.status = JobStatus::Ready;
         updated.status_reason = None;
         updated.error_stage = None;
         updated.error_message = None;
         updated.output_bytes = None;
         updated.output_fingerprint = None;
+        updated.encode_elapsed_secs = None;
         updated.consent_id = None;
         updated.position = next_pos;
         next_pos += 1;
         updated.updated_at = now;
-        state.scheduler.previews.mark_sample_stale_if_matching(&updated.id);
-        state.scheduler.db.upsert_job(&updated)?;
+        db.upsert_job(&updated)?;
+        updated_ids.push(updated.id.clone());
         if let Some(slot) = jobs.iter_mut().find(|x| x.id == updated.id) {
             *slot = updated;
+        } else {
+            jobs.push(updated);
         }
     }
 
@@ -1632,8 +1677,8 @@ pub fn enqueue_jobs(
         if !unconsented_ids.is_empty() {
             let batch_id = Uuid::new_v4().to_string();
             let _ = record_batch_cleanup_consent(
-                &state.scheduler.db,
-                &queue_id,
+                db,
+                queue_id,
                 &batch_id,
                 &unconsented_ids,
             )?;
@@ -1644,18 +1689,54 @@ pub fn enqueue_jobs(
     q.is_paused = false;
     q.pause_after_current = false;
     q.waiting_reason = None;
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
+    db.upsert_queue(&q)?;
 
-    Ok(StartQueueResponse {
-        started: true,
-        requires_cleanup_consent: false,
-        consent_batch_id: None,
-        consent_jobs: Vec::new(),
-        consent_total_bytes: 0,
-        destination_root: q.destination_root,
-    })
+    Ok((
+        StartQueueResponse {
+            started: true,
+            requires_cleanup_consent: false,
+            consent_batch_id: None,
+            consent_jobs: Vec::new(),
+            consent_total_bytes: 0,
+            destination_root: q.destination_root,
+        },
+        updated_ids,
+    ))
+}
+
+/// Enqueue only the explicitly checked items from the tab's Video List using the tab's active Queue Setup.
+/// Unselected items stay untouched in the Video List (`JobStatus::Listed`).
+#[tauri::command]
+pub fn enqueue_jobs(
+    state: State<'_, AppState>,
+    queue_id: String,
+    job_ids: Vec<String>,
+    start_now: Option<bool>,
+    consent_confirmed: Option<bool>,
+) -> Result<StartQueueResponse, String> {
+    let _ = start_now; // Queue is always an ongoing process; adding items starts processing automatically.
+    let _guard = state.scheduler.cleanup_lock.lock();
+    let ffprobe_opt = state
+        .scheduler
+        .tool_status
+        .lock()
+        .ok()
+        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let (resp, updated_ids) = enqueue_jobs_in_db(
+        &state.scheduler.db,
+        ffprobe_opt.as_ref(),
+        &queue_id,
+        &job_ids,
+        consent_confirmed,
+    )?;
+    for id in &updated_ids {
+        state.scheduler.previews.mark_sample_stale_if_matching(id);
+    }
+    if resp.started {
+        state.scheduler.wake_scheduler();
+        state.scheduler.emit_snapshot_changed();
+    }
+    Ok(resp)
 }
 
 /// Remove items from the Encode Queue back to their tab's Video List (`JobStatus::Listed`)
@@ -2020,6 +2101,113 @@ pub async fn get_cleanup_candidates(
     tokio::task::spawn_blocking(move || build_cleanup_candidates(&db, &queue_id))
         .await
         .map_err(|e| format!("get_cleanup_candidates task failed: {e}"))?
+}
+
+/// Replace the original source file with the completed output file from `job_id`,
+/// moving the original safely to OS Trash (via `fault_tolerant_replace_file`).
+pub fn replace_original_with_completed_output_in_db(
+    db: &Database,
+    job_id: &str,
+) -> Result<JobRecord, String> {
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| "Job not found.".to_string())?;
+    if job.status != JobStatus::Completed {
+        return Err("Only completed jobs can replace the original file.".to_string());
+    }
+    let src_p = PathBuf::from(&job.source_path);
+    let cur_out_p = PathBuf::from(&job.destination_path);
+    if src_p == cur_out_p {
+        return Err("This output has already replaced the original file.".to_string());
+    }
+    if !src_p.is_file() {
+        return Err(format!("Original source file not found: {}", src_p.display()));
+    }
+    if !cur_out_p.is_file() {
+        return Err(format!(
+            "Completed output file not found: {}",
+            cur_out_p.display()
+        ));
+    }
+    if crate::cleanup::is_file_protected(db, Some(&src_p), job.source_fingerprint.as_ref())? {
+        return Err("Original source file is protected and cannot be replaced.".to_string());
+    }
+    let all_jobs = db.list_all_jobs()?;
+    if let Some(reason) = crate::cleanup::find_blocking_job_reference(
+        &all_jobs,
+        Some(&job.id),
+        None,
+        &src_p,
+        job.source_fingerprint.as_ref(),
+        false,
+        None,
+    ) {
+        return Err(reason);
+    }
+
+    let out_bytes = std::fs::metadata(&cur_out_p)
+        .map(|m| m.len())
+        .map_err(|e| format!("Failed inspecting completed output: {e}"))?;
+    let src_dir = src_p
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let src_stem = src_p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "video".to_string());
+    let replace_dest = src_dir.join(format!("{src_stem}.{}", job.recipe.container.ext()));
+    if replace_dest != src_p && replace_dest.exists() {
+        return Err(format!(
+            "Target replacement path '{}' already exists on disk.",
+            replace_dest.display()
+        ));
+    }
+
+    let prefer_trash =
+        matches!(destination_capabilities(&replace_dest), Ok(c) if c.supports_trash);
+    let src_fp_fallback = job
+        .source_fingerprint
+        .clone()
+        .or_else(|| capture_file_identity(&src_p).ok());
+    fault_tolerant_replace_file(
+        &cur_out_p,
+        &src_p,
+        &replace_dest,
+        out_bytes,
+        src_fp_fallback.as_ref(),
+        prefer_trash,
+        false,
+    )?;
+
+    job.destination_path = replace_dest.to_string_lossy().to_string();
+    job.output_mode = OutputMode::ReplaceOriginal;
+    job.cleanup_outcome = CleanupOutcome::Trashed;
+    job.cleanup_error = None;
+    job.output_bytes = Some(out_bytes);
+    job.output_fingerprint =
+        crate::platform::capture_file_identity_with_blake3(&replace_dest).ok();
+    job.status_reason = Some(format!("Replaced original at {}", replace_dest.display()));
+    job.updated_at = Utc::now().timestamp();
+    db.upsert_job(&job)?;
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn replace_original_with_completed_output(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<JobRecord, String> {
+    let sched = state.scheduler.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = sched.cleanup_lock.lock();
+        let job = replace_original_with_completed_output_in_db(&sched.db, &job_id)?;
+        sched.emit_snapshot_changed();
+        Ok(job)
+    })
+    .await
+    .map_err(|e| format!("replace_original_with_completed_output task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2743,6 +2931,7 @@ pub fn forward_resources_to_tab(
             min_savings_mb: dest_tab.min_savings_mb,
             tool_versions: None,
             current_attempt_id: None,
+            encode_elapsed_secs: None,
             created_at: now,
             updated_at: now,
             completed_at: None,

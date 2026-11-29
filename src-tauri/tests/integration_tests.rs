@@ -267,7 +267,7 @@ fn unit_planner_reserved_names_and_stem_preservation() {
     );
     assert_eq!(
         out1,
-        PathBuf::from("/dest/Trip/day1.walk.archive-balanced.hevc.mkv")
+        PathBuf::from("/dest/Trip/day1.walk.hevc.mkv")
     );
     // Case-insensitive collision produces numbered free name
     let out2 = resolve_destination_path(
@@ -279,7 +279,7 @@ fn unit_planner_reserved_names_and_stem_preservation() {
     );
     assert_eq!(
         out2,
-        PathBuf::from("/dest/Trip/DAY1.WALK.archive-balanced.hevc (2).mkv")
+        PathBuf::from("/dest/Trip/DAY1.WALK.hevc (1).mkv")
     );
     assert_eq!(
         derive_destination_root_from_job(&out1, Path::new("Trip/day1.walk.mov")),
@@ -504,6 +504,7 @@ fn integration_sample_preview_and_live_preview() {
         min_savings_mb: 0.0,
         tool_versions: None,
         current_attempt_id: None,
+        encode_elapsed_secs: None,
         created_at: 0,
         updated_at: 0,
         completed_at: None,
@@ -682,6 +683,7 @@ fn integration_multi_queue_profile_deletion_and_recovery_transitions() {
         min_savings_mb: 0.0,
         tool_versions: None,
         current_attempt_id: None,
+        encode_elapsed_secs: None,
         created_at: 0,
         updated_at: 0,
         completed_at: None,
@@ -764,7 +766,7 @@ fn integration_source_cleanup_contract_and_safety_cases() {
     let recipe = EncodeRecipe::archive_balanced_default();
     let plan = build_track_plan(&disp_src, &probe, &recipe, &CompatOverrides::default());
 
-    let out_file = disp_dir.path().join("disposable.archive-balanced.hevc.mkv");
+    let out_file = disp_dir.path().join("disposable.hevc.mkv");
     let argv = materialize_argv(&plan.argv, &out_file);
     assert!(Command::new(&ffmpeg).args(&argv).output().unwrap().status.success());
     run_full_decode_check(&ffmpeg, &out_file).unwrap();
@@ -809,6 +811,7 @@ fn integration_source_cleanup_contract_and_safety_cases() {
         min_savings_mb: 0.0,
         tool_versions: None,
         current_attempt_id: None,
+        encode_elapsed_secs: None,
         created_at: 0,
         updated_at: 0,
         completed_at: Some(1),
@@ -973,6 +976,7 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
         min_savings_mb: 0.0,
         tool_versions: None,
         current_attempt_id: None,
+        encode_elapsed_secs: None,
         created_at: 0,
         updated_at: 0,
         completed_at: None,
@@ -1038,6 +1042,11 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
 
     assert!(!impossible_dest.exists(), "Below-savings output must not be published");
     assert!(sil_dest.exists(), "Valid job after failure must publish");
+    let j3_done = db.get_job("job-ok").unwrap().unwrap();
+    assert!(
+        j3_done.encode_elapsed_secs.unwrap_or(0.0) > 0.0,
+        "Completed job must persist encode_elapsed_secs"
+    );
     let summary = sched.build_morning_summary(&q.id).unwrap();
     assert_eq!(summary.completed_count, 1);
     assert_eq!(summary.failed_count, 1);
@@ -1065,4 +1074,141 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
     if matches!(out, EncodeRunOutcome::DiskReserveCrossed { .. }) {
         assert!(!part.exists());
     }
+}
+
+#[test]
+fn integration_requeue_completed_job_compare_and_replace_original() {
+    let (ffmpeg, ffprobe) = require_tools();
+    let fx = generate_fixtures(&ffmpeg);
+    let app_dir = TempDir::new().unwrap();
+    let media_dir = TempDir::new().unwrap();
+    let db = Database::open(app_dir.path()).unwrap();
+
+    let src = media_dir.path().join("sample.mp4");
+    std::fs::copy(&fx.sdr8_mp4, &src).unwrap();
+    let src_fp = capture_file_identity(&src).unwrap();
+    let probe = probe_file(&ffprobe, &src).unwrap();
+
+    let hevc_recipe = EncodeRecipe::archive_balanced_default();
+    let dest_hevc = media_dir.path().join("sample.hevc.mkv");
+    std::fs::write(&dest_hevc, b"hevc-encoded-output").unwrap();
+    let out_hevc_fp = capture_file_identity(&dest_hevc).unwrap();
+    let plan_hevc = build_track_plan(&src, &probe, &hevc_recipe, &CompatOverrides::default());
+
+    let mut q = db.list_queues().unwrap()[0].clone();
+    q.recipe = hevc_recipe.clone();
+    q.destination_root = Some(media_dir.path().to_string_lossy().to_string());
+    db.upsert_queue(&q).unwrap();
+
+    let mut done_job = JobRecord {
+        id: "job-done-hevc".to_string(),
+        queue_id: q.id.clone(),
+        batch_id: "b-req".to_string(),
+        position: 0,
+        source_path: src.to_string_lossy().to_string(),
+        source_rel_path: "sample.mp4".to_string(),
+        source_root: None,
+        source_fingerprint: Some(src_fp.clone()),
+        destination_path: dest_hevc.to_string_lossy().to_string(),
+        dest_volume_id: None,
+        output_mode: OutputMode::TemplateFolder,
+        replace_behavior: ReplaceBehavior::default(),
+        staged_path: None,
+        staged_bytes: None,
+        recipe: hevc_recipe.clone(),
+        compat_overrides: CompatOverrides::default(),
+        status: JobStatus::Completed,
+        status_reason: Some("Done".to_string()),
+        probe: Some(probe.clone()),
+        plan: Some(plan_hevc),
+        input_bytes: src_fp.size_bytes,
+        output_bytes: Some(out_hevc_fp.size_bytes),
+        output_fingerprint: Some(out_hevc_fp),
+        error_stage: None,
+        error_message: None,
+        diagnostics: None,
+        cleanup_policy: CleanupPolicy::KeepOriginals,
+        cleanup_outcome: CleanupOutcome::Kept,
+        cleanup_error: None,
+        consent_id: None,
+        full_decode_verified: true,
+        min_savings_enabled: false,
+        min_savings_pct: 15.0,
+        min_savings_mb: 0.0,
+        tool_versions: None,
+        current_attempt_id: None,
+        encode_elapsed_secs: Some(4.25),
+        created_at: 0,
+        updated_at: 0,
+        completed_at: Some(10),
+    };
+    done_job.destination_path = dest_hevc.to_string_lossy().to_string();
+    db.upsert_job(&done_job).unwrap();
+
+    // Switch tab setup to AV1 and re-queue the completed HEVC job
+    let mut q_av1 = q.clone();
+    q_av1.recipe.codec = VideoCodec::Av1;
+    q_av1.recipe.crf = 30;
+    q_av1.recipe.effort = "6".to_string();
+    db.upsert_queue(&q_av1).unwrap();
+
+    let (resp1, added1) = media_shack_lib::commands::enqueue_jobs_in_db(
+        &db,
+        Some(&ffprobe),
+        &q.id,
+        &[done_job.id.clone()],
+        None,
+    )
+    .unwrap();
+    assert!(resp1.started);
+    assert_eq!(added1.len(), 1);
+    assert_ne!(added1[0], done_job.id, "Completed job must be cloned, not overwritten");
+
+    let original_after = db.get_job(&done_job.id).unwrap().unwrap();
+    assert_eq!(original_after.status, JobStatus::Completed);
+    assert_eq!(original_after.encode_elapsed_secs, Some(4.25));
+
+    let av1_job = db.get_job(&added1[0]).unwrap().unwrap();
+    assert_eq!(av1_job.status, JobStatus::Ready);
+    assert_eq!(av1_job.recipe.codec, VideoCodec::Av1);
+    assert_eq!(
+        PathBuf::from(&av1_job.destination_path),
+        media_dir.path().join("sample.av1.mkv")
+    );
+
+    // Re-queue the completed job a second time with same AV1 setup -> collision gets (1)
+    let dest_av1 = PathBuf::from(&av1_job.destination_path);
+    std::fs::write(&dest_av1, b"av1-encoded-output").unwrap();
+    let (_resp2, added2) = media_shack_lib::commands::enqueue_jobs_in_db(
+        &db,
+        Some(&ffprobe),
+        &q.id,
+        &[done_job.id.clone()],
+        None,
+    )
+    .unwrap();
+    let av1_dup = db.get_job(&added2[0]).unwrap().unwrap();
+    assert_eq!(
+        PathBuf::from(&av1_dup.destination_path),
+        media_dir.path().join("sample.av1 (1).mkv")
+    );
+
+    // Clear the non-completed clones before testing replace_original_with_completed_output
+    db.delete_job(&av1_job.id).unwrap();
+    db.delete_job(&av1_dup.id).unwrap();
+
+    // Replace original file using the completed HEVC job
+    let replaced =
+        media_shack_lib::commands::replace_original_with_completed_output_in_db(&db, &done_job.id)
+            .unwrap();
+    assert_eq!(replaced.cleanup_outcome, CleanupOutcome::Trashed);
+    let expected_replaced_path = media_dir.path().join("sample.mkv");
+    assert_eq!(PathBuf::from(&replaced.destination_path), expected_replaced_path);
+    assert!(expected_replaced_path.exists());
+    assert_eq!(
+        std::fs::read(&expected_replaced_path).unwrap(),
+        b"hevc-encoded-output"
+    );
+    assert!(!dest_hevc.exists(), "Old encoded temp copy should be moved to replacement path");
+    let _ = app_dir;
 }
