@@ -546,7 +546,6 @@
         <span id="lbl-power-status">{chromeState.footer.powerStatus}</span>
         <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">☀ Keep Awake</span>
       </div>
-      <span id="lbl-catalog-footer" class="muted truncate"></span>
       <div class="status-bar-right">
         <span id="lbl-scheduler-status" class="muted">{chromeState.footer.schedulerStatus}</span>
         <button id="btn-tools-status" class="tool-pill" type="button" title="Inspect or locate FFmpeg and ffprobe">

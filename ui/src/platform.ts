@@ -569,8 +569,7 @@ export function startPlatform() {
         window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled: nextFaces } }));
       }
 
-      $("lbl-catalog-footer").textContent =
-        `Catalog: ${stats.total_files} files (${stats.online_files} online, ${stats.offline_files} offline) · ${fmtBytes(stats.total_bytes)} · ${stats.total_tags} tags`;
+      void stats;
 
       if (input("chk-lib-semantic").checked && state.filter.search_text.trim()) {
         state.semanticResults = await invoke<SemanticHit[]>("semantic_search", {
@@ -1961,10 +1960,5 @@ export function startPlatform() {
   if (state.autoUpdateCheck) {
     setTimeout(() => runUpdateCheck({ silent: true }), 2500);
   }
-  invoke<{ total_files: number; online_files: number; total_bytes: number }>("catalog_get_stats").then((stats) => {
-    if ($("lbl-catalog-footer")) {
-      $("lbl-catalog-footer").textContent =
-        `Catalog: ${stats.total_files} files (${stats.online_files} online) · ${fmtBytes(stats.total_bytes)}`;
-    }
-  }).catch(() => {});
+
 }

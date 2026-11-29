@@ -6813,6 +6813,40 @@ body.os-windows .window-controls-slot:empty {
   border-color: #000000;
 }
 
+/* Utility classes & sidebar horizontal-overflow prevention */
+.min-w-0 {
+  min-width: 0;
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.sidebar-body {
+  overflow-x: hidden;
+}
+
+.sidebar-panel-stack,
+.setup-card,
+.field-block,
+.setup-row-between,
+.out-preflight-box,
+.out-regex-row > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.setup-card .btn-link {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
 
 
 
