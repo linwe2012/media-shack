@@ -1417,6 +1417,167 @@ impl Database {
         Ok(())
     }
 
+    pub fn upsert_jobs_batch(&self, jobs: &[JobRecord]) -> Result<(), String> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO jobs (
+                        id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        output_mode, replace_behavior,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, min_savings_mb, tool_versions, current_attempt_id, encode_elapsed_secs, created_at,
+                        updated_at, completed_at, output_fingerprint_json
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12,
+                        ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                        ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
+                        ?33, ?34, ?35, ?36, ?37, ?38
+                    )
+                    ON CONFLICT(id) DO UPDATE SET
+                        queue_id = excluded.queue_id,
+                        batch_id = excluded.batch_id,
+                        position = excluded.position,
+                        source_path = excluded.source_path,
+                        source_rel_path = excluded.source_rel_path,
+                        source_root = excluded.source_root,
+                        source_fingerprint_json = excluded.source_fingerprint_json,
+                        destination_path = excluded.destination_path,
+                        dest_volume_id = excluded.dest_volume_id,
+                        output_mode = excluded.output_mode,
+                        replace_behavior = excluded.replace_behavior,
+                        recipe_json = excluded.recipe_json,
+                        compat_overrides_json = excluded.compat_overrides_json,
+                        status = excluded.status,
+                        status_reason = excluded.status_reason,
+                        probe_json = excluded.probe_json,
+                        plan_json = excluded.plan_json,
+                        input_bytes = excluded.input_bytes,
+                        output_bytes = excluded.output_bytes,
+                        error_stage = excluded.error_stage,
+                        error_message = excluded.error_message,
+                        diagnostics = excluded.diagnostics,
+                        cleanup_policy = excluded.cleanup_policy,
+                        cleanup_outcome = excluded.cleanup_outcome,
+                        cleanup_error = excluded.cleanup_error,
+                        consent_id = excluded.consent_id,
+                        full_decode_verified = excluded.full_decode_verified,
+                        min_savings_enabled = excluded.min_savings_enabled,
+                        min_savings_pct = excluded.min_savings_pct,
+                        min_savings_mb = excluded.min_savings_mb,
+                        tool_versions = excluded.tool_versions,
+                        current_attempt_id = excluded.current_attempt_id,
+                        encode_elapsed_secs = excluded.encode_elapsed_secs,
+                        updated_at = excluded.updated_at,
+                        completed_at = excluded.completed_at,
+                        output_fingerprint_json = excluded.output_fingerprint_json",
+                )
+                .map_err(|e| e.to_string())?;
+            for j in jobs {
+                let fp_s = j
+                    .source_fingerprint
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let out_fp_s = j
+                    .output_fingerprint
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let rec_s = serde_json::to_string(&j.recipe).map_err(|e| e.to_string())?;
+                let ov_s = serde_json::to_string(&j.compat_overrides).map_err(|e| e.to_string())?;
+                let probe_s = j
+                    .probe
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let plan_s = j
+                    .plan
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let clean_p = serde_json::to_string(&j.cleanup_policy)
+                    .map_err(|e| e.to_string())?
+                    .trim_matches('"')
+                    .to_string();
+                stmt.execute(params![
+                    j.id,
+                    j.queue_id,
+                    j.batch_id,
+                    j.position,
+                    j.source_path,
+                    j.source_rel_path,
+                    j.source_root,
+                    fp_s,
+                    j.destination_path,
+                    j.dest_volume_id,
+                    j.output_mode.as_str(),
+                    j.replace_behavior.as_str(),
+                    rec_s,
+                    ov_s,
+                    j.status.as_str(),
+                    j.status_reason,
+                    probe_s,
+                    plan_s,
+                    j.input_bytes as i64,
+                    j.output_bytes.map(|v| v as i64),
+                    j.error_stage,
+                    j.error_message,
+                    j.diagnostics,
+                    clean_p,
+                    j.cleanup_outcome.as_str(),
+                    j.cleanup_error,
+                    j.consent_id,
+                    j.full_decode_verified as i64,
+                    j.min_savings_enabled as i64,
+                    j.min_savings_pct,
+                    j.min_savings_mb,
+                    j.tool_versions,
+                    j.current_attempt_id,
+                    j.encode_elapsed_secs,
+                    j.created_at,
+                    j.updated_at,
+                    j.completed_at,
+                    out_fp_s,
+                ])
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_jobs_batch(&self, job_ids: &[String]) -> Result<(), String> {
+        if job_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM jobs WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for job_id in job_ids {
+                stmt.execute(params![job_id]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn reorder_jobs(&self, queue_id: &str, ordered_job_ids: &[String]) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;

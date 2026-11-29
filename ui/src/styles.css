@@ -1736,18 +1736,21 @@ body {
   pointer-events: none;
 }
 
+:root,
 :root[data-theme="light"] {
-  --ms-icon-body-top: #2F3B36;
-  --ms-icon-body-bot: #1C2420;
-  --ms-icon-stroke: #047857;
-  --ms-icon-stroke-opacity: 0.36;
-  --ms-icon-roof-top: #34D399;
-  --ms-icon-roof-bot: #059669;
-  --ms-icon-play-top: #FFFFFF;
-  --ms-icon-play-bot: #E2E8F0;
-  --ms-icon-sprocket: #A7F3D0;
-  --ms-icon-sprocket-opacity: 0.36;
+  --ms-icon-body-top: #FFFFFF;
+  --ms-icon-body-bot: #E4EBE6;
+  --ms-icon-stroke: #14532D;
+  --ms-icon-stroke-opacity: 0.24;
+  --ms-icon-roof-top: #34A876;
+  --ms-icon-roof-bot: #1E6B4B;
+  --ms-icon-play-top: #1E2A23;
+  --ms-icon-play-bot: #111914;
+  --ms-icon-sprocket: #166534;
+  --ms-icon-sprocket-opacity: 0.28;
   --ms-icon-shadow-opacity: 0.14;
+  --ms-icon-play-shadow-opacity: 0.12;
+  --ms-icon-roof-highlight-opacity: 0.32;
 }
 
 :root[data-theme="dark"] {
@@ -1762,6 +1765,8 @@ body {
   --ms-icon-sprocket: #A7F3D0;
   --ms-icon-sprocket-opacity: 0.44;
   --ms-icon-shadow-opacity: 0.32;
+  --ms-icon-play-shadow-opacity: 0.24;
+  --ms-icon-roof-highlight-opacity: 0.45;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -1777,6 +1782,8 @@ body {
     --ms-icon-sprocket: #A7F3D0;
     --ms-icon-sprocket-opacity: 0.44;
     --ms-icon-shadow-opacity: 0.32;
+    --ms-icon-play-shadow-opacity: 0.24;
+    --ms-icon-roof-highlight-opacity: 0.45;
   }
 }
 

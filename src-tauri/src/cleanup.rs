@@ -871,13 +871,20 @@ pub fn preview_guarded_trash(
         RemovalReason::QueueSpecificItems | RemovalReason::QueueDuplicateGroup => {
             let qid = queue_id.ok_or_else(|| "queue_id is required for tab Trash.".to_string())?;
             let queue_groups = dedupe_map.get(qid).cloned().unwrap_or_default();
+            let job_by_id: HashMap<&str, &JobRecord> = all_jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+            let mut group_idx_by_job: HashMap<&str, usize> = HashMap::new();
+            for (gidx, grp) in queue_groups.iter().enumerate() {
+                for it in &grp.items {
+                    group_idx_by_job.insert(it.job_id.as_str(), gidx);
+                }
+            }
 
             // Strict queue ownership validation BEFORE touching anything
             let mut target_jobs = Vec::with_capacity(item_ids.len());
             for jid in item_ids {
-                let job = all_jobs
-                    .iter()
-                    .find(|j| &j.id == jid)
+                let job = job_by_id
+                    .get(jid.as_str())
+                    .copied()
                     .ok_or_else(|| format!("Selected item '{jid}' does not exist."))?;
                 if job.queue_id != qid {
                     return Err(format!(
@@ -892,6 +899,7 @@ pub fn preview_guarded_trash(
             let mut seen_phys: HashSet<(String, String)> = HashSet::new();
 
             for job in target_jobs {
+                let is_mock = job.source_path.starts_with("mock://");
                 let p = Path::new(&job.source_path);
                 let filename = p
                     .file_name()
@@ -901,27 +909,39 @@ pub fn preview_guarded_trash(
                 let mut elig = true;
                 let mut block_reason: Option<String> = None;
 
-                let fp = match capture_file_identity(p) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        elig = false;
-                        block_reason = Some(format!("File missing or unreadable: {e}"));
-                        job.source_fingerprint.clone().unwrap_or(SourceFingerprint {
-                            volume_id: String::new(),
-                            file_id: String::new(),
-                            size_bytes: job.input_bytes,
-                            mtime_ns: 0,
-                            head_hash: String::new(),
-                            link_count: 1,
-                            full_blake3: None,
-                        })
+                let fp = if is_mock {
+                    job.source_fingerprint.clone().unwrap_or(SourceFingerprint {
+                        volume_id: "mock-vol-1".to_string(),
+                        file_id: job.id.clone(),
+                        size_bytes: job.input_bytes,
+                        mtime_ns: 0,
+                        head_hash: String::new(),
+                        link_count: 1,
+                        full_blake3: None,
+                    })
+                } else {
+                    match capture_file_identity(p) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            elig = false;
+                            block_reason = Some(format!("File missing or unreadable: {e}"));
+                            job.source_fingerprint.clone().unwrap_or(SourceFingerprint {
+                                volume_id: String::new(),
+                                file_id: String::new(),
+                                size_bytes: job.input_bytes,
+                                mtime_ns: 0,
+                                head_hash: String::new(),
+                                link_count: 1,
+                                full_blake3: None,
+                            })
+                        }
                     }
                 };
                 if elig && fp.file_id != String::new() && !seen_phys.insert((fp.volume_id.clone(), fp.file_id.clone())) {
                     elig = false;
                     block_reason = Some("Already queued in this selection (same physical file).".to_string());
                 }
-                if elig {
+                if elig && !is_mock {
                     if let Some(ref stored) = job.source_fingerprint {
                         if stored.file_id != fp.file_id || stored.volume_id != fp.volume_id {
                             elig = false;
@@ -946,7 +966,7 @@ pub fn preview_guarded_trash(
                         }
                     }
                 }
-                if elig {
+                if elig && !is_mock {
                     if let Some(msg) = find_blocking_job_reference(
                         &all_jobs,
                         Some(&job.id),
@@ -960,14 +980,23 @@ pub fn preview_guarded_trash(
                         block_reason = Some(msg);
                     }
                 }
-                let grp_opt = queue_groups
-                    .iter()
-                    .find(|g| g.items.iter().any(|it| it.job_id == job.id));
+                let grp_opt = group_idx_by_job
+                    .get(job.id.as_str())
+                    .and_then(|&idx| queue_groups.get(idx));
                 if elig && reason == RemovalReason::QueueDuplicateGroup {
                     if let Some(grp) = grp_opt {
                         if grp.match_type.starts_with("Exact") {
                             let has_distinct_survivor = grp.items.iter().any(|it| {
                                 if it.trashed || target_job_set.contains(&it.job_id) {
+                                    return false;
+                                }
+                                if is_mock {
+                                    if let Some(sjob) = job_by_id.get(it.job_id.as_str()) {
+                                        if let Some(ref sfp) = sjob.source_fingerprint {
+                                            return (sfp.volume_id != fp.volume_id || sfp.file_id != fp.file_id)
+                                                && sfp.size_bytes == fp.size_bytes;
+                                        }
+                                    }
                                     return false;
                                 }
                                 let sp = Path::new(&it.path);
@@ -985,7 +1014,7 @@ pub fn preview_guarded_trash(
                         }
                     }
                 }
-                if elig {
+                if elig && !is_mock {
                     if let Err(e) = check_trash_support(p) {
                         elig = false;
                         trash_supported = false;
@@ -1064,12 +1093,13 @@ pub fn execute_guarded_trash_plan(
     let mut moved_count = 0usize;
     let mut failed_count = 0usize;
 
+    let job_by_id: HashMap<&str, &JobRecord> = all_jobs.iter().map(|j| (j.id.as_str(), j)).collect();
     // Validate scope once more upfront before touching any file
     if let Some(ref qid) = plan.queue_id {
         for it in &plan.items {
-            let job = all_jobs
-                .iter()
-                .find(|j| j.id == it.item_id)
+            let job = job_by_id
+                .get(it.item_id.as_str())
+                .copied()
                 .ok_or_else(|| format!("Item '{}' no longer exists in tab.", it.filename))?;
             if &job.queue_id != qid {
                 return Err("Scope mismatch detected in Trash plan; aborted safely.".to_string());
@@ -1078,12 +1108,21 @@ pub fn execute_guarded_trash_plan(
     }
 
     let mut dedupe_map: HashMap<String, Vec<TabDedupeGroup>> = db.get_workspace_json_strict("ws_tab_dedupe_groups")?;
+    let mut group_idx_by_id: HashMap<String, usize> = HashMap::new();
+    if let Some(ref qid) = plan.queue_id {
+        if let Some(gs) = dedupe_map.get(qid) {
+            for (idx, g) in gs.iter().enumerate() {
+                group_idx_by_id.insert(g.id.clone(), idx);
+            }
+        }
+    }
     let lib_dup_groups = if plan.removal_reason == RemovalReason::LibraryDuplicateCopy {
         crate::duplicates::list_duplicate_groups(db, Some("exact")).unwrap_or_default()
     } else {
         Vec::new()
     };
     let mut trashed_job_ids = HashSet::new();
+    let mut trashed_mock_job_ids: Vec<String> = Vec::new();
     let mut trashed_lib_keys: HashSet<String> = HashSet::new();
 
     for it in &plan.items {
@@ -1095,6 +1134,46 @@ pub fn execute_guarded_trash_plan(
                 path: it.path.clone(),
                 moved: false,
                 error: it.reason.clone().or_else(|| Some("Blocked by safety check.".to_string())),
+            });
+            continue;
+        }
+
+        let is_mock = it.path.starts_with("mock://");
+        if is_mock {
+            if matches!(plan.removal_reason, RemovalReason::QueueDuplicateGroup) {
+                if let (Some(qid), Some(gid)) = (&plan.queue_id, &it.group_id) {
+                    if let Some(grp) = group_idx_by_id
+                        .get(gid)
+                        .and_then(|&idx| dedupe_map.get(qid).and_then(|gs| gs.get(idx)))
+                    {
+                        if grp.match_type.starts_with("Exact") {
+                            let has_survivor = grp.items.iter().any(|m| {
+                                !m.trashed && m.job_id != it.item_id && !trashed_job_ids.contains(&m.job_id)
+                            });
+                            if !has_survivor {
+                                failed_count += 1;
+                                outcomes.push(TrashItemOutcome {
+                                    item_id: it.item_id.clone(),
+                                    filename: it.filename.clone(),
+                                    path: it.path.clone(),
+                                    moved: false,
+                                    error: Some("Survivor disappeared before Trash; keeping this copy.".to_string()),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            moved_count += 1;
+            trashed_job_ids.insert(it.item_id.clone());
+            trashed_mock_job_ids.push(it.item_id.clone());
+            outcomes.push(TrashItemOutcome {
+                item_id: it.item_id.clone(),
+                filename: it.filename.clone(),
+                path: it.path.clone(),
+                moved: true,
+                error: None,
             });
             continue;
         }
@@ -1335,6 +1414,20 @@ pub fn execute_guarded_trash_plan(
         }
     }
 
+    if !trashed_mock_job_ids.is_empty() {
+        let _ = db.delete_jobs_batch(&trashed_mock_job_ids);
+        if let Some(qid) = &plan.queue_id {
+            if let Some(groups) = dedupe_map.get_mut(qid) {
+                for g in groups.iter_mut() {
+                    for m in g.items.iter_mut() {
+                        if trashed_job_ids.contains(&m.job_id) {
+                            m.trashed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !trashed_job_ids.is_empty() {
         let _ = db.set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
     }

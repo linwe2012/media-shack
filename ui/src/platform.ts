@@ -359,6 +359,11 @@ export function startPlatform() {
   applyAccent(currentAccent);
 
   // Theme management (auto / dark / light / high-contrast)
+  function syncAppIconTheme() {
+    const effectiveTheme = isEffectiveDark() ? "dark" : "light";
+    void invoke("set_app_icon_theme", { theme: effectiveTheme }).catch(() => {});
+  }
+
   function applyTheme() {
     if (state.theme === "dark" || state.theme === "light" || state.theme === "high-contrast") {
       document.documentElement.setAttribute("data-theme", state.theme);
@@ -367,11 +372,13 @@ export function startPlatform() {
     }
     updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
+    syncAppIconTheme();
   }
   applyTheme();
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
       if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
+      if (state.theme === "auto") syncAppIconTheme();
     });
   }
 

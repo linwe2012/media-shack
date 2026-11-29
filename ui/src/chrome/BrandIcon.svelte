@@ -59,7 +59,7 @@
   <path
     d="M218 264 C218 251 232 243 244 250 L318 296 C329 303 329 319 318 326 L244 372 C232 379 218 371 218 358 Z"
     fill="#000000"
-    opacity="0.24"
+    opacity="var(--ms-icon-play-shadow-opacity, 0.24)"
     transform="translate(0, 6)"
   />
   <path
@@ -90,7 +90,7 @@
     d="M94 212 L256 88 L418 212"
     fill="none"
     stroke="#FFFFFF"
-    stroke-opacity="0.45"
+    stroke-opacity="var(--ms-icon-roof-highlight-opacity, 0.45)"
     stroke-width="4.5"
     stroke-linecap="round"
     stroke-linejoin="round"

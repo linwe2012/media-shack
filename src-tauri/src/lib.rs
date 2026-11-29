@@ -343,6 +343,8 @@ pub fn run() {
             commands::get_window_material_info,
             commands::set_window_material,
             commands::toggle_devtools,
+            commands::set_app_icon_theme,
+            commands::create_mock_organize_stress_tab,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Media Shack");

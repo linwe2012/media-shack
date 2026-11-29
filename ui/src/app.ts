@@ -195,6 +195,8 @@ export function startApp() {
   let activeEmbeddedTool: OrganizeSideTab | null = null;
   let organizeOverview: TabOrganizeOverview | null = null;
   let organizeOverviewQueueId: string | null = null;
+  let orgPageQueueId: string | null = null;
+  const orgPageByTab: Record<string, number> = { largest: 0, duplicates: 0, watermarks: 0 };
   let latestTasksCount = 0;
   let catalogFacesEnabled = false;
   const EMBEDDED_ORG_PANELS = {
@@ -4774,6 +4776,11 @@ export function startApp() {
     const statusEl = queryHtml(wrap, "#mprev-status");
 
     const loadFrame = async (tSec) => {
+      if (String(path || "").startsWith("mock://")) {
+        statusEl.textContent = "Synthetic mock video (virtual filesystem — no disk media to decode).";
+        statusEl.classList.remove("hidden");
+        return;
+      }
       statusEl.textContent = "Loading preview…";
       statusEl.classList.remove("hidden");
       try {
@@ -4990,6 +4997,31 @@ export function startApp() {
     }
 
     const orgSel = getOrgSelectedSet(q.id);
+    if (orgPageQueueId !== q.id) {
+      orgPageQueueId = q.id;
+      orgPageByTab.largest = 0;
+      orgPageByTab.duplicates = 0;
+      orgPageByTab.watermarks = 0;
+    }
+    const renderOrgPager = (tabKey: string, totalItems: number, pageSize: number, unit: string) => {
+      const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+      const curPage = Math.max(0, Math.min(totalPages - 1, orgPageByTab[tabKey] || 0));
+      orgPageByTab[tabKey] = curPage;
+      const start = curPage * pageSize;
+      const end = Math.min(totalItems, start + pageSize);
+      const html = totalPages > 1 ? `
+        <div class="inline-row" style="justify-content:space-between;padding:6px 10px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:11.5px;">
+          <span class="muted tabular-nums">Showing ${(start + 1).toLocaleString()}–${end.toLocaleString()} of ${totalItems.toLocaleString()} ${unit} (Page ${curPage + 1} / ${totalPages})</span>
+          <div class="inline-row" style="gap:6px;">
+            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:0" ${curPage === 0 ? "disabled" : ""}>First</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:${curPage - 1}" ${curPage === 0 ? "disabled" : ""}>Prev</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:${curPage + 1}" ${curPage >= totalPages - 1 ? "disabled" : ""}>Next</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:${totalPages - 1}" ${curPage >= totalPages - 1 ? "disabled" : ""}>Last</button>
+          </div>
+        </div>
+      ` : "";
+      return { start, end, html };
+    };
     let mainHtml = "";
 
     if (organizeSideTab === "largest") {
@@ -4997,20 +5029,24 @@ export function startApp() {
       const maxBytes = sorted[0]?.input_bytes || 1;
       const totalBytes = sorted.reduce((a, b) => a + (b.input_bytes || 0), 0);
       const selectedTrashBytes = sorted.filter((j) => orgSel.has(j.id)).reduce((a, b) => a + (b.input_bytes || 0), 0);
+      const page = sorted.length > 200 ? renderOrgPager("largest", sorted.length, 100, "files") : { start: 0, end: sorted.length, html: "" };
+      const visibleSorted = sorted.slice(page.start, page.end);
 
       mainHtml = `
         <div class="summary-hero-card">
           <div>
             <strong style="font-size:14px;">Largest Files in Collection · ${fmtBytes(totalBytes)} Total</strong>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Sorted largest first across all ${jobs.length} videos &amp; images in this tab. Preview, apply tags, forward big videos to compress, or move unwanted files to Trash.</div>
+            <div class="muted" style="font-size:12px;margin-top:3px;">Sorted largest first across all ${jobs.length.toLocaleString()} videos &amp; images in this tab. Preview, apply tags, forward big videos to compress, or move unwanted files to Trash.</div>
           </div>
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
             ${orgSel.size > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Move ${orgSel.size} (${fmtBytes(selectedTrashBytes)}) to Trash</button>` : ""}
             <button type="button" id="org-fwd-largest" class="btn btn-sm btn-primary" ${jobs.length === 0 ? "disabled" : ""}>Forward Videos → Transcode</button>
           </div>
         </div>
+        ${page.html}
         <div class="sidebar-panel-stack">
-          ${sorted.map((j, idx) => {
+          ${visibleSorted.map((j, idx) => {
+            const rank = page.start + idx + 1;
             const name = jobFileName(j);
             const info = jobVideoInfo(j);
             const isImg = isImagePath(j.source_path);
@@ -5025,7 +5061,7 @@ export function startApp() {
                   <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" ${orgSel.has(j.id) ? "checked" : ""} ${prot ? "disabled" : ""} />
                   <div class="org-largest-meta">
                     <div class="org-largest-line1">
-                      <span class="muted tabular-nums" style="font-size:11px;font-weight:700;flex-shrink:0;">#${idx + 1}</span>
+                      <span class="muted tabular-nums" style="font-size:11px;font-weight:700;flex-shrink:0;">#${rank}</span>
                       <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
                       <span class="badge" style="flex-shrink:0;">${isImg ? "Image" : escapeHtml(info.res)}</span>
                       ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
@@ -5045,6 +5081,7 @@ export function startApp() {
             `;
           }).join("")}
         </div>
+        ${page.html}
       `;
     } else if (organizeSideTab === "duplicates") {
       const redundant = groups
@@ -5092,8 +5129,11 @@ export function startApp() {
             <strong style="font-size:13px;">${jobs.length < 2 ? "Attach at least 2 videos or images to find duplicates" : "No exact or similar duplicates computed yet (or every file is unique)"}</strong>
             <p class="muted" style="font-size:12px;margin:4px 0 0;">Click <strong>Scan Duplicates &amp; Similar</strong> above. File hashes are stored in SQLite so future scans skip re-hashing unchanged files.</p>
           </div>
-        ` : `<div class="sidebar-panel-stack">
-          ${groups.map((g) => {
+        ` : (() => {
+          const dupPage = groups.length > 100 ? renderOrgPager("duplicates", groups.length, 50, "groups") : { start: 0, end: groups.length, html: "" };
+          const visibleGroups = groups.slice(dupPage.start, dupPage.end);
+          return `${dupPage.html}<div class="sidebar-panel-stack">
+          ${visibleGroups.map((g) => {
             const isExact = String(g.match_type || "").startsWith("Exact");
             return `
             <section class="dedupe-group-box">
@@ -5135,7 +5175,8 @@ export function startApp() {
             </section>
           `;
           }).join("")}
-        </div>`}
+        </div>${dupPage.html}`;
+        })()}
       `;
     } else if (organizeSideTab === "watermarks") {
       const hits = ov.ocr_detections || [];
@@ -5192,8 +5233,11 @@ export function startApp() {
               <button type="button" id="org-batch-tag-btn" class="btn btn-sm btn-secondary">Apply Tag</button>
             </div>
           </div>
-          <div class="sidebar-panel-stack" style="gap:6px;margin-top:8px;">
-            ${jobs.map((j) => `
+          ${(() => {
+            const wmPage = jobs.length > 200 ? renderOrgPager("watermarks", jobs.length, 100, "files") : { start: 0, end: jobs.length, html: "" };
+            const visibleWmJobs = jobs.slice(wmPage.start, wmPage.end);
+            return `${wmPage.html}<div class="sidebar-panel-stack" style="gap:6px;margin-top:8px;">
+            ${visibleWmJobs.map((j) => `
               <div class="inline-row" style="justify-content:space-between;padding:8px 10px;border-radius:9px;background:var(--surface-2);border:1px solid var(--border);gap:10px;">
                 <div class="min-w-0" style="flex:1;">
                   <div class="inline-row" style="gap:6px;">
@@ -5205,7 +5249,8 @@ export function startApp() {
                 <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
               </div>
             `).join("")}
-          </div>
+          </div>${wmPage.html}`;
+          })()}
         </div>
       `;
     } else if (organizeSideTab === "faces") {
@@ -5329,6 +5374,19 @@ export function startApp() {
     }
 
     tabPane.innerHTML = mainHtml;
+
+    queryHtmlAll(tabPane, "[data-org-page]").forEach((btn) => {
+      btn.onclick = () => {
+        const spec = btn.getAttribute("data-org-page") || "";
+        const [tabKey, rawPage] = spec.split(":");
+        const nextPage = Number(rawPage);
+        if (!tabKey || !Number.isFinite(nextPage)) return;
+        orgPageByTab[tabKey] = Math.max(0, Math.floor(nextPage));
+        renderOrganizeView(q, jobs);
+        const wsMain = document.querySelector<HTMLElement>(".ws-main");
+        if (wsMain) wsMain.scrollTop = 0;
+      };
+    });
 
     // Wire selection checkboxes
     queryHtmlAll(el, ".org-del-chk").forEach((chk) => {
@@ -7398,6 +7456,22 @@ export function startApp() {
   window.addEventListener("ms-open-settings-tab", () => {
     settingsTabOpen = true;
     renderTabs();
+  });
+  window.addEventListener("ms-dev-create-mock-organize-50k", async (e) => {
+    const detail = (e as CustomEvent<{ count?: number }>).detail || {};
+    const count = Number(detail.count || 50000);
+    showToast(`Generating ${count.toLocaleString()} mock videos for Organize stress test…`, "info");
+    try {
+      await invoke("create_mock_organize_stress_tab", { count });
+      if (currentPlatformView !== "transcode") {
+        window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
+      }
+      organizeSideTab = "duplicates";
+      await refreshSnapshot();
+      showToast(`Created Mock Stress tab with ${count.toLocaleString()} virtual videos. Click Scan Duplicates & Similar to benchmark.`, "success");
+    } catch (err) {
+      showToast(`Failed creating mock stress tab: ${String(err)}`, "warn");
+    }
   });
   window.addEventListener("ms-view-changed", (e) => {
     currentPlatformView = e.detail?.view || "transcode";
