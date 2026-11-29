@@ -3645,6 +3645,12 @@ input[type="radio"] {
   opacity: 0.72;
 }
 
+.transcode-table tbody tr.tc-row.menu-open {
+  position: relative;
+  z-index: 50;
+  opacity: 1;
+}
+
 .transcode-table td {
   padding: 8px 10px;
   vertical-align: middle;
@@ -5846,6 +5852,13 @@ body.os-windows .window-controls-slot:empty {
 .btn.btn-sm.qp-row-menu-trigger,
 .tc-compact-actions .btn.btn-sm {
   padding: 0 6px;
+}
+
+.btn.btn-sm.row-remove-x {
+  min-width: 24px;
+  padding: 0 5px;
+  font-size: 14px;
+  line-height: 1;
 }
 
 /* Center right-side title bar buttons vertically within the 39px header */

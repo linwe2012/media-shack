@@ -77,7 +77,7 @@
     {@const progress = progressById.get(row.id) ?? row.progress}
     {@const compression = compressionById.get(row.id) ?? row.compression}
     <tbody>
-      <tr class="tc-row" hidden={!row.visible} data-job-id={row.id}>
+      <tr class="tc-row" class:menu-open={openMenuRowId === row.id} hidden={!row.visible} data-job-id={row.id}>
         <td class="col-chk" onclick={(event) => {
           if (event.target instanceof Element && event.target.closest('input')) return;
           if (!row.busy) props.onToggle(row.id, !row.checked);

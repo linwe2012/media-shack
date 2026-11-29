@@ -245,7 +245,7 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, file: 260, codec: 82, res: 96, duration: 82, size: 90, bitrate: 96, status: 260, actions: 118 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, file: 260, codec: 82, res: 96, duration: 82, size: 90, bitrate: 96, status: 260, actions: 132 };
   const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
@@ -3494,25 +3494,16 @@ export function startApp() {
       if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Live", className: "btn btn-sm btn-secondary" });
       if (job.status === "completed") {
         actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
-        overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
         if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
           overflowActions.push({ id: "replace-orig", label: "Replace Original…", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
         }
-      } else if (job.status === "below_savings_target") {
-        actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
       }
       if (["failed", "interrupted", "needs_attention"].includes(job.status) || (job.status === "canceled" && job.status_reason !== "Not selected")) {
         if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
         else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-secondary" });
       }
-      if (isSelectable || ["ready", "queued", "needs_attention", "interrupted", "failed", "completed", "below_savings_target"].includes(job.status)) {
-        const removeTitle = isQueuedJob(job) ? "Remove from Queue (returns video to list)" : "Remove from tab (keeps file on disk)";
-        const removeLabel = isQueuedJob(job) ? "Remove from Queue" : "Remove from Tab";
-        if (!compact && (actions.length >= 1 || overflowActions.length > 0)) {
-          overflowActions.push({ id: "remove", label: removeLabel, title: removeTitle, className: "btn btn-ghost btn-sm" });
-        } else {
-          actions.push({ id: "remove", label: "×", title: removeTitle, className: "btn btn-ghost btn-sm" });
-        }
+      if (!["probing", "encoding", "verifying", "publishing"].includes(job.status)) {
+        actions.push({ id: "remove", label: "×", title: "Remove from file list (keeps file on disk)", className: "btn btn-ghost btn-sm row-remove-x" });
       }
 
       let error: EncodeQueueRow['error'] = null;
@@ -3645,8 +3636,7 @@ export function startApp() {
             }
             if (action === "remove") {
               checkedJobIds.delete(id);
-              if (isQueuedJob(job)) invoke("dequeue_jobs", { jobIds: [id] });
-              else removePendingJobs({ jobIds: [id] });
+              removePendingJobs({ jobIds: [id] });
             }
           },
         },
