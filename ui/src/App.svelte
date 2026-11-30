@@ -15,12 +15,18 @@
 
   const actions = $derived(chromeState.actions);
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
+  let encActionsMenuOpen = $state(false);
 
   onMount(() => {
     startApp();
     startPlatform();
   });
 </script>
+
+<svelte:window
+  onclick={() => { if (encActionsMenuOpen) encActionsMenuOpen = false; }}
+  onkeydown={(e) => { if (e.key === 'Escape' && encActionsMenuOpen) encActionsMenuOpen = false; }}
+/>
 
 
   <div id="app" class="app-shell">
@@ -217,12 +223,34 @@
                 <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
                 <div class="enc-unified-right">
                   <span id="lbl-encode-sel-pill" class="counts-pill hidden">0 selected</span>
-                  <button id="btn-sel-non-modern" class="btn btn-sm btn-secondary" type="button" title="Select all ready files not yet encoded in HEVC or AV1">Select Non-HEVC/AV1</button>
-                  <button id="btn-desel-all" class="btn btn-sm btn-ghost hidden" type="button">Clear Selection</button>
-                  <button id="btn-reset-col-sort" class="btn btn-sm btn-ghost hidden" type="button" title="Restore original queue order">Reset Sort</button>
-                  <button id="btn-triage-skip-hevc" class="btn btn-sm btn-warn-outline hidden" type="button">Skip already-HEVC</button>
-                  <button id="btn-retry-failed" class="btn btn-ghost btn-sm hidden" type="button">Retry failed</button>
-                  <button id="btn-clear-completed" class="btn btn-ghost btn-sm hidden" type="button">Remove finished</button>
+                  <div class="qp-row-menu-wrap enc-actions-menu-wrap">
+                    <button
+                      id="btn-enc-actions-menu"
+                      class="btn btn-sm btn-secondary"
+                      type="button"
+                      aria-haspopup="menu"
+                      aria-expanded={encActionsMenuOpen}
+                      onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = !encActionsMenuOpen; }}
+                    >Actions ▾</button>
+                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    <div
+                      id="enc-actions-menu"
+                      class="qp-row-menu enc-actions-menu"
+                      class:hidden={!encActionsMenuOpen}
+                      role="menu"
+                      tabindex="-1"
+                      onclick={() => { encActionsMenuOpen = false; }}
+                    >
+                      <button id="btn-sel-non-modern" class="qp-row-menu-item" role="menuitem" type="button" title="Select all ready files not yet encoded in HEVC or AV1">Select Non-HEVC/AV1</button>
+                      <button id="btn-desel-all" class="qp-row-menu-item hidden" role="menuitem" type="button">Clear Selection</button>
+                      <button id="btn-triage-skip-hevc" class="qp-row-menu-item is-warn hidden" role="menuitem" type="button">Remove HEVC/AV1</button>
+                      <button id="btn-retry-failed" class="qp-row-menu-item hidden" role="menuitem" type="button">Retry failed</button>
+                      <button id="btn-clear-completed" class="qp-row-menu-item hidden" role="menuitem" type="button">Remove finished</button>
+                      <button id="btn-reset-col-sort" class="qp-row-menu-item hidden" role="menuitem" type="button" title="Restore original queue order">Reset Sort</button>
+                      <div class="enc-actions-menu-sep" role="separator"></div>
+                      <button id="btn-reload-ffprobe-tab" class="qp-row-menu-item" role="menuitem" type="button" onclick={() => window.dispatchEvent(new CustomEvent('ms-reload-ffprobe', { detail: { scope: 'tab' } }))}>Reload ffprobe data</button>
+                    </div>
+                  </div>
                 </div>
               </div>
               <div id="encode-more-filter-drawer" class="enc-rules-panel hidden"></div>

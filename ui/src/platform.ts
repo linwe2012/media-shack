@@ -1724,21 +1724,27 @@ export function startPlatform() {
     const prog = state.updateProgress;
     if (state.updateDownloading) {
       const pct = prog?.percent != null ? Math.max(0, Math.min(100, prog.percent)) : null;
-      const barPct = prog?.status === "preparing" || prog?.status === "installing"
-        ? 100
-        : (pct != null ? Math.max(4, pct) : 25);
+      const barPct = prog?.status === "checking"
+        ? 15
+        : prog?.status === "preparing" || prog?.status === "installing"
+          ? 100
+          : (pct != null ? Math.max(4, pct) : 25);
       pill.classList.remove("hidden");
       pill.classList.add("is-downloading");
       required<HTMLButtonElement>("btn-update-pill").disabled = true;
       if (fill) fill.style.width = `${barPct.toFixed(1)}%`;
-      lbl.textContent = prog?.status === "preparing"
-        ? "Preparing…"
-        : prog?.status === "installing"
-          ? "Restarting…"
-          : pct != null
-            ? `Updating ${Math.round(pct)}%`
-            : "Updating…";
-      pill.title = "Downloading & installing update…";
+      lbl.textContent = prog?.status === "checking"
+        ? "Checking…"
+        : prog?.status === "preparing"
+          ? "Preparing…"
+          : prog?.status === "installing"
+            ? "Restarting…"
+            : pct != null
+              ? `Updating ${Math.round(pct)}%`
+              : "Updating…";
+      pill.title = prog?.status === "checking"
+        ? "Checking for the latest release…"
+        : "Downloading & installing update…";
       return;
     }
 
@@ -1756,23 +1762,56 @@ export function startPlatform() {
   }
 
   async function startAppUpdate(autoInstall = true) {
-    if (state.updateDownloading || !state.updateCheck?.asset_url || !state.updateCheck?.asset_name) return;
+    if (state.updateDownloading) return;
     state.updateDownloading = true;
     state.updateError = null;
     state.updateStatusMessage = null;
-    state.updateProgress = { downloaded_bytes: 0, total_bytes: state.updateCheck.asset_size || null, percent: 0, status: "downloading" };
+    state.updateProgress = { downloaded_bytes: 0, total_bytes: null, percent: null, status: "checking" };
     syncUpdatePill();
     if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
 
-    const runInvoke = (forceQuitActive) => invoke("download_and_install_update", {
-      assetUrl: state.updateCheck.asset_url,
-      assetName: state.updateCheck.asset_name,
-      autoLaunch: true,
-      autoInstall,
-      forceQuitActive,
-    });
-
     try {
+      // Always re-check GitHub Releases first so we download the true latest version
+      // in one click instead of installing a stale cached release.
+      try {
+        const fresh = await invoke<SettingsUpdateCheck>("check_for_updates");
+        state.updateCheck = fresh;
+        if (!fresh.update_available) {
+          state.updateStatusMessage = `Already up to date (v${fresh.current_version}).`;
+          return;
+        }
+      } catch (checkErr) {
+        if (!state.updateCheck?.asset_url || !state.updateCheck?.asset_name) {
+          throw checkErr;
+        }
+      }
+
+      const target = state.updateCheck;
+      if (!target?.asset_url || !target?.asset_name) {
+        throw new Error(
+          target?.tag_name
+            ? `No compatible installer asset found for ${target.tag_name}.`
+            : "No update installer available for this platform."
+        );
+      }
+
+      state.updateProgress = {
+        downloaded_bytes: 0,
+        total_bytes: target.asset_size || null,
+        percent: 0,
+        status: "downloading",
+      };
+      syncUpdatePill();
+      if (state.currentView === "settings") refreshSettingsCardUpdatesOnly();
+
+      const runInvoke = (forceQuitActive: boolean) => invoke("download_and_install_update", {
+        assetUrl: target.asset_url,
+        assetName: target.asset_name,
+        autoLaunch: true,
+        autoInstall,
+        forceQuitActive,
+      });
+
       let res;
       try {
         res = await runInvoke(false);

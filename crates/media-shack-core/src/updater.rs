@@ -198,7 +198,12 @@ fn select_matching_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
 
 /// Query GitHub Releases for the latest published release and compare against `CARGO_PKG_VERSION`.
 pub fn check_latest_release() -> Result<UpdateCheckResult, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
+    check_latest_release_for_version(env!("CARGO_PKG_VERSION"))
+}
+
+/// Query GitHub Releases for the latest published release and compare against an explicit `current_version`.
+pub fn check_latest_release_for_version(current_version: &str) -> Result<UpdateCheckResult, String> {
+    let current = current_version.to_string();
     let user_agent = format!("media-shack/{current}");
     let resp = ureq::get(GITHUB_REPO_API_LATEST)
         .set("User-Agent", &user_agent)

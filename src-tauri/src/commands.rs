@@ -4214,7 +4214,8 @@ pub async fn tab_move_by_tag(
 
 #[tauri::command]
 pub async fn check_for_updates() -> Result<crate::updater::UpdateCheckResult, String> {
-    tokio::task::spawn_blocking(crate::updater::check_latest_release)
+    let current = env!("CARGO_PKG_VERSION");
+    tokio::task::spawn_blocking(move || crate::updater::check_latest_release_for_version(current))
         .await
         .map_err(|e| format!("Update check task failed: {e}"))?
 }

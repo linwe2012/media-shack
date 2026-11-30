@@ -3721,12 +3721,31 @@ input[type="radio"] {
   background: color-mix(in srgb, var(--text) 7%, transparent);
 }
 
+.qp-row-menu-item.is-warn {
+  color: var(--warn);
+}
+
+.qp-row-menu-item.is-warn:hover {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+
 .qp-row-menu-item.is-danger {
   color: var(--danger);
 }
 
 .qp-row-menu-item.is-danger:hover {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.enc-actions-menu {
+  min-width: 196px;
+  z-index: 60;
+}
+
+.enc-actions-menu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border);
 }
 
 .transcode-table.tc-fixed td .badge {

@@ -197,8 +197,11 @@ pub fn spawn_supervised_ffmpeg(
     }
 
     let mut exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
+    let mut use_supervisor = true;
     // When running inside `cargo test`, `current_exe()` is `target/<profile>/deps/<test_bin>`.
     // Resolve the sibling `media-shack` binary built by Cargo in `target/<profile>/media-shack`.
+    // If unavailable (e.g., running `cargo test` standalone), spawn `ffmpeg` directly rather than
+    // passing `--supervise-ffmpeg` to the test harness binary.
     if exe
         .parent()
         .and_then(|p| p.file_name())
@@ -208,20 +211,32 @@ pub fn spawn_supervised_ffmpeg(
         if let Some(candidate) = exe.parent().and_then(|p| p.parent()).map(|p| p.join("media-shack")) {
             if candidate.is_file() {
                 exe = candidate;
+            } else {
+                use_supervisor = false;
             }
+        } else {
+            use_supervisor = false;
         }
     }
-    let mut cmd = Command::new(&exe);
-    cmd.arg("--supervise-ffmpeg")
-        .arg(read_fd.to_string())
-        .arg(match priority {
-            ProcessPriority::Background => "10",
-            ProcessPriority::BelowNormal => "5",
-            ProcessPriority::Normal => "0",
-        })
-        .arg(ffmpeg_path)
-        .args(args)
-        .stdin(Stdio::piped())
+    let nice_val: i32 = match priority {
+        ProcessPriority::Background => 10,
+        ProcessPriority::BelowNormal => 5,
+        ProcessPriority::Normal => 0,
+    };
+    let mut cmd = if use_supervisor {
+        let mut c = Command::new(&exe);
+        c.arg("--supervise-ffmpeg")
+            .arg(read_fd.to_string())
+            .arg(nice_val.to_string())
+            .arg(ffmpeg_path)
+            .args(args);
+        c
+    } else {
+        let mut c = Command::new(ffmpeg_path);
+        c.args(args);
+        c
+    };
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
