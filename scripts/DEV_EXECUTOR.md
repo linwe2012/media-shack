@@ -1,6 +1,6 @@
 # Dev Executor (`scripts/dev-executor.sh`)
 
-Sandboxed AI agents working in this repo often cannot access the host's `cargo` toolchain or authenticated `gh` CLI directly. `scripts/dev-executor.sh` is a lightweight host-side watcher that executes **allowlisted** `cargo` and `gh` commands (plus `release` when opted in) written to `.dev-executor/request` and writes structured output back to `.dev-executor/response.log` and `.dev-executor/state`.
+Sandboxed AI agents working in this repo often cannot access the host's `cargo` toolchain, SSH `git` remotes, or authenticated `gh` CLI directly. `scripts/dev-executor.sh` is a lightweight host-side watcher that executes **allowlisted** `cargo`, `gh`, and safe `git` commands (plus `release` when opted in) written to `.dev-executor/request` and writes structured output back to `.dev-executor/response.log` and `.dev-executor/state`.
 
 All runtime files live under `.dev-executor/` (gitignored).
 
@@ -11,7 +11,7 @@ All runtime files live under `.dev-executor/` (gitignored).
 Open a terminal in the repo root and run:
 
 ```bash
-./scripts/dev-executor.sh        # cargo + gh only
+./scripts/dev-executor.sh        # cargo + gh + safe git
 ./scripts/dev-executor.sh -a     # also allow 'release' (runs ./scripts/release.sh)
 ```
 
@@ -49,7 +49,7 @@ CMD=cargo check --all-targets
 
 Defaults:
 - `ID`: auto-generated timestamp if omitted.
-- `CWD`: `src-tauri` for `cargo`, repo root (`.`) for `gh` and `release`. Any `CWD` must be a directory inside the repository root.
+- `CWD`: `src-tauri` for `cargo`, repo root (`.`) for `gh`, `git`, and `release`. Any `CWD` must be a directory inside the repository root.
 
 The executor deletes `.dev-executor/request` immediately when it picks up the job.
 
@@ -74,7 +74,9 @@ EXIT_CODE=0
 
 ## Allowed Commands & Security Guardrails
 
-- **Allowlisted executables only:** `cargo`, `gh`, plus `release` (only when started with `-a` / `--allow-release`). Any other command is rejected with `EXIT_CODE=126`.
+- **Allowlisted executables only:** `cargo`, `gh`, safe `git` subcommands, plus `release` (only when started with `-a` / `--allow-release`). Any other command is rejected with `EXIT_CODE=126`.
+- **Safe `git` subcommands:** `status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`.
+  - Destructive flags are blocked: force/delete pushes (`push -f`, `--force`, `--force-with-lease`, `--delete`, `:ref`), tag deletion (`tag -d` / `--delete`), force branch deletion (`branch -D`), and destructive commands (`reset`, `clean`, `filter-branch`, `config`, `gc`).
 - **No shell interpretation:** Commands are parsed into an `argv` array and executed directly (`"${argv[@]}"`), never via `eval` or `sh -c`.
 - **Blocked metacharacters:** Requests containing `;`, `|`, `&`, `` ` ``, `$(`, `>`, or `<` are rejected.
 - **Confined working directory:** `CWD` is canonicalized and rejected if it resolves outside the repository root.
@@ -89,6 +91,8 @@ EXIT_CODE=0
 | Run a single unit test | `cargo test --lib bundled_theme_icons_decode_to_rgba` |
 | Run integration tests | `cargo test --test integration_tests` |
 | Run Clippy | `cargo clippy --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` |
+| Pull/rebase from remote | `git pull --rebase origin main` |
+| Update release tag & push | `git tag -f v0.3.46` then `git push origin main v0.3.46` |
 | Check recent GitHub Actions runs | `gh run list --limit 5` |
 | Inspect a failed CI run log | `gh run view <run_id> --log-failed` |
 | Check latest GitHub release | `gh release list --limit 5` |

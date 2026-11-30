@@ -31,6 +31,8 @@ export interface ExploreView {
   changeFilter: (filter: ExploreFilter) => void;
   changeSort: (sort: ExploreSort) => void;
   renderStats: (root: HTMLElement) => void;
+  rescan: () => Promise<void>;
+  rescanning: boolean;
 }
 
 export interface ForwardReadyView {

@@ -1184,6 +1184,19 @@ pub struct TabJobRowsPage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RescanDeltaReport {
+    pub queue_id: String,
+    pub roots_scanned: usize,
+    pub dirs_checked: usize,
+    pub dirs_skipped_unchanged: usize,
+    pub added_count: usize,
+    pub updated_count: usize,
+    pub removed_count: usize,
+    pub unchanged_count: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabDedupePage {
     pub queue_id: String,
     pub total_groups: usize,

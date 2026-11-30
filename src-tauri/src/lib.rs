@@ -348,6 +348,7 @@ pub fn run() {
             commands::get_tab_jobs_page,
             commands::get_tab_job_rows_page,
             commands::get_job_detail,
+            commands::rescan_tab_folders,
             commands::get_tab_dedupe_page,
             commands::get_tab_dedupe_recommended_ids,
         ])

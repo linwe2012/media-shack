@@ -226,7 +226,7 @@
   </thead>
   {#if virtualTopPx > 0}
     <tbody class="tc-virtual-spacer" aria-hidden="true">
-      <tr style:height={`${virtualTopPx}px`}><td colspan={compact ? 10 : 9}></td></tr>
+      <tr><td colspan={compact ? 10 : 9}><div class="tc-virtual-spacer-box" style:height={`${virtualTopPx}px`}></div></td></tr>
     </tbody>
   {/if}
   {#each rowGroups as group, groupIndex (groupIndex)}
@@ -364,7 +364,7 @@
   {/each}
   {#if virtualBottomPx > 0}
     <tbody class="tc-virtual-spacer" aria-hidden="true">
-      <tr style:height={`${virtualBottomPx}px`}><td colspan={compact ? 10 : 9}></td></tr>
+      <tr><td colspan={compact ? 10 : 9}><div class="tc-virtual-spacer-box" style:height={`${virtualBottomPx}px`}></div></td></tr>
     </tbody>
   {/if}
 </table>

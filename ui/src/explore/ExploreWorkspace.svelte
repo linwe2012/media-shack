@@ -59,6 +59,14 @@
         {/each}
       </div>
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+        <button type="button" id="btn-explore-rescan" class="btn btn-sm btn-secondary" disabled={view.rescanning} title="Delta-rescan attached folders for new, changed, or deleted files" onclick={() => handle(() => view?.rescan())}>
+          {#if view.rescanning}
+            <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+            <span>Rescanning…</span>
+          {:else}
+            <span>↻ Rescan</span>
+          {/if}
+        </button>
         <div class="btn-segmented-group" role="group" aria-label="Explore display mode">
           <button type="button" data-exp-view="list" class="btn btn-sm" class:btn-primary={view.display === 'list'} class:btn-secondary={view.display !== 'list'} onclick={() => view?.changeDisplay('list')}>List</button>
           <button type="button" data-exp-view="stats" class="btn btn-sm" class:btn-primary={view.display === 'stats'} class:btn-secondary={view.display !== 'stats'} onclick={() => view?.changeDisplay('stats')}>Stats &amp; Graphs</button>

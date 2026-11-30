@@ -741,6 +741,12 @@ impl Database {
                  perceptual_json TEXT,
                  updated_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS tab_dir_mtimes (
+                 queue_id TEXT NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                 dir_path TEXT NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 PRIMARY KEY (queue_id, dir_path)
+             );
              CREATE TABLE IF NOT EXISTS reviewed_action_plans (
                  plan_id TEXT PRIMARY KEY,
                  plan_kind TEXT NOT NULL,
@@ -1462,6 +1468,41 @@ impl Database {
         };
 
         Ok((items, total_count, total_bytes))
+    }
+
+    pub fn get_tab_dir_mtimes(&self, queue_id: &str) -> Result<std::collections::HashMap<String, i64>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT dir_path, mtime_ns FROM tab_dir_mtimes WHERE queue_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![queue_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = std::collections::HashMap::new();
+        for row in mapped {
+            if let Ok((p, m)) = row {
+                out.insert(p, m);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn replace_tab_dir_mtimes(&self, queue_id: &str, mtimes: &std::collections::HashMap<String, i64>) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM tab_dir_mtimes WHERE queue_id = ?1", params![queue_id])
+            .map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO tab_dir_mtimes (queue_id, dir_path, mtime_ns) VALUES (?1, ?2, ?3)")
+                .map_err(|e| e.to_string())?;
+            for (dir_path, mtime_ns) in mtimes {
+                stmt.execute(params![queue_id, dir_path, mtime_ns])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn list_active_encoding_jobs(&self) -> Result<Vec<JobRecord>, String> {

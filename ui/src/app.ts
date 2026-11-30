@@ -302,6 +302,7 @@ export function startApp() {
   const ENCODE_VIRTUAL_OVERSCAN = 15;
   const ORG_LARGEST_ROW_H = 68;
   const ORG_LARGEST_OVERSCAN = 10;
+  const rescanningQueues = new Set<string>();
   let virtualScrollRaf: number | null = null;
   let virtualForceNext = false;
   let lastEncodeVirtualRange: { queueId: string; start: number; end: number; total: number } | null = null;
@@ -318,28 +319,51 @@ export function startApp() {
     });
   }
 
+  let queueRowsScrollBound = false;
+
+  function getScrollContainerForKey(key: string | null): HTMLElement | null {
+    if (key && key.endsWith(":encode:list")) {
+      return $("queue-rows") || document.querySelector<HTMLElement>(".ws-main");
+    }
+    return document.querySelector<HTMLElement>(".ws-main");
+  }
+
   function bindWorkspaceScrollTracker() {
-    if (scrollTrackerBound) return;
     const wsMain = document.querySelector<HTMLElement>(".ws-main");
-    if (!wsMain) return;
-    scrollTrackerBound = true;
-    wsMain.addEventListener(
-      "scroll",
-      () => {
-        if (!isRestoringScroll && lastScrollKey) {
-          scrollPosBySubtab.set(lastScrollKey, wsMain.scrollTop);
-        }
-        scheduleVirtualWindowRender(false);
-      },
-      { passive: true }
-    );
+    if (wsMain && !scrollTrackerBound) {
+      scrollTrackerBound = true;
+      wsMain.addEventListener(
+        "scroll",
+        () => {
+          if (!isRestoringScroll && lastScrollKey && !lastScrollKey.endsWith(":encode:list")) {
+            scrollPosBySubtab.set(lastScrollKey, wsMain.scrollTop);
+          }
+          scheduleVirtualWindowRender(false);
+        },
+        { passive: true }
+      );
+    }
+    const queueRowsEl = $("queue-rows");
+    if (queueRowsEl && !queueRowsScrollBound) {
+      queueRowsScrollBound = true;
+      queueRowsEl.addEventListener(
+        "scroll",
+        () => {
+          if (!isRestoringScroll && lastScrollKey && lastScrollKey.endsWith(":encode:list")) {
+            scrollPosBySubtab.set(lastScrollKey, queueRowsEl.scrollTop);
+          }
+          scheduleVirtualWindowRender(false);
+        },
+        { passive: true }
+      );
+    }
   }
 
   function saveCurrentSubtabScroll() {
     if (isRestoringScroll || !lastScrollKey) return;
-    const wsMain = document.querySelector<HTMLElement>(".ws-main");
-    if (!wsMain) return;
-    scrollPosBySubtab.set(lastScrollKey, wsMain.scrollTop);
+    const el = getScrollContainerForKey(lastScrollKey);
+    if (!el) return;
+    scrollPosBySubtab.set(lastScrollKey, el.scrollTop);
   }
 
   function restoreSubtabScrollIfChanged(q: QueueTab | null) {
@@ -348,17 +372,17 @@ export function startApp() {
     if (!nextKey || nextKey === lastScrollKey) return;
     lastScrollKey = nextKey;
     const targetTop = scrollPosBySubtab.get(nextKey) ?? 0;
-    const wsMain = document.querySelector<HTMLElement>(".ws-main");
-    if (!wsMain) return;
+    const el0 = getScrollContainerForKey(nextKey);
+    if (!el0) return;
     isRestoringScroll = true;
-    wsMain.scrollTop = targetTop;
+    el0.scrollTop = targetTop;
     scheduleVirtualWindowRender(true);
     requestAnimationFrame(() => {
-      const el = document.querySelector<HTMLElement>(".ws-main");
-      if (el && lastScrollKey === nextKey) el.scrollTop = targetTop;
+      const el1 = getScrollContainerForKey(nextKey);
+      if (el1 && lastScrollKey === nextKey) el1.scrollTop = targetTop;
       scheduleVirtualWindowRender(true);
       requestAnimationFrame(() => {
-        const el2 = document.querySelector<HTMLElement>(".ws-main");
+        const el2 = getScrollContainerForKey(nextKey);
         if (el2 && lastScrollKey === nextKey) el2.scrollTop = targetTop;
         isRestoringScroll = false;
         scheduleVirtualWindowRender(true);
@@ -1774,6 +1798,50 @@ export function startApp() {
         renderExploreView(q, jobs);
       },
       renderStats: (container) => renderStatsGraphView(container, q, sorted.map(({ job }) => job), { mode: "explore", totalUnfiltered: jobs.length }),
+      rescanning: rescanningQueues.has(q.id),
+      rescan: async () => {
+        if (rescanningQueues.has(q.id)) return;
+        rescanningQueues.add(q.id);
+        renderExploreView(q, jobs);
+        try {
+          const rep = await invoke<{
+            roots_scanned: number;
+            dirs_checked: number;
+            dirs_skipped_unchanged: number;
+            added_count: number;
+            updated_count: number;
+            removed_count: number;
+            unchanged_count: number;
+            elapsed_ms: number;
+          }>("rescan_tab_folders", { queueId: q.id });
+          if (rep.roots_scanned === 0) {
+            showToast("No local folders attached to this tab to rescan.", "info");
+          } else {
+            const parts: string[] = [];
+            if (rep.added_count > 0) parts.push(`+${rep.added_count} new`);
+            if (rep.updated_count > 0) parts.push(`${rep.updated_count} updated`);
+            if (rep.removed_count > 0) parts.push(`${rep.removed_count} removed`);
+            const summary = parts.length > 0 ? parts.join(", ") : "no changes";
+            const skipped = rep.dirs_skipped_unchanged > 0 ? ` · ${rep.dirs_skipped_unchanged} unchanged folders skipped` : "";
+            showToast(`Delta rescan (${rep.elapsed_ms} ms): ${summary}${skipped}`, "ok");
+            if (rep.added_count > 0 || rep.updated_count > 0) {
+              invoke("resume_pending_probes").catch(() => {});
+            }
+            if (rep.added_count > 0 || rep.updated_count > 0 || rep.removed_count > 0) {
+              bgBuffersByQueue.delete(q.id);
+              await refreshSnapshot();
+            }
+          }
+        } catch (err) {
+          showToast(String(err), "warn");
+        } finally {
+          rescanningQueues.delete(q.id);
+          const aq = activeQueue();
+          if (aq && aq.id === q.id && activeMode(aq) === "explore") {
+            renderExploreView(aq, activeQueueJobs());
+          }
+        }
+      },
     };
     chromeState.forwardReady = exploreViewMode === "list" && (compress.length || repair.length) ? {
       compress: compress.length,
@@ -4305,12 +4373,9 @@ export function startApp() {
   function renderEncodeVirtualWindow(q: QueueTab, buf: BgTabBuffer, force = false): void {
     const rowsEl = $("queue-rows");
     if (!rowsEl) return;
-    const wsMain = document.querySelector<HTMLElement>(".ws-main");
-    const tableOffsetTop = wsMain
-      ? Math.max(0, rowsEl.getBoundingClientRect().top - wsMain.getBoundingClientRect().top + wsMain.scrollTop)
-      : 0;
-    const relScrollTop = Math.max(0, (wsMain?.scrollTop || 0) - tableOffsetTop);
-    const viewportH = wsMain?.clientHeight || 720;
+    bindWorkspaceScrollTracker();
+    const relScrollTop = Math.max(0, rowsEl.scrollTop || 0);
+    const viewportH = rowsEl.clientHeight || document.querySelector<HTMLElement>(".ws-main")?.clientHeight || 720;
     const total = buf.totalCount;
     const start = Math.max(0, Math.floor(relScrollTop / ENCODE_VIRTUAL_ROW_H) - ENCODE_VIRTUAL_OVERSCAN);
     const end = Math.min(total, Math.ceil((relScrollTop + viewportH) / ENCODE_VIRTUAL_ROW_H) + ENCODE_VIRTUAL_OVERSCAN);
@@ -4349,7 +4414,7 @@ export function startApp() {
 
   function updateActiveVirtualWindow(force = false): void {
     const q = activeQueue();
-    if (!q || !snapshot?.jobs_paged || q.id !== snapshot.active_queue_id) return;
+    if (!q || q.id !== snapshot?.active_queue_id) return;
     const buf = bgBuffersByQueue.get(q.id);
     if (!buf || buf.totalCount === 0) return;
     const mode = activeMode(q);
@@ -4362,8 +4427,40 @@ export function startApp() {
 
   function renderQueueList(q, allJobs) {
     persistActiveTabFiltersIfChanged(q);
-    const isPaged = Boolean(snapshot?.jobs_paged && q && q.id === snapshot.active_queue_id);
-    const bgBuf = isPaged && q ? (bgBuffersByQueue.get(q.id) ?? null) : null;
+    const summary = q ? snapshot?.tab_job_summaries?.[q.id] : null;
+    const isPaged = Boolean(q && q.id === snapshot?.active_queue_id && (snapshot?.jobs_paged || (summary && summary.total_count > 500)));
+    let bgBuf = isPaged && q ? (bgBuffersByQueue.get(q.id) ?? null) : null;
+    if (isPaged && q && !bgBuf && summary && summary.total_count > 0) {
+      const jobsCopy = allJobs.slice();
+      const jobsSlots = new Array<JobRecord | undefined>(summary.total_count);
+      for (let i = 0; i < jobsCopy.length && i < summary.total_count; i++) {
+        jobsSlots[i] = jobsCopy[i];
+      }
+      bgBuf = {
+        queueId: q.id,
+        totalCount: summary.total_count,
+        totalBytes: summary.total_bytes,
+        jobs: jobsCopy,
+        jobsSlots,
+        jobsLoadedCount: Math.min(jobsCopy.length, summary.total_count),
+        jobsInFlightOffsets: new Set<number>(),
+        jobsById: new Map<string, JobRecord>(jobsCopy.map((j) => [j.id, j])),
+        largestSorted: null,
+        largestSlots: new Array<JobRecord | undefined>(summary.total_count),
+        largestLoadedCount: 0,
+        largestInFlightOffsets: new Set<number>(),
+        dedupeGroups: [],
+        dedupeById: new Set<string>(),
+        totalDedupeGroups: 0,
+        dedupeRecommendedCount: 0,
+        dedupeRecommendedBytes: 0,
+        jobsDone: jobsCopy.length >= summary.total_count,
+        dedupeDone: true,
+        running: false,
+        cancelled: false,
+      };
+      bgBuffersByQueue.set(q.id, bgBuf);
+    }
     const useVirtualEncode = Boolean(isPaged && q && bgBuf && bgBuf.totalCount > 0 && !hasActiveEncodeFilterOrSort());
 
     if (useVirtualEncode && bgBuf) {

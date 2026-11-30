@@ -27,12 +27,14 @@ and .dev-executor/state.
 Allowed executables:
   - cargo    (default CWD: src-tauri)
   - gh       (default CWD: repo root)
+  - git      (safe subcommands only; default CWD: repo root)
   - release  (runs ./scripts/release.sh; requires -a / --allow-release)
 
 Request file format (.dev-executor/request):
   Plain single-line command:
     cargo test --lib bundled_theme_icons_decode_to_rgba
     gh run list --limit 5
+    git pull --rebase origin main
     release -m "Fix Windows CI icon decoding"   (only with -a)
 
   Or key-value lines:
@@ -208,6 +210,51 @@ for p in parts:
         return 0
       fi
       ;;
+    git)
+      if ! command -v git >/dev/null 2>&1; then
+        write_error_response "$req_id" "$req_cmd" "Executable 'git' not found in host PATH."
+        return 0
+      fi
+      if [[ "${#argv[@]}" -lt 2 ]]; then
+        write_error_response "$req_id" "$req_cmd" "git requires a subcommand."
+        return 0
+      fi
+      local git_sub="${argv[1]}"
+      case "$git_sub" in
+        status|log|diff|show|branch|rev-parse|describe|remote|ls-files|fetch|add|commit|pull|push|tag|stash|merge|rebase|cherry-pick|restore|switch|checkout)
+          ;;
+        *)
+          write_error_response "$req_id" "$req_cmd" "git subcommand '$git_sub' is not on the safe allowlist."
+          return 0
+          ;;
+      esac
+      # Block destructive git flags
+      local arg
+      for arg in "${argv[@]:2}"; do
+        if [[ "$git_sub" == "push" ]]; then
+          case "$arg" in
+            -f|--force|--force-with-lease|--force-if-includes|--delete|--mirror|--prune|:*)
+              write_error_response "$req_id" "$req_cmd" "Destructive git push flag '$arg' is not allowed."
+              return 0
+              ;;
+          esac
+        elif [[ "$git_sub" == "tag" ]]; then
+          case "$arg" in
+            -d|--delete)
+              write_error_response "$req_id" "$req_cmd" "Deleting tags with '$arg' is not allowed."
+              return 0
+              ;;
+          esac
+        elif [[ "$git_sub" == "branch" ]]; then
+          case "$arg" in
+            -D)
+              write_error_response "$req_id" "$req_cmd" "Force-deleting branches with '-D' is not allowed."
+              return 0
+              ;;
+          esac
+        fi
+      done
+      ;;
     release)
       if [[ "$ALLOW_RELEASE" -ne 1 ]]; then
         write_error_response "$req_id" "$req_cmd" "'release' is disabled. Restart with ./scripts/dev-executor.sh -a to allow releases."
@@ -217,8 +264,8 @@ for p in parts:
       req_cwd="."
       ;;
     *)
-      local allowed_list="cargo, gh"
-      [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="cargo, gh, release"
+      local allowed_list="cargo, gh, git"
+      [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="cargo, gh, git, release"
       write_error_response "$req_id" "$req_cmd" "Executable '$bin' is not on the allowlist (allowed: $allowed_list)."
       return 0
       ;;
@@ -307,8 +354,8 @@ printf 'idle\n' > "$STATE_FILE"
 printf 'ALLOW_RELEASE=%s\n' "$ALLOW_RELEASE" > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
 
-ALLOWED_DISPLAY="cargo, gh"
-[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, gh, release"
+ALLOWED_DISPLAY="cargo, gh, git"
+[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, gh, git, release"
 
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Allowed commands : $ALLOWED_DISPLAY"
