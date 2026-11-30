@@ -7797,10 +7797,11 @@ export function startApp() {
       ? `Encoding ${jobFileName(activeJob)}`
       : keepAwake ? "Awake assertion active" : `Idle · ${tabCount} workspace tab${tabCount === 1 ? "" : "s"}`;
 
+    const verMatch = capabilities?.ffmpeg_version?.match(/\b(\d+\.\d+(?:\.\d+)?)\b/);
     chromeState.footer = {
       toolsTone: capabilities ? "ok" : "err",
       toolsLabel: capabilities
-        ? `FFmpeg ready · ${capabilities.available_codecs.map((codec) => codec.toUpperCase()).join(" + ") || "Remux"}`
+        ? (verMatch ? `FFmpeg v${verMatch[1]}` : "FFmpeg ready")
         : "Locate FFmpeg",
       keepAwake,
       powerStatus,

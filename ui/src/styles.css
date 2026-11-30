@@ -7133,6 +7133,81 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   box-shadow: inset 0 0 0 1px var(--seg-active-border), var(--seg-active-shadow);
 }
 
+/* Color-coded workspace mode switcher (Explore / Transcode / Organize / Repair) */
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="explore"],
+:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="explore"] {
+  --mode-hue: #38bdf8;
+}
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="encode"],
+:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="encode"] {
+  --mode-hue: #34d399;
+}
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="organize"],
+:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="organize"] {
+  --mode-hue: #fbbf24;
+}
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode="repair"],
+:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode="repair"] {
+  --mode-hue: #fb7185;
+}
+
+:root[data-theme="light"] .tab-mode-btn[data-tab-mode="explore"],
+:root[data-theme="light"] .empty-mode-card[data-empty-mode="explore"] {
+  --mode-hue: #0284c7;
+}
+:root[data-theme="light"] .tab-mode-btn[data-tab-mode="encode"],
+:root[data-theme="light"] .empty-mode-card[data-empty-mode="encode"] {
+  --mode-hue: #059669;
+}
+:root[data-theme="light"] .tab-mode-btn[data-tab-mode="organize"],
+:root[data-theme="light"] .empty-mode-card[data-empty-mode="organize"] {
+  --mode-hue: #d97706;
+}
+:root[data-theme="light"] .tab-mode-btn[data-tab-mode="repair"],
+:root[data-theme="light"] .empty-mode-card[data-empty-mode="repair"] {
+  --mode-hue: #e11d48;
+}
+
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode] svg {
+  color: color-mix(in srgb, var(--mode-hue) 78%, var(--muted));
+  transition: color 140ms ease, filter 140ms ease;
+}
+
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode]:not(.active):hover {
+  background: color-mix(in srgb, var(--mode-hue) 12%, transparent);
+  color: var(--text);
+}
+
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode]:not(.active):hover svg {
+  color: var(--mode-hue);
+}
+
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode].active {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--mode-hue) 22%, var(--surface)),
+    color-mix(in srgb, var(--mode-hue) 13%, var(--surface))
+  );
+  color: color-mix(in srgb, var(--mode-hue) 24%, var(--text));
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--mode-hue) 48%, transparent),
+    0 1px 6px color-mix(in srgb, var(--mode-hue) 18%, transparent);
+}
+
+:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode].active svg {
+  color: var(--mode-hue);
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--mode-hue) 45%, transparent));
+}
+
+:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode] svg {
+  color: var(--mode-hue);
+}
+
+:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode].active {
+  border-color: color-mix(in srgb, var(--mode-hue) 55%, transparent);
+  background: color-mix(in srgb, var(--mode-hue) 12%, var(--surface));
+}
+
 
 
 
