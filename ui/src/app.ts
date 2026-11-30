@@ -4691,7 +4691,11 @@ export function startApp() {
       if (job.status === "needs_attention" && job.error_message) {
         const recoverable = isPublishRecoverableJob(job);
         const sameCount = recoverable ? allJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
-        error = { message: job.error_message, recoverable, canMkv: Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)), sameCount };
+        const issueDetails = job.plan?.issues?.[0]?.details;
+        const message = issueDetails && !job.error_message.includes(issueDetails)
+          ? `${job.error_message} — ${issueDetails}`
+          : job.error_message;
+        error = { message, recoverable, canMkv: Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)), sameCount };
       }
 
       let details: EncodeQueueRow['details'] = null;
@@ -4700,12 +4704,35 @@ export function startApp() {
         const summary = format
           ? `Container: ${format.format_long_name || format.format_name || "—"} · Size: ${fmtBytes(job.input_bytes)} · Duration: ${fmtDuration(format.duration_secs)} · Bitrate: ${format.bit_rate ? Math.round(format.bit_rate / 1000) + " kbps" : "—"}`
           : "No ffprobe stream details cached yet.";
-        const tracks = (job.probe?.streams || []).map((stream) => ({
-          index: String(stream.index), type: stream.codec_type, codec: stream.codec_name,
-          language: stream.language || "—",
-          specs: stream.codec_type === "video" ? `${stream.width || "?"}×${stream.height || "?"} · ${stream.r_frame_rate || stream.avg_frame_rate || "—"} fps · ${stream.pix_fmt || "—"}`
-            : stream.codec_type === "audio" ? `${stream.channel_layout || (stream.channels ? stream.channels + " ch" : "—")} · ${stream.sample_rate ? stream.sample_rate + " Hz" : "—"}` : (stream.title || "—"),
-        }));
+        const tracks = (job.probe?.streams || []).map((stream) => {
+          let specs: string;
+          if (stream.codec_type === "video") {
+            const parts = [
+              `${stream.width || "?"}×${stream.height || "?"}`,
+              `${stream.r_frame_rate || stream.avg_frame_rate || "—"} fps`,
+              stream.pix_fmt || "—",
+            ];
+            if (stream.field_order && stream.field_order !== "progressive" && stream.field_order !== "unknown") {
+              parts.push(`field_order=${stream.field_order}`);
+            }
+            if (stream.color_transfer && stream.color_transfer !== "unknown") {
+              parts.push(`trc=${stream.color_transfer}`);
+            }
+            if (stream.color_primaries && stream.color_primaries !== "unknown") {
+              parts.push(`primaries=${stream.color_primaries}`);
+            }
+            specs = parts.join(" · ");
+          } else if (stream.codec_type === "audio") {
+            specs = `${stream.channel_layout || (stream.channels ? stream.channels + " ch" : "—")} · ${stream.sample_rate ? stream.sample_rate + " Hz" : "—"}`;
+          } else {
+            specs = stream.title || "—";
+          }
+          return {
+            index: String(stream.index), type: stream.codec_type, codec: stream.codec_name,
+            language: stream.language || "—",
+            specs,
+          };
+        });
         details = { summary, tracks };
       }
 
@@ -5624,7 +5651,16 @@ export function startApp() {
         jobStatus: job.status,
         progress: active ? buildProgressSummary(active, true) : null,
         compression: buildQueueCompressionView(job, active), actions, overflowActions,
-        error: ["failed", "needs_attention"].includes(job.status) && job.error_message ? { message: job.error_message, recoverable, sameCount } : null,
+        error: ["failed", "needs_attention"].includes(job.status) && job.error_message ? {
+          message: (() => {
+            const issueDetails = job.plan?.issues?.[0]?.details;
+            return issueDetails && !job.error_message.includes(issueDetails)
+              ? `${job.error_message} — ${issueDetails}`
+              : job.error_message;
+          })(),
+          recoverable,
+          sameCount,
+        } : null,
       };
     });
   }

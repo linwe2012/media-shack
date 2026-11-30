@@ -528,7 +528,7 @@ pub fn build_track_plan(
                 issues.push(CompatIssue {
                     kind: CompatIssueKind::UnsupportedVideoFeature,
                     stream_index: Some(s.index),
-                    summary: "Needs review: gated video format".to_string(),
+                    summary: format!("Gated video format: {}", unsupported_reasons.join("; ")),
                     details: format!(
                         "{}. Encoding is gated to prevent silent tone-mapping, deinterlacing, or chroma loss. You can Remux (stream copy) or keep the original.",
                         unsupported_reasons.join("; ")
