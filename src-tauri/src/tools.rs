@@ -49,12 +49,16 @@ pub fn discover_and_probe(
 
     if !force_recheck {
         if let Ok(Some(cached)) = db.get_cached_tools(&identity_key) {
-            return ToolStatus {
-                discovered: true,
-                capabilities: Some(cached),
-                error: None,
-                repair_hint: None,
-            };
+            let cached_ff = Path::new(&cached.ffmpeg_path);
+            let cached_fp = Path::new(&cached.ffprobe_path);
+            if is_executable_file(cached_ff) && is_executable_file(cached_fp) {
+                return ToolStatus {
+                    discovered: true,
+                    capabilities: Some(cached),
+                    error: None,
+                    repair_hint: None,
+                };
+            }
         }
     }
 
@@ -109,10 +113,9 @@ fn pair_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let ff = dir.join(FFMPEG_BIN);
     let fp = dir.join(FFPROBE_BIN);
     if is_executable_file(&ff) && is_executable_file(&fp) {
-        Some((
-            ff.canonicalize().unwrap_or(ff),
-            fp.canonicalize().unwrap_or(fp),
-        ))
+        // Preserve stable symlink paths (e.g. /opt/homebrew/bin/ffprobe) instead of
+        // canonicalizing into versioned Cellar paths that break on `brew upgrade`.
+        Some((ff, fp))
     } else {
         None
     }
@@ -129,7 +132,7 @@ pub fn find_tool_pair(
             let ff = PathBuf::from(ff_s);
             let fp = PathBuf::from(fp_s);
             if ff.is_absolute() && fp.is_absolute() && is_executable_file(&ff) && is_executable_file(&fp) {
-                return Ok((ff.canonicalize().unwrap_or(ff), fp.canonicalize().unwrap_or(fp)));
+                return Ok((ff, fp));
             }
         }
         (Some(ff_s), None) => {
@@ -138,7 +141,7 @@ pub fn find_tool_pair(
                 if let Some(dir) = ff.parent() {
                     let fp = dir.join(FFPROBE_BIN);
                     if is_executable_file(&fp) {
-                        return Ok((ff.canonicalize().unwrap_or(ff), fp.canonicalize().unwrap_or(fp)));
+                        return Ok((ff, fp));
                     }
                 }
             }
@@ -149,7 +152,7 @@ pub fn find_tool_pair(
                 if let Some(dir) = fp.parent() {
                     let ff = dir.join(FFMPEG_BIN);
                     if is_executable_file(&ff) {
-                        return Ok((ff.canonicalize().unwrap_or(ff), fp.canonicalize().unwrap_or(fp)));
+                        return Ok((ff, fp));
                     }
                 }
             }
@@ -257,6 +260,8 @@ pub fn find_tool_pair(
 fn compute_pair_identity(ffmpeg: &Path, ffprobe: &Path) -> Result<String, String> {
     let ff_meta = std::fs::metadata(ffmpeg).map_err(|e| e.to_string())?;
     let fp_meta = std::fs::metadata(ffprobe).map_err(|e| e.to_string())?;
+    let ff_canon = ffmpeg.canonicalize().unwrap_or_else(|_| ffmpeg.to_path_buf());
+    let fp_canon = ffprobe.canonicalize().unwrap_or_else(|_| ffprobe.to_path_buf());
     let ff_mt = ff_meta
         .modified()
         .ok()
@@ -270,11 +275,13 @@ fn compute_pair_identity(ffmpeg: &Path, ffprobe: &Path) -> Result<String, String
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     Ok(format!(
-        "{}:{}:{}|{}:{}:{}",
+        "{}->{}:{}:{}|{}->{}:{}:{}",
         ffmpeg.display(),
+        ff_canon.display(),
         ff_meta.len(),
         ff_mt,
         ffprobe.display(),
+        fp_canon.display(),
         fp_meta.len(),
         fp_mt
     ))

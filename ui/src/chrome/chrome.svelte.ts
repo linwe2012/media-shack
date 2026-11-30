@@ -118,6 +118,7 @@ interface ChromeState {
   forwardReady: ForwardReadyView | null;
   lineage: LineageView | null;
   probeProgress: ProbeProgressView | null;
+  importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
   toasts: Toast[];
@@ -151,6 +152,7 @@ export const chromeState: ChromeState = $state({
   emptyWorkspace: null,
   lineage: null,
   probeProgress: null,
+  importScan: null,
   queueSetup: null,
   jobDetails: null,
   explore: null,

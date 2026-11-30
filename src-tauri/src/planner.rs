@@ -44,29 +44,57 @@ pub fn probe_file(ffprobe_path: &Path, input_path: &Path) -> Result<ProbeResult,
         return Err("Input must be a regular local file (not a directory or symlink).".to_string());
     }
 
-    let mut cmd = Command::new(ffprobe_path);
-    cmd.args([
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-show_format",
-        "-show_streams",
-        "-show_chapters",
-        "-of",
-        "json",
-    ])
-    .arg(input_path);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let build_cmd = |bin: &Path| {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-show_format",
+            "-show_streams",
+            "-show_chapters",
+            "-of",
+            "json",
+        ])
+        .arg(input_path);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    };
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
+    let out = match build_cmd(ffprobe_path).output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok((_, fallback_fp)) = crate::tools::find_tool_pair(None, None, None) {
+                if fallback_fp != ffprobe_path {
+                    build_cmd(&fallback_fp).output().map_err(|e2| {
+                        format!("Failed to run ffprobe ({}): {e2}", fallback_fp.display())
+                    })?
+                } else {
+                    return Err(format!(
+                        "Failed to run ffprobe ({}): {e}",
+                        ffprobe_path.display()
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "Failed to run ffprobe ({}): {e}",
+                    ffprobe_path.display()
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "Failed to run ffprobe ({}): {e}",
+                ffprobe_path.display()
+            ));
+        }
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {

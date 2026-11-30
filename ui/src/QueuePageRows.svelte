@@ -104,7 +104,11 @@
           {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
         </td>
         <td class="col-actions" style="text-align:right;"><div class="inline-row" style="justify-content:flex-end;gap:4px;">
-          {#each row.actions as action (action.id)}<button type="button" class={action.className} title={action.title} onclick={() => props.onAction(row.id, action.id)}>{action.label}</button>{/each}
+          {#each row.actions as action (action.id)}<button type="button" class={action.className} title={action.title} aria-label={action.title} onclick={() => props.onAction(row.id, action.id)}>
+            {#if action.id === 'reveal-source'}
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+            {:else}{action.label}{/if}
+          </button>{/each}
           {#if row.overflowActions && row.overflowActions.length > 0}
             <div class="qp-row-menu-wrap">
               <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); openMenuRowId = openMenuRowId === row.id ? null : row.id; }}>⋯</button>

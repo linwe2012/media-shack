@@ -311,12 +311,20 @@
         <td data-col="actions" class:col-actions={!compact} class:tc-compact-actions={compact} style="text-align:right;">
           {#if compact}
             {#each row.actions as action (action.id)}
-              <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
+              <button type="button" class={action.className} title={action.title} aria-label={action.title} data-row-action={action.id}>
+                {#if action.id === 'reveal-source'}
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                {:else}{action.label}{/if}
+              </button>
             {/each}
           {:else}
             <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;">
               {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-                <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
+                <button type="button" class={action.className} title={action.title} aria-label={action.title} data-row-action={action.id}>
+                  {#if action.id === 'reveal-source'}
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                  {:else}{action.label}{/if}
+                </button>
               {/each}
               {#if row.overflowActions && row.overflowActions.length > 0}
                 <div class="qp-row-menu-wrap">

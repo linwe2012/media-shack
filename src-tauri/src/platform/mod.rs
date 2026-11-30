@@ -55,6 +55,9 @@ pub fn verify_no_symlink_ancestors(path: &Path) -> Result<(), String> {
 }
 
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("File not found on disk: {}", path.display()));
+    }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")

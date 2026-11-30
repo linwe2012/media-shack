@@ -41,6 +41,9 @@ pub fn enqueue_background_probes(
             return 0;
         };
         for j in candidates {
+            if j.source_path.starts_with("mock://") {
+                continue;
+            }
             if j.probe.is_none()
                 && j.error_message.is_none()
                 && matches!(
@@ -77,11 +80,18 @@ pub fn enqueue_background_probes(
             std::thread::sleep(std::time::Duration::from_millis(initial_delay_ms));
         }
 
-        let fp_opt = sched
+        let mut fp_opt = sched
             .tool_status
             .lock()
             .ok()
             .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+        if fp_opt.as_ref().map(|p| !p.is_file()).unwrap_or(true) {
+            let refreshed = sched.refresh_tools(false);
+            fp_opt = refreshed
+                .capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffprobe_path));
+        }
 
         for (qid, ids) in by_queue {
             let queue_jobs = sched.db.list_jobs_for_queue(&qid).unwrap_or_default();
@@ -189,15 +199,47 @@ pub fn enqueue_background_probes(
     count
 }
 
+fn heal_stale_ffprobe_errors(sched: &Scheduler, jobs: &mut [JobRecord]) {
+    let tools_ready = sched
+        .tool_status
+        .lock()
+        .ok()
+        .and_then(|t| t.capabilities.as_ref().map(|c| Path::new(&c.ffprobe_path).is_file()))
+        .unwrap_or(false);
+    if !tools_ready {
+        return;
+    }
+    let now = Utc::now().timestamp();
+    for j in jobs.iter_mut() {
+        if j.probe.is_none()
+            && j.status == JobStatus::NeedsAttention
+            && matches!(j.error_stage.as_deref(), Some("probe" | "preflight"))
+            && j.error_message
+                .as_deref()
+                .map(|m| m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured"))
+                .unwrap_or(false)
+        {
+            j.status = JobStatus::Listed;
+            j.status_reason = Some("Computing media stats…".to_string());
+            j.error_stage = None;
+            j.error_message = None;
+            j.updated_at = now;
+            let _ = sched.db.upsert_job(j);
+        }
+    }
+}
+
 pub fn resume_pending_probes_on_startup(app: tauri::AppHandle, sched: Arc<Scheduler>) {
-    if let Ok(all_jobs) = sched.db.list_all_jobs() {
+    if let Ok(mut all_jobs) = sched.db.list_all_jobs() {
+        heal_stale_ffprobe_errors(&sched, &mut all_jobs);
         enqueue_background_probes(app, sched, all_jobs, 500);
     }
 }
 
 #[tauri::command]
 pub fn resume_pending_probes(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
-    let all_jobs = state.scheduler.db.list_all_jobs()?;
+    let mut all_jobs = state.scheduler.db.list_all_jobs()?;
+    heal_stale_ffprobe_errors(&state.scheduler, &mut all_jobs);
     Ok(enqueue_background_probes(app, state.scheduler.clone(), all_jobs, 0))
 }
 

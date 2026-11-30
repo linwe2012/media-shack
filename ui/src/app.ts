@@ -189,7 +189,9 @@ export function startApp() {
   let activeColPopover: HTMLElement | null = null;
   let dedupeAlsoSha256 = true;
   let dedupePerceptual = true;
-  let dedupeScanning = false;
+  const dedupeScanningQueues = new Set<string>();
+  const importScanByQueue = new Map<string, { queueId: string; queueName: string; progress: ImportProgress | null }>();
+  let activeImportScanQueueId: string | null = null;
   type OrganizeSideTab = "largest" | "duplicates" | "watermarks" | "faces" | "folder" | "library" | "catalog_dups" | "batch" | "catalog_people" | "integrity" | "tasks";
   let organizeSideTab: OrganizeSideTab = "largest";
   let activeEmbeddedTool: OrganizeSideTab | null = null;
@@ -877,8 +879,8 @@ export function startApp() {
     integrity: "view-repair",
     tasks: "view-tasks",
   };
-  let ocrScanning = false;
-  let faceScanning = false;
+  const ocrScanningQueues = new Set<string>();
+  const faceScanningQueues = new Set<string>();
   const tabDedupeProgressByQueue = new Map<string, DedupeProgress>(); // queue_id -> { phase, done, total, pct, current_file }
   const tabDedupeCompletedQueues = new Set<string>();
   const tabOcrCompletedQueues = new Set<string>();
@@ -1358,7 +1360,8 @@ export function startApp() {
         ? summary.encoding_count > 0
         : qJobs.some((job) => job.status === "encoding");
       const encBusy = mode === "encode" && q.is_running && !q.is_paused && hasActiveEncode;
-      const busy = repairBusy || encBusy;
+      const scanBusy = importScanByQueue.has(q.id) || dedupeScanningQueues.has(q.id) || ocrScanningQueues.has(q.id) || faceScanningQueues.has(q.id);
+      const busy = repairBusy || encBusy || scanBusy;
       const meta = MODE_META[mode];
       const progress = current.active_progress?.queue_id === q.id ? current.active_progress : null;
 
@@ -1543,10 +1546,13 @@ export function startApp() {
     } else if (mode === "organize") {
       const trashCount = getOrgSelectedSet(q.id).size;
       actions.startHidden = Boolean(EMBEDDED_ORG_PANELS[organizeSideTab]);
-      actions.startDisabled = jobs.length === 0 || dedupeScanning || ocrScanning || faceScanning;
+      const qDedupeBusy = dedupeScanningQueues.has(q.id);
+      const qOcrBusy = ocrScanningQueues.has(q.id);
+      const qFaceBusy = faceScanningQueues.has(q.id);
+      actions.startDisabled = jobs.length === 0 || qDedupeBusy || qOcrBusy || qFaceBusy;
       switch (organizeSideTab) {
         case "duplicates":
-          if (dedupeScanning) actions.startLabel = "Scanning…";
+          if (qDedupeBusy) actions.startLabel = "Scanning…";
           else if (trashCount > 0) actions.startLabel = `Delete ${trashCount} Selected`;
           else {
             actions.startLabel = "Scan Duplicates";
@@ -1554,10 +1560,10 @@ export function startApp() {
           }
           break;
         case "watermarks":
-          actions.startLabel = ocrScanning ? "Extracting…" : "Extract Watermarks";
+          actions.startLabel = qOcrBusy ? "Extracting…" : "Extract Watermarks";
           break;
         case "faces":
-          actions.startLabel = faceScanning ? "Grouping…" : "Detect People";
+          actions.startLabel = qFaceBusy ? "Grouping…" : "Detect People";
           break;
         case "folder":
           actions.startLabel = "Preview Move/Copy";
@@ -1598,15 +1604,43 @@ export function startApp() {
     const total = Math.max(jobs.length, progress?.total ?? 0);
     const done = Math.max(0, total - pending, progress && progress.total >= total ? progress.done : 0);
     chromeState.probeProgress = {
-      label: `Computing media stats: ${done} / ${total} done (${Math.max(0, total - done)} remaining)`,
+      label: `Stats ${done.toLocaleString()}/${total.toLocaleString()}`,
       file: progress?.current_file ? `· ${progress.current_file}` : "",
       percent: Math.min(100, Math.round(100 * done / total)),
+    };
+  }
+
+  function renderImportScanBanner(q: QueueTab | null) {
+    if (!q) {
+      chromeState.importScan = null;
+      return;
+    }
+    const st = importScanByQueue.get(q.id);
+    if (!st) {
+      chromeState.importScan = null;
+      return;
+    }
+    const p = st.progress;
+    const done = p ? (p.probed || p.discovered || 0) : 0;
+    const total = p?.total ?? 0;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    chromeState.importScan = {
+      queueName: st.queueName,
+      label: total > 0
+        ? `Scanning media into "${st.queueName}" (${done.toLocaleString()} / ${total.toLocaleString()})`
+        : done > 0
+          ? `Scanning media into "${st.queueName}" (${done.toLocaleString()} found)…`
+          : `Scanning folder into "${st.queueName}"…`,
+      file: p?.current_file ? `· ${p.current_file}` : "",
+      percent: pct,
+      cancel: () => { void invoke("cancel_import_scan"); },
     };
   }
 
   function renderLineageBar() {
     const q = activeQueue();
     const jobs = activeQueueJobs();
+    renderImportScanBanner(q);
     if (!q || jobs.length === 0) {
       chromeState.lineage = null;
       renderStatsProgressBanner(null, []);
@@ -1619,12 +1653,10 @@ export function startApp() {
     const totalBytes = isPaged && summary
       ? summary.total_bytes
       : jobs.reduce((sum, job) => sum + (job.input_bytes || 0), 0);
-    const probe = statsProgressByQueue.get(q.id);
-    const statsLabel = probe && probe.done < probe.total ? `Analyzing stats ${probe.done}/${probe.total}… · ` : "";
     chromeState.lineage = {
       forwardedFrom: meta.forwarded_from,
       source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
-      summary: `${statsLabel}${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,
+      summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,
     };
     renderStatsProgressBanner(q, jobs);
   }
@@ -4632,7 +4664,7 @@ export function startApp() {
       const overflowActions: EncodeQueueRow['overflowActions'] = [];
       if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Live", className: "btn btn-sm btn-secondary" });
       if (job.status === "completed") {
-        actions.push({ id: "show", label: "Show", title: "Show output", className: "btn btn-sm btn-secondary" });
+        actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
         if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
           overflowActions.push({ id: "replace-orig", label: "Replace Original…", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
         }
@@ -4640,6 +4672,9 @@ export function startApp() {
       if (["failed", "interrupted", "needs_attention"].includes(job.status) || (job.status === "canceled" && job.status_reason !== "Not selected")) {
         if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
         else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-secondary" });
+      }
+      if (job.source_path && !job.source_path.startsWith("mock://")) {
+        actions.push({ id: "reveal-source", label: "Open in Finder", title: "Open in Finder", className: "btn btn-ghost btn-sm row-finder-btn" });
       }
       if (!["probing", "encoding", "verifying", "publishing"].includes(job.status)) {
         actions.push({ id: "remove", label: "×", title: "Remove from file list (keeps file on disk)", className: "btn btn-ghost btn-sm row-remove-x" });
@@ -4766,7 +4801,8 @@ export function startApp() {
               return;
             }
             if (action === "live") { openLivePreviewModal(id); return; }
-            if (action === "show") { invoke("reveal_output", { path: job.destination_path }); return; }
+            if (action === "show") { invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
+            if (action === "reveal-source") { invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
             if (action === "requeue") { void requeueJobsWithCurrentSetup(q, [id]); return; }
             if (action === "replace-orig") { void replaceOriginalWithCompletedJob(job); return; }
             if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }); return; }
@@ -5536,7 +5572,10 @@ export function startApp() {
       const overflowActions: QueuePageRow['actions'] = [];
       if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Open live preview", className: "btn btn-sm btn-secondary" });
       if (job.status === "completed") {
-        actions.push({ id: "show", label: "Show", title: "Show output in Finder", className: "btn btn-sm btn-secondary" });
+        actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
+        if (job.source_path && !job.source_path.startsWith("mock://")) {
+          overflowActions.push({ id: "reveal-source", label: "Open Source in Finder", title: "Open source file in Finder", className: "btn btn-sm btn-ghost" });
+        }
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
         if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
           overflowActions.push({ id: "replace-orig", label: "Replace Original…", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
@@ -5552,8 +5591,11 @@ export function startApp() {
         } else if (["failed", "interrupted", "canceled", "needs_attention"].includes(job.status)) {
           actions.push({ id: "retry", label: "Retry", title: "Retry this job", className: "btn btn-sm btn-secondary" });
         }
+        if (job.source_path && !job.source_path.startsWith("mock://")) {
+          actions.push({ id: "reveal-source", label: "Open in Finder", title: "Open in Finder", className: "btn btn-ghost btn-sm row-finder-btn" });
+        }
         if (!isBusy) {
-          if (actions.length >= 1) {
+          if (actions.filter((a) => a.id !== "reveal-source").length >= 1) {
             overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
           } else {
             actions.push({ id: "remove", label: "Remove", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
@@ -5853,7 +5895,8 @@ export function startApp() {
         const job = queueJobsById.get(id);
         if (!job) return;
         if (action === "live") { openLivePreviewModal(id); return; }
-        if (action === "show") { await invoke("reveal_output", { path: job.destination_path }); return; }
+        if (action === "show") { await invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
+        if (action === "reveal-source") { await invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "requeue") { await requeueJobsWithCurrentSetup(currentQueue, [id]); return; }
         if (action === "replace-orig") { await replaceOriginalWithCompletedJob(job); return; }
         if (action === "resolve") { openResolveStagedModal(id); return; }
@@ -6225,8 +6268,11 @@ export function startApp() {
       ? (currentSnapshot.dedupe_group_count ?? groups.length)
       : groups.length;
 
+    const qDedupeScanning = dedupeScanningQueues.has(q.id);
+    const qOcrScanning = ocrScanningQueues.has(q.id);
+    const qFaceScanning = faceScanningQueues.has(q.id);
     const dedupeProg = tabDedupeProgressByQueue.get(q.id);
-    const dedupeStatus = dedupeScanning
+    const dedupeStatus = qDedupeScanning
       ? { text: `Running ${Math.round(dedupeProg?.pct || 0)}%`, cls: "is-running" }
       : totalDedupeGroups > 0
         ? { text: `${totalDedupeGroups.toLocaleString()} grp`, cls: "is-done" }
@@ -6235,7 +6281,7 @@ export function startApp() {
           : { text: "Not started", cls: "is-idle" };
 
     const ocrCount = (ov.ocr_detections || []).length;
-    const ocrStatus = ocrScanning
+    const ocrStatus = qOcrScanning
       ? { text: "Running…", cls: "is-running" }
       : ocrCount > 0
         ? { text: `${ocrCount} found`, cls: "is-done" }
@@ -6244,7 +6290,7 @@ export function startApp() {
           : { text: "Not started", cls: "is-idle" };
 
     const faceCount = (ov.face_groups || []).length;
-    const faceStatus = faceScanning
+    const faceStatus = qFaceScanning
       ? { text: "Running…", cls: "is-running" }
       : faceCount > 0
         ? { text: `${faceCount} ppl`, cls: "is-done" }
@@ -6589,12 +6635,12 @@ export function startApp() {
             <div class="muted" style="font-size:12px;margin-top:3px;">Uses cached BLAKE3/SHA-256 + perceptual frame/image hashes in SQLite. Exact copies can be bulk-selected safely; visually similar clips require manual review before Trashing.</div>
           </div>
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            <button type="button" id="btn-tab-dedupe-scan" class="btn btn-sm btn-secondary" ${dedupeScanning || totalTabCount < 2 ? "disabled" : ""}>${dedupeScanning ? `Scanning (${Math.round(dedupeProg?.pct || 0)}%)…` : "Scan Duplicates & Similar"}</button>
+            <button type="button" id="btn-tab-dedupe-scan" class="btn btn-sm btn-secondary" ${qDedupeScanning || totalTabCount < 2 ? "disabled" : ""}>${qDedupeScanning ? `Scanning (${Math.round(dedupeProg?.pct || 0)}%)…` : "Scan Duplicates & Similar"}</button>
             ${recommendedCount > 0 ? `<button type="button" id="org-select-redundant" class="btn btn-sm btn-secondary">Select Recommended (${recommendedCount.toLocaleString()})</button>` : ""}
             ${selectedCount > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Review Trash (${selectedCount.toLocaleString()} · ${fmtBytes(selectedBytes)})</button>` : ""}
           </div>
         </div>
-        ${dedupeScanning ? `
+        ${qDedupeScanning ? `
           <div id="org-dedupe-progress" class="setup-card" style="padding:10px 14px;">
             <div class="inline-row" style="justify-content:space-between;font-size:12px;">
               <strong id="org-dedupe-prog-title">${escapeHtml(dedupeProg?.phase || "Scanning files…")}${dedupeProg?.total ? ` (${dedupeProg.done || 0}/${dedupeProg.total})` : ""}</strong>
@@ -6783,7 +6829,7 @@ export function startApp() {
             <div class="muted" style="font-size:12px;margin-top:3px;">Scans corner &amp; frame regions on videos and images to extract channel handles, watermarks, and studio overlays into searchable SQLite tags.</div>
           </div>
           <div class="inline-row" style="gap:8px;">
-            <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${ocrScanning || totalTabCount === 0 ? "disabled" : ""}>${ocrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
+            <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${qOcrScanning || totalTabCount === 0 ? "disabled" : ""}>${qOcrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
           </div>
         </div>
         ${hits.length > 0 ? `
@@ -6857,7 +6903,7 @@ export function startApp() {
             <div class="muted" style="font-size:12px;margin-top:3px;">Detects &amp; clusters faces locally on your Mac. Name a person once to automatically apply their <code class="mono">person:Name</code> tag to all matching clips.</div>
           </div>
           <div class="inline-row" style="gap:8px;">
-            <button type="button" id="org-face-scan" class="btn btn-sm btn-primary" ${faceScanning || jobs.length === 0 ? "disabled" : ""}>${faceScanning ? "Detecting Faces…" : "Detect People"}</button>
+            <button type="button" id="org-face-scan" class="btn btn-sm btn-primary" ${qFaceScanning || jobs.length === 0 ? "disabled" : ""}>${qFaceScanning ? "Detecting Faces…" : "Detect People"}</button>
           </div>
         </div>
         ${clusters.length === 0 ? `
@@ -7506,7 +7552,7 @@ export function startApp() {
           <span class="setup-kicker">Duplicate &amp; Similar Scan Rules</span>
           <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Exact BLAKE3 + SHA-256 hash</span><input type="checkbox" id="cfg-ded-sha" class="switch-chk" ${dedupeAlsoSha256 ? "checked" : ""} /></label>
           <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Perceptual match (≥88%)</span><input type="checkbox" id="cfg-ded-perc" class="switch-chk" ${dedupePerceptual ? "checked" : ""} /></label>
-          <button type="button" id="cfg-ded-run" class="btn btn-sm btn-primary" ${dedupeScanning || jobs.length < 2 ? "disabled" : ""}>Run Duplicate Scan</button>
+          <button type="button" id="cfg-ded-run" class="btn btn-sm btn-primary" ${dedupeScanningQueues.has(q.id) || jobs.length < 2 ? "disabled" : ""}>Run Duplicate Scan</button>
         </div>
         <div class="setup-card">
           <span class="setup-kicker">SQLite Hash Cache</span>
@@ -8021,19 +8067,29 @@ export function startApp() {
   async function startImportFlow(paths: string[]) {
     const q = activeQueue();
     if (!q || !paths || paths.length === 0) return;
+    if (importScanByQueue.has(q.id)) {
+      showToast(`"${q.name}" is already scanning.`, "info");
+      return;
+    }
+    const targetQueueId = q.id;
+    const targetQueueName = q.name;
     const mode = activeMode(q);
-    openModalEl("Scanning media…", { kind: "scan", queueName: q.name, progress: null }, [
-      { label: "Cancel scan", cls: "btn", onClick: async () => { await invoke("cancel_import_scan"); closeModal(); } },
-    ]);
+    activeImportScanQueueId = targetQueueId;
+    importScanByQueue.set(targetQueueId, { queueId: targetQueueId, queueName: targetQueueName, progress: null });
+    renderImportScanBanner(activeQueue());
+    renderTabs();
     try {
       const scan = await invoke<ImportScanResult>("start_import_scan", {
-        queueId: q.id,
+        queueId: targetQueueId,
         paths,
         recursive: q.recursive_import,
         destinationRootOverride: q.destination_root,
         deferProbe: true,
       });
-      if (scan.canceled) return closeModal();
+      if (scan.canceled) {
+        showToast(`Canceled scan for "${targetQueueName}".`, "info");
+        return;
+      }
 
       // In Repair mode, include even unreadable/damaged containers so user can diagnose/recover them
       if (mode === "repair") {
@@ -8057,19 +8113,22 @@ export function startApp() {
           recipe: scan.recipe,
           items: chosen,
         });
-        closeModal();
         showToast(
           mode === "encode"
-            ? `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into table — check rows or apply criteria to queue.`
-            : `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into "${q.name}" — computing media stats in background.`,
+            ? `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into "${targetQueueName}".`
+            : `Loaded ${chosen.length} file${chosen.length === 1 ? "" : "s"} into "${targetQueueName}" — computing stats in background.`,
           "success"
         );
         return;
       }
-      closeModal();
-      showToast(`No new files found to attach (${scan.skipped_count} skipped).`, "info");
+      showToast(`No new files found for "${targetQueueName}" (${scan.skipped_count} skipped).`, "info");
     } catch (err) {
-      openModal("Import Error", `<p>${escapeHtml(String(err))}</p>`, [{ label: "Close", cls: "btn btn-primary", onClick: closeModal }]);
+      showToast(`Import error (${targetQueueName}): ${String(err)}`, "warn");
+    } finally {
+      importScanByQueue.delete(targetQueueId);
+      if (activeImportScanQueueId === targetQueueId) activeImportScanQueueId = null;
+      renderImportScanBanner(activeQueue());
+      renderTabs();
     }
   }
 
@@ -8995,8 +9054,8 @@ export function startApp() {
   }
 
   async function triggerTabWatermarkScan(q) {
-    if (!q || ocrScanning) return;
-    ocrScanning = true;
+    if (!q || ocrScanningQueues.has(q.id)) return;
+    ocrScanningQueues.add(q.id);
     renderAll();
     try {
       const count = await invoke<number>("tab_extract_watermarks", { queueId: q.id });
@@ -9006,14 +9065,14 @@ export function startApp() {
     } catch (err) {
       showToast(String(err), "warn");
     } finally {
-      ocrScanning = false;
+      ocrScanningQueues.delete(q.id);
       renderAll();
     }
   }
 
   async function triggerTabFaceScan(q) {
-    if (!q || faceScanning) return;
-    faceScanning = true;
+    if (!q || faceScanningQueues.has(q.id)) return;
+    faceScanningQueues.add(q.id);
     renderAll();
     try {
       const count = await invoke<number>("tab_run_face_grouping", { queueId: q.id });
@@ -9023,7 +9082,7 @@ export function startApp() {
     } catch (err) {
       showToast(String(err), "warn");
     } finally {
-      faceScanning = false;
+      faceScanningQueues.delete(q.id);
       renderAll();
     }
   }
@@ -9064,8 +9123,8 @@ export function startApp() {
   }
 
   async function triggerTabDedupeScan(q) {
-    if (!q || dedupeScanning) return;
-    dedupeScanning = true;
+    if (!q || dedupeScanningQueues.has(q.id)) return;
+    dedupeScanningQueues.add(q.id);
     tabDedupeProgressByQueue.set(q.id, { phase: "Starting", done: 0, total: 0, pct: 0, current_file: "", queue_id: q.id });
     renderAll();
     try {
@@ -9083,7 +9142,7 @@ export function startApp() {
     } catch (err) {
       showToast(String(err), "warn");
     } finally {
-      dedupeScanning = false;
+      dedupeScanningQueues.delete(q.id);
       await refreshSnapshot();
     }
   }
@@ -9164,8 +9223,9 @@ export function startApp() {
     tabDedupeProgressByQueue.set(p.queue_id, p);
     const q = activeQueue();
     if (!q || q.id !== p.queue_id || activeMode(q) !== "organize") return;
+    const qDedupeBusy = dedupeScanningQueues.has(q.id);
     const pill = queryHtml(document, '#org-side-rail [data-org-side="duplicates"] .org-side-status');
-    if (pill && dedupeScanning) {
+    if (pill && qDedupeBusy) {
       pill.className = "org-side-status is-running";
       pill.textContent = `Running ${Math.round(p.pct || 0)}%`;
     }
@@ -9179,7 +9239,7 @@ export function startApp() {
     if (pctEl) pctEl.textContent = `${pct}%`;
     if (fillEl) fillEl.style.width = `${Math.max(2, pct)}%`;
     if (fileEl) fileEl.textContent = p.current_file || "";
-    if (btnEl && dedupeScanning) btnEl.textContent = `Scanning (${pct}%)…`;
+    if (btnEl && qDedupeBusy) btnEl.textContent = `Scanning (${pct}%)…`;
   });
   window.addEventListener("ms-faces-enabled-changed", (e) => {
     const nextEnabled = Boolean(e.detail?.enabled);
@@ -9460,8 +9520,14 @@ export function startApp() {
   initTitlebarChrome();
 
   event.listen<ImportProgress>("import_scan_progress", (e) => {
-    const body = chromeState.modal?.body;
-    if (body && "kind" in body && body.kind === "scan") body.progress = e.payload;
+    const qid = activeImportScanQueueId;
+    if (qid) {
+      const st = importScanByQueue.get(qid);
+      if (st) {
+        st.progress = e.payload;
+        if (activeQueue()?.id === qid) renderImportScanBanner(activeQueue());
+      }
+    }
   });
   event.listen<StatsProgress>("probe_stats_progress", (e) => {
     const p = e.payload;

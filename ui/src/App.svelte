@@ -141,16 +141,19 @@
             <span id="resource-lineage-meta" class="tabular-nums muted">{chromeState.lineage?.summary}</span>
           </div>
 
-          <div id="stats-progress-banner" class="stats-prog-banner" class:hidden={!chromeState.probeProgress}>
+          <div id="import-scan-banner" class="stats-prog-banner" class:hidden={!chromeState.importScan}>
             <div class="inline-row" style="justify-content:space-between;gap:10px;">
               <div class="inline-row" style="gap:8px;min-width:0;flex:1;">
-                <span class="dot pulse"></span>
-                <strong id="stats-prog-title" class="truncate" style="font-size:12px;">{chromeState.probeProgress?.label}</strong>
-                <span id="stats-prog-file" class="mono muted truncate" style="font-size:11px;">{chromeState.probeProgress?.file}</span>
+                <svg class="ms-spinner" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+                <strong class="truncate" style="font-size:12px;">{chromeState.importScan?.label}</strong>
+                <span class="mono muted truncate" style="font-size:11px;">{chromeState.importScan?.file}</span>
               </div>
-              <span id="stats-prog-pct" class="tabular-nums muted" style="font-size:11.5px;font-weight:600;flex-shrink:0;">{chromeState.probeProgress?.percent ?? 0}%</span>
+              <div class="inline-row" style="gap:8px;flex-shrink:0;">
+                <span class="tabular-nums muted" style="font-size:11.5px;font-weight:600;">{chromeState.importScan?.percent ?? 0}%</span>
+                <button type="button" class="btn btn-ghost btn-sm" onclick={() => chromeState.importScan?.cancel()}>Cancel</button>
+              </div>
             </div>
-            <div class="stats-prog-track"><div id="stats-prog-fill" class="stats-prog-fill" style:width={`${Math.max(2, chromeState.probeProgress?.percent ?? 0)}%`}></div></div>
+            <div class="stats-prog-track"><div class="stats-prog-fill" style:width={`${Math.max(4, chromeState.importScan?.percent ?? 0)}%`}></div></div>
           </div>
 
           <!-- Empty State Drop Zone -->
@@ -545,6 +548,16 @@
       <div class="status-bar-left">
         <span id="lbl-power-status">{chromeState.footer.powerStatus}</span>
         <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">☀ Keep Awake</span>
+        {#if chromeState.probeProgress}
+          <span id="footer-probe-progress" class="footer-progress-pill tabular-nums" title={`${chromeState.probeProgress.label} ${chromeState.probeProgress.file}`.trim()}>
+            <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
+            </svg>
+            <span>{chromeState.probeProgress.label}</span>
+            <span class="footer-progress-track"><span class="footer-progress-fill" style:width={`${Math.max(3, chromeState.probeProgress.percent)}%`}></span></span>
+            <span class="muted">{chromeState.probeProgress.percent}%</span>
+          </span>
+        {/if}
         {#if chromeState.footer.bgLoadingText}
           <span id="footer-bg-loading" class="footer-loading-pill tabular-nums" title="Loading remaining items from SQLite cache in background">
             <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
