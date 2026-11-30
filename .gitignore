@@ -1,5 +1,6 @@
 node_modules/
 ui/dist/
+/target/
 /src-tauri/target/
 /src-tauri/gen/schemas/
 /src-tauri/binaries/
@@ -8,5 +9,4 @@ Thumbs.db
 *.log
 .release-trigger
 .dev-executor/
-
-
+.agent-loop/

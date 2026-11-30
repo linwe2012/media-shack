@@ -7213,17 +7213,7 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
 }
 
 :root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode] svg {
-  color: color-mix(in srgb, var(--mode-hue) 78%, var(--muted));
   transition: color 140ms ease, filter 140ms ease;
-}
-
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode]:not(.active):hover {
-  background: color-mix(in srgb, var(--mode-hue) 12%, transparent);
-  color: var(--text);
-}
-
-:root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode]:not(.active):hover svg {
-  color: var(--mode-hue);
 }
 
 :root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode].active {
@@ -7243,7 +7233,7 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   filter: drop-shadow(0 0 4px color-mix(in srgb, var(--mode-hue) 45%, transparent));
 }
 
-:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode] svg {
+:root:not([data-theme="high-contrast"]) .empty-mode-card[data-empty-mode].active svg {
   color: var(--mode-hue);
 }
 

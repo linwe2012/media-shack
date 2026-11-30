@@ -19,17 +19,17 @@ jobs:
           - name: macos-arm64
             os: macos-latest
             rust_target: aarch64-apple-darwin
-            bundle_glob: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            bundle_glob: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: macos-x64
             os: macos-15-intel
             rust_target: x86_64-apple-darwin
-            bundle_glob: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            bundle_glob: target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
           - name: windows-x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
             bundle_glob: |
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/portable/*.zip
+              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              target/x86_64-pc-windows-msvc/release/bundle/portable/*.zip
 
     runs-on: ${{ matrix.os }}
 
@@ -71,8 +71,6 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
 
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@main
@@ -114,11 +112,10 @@ jobs:
           ffmpeg -version
           ffprobe -version
 
-      - name: Run Rust unit & integration tests
-        working-directory: src-tauri
+      - name: Run Rust unit & integration tests (Core + Tauri; alpha GPUI excluded)
         run: |
-          cargo build --bin media-shack --bin video-recover
-          cargo test
+          cargo build -p media-shack --bin media-shack --bin video-recover
+          cargo test -p media-shack-core -p media-shack
 
       - name: Build native Tauri bundle
         run: cargo tauri build --target ${{ matrix.rust_target }} --config src-tauri/tauri.bundle.json --ci
@@ -129,11 +126,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $target = '${{ matrix.rust_target }}'
-          cargo build --release --manifest-path src-tauri/Cargo.toml --target $target --bin video-recover
+          cargo build --release -p media-shack --target $target --bin video-recover
           if ($LASTEXITCODE -ne 0) { throw "video-recover release build failed" }
 
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $relDir = "src-tauri/target/$target/release"
+          $relDir = "target/$target/release"
           $stage = "$env:RUNNER_TEMP/portable-stage"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null

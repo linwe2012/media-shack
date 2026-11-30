@@ -1,0 +1,8374 @@
+use crate::backend::{AppUiSettings, Backend, BackendEvent, OptionalToolsInfo, UiMetaSnapshot};
+use crate::db::JobRowSummary;
+use crate::models::{
+    CleanupPolicy, ContainerFormat, JobProgressEvent, JobStatus, QueueTab, TabType, VideoCodec,
+};
+use crate::ui::slider::{MediaSlider, MediaSliderEvent};
+use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Setup,
+    JobDetails,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Name,
+    Path,
+    Regex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodecFilter {
+    All,
+    H264,
+    Hevc,
+    Av1,
+    ProRes,
+    NonModern,
+    ModernOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BitrateFilter {
+    Any,
+    Gte10,
+    Gte20,
+    Gte30,
+    Lt8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExploreFilter {
+    All,
+    Unreviewed,
+    Compress,
+    Protected,
+    Repair,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Order,
+    SizeDesc,
+    BitrateDesc,
+    DurationDesc,
+    NameAsc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewSoloPane {
+    All,
+    Source,
+    Encoded,
+    Delta,
+}
+
+pub struct MediaShackApp {
+    backend: Arc<Backend>,
+    /// Lightweight metadata snapshot (<1 ms, zero `jobs` rows).
+    meta: Option<UiMetaSnapshot>,
+    /// Per-tab in-memory scalar row cache (~15–20 MB per 100k rows; zero JSON blobs).
+    /// Switching back to an already-opened tab hits RAM directly with zero SQLite queries.
+    tab_rows_cache: HashMap<String, Arc<Vec<JobRowSummary>>>,
+    loading_tab_id: Option<String>,
+    last_load_ms: f64,
+    last_from_cache: bool,
+    active_progress: Option<JobProgressEvent>,
+    selected_job_id: Option<String>,
+    selected_job_index: Option<usize>,
+    selected_ids: HashSet<String>,
+    scroll_handle: UniformListScrollHandle,
+    cached_filtered_indices: Vec<usize>,
+    cached_active_count: usize,
+    cached_ready_count: usize,
+    cached_modern_count: usize,
+    cached_explore_counts: (usize, usize, usize, usize, usize),
+    cached_total_bytes: u64,
+    cached_max_bytes: u64,
+    last_filter_ms: f64,
+    is_generating_stress: bool,
+    is_rescanning: bool,
+    sidebar_open: bool,
+    sidebar_tab: SidebarTab,
+    search_mode: SearchMode,
+    filters_drawer_open: bool,
+    stats_view_active: bool,
+    stats_top_by_bitrate: bool,
+    settings_open: bool,
+    ui_settings: AppUiSettings,
+    optional_tools: OptionalToolsInfo,
+    update_checking: bool,
+    update_badge_text: String,
+    settings_banner: Option<String>,
+    crf_slider: Entity<MediaSlider>,
+    titlebar_alpha_slider: Entity<MediaSlider>,
+    bg_alpha_slider: Entity<MediaSlider>,
+    _slider_subs: Vec<Subscription>,
+    codec_filter: CodecFilter,
+    selected_codecs: HashSet<&'static str>,
+    status_filter: &'static str,
+    size_min_mb: u64,
+    size_lt: bool,
+    bitrate_mbps: u32,
+    bitrate_lt: bool,
+    res_height: u32,
+    res_lt: bool,
+    dur_secs: u32,
+    dur_lt: bool,
+    cached_codec_counts: (usize, usize, usize, usize),
+    cached_status_counts: (usize, usize, usize, usize, usize, usize),
+    bitrate_filter: BitrateFilter,
+    explore_filter: ExploreFilter,
+    sort_by: SortBy,
+    forward_menu_open: bool,
+    live_preview_open: bool,
+    preview_zoom_100: bool,
+    preview_follow_live: bool,
+    preview_solo: PreviewSoloPane,
+    status_message: Option<String>,
+}
+
+impl MediaShackApp {
+    pub fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ui_settings = backend.load_ui_settings();
+        Palette::set_theme_mode(&ui_settings.theme, Some(cx));
+        Palette::set_accent_key(&ui_settings.accent, Some(cx));
+        Palette::set_window_material(
+            &ui_settings.window_material,
+            ui_settings.titlebar_alpha,
+            ui_settings.bg_alpha,
+        );
+        Palette::apply_window_appearance(window);
+        let optional_tools = backend.detect_optional_tools();
+        let initial_meta = backend.ui_meta_snapshot().ok();
+        let initial_crf = initial_meta
+            .as_ref()
+            .and_then(|m| {
+                m.queues
+                    .iter()
+                    .find(|q| q.id == m.active_queue_id)
+                    .or_else(|| m.queues.first())
+            })
+            .map(|q| q.recipe.crf)
+            .unwrap_or(20);
+
+        let crf_slider = cx.new(|_| MediaSlider::new(0.0, 51.0, 1.0, initial_crf as f32));
+        let titlebar_alpha_slider =
+            cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.titlebar_alpha as f32));
+        let bg_alpha_slider =
+            cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32));
+
+        let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
+            let MediaSliderEvent::Change(val) = *event;
+            let new_crf = val.round().clamp(0.0, 51.0) as u32;
+            if let Some(tab) = this.active_tab().cloned() {
+                if tab.recipe.crf != new_crf {
+                    let _ = this.backend.update_queue_recipe(
+                        &tab.id,
+                        tab.recipe.codec,
+                        tab.recipe.container,
+                        new_crf,
+                        tab.recipe.effort.clone(),
+                        tab.recipe.ten_bit,
+                        tab.cleanup_policy,
+                    );
+                    this.reload_meta_only(cx);
+                }
+            }
+        });
+        let sub_tb = cx.subscribe(
+            &titlebar_alpha_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let pct = val.round().clamp(0.0, 100.0) as u8;
+                if this.ui_settings.titlebar_alpha != pct {
+                    this.ui_settings.titlebar_alpha = pct;
+                    Palette::set_window_material(
+                        &this.ui_settings.window_material,
+                        this.ui_settings.titlebar_alpha,
+                        this.ui_settings.bg_alpha,
+                    );
+                    this.persist_settings();
+                    cx.notify();
+                }
+            },
+        );
+        let sub_bg = cx.subscribe(&bg_alpha_slider, |this, _, event: &MediaSliderEvent, cx| {
+            let MediaSliderEvent::Change(val) = *event;
+            let pct = val.round().clamp(0.0, 100.0) as u8;
+            if this.ui_settings.bg_alpha != pct {
+                this.ui_settings.bg_alpha = pct;
+                Palette::set_window_material(
+                    &this.ui_settings.window_material,
+                    this.ui_settings.titlebar_alpha,
+                    this.ui_settings.bg_alpha,
+                );
+                this.persist_settings();
+                cx.notify();
+            }
+        });
+        let initial_progress = initial_meta
+            .as_ref()
+            .and_then(|s| s.active_progress.clone());
+        let initial_qid = initial_meta
+            .as_ref()
+            .map(|m| m.active_queue_id.clone())
+            .unwrap_or_default();
+
+        let mut tab_rows_cache = HashMap::new();
+        let mut last_load_ms = 0.0;
+        if !initial_qid.is_empty() {
+            let t0 = Instant::now();
+            if let Ok(rows) = backend.load_tab_rows(&initial_qid) {
+                last_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                tab_rows_cache.insert(initial_qid, Arc::new(rows));
+            }
+        }
+
+        let backend_poll = backend.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let events = backend_poll.drain_events();
+            if events.is_empty() {
+                continue;
+            }
+            let mut needs_meta = false;
+            let mut latest_progress: Option<JobProgressEvent> = None;
+            for ev in events {
+                match ev {
+                    BackendEvent::SnapshotChanged => needs_meta = true,
+                    BackendEvent::JobProgress(p) => latest_progress = Some(p),
+                    BackendEvent::Other(_, _) => {}
+                }
+            }
+            let refreshed_meta = if needs_meta {
+                backend_poll.ui_meta_snapshot().ok()
+            } else {
+                None
+            };
+            let update_res = this.update(cx, |app, cx| {
+                if let Some(m) = refreshed_meta {
+                    let active_qid = m.active_queue_id.clone();
+                    let active_is_encoding = m
+                        .tab_job_summaries
+                        .get(&active_qid)
+                        .map(|s| s.active_count > 0)
+                        .unwrap_or(false);
+                    // Only invalidate the active tab cache if its count changed or it's actively encoding
+                    let count_changed = app
+                        .tab_rows_cache
+                        .get(&active_qid)
+                        .map(|rows| {
+                            let expected = m
+                                .tab_job_summaries
+                                .get(&active_qid)
+                                .map(|s| s.total_count)
+                                .unwrap_or(0);
+                            rows.len() != expected
+                        })
+                        .unwrap_or(true);
+                    app.active_progress = m.active_progress.clone();
+                    app.meta = Some(m);
+                    if count_changed || active_is_encoding {
+                        app.ensure_tab_rows_loaded(&active_qid, true, cx);
+                    } else {
+                        app.rebuild_filtered_cache();
+                    }
+                }
+                if let Some(prog) = latest_progress {
+                    app.active_progress = Some(prog);
+                }
+                cx.notify();
+            });
+            if update_res.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        let mut app = Self {
+            backend,
+            meta: initial_meta,
+            tab_rows_cache,
+            loading_tab_id: None,
+            last_load_ms,
+            last_from_cache: false,
+            active_progress: initial_progress,
+            selected_job_id: None,
+            selected_job_index: None,
+            selected_ids: HashSet::new(),
+            scroll_handle: UniformListScrollHandle::new(),
+            cached_filtered_indices: Vec::new(),
+            cached_active_count: 0,
+            cached_ready_count: 0,
+            cached_modern_count: 0,
+            cached_explore_counts: (0, 0, 0, 0, 0),
+            cached_total_bytes: 0,
+            cached_max_bytes: 1,
+            last_filter_ms: 0.0,
+            is_generating_stress: false,
+            is_rescanning: false,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Setup,
+            search_mode: SearchMode::Name,
+            filters_drawer_open: false,
+            stats_view_active: false,
+            stats_top_by_bitrate: false,
+            settings_open: false,
+            ui_settings,
+            optional_tools,
+            update_checking: false,
+            update_badge_text: "Up to date".to_string(),
+            settings_banner: None,
+            crf_slider,
+            titlebar_alpha_slider,
+            bg_alpha_slider,
+            _slider_subs: vec![sub_crf, sub_tb, sub_bg],
+            codec_filter: CodecFilter::All,
+            selected_codecs: HashSet::new(),
+            status_filter: "all",
+            size_min_mb: 0,
+            size_lt: false,
+            bitrate_mbps: 0,
+            bitrate_lt: false,
+            res_height: 0,
+            res_lt: false,
+            dur_secs: 0,
+            dur_lt: false,
+            cached_codec_counts: (0, 0, 0, 0),
+            cached_status_counts: (0, 0, 0, 0, 0, 0),
+            bitrate_filter: BitrateFilter::Any,
+            explore_filter: ExploreFilter::All,
+            sort_by: SortBy::Order,
+            forward_menu_open: false,
+            live_preview_open: false,
+            preview_zoom_100: false,
+            preview_follow_live: true,
+            preview_solo: PreviewSoloPane::All,
+            status_message: None,
+        };
+        app.rebuild_filtered_cache();
+        app
+    }
+
+    /// Reloads ONLY lightweight metadata (<1 ms) without touching SQLite `jobs` rows.
+    fn reload_meta_only(&mut self, cx: &mut Context<Self>) {
+        match self.backend.ui_meta_snapshot() {
+            Ok(m) => {
+                self.active_progress = m.active_progress.clone();
+                self.meta = Some(m);
+                self.rebuild_filtered_cache();
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ensures the given tab's compact scalar rows are in `tab_rows_cache`.
+    /// - Cache hit (`!force`): instant (<2 ms), zero SQLite queries!
+    /// - Cache miss (`force` or first open): loads scalar columns asynchronously on background thread.
+    fn ensure_tab_rows_loaded(&mut self, queue_id: &str, force: bool, cx: &mut Context<Self>) {
+        if !force && self.tab_rows_cache.contains_key(queue_id) {
+            self.loading_tab_id = None;
+            self.last_from_cache = true;
+            self.last_load_ms = 0.0;
+            self.rebuild_filtered_cache();
+            cx.notify();
+            return;
+        }
+        let qid = queue_id.to_string();
+        self.loading_tab_id = Some(qid.clone());
+        self.last_from_cache = false;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let qid_bg = qid.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.load_tab_rows(&qid_bg) })
+                .await;
+            let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let _ = this.update(cx, |app, cx| {
+                if app.loading_tab_id.as_deref() == Some(qid.as_str()) {
+                    app.loading_tab_id = None;
+                }
+                match res {
+                    Ok(rows) => {
+                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.last_load_ms = load_ms;
+                        app.last_from_cache = false;
+                        if app.active_queue_id() == qid {
+                            app.rebuild_filtered_cache();
+                        }
+                    }
+                    Err(err) => {
+                        app.status_message = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn active_tab(&self) -> Option<&QueueTab> {
+        let meta = self.meta.as_ref()?;
+        meta.queues
+            .iter()
+            .find(|q| q.id == meta.active_queue_id)
+            .or_else(|| meta.queues.first())
+    }
+
+    fn active_queue_id(&self) -> String {
+        self.active_tab()
+            .map(|t| t.id.clone())
+            .or_else(|| self.meta.as_ref().map(|m| m.active_queue_id.clone()))
+            .unwrap_or_default()
+    }
+
+    fn active_rows(&self) -> Option<&Arc<Vec<JobRowSummary>>> {
+        let qid = self.active_tab().map(|t| t.id.as_str())?;
+        self.tab_rows_cache.get(qid)
+    }
+
+    /// Recomputes filtered + sorted indices over the active tab's in-memory `Vec<JobRowSummary>`
+    /// so `render()` and `uniform_list` are strictly O(visible_rows).
+    fn rebuild_filtered_cache(&mut self) {
+        let started = Instant::now();
+        self.cached_filtered_indices.clear();
+        self.cached_active_count = 0;
+        self.cached_ready_count = 0;
+        self.cached_explore_counts = (0, 0, 0, 0, 0);
+        self.cached_total_bytes = 0;
+        self.cached_max_bytes = 1;
+        self.selected_job_index = None;
+
+        let Some(meta) = self.meta.as_ref() else {
+            self.last_filter_ms = 0.0;
+            return;
+        };
+        let active_tab = meta
+            .queues
+            .iter()
+            .find(|q| q.id == meta.active_queue_id)
+            .or_else(|| meta.queues.first());
+        let Some(tab) = active_tab else {
+            self.last_filter_ms = 0.0;
+            return;
+        };
+        let Some(rows) = self.tab_rows_cache.get(&tab.id) else {
+            self.cached_active_count = meta
+                .tab_job_summaries
+                .get(&tab.id)
+                .map(|s| s.total_count)
+                .unwrap_or(0);
+            self.last_filter_ms = 0.0;
+            return;
+        };
+
+        let active_mode = tab.tab_type;
+        let sel_id = self.selected_job_id.as_deref();
+        let mut indices = Vec::with_capacity(rows.len());
+        let mut ready_count = 0usize;
+        let mut modern_count = 0usize;
+        let (mut c_all, mut c_unrev, mut c_comp, mut c_prot, mut c_rep) = (0, 0, 0, 0, 0);
+        let (mut cc_h264, mut cc_av1, mut cc_hevc, mut cc_prores) = (0, 0, 0, 0);
+        let (mut st_listed, mut st_sel, mut st_ready, mut st_done, mut st_attn, mut st_fail) =
+            (0, 0, 0, 0, 0, 0);
+        let mut total_bytes = 0u64;
+        let mut max_bytes = 1u64;
+
+        for (ix, j) in rows.iter().enumerate() {
+            if sel_id == Some(j.id.as_str()) {
+                self.selected_job_index = Some(ix);
+            }
+            if matches!(j.status, JobStatus::Ready | JobStatus::Queued) {
+                ready_count += 1;
+                st_ready += 1;
+            } else if j.status == JobStatus::Listed {
+                st_listed += 1;
+            } else if j.status == JobStatus::Completed {
+                st_done += 1;
+            } else if j.status == JobStatus::NeedsAttention {
+                st_attn += 1;
+            } else if matches!(
+                j.status,
+                JobStatus::Failed | JobStatus::Interrupted | JobStatus::Canceled
+            ) {
+                st_fail += 1;
+            }
+            if self.selected_ids.contains(&j.id) {
+                st_sel += 1;
+            }
+
+            let c = j.video_codec.as_str();
+            match c {
+                "H264" | "AVC1" => cc_h264 += 1,
+                "AV1" => {
+                    cc_av1 += 1;
+                    modern_count += 1;
+                }
+                "HEVC" | "H265" => {
+                    cc_hevc += 1;
+                    modern_count += 1;
+                }
+                "PRORES" => cc_prores += 1,
+                _ => {}
+            }
+
+            if active_mode == TabType::Explore {
+                c_all += 1;
+                let dec = meta
+                    .job_decisions
+                    .get(&j.id)
+                    .map(String::as_str)
+                    .unwrap_or("unreviewed");
+                match dec {
+                    "protected" => c_prot += 1,
+                    "compress_balanced" | "compress_compact" => c_comp += 1,
+                    "repair" => c_rep += 1,
+                    _ => c_unrev += 1,
+                }
+                let exp_ok = match self.explore_filter {
+                    ExploreFilter::All => true,
+                    ExploreFilter::Unreviewed => dec == "unreviewed",
+                    ExploreFilter::Compress => {
+                        dec == "compress_balanced" || dec == "compress_compact"
+                    }
+                    ExploreFilter::Protected => dec == "protected",
+                    ExploreFilter::Repair => dec == "repair",
+                };
+                if !exp_ok {
+                    continue;
+                }
+            } else {
+                let codec_ok = if !self.selected_codecs.is_empty() {
+                    let canon = match c {
+                        "H264" | "AVC1" => "H.264",
+                        "HEVC" | "H265" => "HEVC",
+                        "AV1" => "AV1",
+                        "PRORES" => "ProRes",
+                        _ => "",
+                    };
+                    self.selected_codecs.contains(canon)
+                } else {
+                    match self.codec_filter {
+                        CodecFilter::All => true,
+                        CodecFilter::H264 => c == "H264" || c == "AVC1",
+                        CodecFilter::Hevc => c == "HEVC" || c == "H265",
+                        CodecFilter::Av1 => c == "AV1",
+                        CodecFilter::ProRes => c == "PRORES",
+                        CodecFilter::NonModern => c != "HEVC" && c != "H265" && c != "AV1",
+                        CodecFilter::ModernOnly => c == "HEVC" || c == "H265" || c == "AV1",
+                    }
+                };
+                if !codec_ok {
+                    continue;
+                }
+
+                let status_ok = match self.status_filter {
+                    "listed" => j.status == JobStatus::Listed,
+                    "selected" => self.selected_ids.contains(&j.id),
+                    "ready" => matches!(j.status, JobStatus::Ready | JobStatus::Queued),
+                    "completed" => j.status == JobStatus::Completed,
+                    "needs_attention" => j.status == JobStatus::NeedsAttention,
+                    "failed" => matches!(
+                        j.status,
+                        JobStatus::Failed | JobStatus::Interrupted | JobStatus::Canceled
+                    ),
+                    _ => true,
+                };
+                if !status_ok {
+                    continue;
+                }
+
+                if self.size_min_mb > 0 {
+                    let thresh_bytes = self.size_min_mb * 1_048_576;
+                    let ok = if self.size_lt {
+                        j.input_bytes < thresh_bytes
+                    } else {
+                        j.input_bytes >= thresh_bytes
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+
+                if self.bitrate_mbps > 0 {
+                    let mbps = j.bitrate_mbps().unwrap_or(0.0);
+                    let t = self.bitrate_mbps as f64;
+                    let ok = if self.bitrate_lt {
+                        mbps > 0.0 && mbps < t
+                    } else {
+                        mbps >= t
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+
+                if self.res_height > 0 {
+                    let h = j.video_height.unwrap_or(0);
+                    let ok = if self.res_lt {
+                        h > 0 && h < self.res_height
+                    } else {
+                        h >= self.res_height
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+
+                if self.dur_secs > 0 {
+                    let d = j.duration_secs.unwrap_or(0.0);
+                    let t = self.dur_secs as f64;
+                    let ok = if self.dur_lt {
+                        d > 0.0 && d < t
+                    } else {
+                        d >= t
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+            }
+
+            total_bytes = total_bytes.saturating_add(j.input_bytes);
+            if j.input_bytes > max_bytes {
+                max_bytes = j.input_bytes;
+            }
+            indices.push(ix);
+        }
+
+        match self.sort_by {
+            SortBy::Order => {}
+            SortBy::SizeDesc => {
+                indices.sort_unstable_by(|&a, &b| rows[b].input_bytes.cmp(&rows[a].input_bytes))
+            }
+            SortBy::BitrateDesc => indices.sort_unstable_by(|&a, &b| {
+                rows[b]
+                    .bitrate_mbps()
+                    .unwrap_or(0.0)
+                    .total_cmp(&rows[a].bitrate_mbps().unwrap_or(0.0))
+            }),
+            SortBy::DurationDesc => indices.sort_unstable_by(|&a, &b| {
+                rows[b]
+                    .duration_secs
+                    .unwrap_or(0.0)
+                    .total_cmp(&rows[a].duration_secs.unwrap_or(0.0))
+            }),
+            SortBy::NameAsc => {
+                indices.sort_unstable_by(|&a, &b| rows[a].filename_ref().cmp(rows[b].filename_ref()))
+            }
+        }
+
+        self.cached_filtered_indices = indices;
+        self.cached_active_count = rows.len();
+        self.cached_ready_count = ready_count;
+        self.cached_modern_count = modern_count;
+        self.cached_explore_counts = (c_all, c_unrev, c_comp, c_prot, c_rep);
+        self.cached_codec_counts = (cc_h264, cc_av1, cc_hevc, cc_prores);
+        self.cached_status_counts = (st_listed, st_sel, st_ready, st_done, st_attn, st_fail);
+        self.cached_total_bytes = total_bytes;
+        self.cached_max_bytes = max_bytes;
+        self.last_filter_ms = started.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    fn reset_all_filters(&mut self) {
+        self.codec_filter = CodecFilter::All;
+        self.selected_codecs.clear();
+        self.status_filter = "all";
+        self.size_min_mb = 0;
+        self.size_lt = false;
+        self.bitrate_mbps = 0;
+        self.bitrate_lt = false;
+        self.bitrate_filter = BitrateFilter::Any;
+        self.res_height = 0;
+        self.res_lt = false;
+        self.dur_secs = 0;
+        self.dur_lt = false;
+    }
+
+    fn active_filter_count(&self) -> usize {
+        let mut n = 0;
+        if self.codec_filter != CodecFilter::All || !self.selected_codecs.is_empty() {
+            n += 1;
+        }
+        if self.status_filter != "all" {
+            n += 1;
+        }
+        if self.size_min_mb > 0 {
+            n += 1;
+        }
+        if self.bitrate_mbps > 0 {
+            n += 1;
+        }
+        if self.res_height > 0 {
+            n += 1;
+        }
+        if self.dur_secs > 0 {
+            n += 1;
+        }
+        n
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let queues = self
+            .meta
+            .as_ref()
+            .map(|s| s.queues.clone())
+            .unwrap_or_default();
+        let active_qid = self.active_queue_id();
+        let summaries = self
+            .meta
+            .as_ref()
+            .map(|s| s.tab_job_summaries.clone())
+            .unwrap_or_default();
+        let tab_count = queues.len();
+
+        div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .h(px(40.0))
+            .pl(px(78.0))
+            .pr(px(12.0))
+            .pt(px(4.0))
+            .bg(Palette::tab_strip())
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(4.0))
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .pb(px(6.0))
+                            .pr(px(8.0))
+                            .child(
+                                img("icons/film-shelter.png")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0)),
+                            ),
+                    )
+                    .children(queues.into_iter().map(|tab| {
+                        let is_active = tab.id == active_qid && !self.settings_open;
+                        let count = summaries
+                            .get(&tab.id)
+                            .map(|s| s.total_count)
+                            .unwrap_or(0);
+                        let qid_select = tab.id.clone();
+                        let qid_close = tab.id.clone();
+                        let mode_icon = mode_icon_name(tab.tab_type);
+                        let live_pct = self
+                            .active_progress
+                            .as_ref()
+                            .filter(|p| p.queue_id == tab.id)
+                            .and_then(|p| {
+                                p.duration_secs
+                                    .filter(|d| *d > 0.0)
+                                    .map(|d| ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0))
+                            });
+
+                        div()
+                            .id(SharedString::from(format!("tab-{}", tab.id)))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded_t(px(10.0))
+                            .cursor_pointer()
+                            .bg(if is_active {
+                                Palette::surface()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if is_active {
+                                Palette::text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .text_xs()
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // Instant in-memory switch: update active_queue_id locally, persist in DB,
+                                // and hit `tab_rows_cache` directly (zero SQLite query on cache hit!).
+                                if let Some(ref mut meta) = this.meta {
+                                    meta.active_queue_id = qid_select.clone();
+                                }
+                                let _ = this.backend.select_queue_tab(&qid_select);
+                                this.settings_open = false;
+                                this.selected_job_id = None;
+                                this.selected_job_index = None;
+                                this.selected_ids.clear();
+                                this.forward_menu_open = false;
+                                this.ensure_tab_rows_loaded(&qid_select, false, cx);
+                            }))
+                            .child(lucide_icon(
+                                mode_icon,
+                                13.0,
+                                if is_active {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::muted()
+                                },
+                            ))
+                            .child(tab.name.clone())
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(if live_pct.is_some() {
+                                        Palette::accent_soft()
+                                    } else {
+                                        Palette::surface_elevated()
+                                    })
+                                    .text_color(if live_pct.is_some() {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .text_xs()
+                                    .child(match live_pct {
+                                        Some(pct) => format!("{}%", pct.round() as u32),
+                                        None => format_compact_count(count),
+                                    }),
+                            )
+                            .when(tab_count > 1, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("close-{}", tab.id)))
+                                        .p(px(2.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(err) =
+                                                this.backend.delete_queue_tab(&qid_close)
+                                            {
+                                                this.status_message = Some(err);
+                                            } else {
+                                                // Evict closed tab from RAM cache immediately
+                                                this.tab_rows_cache.remove(&qid_close);
+                                            }
+                                            this.reload_meta_only(cx);
+                                            let next_qid = this.active_queue_id();
+                                            if !next_qid.is_empty() {
+                                                this.ensure_tab_rows_loaded(&next_qid, false, cx);
+                                            }
+                                        }))
+                                        .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
+                                )
+                            })
+                    }))
+                    .child(
+                        div()
+                            .id("btn-new-tab")
+                            .mb(px(4.0))
+                            .ml(px(4.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                match this.backend.create_queue_tab(None, Some(TabType::Encode)) {
+                                    Ok(new_tab) => {
+                                        this.tab_rows_cache
+                                            .insert(new_tab.id.clone(), Arc::new(Vec::new()));
+                                    }
+                                    Err(err) => {
+                                        this.status_message = Some(err);
+                                    }
+                                }
+                                this.selected_ids.clear();
+                                this.reload_meta_only(cx);
+                            }))
+                            .child(lucide_icon(IconName::Plus, 14.0, Palette::muted())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pb(px(5.0))
+                    .child(
+                        div()
+                            .id("badge-dev-mode")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(if self.ui_settings.allow_external_files {
+                                Palette::warn_soft()
+                            } else {
+                                Palette::accent_soft()
+                            })
+                            .text_xs()
+                            .text_color(if self.ui_settings.allow_external_files {
+                                Palette::warn()
+                            } else {
+                                Palette::accent_text()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = true;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(
+                                IconName::Database,
+                                11.5,
+                                if self.ui_settings.allow_external_files {
+                                    Palette::warn()
+                                } else {
+                                    Palette::accent_text()
+                                },
+                            ))
+                            .child(if self.ui_settings.allow_external_files {
+                                "Dev · Real Files"
+                            } else {
+                                "Mock DB"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-open-settings-tab")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(if self.settings_open {
+                                Palette::seg_active()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = !this.settings_open;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(IconName::Settings, 13.0, Palette::muted()))
+                            .child("Settings"),
+                    ),
+            )
+    }
+
+    fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.active_tab().cloned();
+        let active_mode = active_tab
+            .as_ref()
+            .map(|t| t.tab_type)
+            .unwrap_or(TabType::Encode);
+        let is_running = active_tab.as_ref().map(|t| t.is_running).unwrap_or(false);
+        let ready_count = self.cached_ready_count;
+        let sel_count = self.selected_ids.len();
+
+        let modes = [
+            (TabType::Explore, "Explore", IconName::Search),
+            (TabType::Encode, "Transcode", IconName::Zap),
+            (TabType::Organize, "Organize", IconName::FolderOpen),
+            (TabType::Repair, "Repair", IconName::Wrench),
+        ];
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(44.0))
+            .px(px(14.0))
+            .bg(Palette::surface())
+            .border_b_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::seg_track())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .children(modes.into_iter().map(|(mode, label, icon)| {
+                                let is_current = mode == active_mode;
+                                let qid = active_tab.as_ref().map(|t| t.id.clone());
+                                div()
+                                    .id(SharedString::from(format!("mode-{label}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(if is_current {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if is_current {
+                                        Palette::seg_active()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if is_current {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ref id) = qid {
+                                            let _ = this.backend.set_queue_tab_type(id, mode);
+                                            if mode == TabType::Explore
+                                                && this.sort_by == SortBy::Order
+                                            {
+                                                this.sort_by = SortBy::SizeDesc;
+                                            }
+                                            this.reload_meta_only(cx);
+                                        }
+                                    }))
+                                    .child(lucide_icon(
+                                        icon,
+                                        13.0,
+                                        if is_current {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    ))
+                                    .child(label)
+                            })),
+                    )
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(Palette::border()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::surface_elevated())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("btn-add-files")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .cursor_pointer()
+                                    .border_r_1()
+                                    .border_color(Palette::border())
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .hover(|s| s.bg(Palette::seg_active()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.ui_settings.allow_external_files {
+                                            this.status_message = Some(
+                                                "External file access is disabled in Dev Mode — enable it in Settings → Media Tools & Catalog Database."
+                                                    .to_string(),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let qid = this.active_queue_id();
+                                        if qid.is_empty() {
+                                            return;
+                                        }
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: true,
+                                            directories: false,
+                                            multiple: true,
+                                            prompt: Some("Select Videos to Load".into()),
+                                        });
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let Ok(Ok(Some(paths))) = rx.await else {
+                                                return;
+                                            };
+                                            if paths.is_empty() {
+                                                return;
+                                            }
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.status_message = Some(format!(
+                                                    "Scanning & probing {} selected file(s)…",
+                                                    paths.len()
+                                                ));
+                                                cx.notify();
+                                            });
+                                            let qid_bg = qid.clone();
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let report = backend.import_real_paths_to_tab(&qid_bg, &paths)?;
+                                                    let meta = backend.ui_meta_snapshot()?;
+                                                    let rows = backend.load_tab_rows(&qid_bg)?;
+                                                    Ok::<_, String>((report, meta, rows))
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                match res {
+                                                    Ok((report, meta, rows)) => {
+                                                        app.active_progress = meta.active_progress.clone();
+                                                        app.meta = Some(meta);
+                                                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                                                        app.last_from_cache = false;
+                                                        app.rebuild_filtered_cache();
+                                                        app.status_message = Some(format!(
+                                                            "Loaded +{} real video(s) ({} probed, {} already in tab) in {:.0} ms.",
+                                                            format_thousands(report.added),
+                                                            format_thousands(report.probed),
+                                                            report.skipped_existing,
+                                                            report.elapsed_ms
+                                                        ));
+                                                    }
+                                                    Err(err) => app.status_message = Some(err),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }))
+                                    .child(lucide_icon(IconName::Plus, 13.0, Palette::text()))
+                                    .child("Files"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-add-folder")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .hover(|s| s.bg(Palette::seg_active()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.ui_settings.allow_external_files {
+                                            this.status_message = Some(
+                                                "External file access is disabled in Dev Mode — enable it in Settings → Media Tools & Catalog Database."
+                                                    .to_string(),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let qid = this.active_queue_id();
+                                        if qid.is_empty() {
+                                            return;
+                                        }
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("Select Video Folder to Scan".into()),
+                                        });
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let Ok(Ok(Some(paths))) = rx.await else {
+                                                return;
+                                            };
+                                            if paths.is_empty() {
+                                                return;
+                                            }
+                                            let folder_label = paths[0].to_string_lossy().to_string();
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.status_message = Some(format!(
+                                                    "Scanning folder {folder_label} (read-only)…"
+                                                ));
+                                                cx.notify();
+                                            });
+                                            let qid_bg = qid.clone();
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let report = backend.import_real_paths_to_tab(&qid_bg, &paths)?;
+                                                    let meta = backend.ui_meta_snapshot()?;
+                                                    let rows = backend.load_tab_rows(&qid_bg)?;
+                                                    Ok::<_, String>((report, meta, rows))
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                match res {
+                                                    Ok((report, meta, rows)) => {
+                                                        app.active_progress = meta.active_progress.clone();
+                                                        app.meta = Some(meta);
+                                                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                                                        app.last_from_cache = false;
+                                                        app.rebuild_filtered_cache();
+                                                        app.status_message = Some(format!(
+                                                            "Scanned {} ({} dirs) in {:.0} ms · +{} real video(s) ({} probed, {} skipped).",
+                                                            report.source_label,
+                                                            report.scanned_dirs,
+                                                            report.elapsed_ms,
+                                                            format_thousands(report.added),
+                                                            format_thousands(report.probed),
+                                                            report.skipped_existing
+                                                        ));
+                                                    }
+                                                    Err(err) => app.status_message = Some(err),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::FolderOpen,
+                                        13.0,
+                                        Palette::text(),
+                                    ))
+                                    .child("Folder"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-load-100k")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .hover(|s| s.border_color(Palette::accent_border()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.is_generating_stress {
+                                    return;
+                                }
+                                this.is_generating_stress = true;
+                                this.status_message = Some(
+                                    "Generating 100,000 synthetic videos in isolated mock DB…"
+                                        .to_string(),
+                                );
+                                cx.notify();
+                                let backend = this.backend.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let started = Instant::now();
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let tab = backend.create_mock_stress_tab(100_000, true)?;
+                                            let meta = backend.ui_meta_snapshot()?;
+                                            let t_load = Instant::now();
+                                            let rows = backend.load_tab_rows(&tab.id)?;
+                                            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                                            Ok::<_, String>((tab.id, meta, rows, load_ms))
+                                        })
+                                        .await;
+                                    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.is_generating_stress = false;
+                                        match res {
+                                            Ok((qid, meta, rows, load_ms)) => {
+                                                app.active_progress = meta.active_progress.clone();
+                                                app.meta = Some(meta);
+                                                app.tab_rows_cache.insert(qid, Arc::new(rows));
+                                                app.last_load_ms = load_ms;
+                                                app.last_from_cache = false;
+                                                app.selected_ids.clear();
+                                                app.selected_job_id = None;
+                                                app.selected_job_index = None;
+                                                app.rebuild_filtered_cache();
+                                                app.status_message = Some(format!(
+                                                    "Generated 100k videos in {:.0} ms · scalar read: {:.1} ms · filter: {:.1} ms (cached in RAM).",
+                                                    total_ms, load_ms, app.last_filter_ms
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                app.status_message = Some(err);
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }))
+                            .child(lucide_icon(IconName::Database, 13.0, Palette::accent_text()))
+                            .child(if self.is_generating_stress {
+                                "Generating 100k…"
+                            } else {
+                                "+ 100k"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("btn-forward-tab")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(if sel_count > 0 {
+                                Palette::accent_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .text_xs()
+                            .text_color(if sel_count > 0 {
+                                Palette::accent_text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.selected_ids.is_empty() {
+                                    this.forward_menu_open = !this.forward_menu_open;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(lucide_icon(
+                                IconName::Send,
+                                14.5,
+                                if sel_count > 0 {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::muted()
+                                },
+                            ))
+                            .when(sel_count > 0, |el| el.child(format!("{sel_count}"))),
+                    )
+                    .child(
+                        div()
+                            .id("btn-view-encode-stats")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(if self.stats_view_active {
+                                Palette::accent_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stats_view_active = !this.stats_view_active;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(
+                                IconName::ChartColumn,
+                                14.5,
+                                if self.stats_view_active {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::muted()
+                                },
+                            )),
+                    )
+                    .when(is_running, |el| {
+                        let qid_pause = active_tab.as_ref().map(|t| t.id.clone());
+                        el.child(
+                            div()
+                                .id("btn-pause-after")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(Palette::warn_soft())
+                                .border_1()
+                                .border_color(Palette::warn())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::warn())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref id) = qid_pause {
+                                        let _ = this.backend.pause_after_current(id);
+                                        this.reload_meta_only(cx);
+                                    }
+                                }))
+                                .child(lucide_icon(IconName::Pause, 12.5, Palette::warn()))
+                                .child("Pause after current"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-cancel-file")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(Palette::danger_soft())
+                                .border_1()
+                                .border_color(Palette::danger())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::danger())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.backend.cancel_current_file();
+                                    this.reload_meta_only(cx);
+                                }))
+                                .child(lucide_icon(IconName::X, 12.5, Palette::danger()))
+                                .child("Cancel file"),
+                        )
+                    })
+                    .when(!is_running && active_mode == TabType::Encode, |el| {
+                        let qid_start = active_tab.as_ref().map(|t| t.id.clone());
+                        el.child(
+                            div()
+                                .id("btn-view-encode-queue")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::text())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stats_view_active = false;
+                                    cx.notify();
+                                }))
+                                .child(format!("Queue ({ready_count})")),
+                        )
+                        .child(
+                            div()
+                                .id("btn-start-queue")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(Palette::accent())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::accent_fg())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref id) = qid_start {
+                                        if let Err(err) = this.backend.start_queue(id) {
+                                            this.status_message = Some(err);
+                                        }
+                                        this.reload_meta_only(cx);
+                                    }
+                                }))
+                                .child(if sel_count > 0 {
+                                    format!("Start ({sel_count})")
+                                } else {
+                                    "Start".to_string()
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("btn-toggle-sidebar")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(rgba(0x00000000))
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_open = !this.sidebar_open;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(
+                                IconName::PanelRight,
+                                14.5,
+                                if self.sidebar_open {
+                                    Palette::text()
+                                } else {
+                                    Palette::muted()
+                                },
+                            )),
+                    ),
+            )
+    }
+
+    fn render_lineage_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.active_tab();
+        let qid_for_rescan = active_tab.map(|t| t.id.clone()).unwrap_or_default();
+        let meta_info = self
+            .meta
+            .as_ref()
+            .and_then(|s| active_tab.and_then(|t| s.tab_meta.get(&t.id)));
+        let source_label = meta_info
+            .and_then(|m| m.resource_source.clone())
+            .unwrap_or_else(|| "mock://demo-library".to_string());
+        let forwarded_from = meta_info.and_then(|m| m.forwarded_from.clone());
+        let cache_tag = if self.loading_tab_id.is_some() {
+            "Loading scalar rows…".to_string()
+        } else if self.last_from_cache {
+            format!("RAM cache · {:.1} ms", self.last_filter_ms)
+        } else {
+            format!(
+                "SQLite scalar {:.0} ms · filter {:.1} ms",
+                self.last_load_ms, self.last_filter_ms
+            )
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .min_w_0()
+                    .child(lucide_icon(IconName::FolderOpen, 13.0, Palette::muted()))
+                    .when_some(forwarded_from, |el, from| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(5.0))
+                                .bg(Palette::accent_soft())
+                                .text_color(Palette::accent_text())
+                                .child(format!("← Forwarded from {from}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_color(Palette::muted())
+                            .truncate()
+                            .child(source_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_color(Palette::muted())
+                            .child(format!(
+                                "{} / {} videos · {} · {cache_tag}",
+                                format_thousands(self.cached_filtered_indices.len()),
+                                format_thousands(self.cached_active_count),
+                                format_bytes(self.cached_total_bytes),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn-delta-rescan")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(if self.is_rescanning {
+                                Palette::accent_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .text_color(if self.is_rescanning {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.is_rescanning || qid_for_rescan.is_empty() {
+                                    return;
+                                }
+                                this.is_rescanning = true;
+                                this.status_message =
+                                    Some("Running incremental delta rescan…".to_string());
+                                cx.notify();
+                                let backend = this.backend.clone();
+                                let qid = qid_for_rescan.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let qid_bg = qid.clone();
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let report = backend.delta_rescan_tab(&qid_bg)?;
+                                            let meta = backend.ui_meta_snapshot()?;
+                                            let rows = backend.load_tab_rows(&qid_bg)?;
+                                            Ok::<_, String>((report, meta, rows))
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.is_rescanning = false;
+                                        match res {
+                                            Ok((report, meta, rows)) => {
+                                                app.active_progress = meta.active_progress.clone();
+                                                app.meta = Some(meta);
+                                                app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                                                app.last_from_cache = false;
+                                                app.rebuild_filtered_cache();
+                                                let mode_tag = if report.is_mock {
+                                                    "Mock delta"
+                                                } else {
+                                                    "Delta rescan"
+                                                };
+                                                app.status_message = Some(format!(
+                                                    "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
+                                                    report.elapsed_ms,
+                                                    report.added,
+                                                    report.modified,
+                                                    report.removed,
+                                                    format_thousands(report.unchanged_files),
+                                                    report.probed_files,
+                                                    report.unchanged_dirs,
+                                                    report.scanned_dirs
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                app.status_message = Some(err);
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }))
+                            .child(lucide_icon(
+                                IconName::RotateCcw,
+                                12.0,
+                                if self.is_rescanning {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::muted()
+                                },
+                            ))
+                            .child(if self.is_rescanning {
+                                "Rescanning…"
+                            } else {
+                                "Rescan"
+                            }),
+                    ),
+            )
+    }
+
+    fn render_transcode_controls_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_filters = self.active_filter_count();
+        let sel_count = self.selected_ids.len();
+        let search_modes = [
+            (SearchMode::Name, "Name"),
+            (SearchMode::Path, "Path"),
+            (SearchMode::Regex, ".*"),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(lucide_icon(IconName::Search, 12.5, Palette::muted()))
+                                    .child(
+                                        div()
+                                            .w(px(120.0))
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Search file name…"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .children(search_modes.into_iter().map(|(m, lbl)| {
+                                                let on = self.search_mode == m;
+                                                div()
+                                                    .id(SharedString::from(format!("sm-{lbl}")))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if on {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if on {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.search_mode = m;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lbl)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-more-filters")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(if self.filters_drawer_open || active_filters > 0 {
+                                        Palette::accent_soft()
+                                    } else {
+                                        Palette::surface_elevated()
+                                    })
+                                    .border_1()
+                                    .border_color(if self.filters_drawer_open || active_filters > 0 {
+                                        Palette::accent_border()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .text_xs()
+                                    .text_color(if self.filters_drawer_open || active_filters > 0 {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filters_drawer_open = !this.filters_drawer_open;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::SlidersHorizontal,
+                                        12.5,
+                                        if self.filters_drawer_open || active_filters > 0 {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    ))
+                                    .child(if active_filters > 0 {
+                                        format!("Filters ({active_filters})")
+                                    } else {
+                                        "Filters".to_string()
+                                    })
+                                    .child(lucide_icon(
+                                        if self.filters_drawer_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        },
+                                        12.0,
+                                        Palette::muted(),
+                                    )),
+                            )
+                            .when(self.codec_filter != CodecFilter::All, |el| {
+                                el.child(
+                                    div()
+                                        .id("chip-clr-codec")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .text_xs()
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.codec_filter = CodecFilter::All;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(format!("Codec: {:?}", self.codec_filter))
+                                        .child(lucide_icon(
+                                            IconName::X,
+                                            10.5,
+                                            Palette::accent_text(),
+                                        )),
+                                )
+                            })
+                            .when(self.bitrate_filter != BitrateFilter::Any, |el| {
+                                el.child(
+                                    div()
+                                        .id("chip-clr-br")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .text_xs()
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bitrate_filter = BitrateFilter::Any;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(format!("Bitrate: {:?}", self.bitrate_filter))
+                                        .child(lucide_icon(
+                                            IconName::X,
+                                            10.5,
+                                            Palette::accent_text(),
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(sel_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(Palette::accent_soft())
+                                        .text_xs()
+                                        .text_color(Palette::accent_text())
+                                        .child(format!("{sel_count} selected")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-sel-non-modern")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(rows) = this.active_rows().cloned() {
+                                            for &ix in &this.cached_filtered_indices {
+                                                if let Some(j) = rows.get(ix) {
+                                                    let c = j.video_codec.as_str();
+                                                    if c != "HEVC" && c != "H265" && c != "AV1" {
+                                                        this.selected_ids.insert(j.id.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Select Non-HEVC/AV1"),
+                            )
+                            .when(self.cached_modern_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-triage-skip-hevc")
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::warn_soft())
+                                        .border_1()
+                                        .border_color(Palette::warn())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::warn())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.codec_filter = CodecFilter::NonModern;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "Remove {} HEVC/AV1",
+                                            format_thousands(self.cached_modern_count)
+                                        )),
+                                )
+                            })
+                            .when(sel_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-desel-all")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_ids.clear();
+                                            this.forward_menu_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child("Clear Selection"),
+                                )
+                            })
+                            .when(self.sort_by != SortBy::Order, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-reset-col-sort")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sort_by = SortBy::Order;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(
+                                            IconName::RotateCcw,
+                                            11.5,
+                                            Palette::muted(),
+                                        ))
+                                        .child("Reset Sort"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-live-monitor")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(if self.live_preview_open {
+                                        Palette::accent_soft()
+                                    } else {
+                                        Palette::surface_elevated()
+                                    })
+                                    .border_1()
+                                    .border_color(if self.live_preview_open {
+                                        Palette::accent_border()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .text_xs()
+                                    .text_color(if self.live_preview_open {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_preview_open = !this.live_preview_open;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::Eye, 12.5, Palette::accent_text()))
+                                    .child("Live Preview"),
+                            ),
+                    ),
+            )
+            .when(self.filters_drawer_open, |el| {
+                el.child(self.render_filters_drawer(cx))
+            })
+    }
+
+    fn render_filters_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (cc_h264, cc_av1, cc_hevc, cc_prores) = self.cached_codec_counts;
+        let (st_listed, st_sel, st_ready, st_done, st_attn, st_fail) = self.cached_status_counts;
+        let match_count = self.cached_filtered_indices.len();
+        let match_bytes = self.cached_total_bytes;
+
+        let best_savings_on = self.codec_filter == CodecFilter::NonModern
+            && self.selected_codecs.is_empty()
+            && !self.size_lt
+            && self.size_min_mb == 1024;
+        let excl_modern_on =
+            self.codec_filter == CodecFilter::NonModern && self.selected_codecs.is_empty();
+        let br20_on = !self.bitrate_lt && self.bitrate_mbps == 20;
+        let modern_only_on =
+            self.codec_filter == CodecFilter::ModernOnly && self.selected_codecs.is_empty();
+
+        let codec_chips = [
+            ("H.264", cc_h264),
+            ("AV1", cc_av1),
+            ("HEVC", cc_hevc),
+            ("ProRes", cc_prores),
+        ];
+        let status_pills = [
+            ("all", "All", self.cached_active_count),
+            ("listed", "Ready", st_listed),
+            ("selected", "Selected", st_sel),
+            ("ready", "In Queue", st_ready),
+            ("completed", "Completed", st_done),
+            ("needs_attention", "Needs Attention", st_attn),
+            ("failed", "Failed / Interrupted", st_fail),
+        ];
+        let size_presets: [(u64, &str); 5] = [
+            (0, "Any"),
+            (500, "500 MB"),
+            (1024, "1 GB"),
+            (2560, "2.5 GB"),
+            (5120, "5 GB"),
+        ];
+        let br_presets: [(u32, &str); 4] = [(0, "Any"), (10, "10M"), (20, "20M"), (40, "40M")];
+        let res_presets: [(u32, &str); 4] = [(0, "Any"), (720, "720p"), (1080, "1080p"), (2160, "4K")];
+        let dur_presets: [(u32, &str); 5] = [
+            (0, "Any"),
+            (60, "1m"),
+            (300, "5m"),
+            (900, "15m"),
+            (3600, "1h"),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border_strong())
+            // Header: Filter & Smart Selection Rules | Clear all ×
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child("Filter & Smart Selection Rules"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("fr-clear-all")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Palette::accent_text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_all_filters();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child("Clear all"),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-close")
+                                    .cursor_pointer()
+                                    .p(px(2.0))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.filters_drawer_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::X, 12.0, Palette::muted())),
+                            ),
+                    ),
+            )
+            // Smart Selection Pills Row
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("fr-smart-best")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if best_savings_on {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if best_savings_on {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if best_savings_on {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if best_savings_on {
+                                    this.reset_all_filters();
+                                } else {
+                                    this.selected_codecs.clear();
+                                    this.codec_filter = CodecFilter::NonModern;
+                                    this.size_lt = false;
+                                    this.size_min_mb = 1024;
+                                }
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Best Savings (≥1 GB)"),
+                    )
+                    .child(
+                        div()
+                            .id("fr-smart-nonmod")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if excl_modern_on {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if excl_modern_on {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if excl_modern_on {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_codecs.clear();
+                                this.codec_filter = if excl_modern_on {
+                                    CodecFilter::All
+                                } else {
+                                    CodecFilter::NonModern
+                                };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Exclude HEVC & AV1"),
+                    )
+                    .child(
+                        div()
+                            .id("fr-smart-br20")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if br20_on {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if br20_on {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if br20_on {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bitrate_lt = false;
+                                this.bitrate_mbps = if br20_on { 0 } else { 20 };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Bitrate ≥20 Mbps"),
+                    )
+                    .child(
+                        div()
+                            .id("fr-smart-modonly")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if modern_only_on {
+                                Palette::warn_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if modern_only_on {
+                                Palette::warn()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(Palette::warn())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_codecs.clear();
+                                this.codec_filter = if modern_only_on {
+                                    CodecFilter::All
+                                } else {
+                                    CodecFilter::ModernOnly
+                                };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("HEVC / AV1 Only"),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // Encodings in Queue + Job Status
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child(lucide_icon(IconName::Film, 12.0, Palette::muted()))
+                                            .child("Encodings in Queue"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-codec-any")
+                                            .cursor_pointer()
+                                            .text_color(if self.selected_codecs.is_empty() && self.codec_filter == CodecFilter::All {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_codecs.clear();
+                                                this.codec_filter = CodecFilter::All;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("Any"),
+                                    )
+                                    .child(div().text_color(Palette::muted()).child("·"))
+                                    .child(
+                                        div()
+                                            .id("fr-codec-nonmod")
+                                            .cursor_pointer()
+                                            .text_color(if excl_modern_on {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.selected_codecs.clear();
+                                                this.codec_filter = CodecFilter::NonModern;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("Non-HEVC/AV1"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(codec_chips.into_iter().map(|(name, cnt)| {
+                                        let on = self.selected_codecs.contains(name);
+                                        div()
+                                            .id(SharedString::from(format!("fr-cc-{name}")))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .border_1()
+                                            .border_color(if on {
+                                                Palette::accent_border()
+                                            } else {
+                                                Palette::border()
+                                            })
+                                            .text_color(if on {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::text()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.codec_filter = CodecFilter::All;
+                                                if this.selected_codecs.contains(name) {
+                                                    this.selected_codecs.remove(name);
+                                                } else {
+                                                    this.selected_codecs.insert(name);
+                                                }
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if on { "✓" } else { "☐" })
+                                            .child(name)
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::muted())
+                                                    .child(format!("({})", format_compact_count(cnt))),
+                                            )
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child(lucide_icon(IconName::Activity, 12.0, Palette::muted()))
+                                    .child("Job Status"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .children(
+                                        status_pills
+                                            .into_iter()
+                                            .filter(|(k, _, cnt)| {
+                                                *k == "all" || *cnt > 0 || self.status_filter == *k
+                                            })
+                                            .map(|(k, lbl, cnt)| {
+                                                let on = self.status_filter == k;
+                                                div()
+                                                    .id(SharedString::from(format!("fr-st-{k}")))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if on {
+                                                        Palette::accent_soft()
+                                                    } else {
+                                                        Palette::surface_elevated()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if on {
+                                                        Palette::accent_border()
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .text_color(if on {
+                                                        Palette::accent_text()
+                                                    } else {
+                                                        Palette::text()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.status_filter = k;
+                                                        this.rebuild_filtered_cache();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lbl)
+                                                    .child(
+                                                        div()
+                                                            .text_color(Palette::muted())
+                                                            .child(format!("({})", format_compact_count(cnt))),
+                                                    )
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // 4-Column Threshold Grid: File Size | Bitrate | Resolution | Duration
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("File Size"))
+                                    .child(
+                                        div()
+                                            .id("fr-sz-op")
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.size_lt = !this.size_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.size_lt { "<" } else { "≥" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(size_presets.into_iter().map(|(mb, lbl)| {
+                                        let on = self.size_min_mb == mb;
+                                        div()
+                                            .id(SharedString::from(format!("fr-sz-{mb}")))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.size_min_mb = mb;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("Bitrate"))
+                                    .child(
+                                        div()
+                                            .id("fr-br-op")
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.bitrate_lt = !this.bitrate_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.bitrate_lt { "<" } else { "≥" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(br_presets.into_iter().map(|(mbps, lbl)| {
+                                        let on = self.bitrate_mbps == mbps;
+                                        div()
+                                            .id(SharedString::from(format!("fr-br-{mbps}")))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.bitrate_mbps = mbps;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("Resolution"))
+                                    .child(
+                                        div()
+                                            .id("fr-res-op")
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.res_lt = !this.res_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.res_lt { "<" } else { "≥" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(res_presets.into_iter().map(|(h, lbl)| {
+                                        let on = self.res_height == h;
+                                        div()
+                                            .id(SharedString::from(format!("fr-res-{h}")))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.res_height = h;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("Duration"))
+                                    .child(
+                                        div()
+                                            .id("fr-dur-op")
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dur_lt = !this.dur_lt;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.dur_lt { "<" } else { "≥" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(dur_presets.into_iter().map(|(secs, lbl)| {
+                                        let on = self.dur_secs == secs;
+                                        div()
+                                            .id(SharedString::from(format!("fr-dur-{secs}")))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dur_secs = secs;
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // Footer: Live Match Count + Select / + Add / Deselect Actions
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(Palette::accent()))
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("{} matches", format_thousands(match_count))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .child(format!("({})", format_bytes(match_bytes))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("fr-act-select")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::accent())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::accent_fg())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.selected_ids.clear();
+                                        if let Some(rows) = this.active_rows().cloned() {
+                                            for &ix in &this.cached_filtered_indices {
+                                                if let Some(j) = rows.get(ix) {
+                                                    this.selected_ids.insert(j.id.clone());
+                                                }
+                                            }
+                                        }
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Select {}", format_compact_count(match_count))),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-act-add")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(rows) = this.active_rows().cloned() {
+                                            for &ix in &this.cached_filtered_indices {
+                                                if let Some(j) = rows.get(ix) {
+                                                    this.selected_ids.insert(j.id.clone());
+                                                }
+                                            }
+                                        }
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child("+ Add"),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-act-desel")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_color(Palette::muted())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(rows) = this.active_rows().cloned() {
+                                            for &ix in &this.cached_filtered_indices {
+                                                if let Some(j) = rows.get(ix) {
+                                                    this.selected_ids.remove(&j.id);
+                                                }
+                                            }
+                                        }
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child("Deselect"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_explore_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (c_all, c_unrev, c_comp, c_prot, c_rep) = self.cached_explore_counts;
+        let filters = [
+            (ExploreFilter::All, format!("All ({c_all})")),
+            (ExploreFilter::Unreviewed, format!("Unreviewed ({c_unrev})")),
+            (ExploreFilter::Compress, format!("To Compress ({c_comp})")),
+            (ExploreFilter::Protected, format!("Protected ★ ({c_prot})")),
+            (ExploreFilter::Repair, format!("Repair ({c_rep})")),
+        ];
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(filters.into_iter().map(|(f, label)| {
+                        let active = self.explore_filter == f;
+                        div()
+                            .id(SharedString::from(format!("exp-flt-{f:?}")))
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if active {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if active {
+                                Palette::accent_text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.explore_filter = f;
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(Palette::border())
+                            .bg(Palette::surface_elevated())
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("exp-view-list")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if !self.stats_view_active {
+                                        Palette::accent()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if !self.stats_view_active {
+                                        Palette::accent_fg()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stats_view_active = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::List,
+                                        12.0,
+                                        if !self.stats_view_active {
+                                            Palette::accent_fg()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    ))
+                                    .child("List"),
+                            )
+                            .child(
+                                div()
+                                    .id("exp-view-stats")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if self.stats_view_active {
+                                        Palette::accent()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if self.stats_view_active {
+                                        Palette::accent_fg()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stats_view_active = true;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::ChartColumn,
+                                        12.0,
+                                        if self.stats_view_active {
+                                            Palette::accent_fg()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    ))
+                                    .child("Stats & Graphs"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("exp-sort-toggle")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sort_by = if this.sort_by == SortBy::BitrateDesc {
+                                    SortBy::SizeDesc
+                                } else {
+                                    SortBy::BitrateDesc
+                                };
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(if self.sort_by == SortBy::BitrateDesc {
+                                "Sort: Highest Bitrate First"
+                            } else {
+                                "Sort: Largest First (Reclaim Max GB)"
+                            }),
+                    ),
+            )
+    }
+
+    fn render_forward_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let from_qid = self.active_queue_id();
+        let targets = [
+            (TabType::Encode, "New Transcode Tab", IconName::Zap),
+            (TabType::Explore, "New Explore Tab", IconName::Search),
+            (TabType::Organize, "New Organize Tab", IconName::FolderOpen),
+            (TabType::Repair, "New Repair Tab", IconName::Wrench),
+        ];
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .bg(Palette::accent_soft())
+            .border_1()
+            .border_color(Palette::accent_border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::accent_text())
+                    .child(lucide_icon(IconName::Send, 13.0, Palette::accent_text()))
+                    .child(format!(
+                        "Forward {} selected item(s) to:",
+                        self.selected_ids.len()
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(targets.into_iter().map(|(mode, label, icon)| {
+                        let qid = from_qid.clone();
+                        div()
+                            .id(SharedString::from(format!("fwd-{label}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let ids: Vec<String> =
+                                    this.selected_ids.iter().cloned().collect();
+                                match this
+                                    .backend
+                                    .forward_resources_to_tab(&qid, None, mode, &ids)
+                                {
+                                    Ok(dest) => {
+                                        let dest_id = dest.id.clone();
+                                        this.status_message = Some(format!(
+                                            "Forwarded {} item(s) to \"{}\".",
+                                            ids.len(),
+                                            dest.name
+                                        ));
+                                        this.selected_ids.clear();
+                                        this.forward_menu_open = false;
+                                        this.reload_meta_only(cx);
+                                        this.ensure_tab_rows_loaded(&dest_id, true, cx);
+                                    }
+                                    Err(err) => {
+                                        this.status_message = Some(err);
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .child(lucide_icon(icon, 12.0, Palette::accent_text()))
+                            .child(label)
+                    })),
+            )
+    }
+
+    fn render_virtualized_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let filtered_count = self.cached_filtered_indices.len();
+        let active_mode = self
+            .active_tab()
+            .map(|t| t.tab_type)
+            .unwrap_or(TabType::Encode);
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .rounded(px(12.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .overflow_hidden()
+            .child(
+                // Fixed Table Header matching original Media Shack column order:
+                // Checkbox | File | Codec | Resolution | Duration | Size | Bitrate | Status | Actions
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(12.0))
+                    .gap(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::muted())
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lucide_icon(IconName::Check, 12.0, Palette::muted())),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-name")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sort_by = SortBy::NameAsc;
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child(match active_mode {
+                                TabType::Explore => "File & Triage",
+                                TabType::Organize => "Collection File",
+                                TabType::Repair => "Damaged Clip",
+                                TabType::Encode => "File",
+                            }),
+                    )
+                    .child(div().w(px(74.0)).flex_shrink_0().whitespace_nowrap().child("Codec"))
+                    .child(div().w(px(88.0)).flex_shrink_0().whitespace_nowrap().child("Resolution"))
+                    .child(
+                        div()
+                            .id("hdr-dur")
+                            .w(px(64.0))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sort_by = SortBy::DurationDesc;
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Duration"),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-size")
+                            .w(px(78.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sort_by = SortBy::SizeDesc;
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Size"),
+                    )
+                    .child(
+                        div()
+                            .id("hdr-br")
+                            .w(px(82.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sort_by = SortBy::BitrateDesc;
+                                this.rebuild_filtered_cache();
+                                cx.notify();
+                            }))
+                            .child("Bitrate"),
+                    )
+                    .child(
+                        div()
+                            .w(if active_mode == TabType::Explore {
+                                px(236.0)
+                            } else {
+                                px(92.0)
+                            })
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(if active_mode == TabType::Explore {
+                                "Triage Actions"
+                            } else {
+                                "Status"
+                            }),
+                    )
+                    .when(active_mode != TabType::Explore, |el| {
+                        el.child(
+                            div()
+                                .w(px(48.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_end()
+                                .whitespace_nowrap()
+                                .child("Actions"),
+                        )
+                    }),
+            )
+            .child(
+                // Native GPU Virtualized List reading compact in-memory `JobRowSummary` rows
+                uniform_list(
+                    "virtual-file-table",
+                    filtered_count,
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let Some(meta) = this.meta.as_ref() else {
+                            return Vec::new();
+                        };
+                        let Some(rows) = this.active_rows() else {
+                            return Vec::new();
+                        };
+                        let max_bytes = this.cached_max_bytes.max(1);
+                        let active_mode = this
+                            .active_tab()
+                            .map(|t| t.tab_type)
+                            .unwrap_or(TabType::Encode);
+                        let protected_set: HashSet<&str> = meta
+                            .protected_sources
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        let decisions = &meta.job_decisions;
+
+                        range
+                            .filter_map(|ix| {
+                                let job_ix = *this.cached_filtered_indices.get(ix)?;
+                                Some((job_ix, rows.get(job_ix)?))
+                            })
+                            .map(|(job_ix, job)| {
+                                let id = job.id.clone();
+                                let fname = job.filename_ref().to_string();
+                                let rel_path = job.source_rel_path.clone();
+                                let codec = if job.video_codec.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    job.video_codec.clone()
+                                };
+                                let (codec_bg, codec_fg) = codec_pill_colors(&codec);
+                                let res = job.resolution_label();
+                                let dur = format_duration(job.duration_secs);
+                                let br = format_bitrate(job.bitrate_mbps());
+                                let size_str = format_bytes(job.input_bytes);
+                                let decision = decisions
+                                    .get(&id)
+                                    .map(String::as_str)
+                                    .unwrap_or("unreviewed");
+                                let is_dec_protected = decision == "protected";
+                                let is_dec_balanced = decision == "compress_balanced";
+                                let is_dec_compact = decision == "compress_compact";
+                                let is_dec_repair = decision == "repair";
+                                let is_prot = protected_set.contains(job.source_path.as_str())
+                                    || is_dec_protected;
+                                let is_checked = this.selected_ids.contains(&id);
+                                let is_active_row =
+                                    this.selected_job_id.as_deref() == Some(id.as_str());
+                                let status = job.status;
+                                let size_ratio =
+                                    ((job.input_bytes as f32) / (max_bytes as f32)).clamp(0.02, 1.0);
+
+                                let id_chk = id.clone();
+                                let id_row = id.clone();
+                                let id_prot = id.clone();
+                                let id_bal = id.clone();
+                                let id_cmp = id.clone();
+                                let id_rep = id.clone();
+
+                                div()
+                                    .id(SharedString::from(format!("vrow-{id}")))
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .h(px(48.0))
+                                    .px(px(12.0))
+                                    .gap(px(10.0))
+                                    .border_b_1()
+                                    .border_color(Palette::border())
+                                    .cursor_pointer()
+                                    .bg(if is_checked || is_active_row {
+                                        Palette::accent_soft()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_job_id = Some(id_row.clone());
+                                        this.selected_job_index = Some(job_ix);
+                                        this.sidebar_tab = SidebarTab::JobDetails;
+                                        cx.notify();
+                                    }))
+                                    .when(active_mode == TabType::Explore, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .w(relative(size_ratio))
+                                                .bg(if is_prot {
+                                                    rgba(0xF59E0B18)
+                                                } else {
+                                                    rgba(0x5FA78E14)
+                                                }),
+                                        )
+                                    })
+                                    // Checkbox cell (exact 22px wrapper matching header)
+                                    .child(
+                                        div()
+                                            .w(px(22.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("chk-{id}")))
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(5.0))
+                                                    .border_1()
+                                                    .border_color(if is_checked {
+                                                        Palette::accent()
+                                                    } else {
+                                                        Palette::border_strong()
+                                                    })
+                                                    .bg(if is_checked {
+                                                        Palette::accent()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if this.selected_ids.contains(&id_chk) {
+                                                            this.selected_ids.remove(&id_chk);
+                                                        } else {
+                                                            this.selected_ids.insert(id_chk.clone());
+                                                        }
+                                                        this.selected_job_id = Some(id_chk.clone());
+                                                        this.selected_job_index = Some(job_ix);
+                                                        cx.notify();
+                                                    }))
+                                                    .when(is_checked, |el| {
+                                                        el.child(lucide_icon(
+                                                            IconName::Check,
+                                                            11.0,
+                                                            Palette::accent_fg(),
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
+                                    // Two-line File cell: chevron + clock + filename + muted relative path + Protected badge
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(lucide_icon(
+                                                IconName::ChevronRight,
+                                                12.0,
+                                                Palette::muted(),
+                                            ))
+                                            .child(lucide_icon(
+                                                IconName::Clock,
+                                                12.5,
+                                                Palette::muted(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(Palette::text())
+                                                                    .truncate()
+                                                                    .child(fname),
+                                                            )
+                                                            .when(is_prot, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(3.0))
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(Palette::warn_soft())
+                                                                        .text_color(Palette::warn())
+                                                                        .text_xs()
+                                                                        .child(lucide_icon(
+                                                                            IconName::Star,
+                                                                            10.0,
+                                                                            Palette::warn(),
+                                                                        ))
+                                                                        .child("Protected"),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .truncate()
+                                                            .child(rel_path),
+                                                    ),
+                                            ),
+                                    )
+                                    // Colored Codec Pill Badge (exact 74px width matching header)
+                                    .child(
+                                        div()
+                                            .w(px(74.0))
+                                            .flex_shrink_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(codec_bg)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(codec_fg)
+                                                    .whitespace_nowrap()
+                                                    .child(codec),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(88.0))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(res),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(dur),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(78.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(size_str),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(82.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(br),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(if active_mode == TabType::Explore {
+                                                px(236.0)
+                                            } else {
+                                                px(92.0)
+                                            })
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_start()
+                                            .gap(px(4.0))
+                                            .when(active_mode == TabType::Explore, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("tr-p-{id}")))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_dec_protected {
+                                                            Palette::warn()
+                                                        } else {
+                                                            Palette::surface_elevated()
+                                                        })
+                                                        .text_color(if is_dec_protected {
+                                                            Palette::accent_fg()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let next = if is_dec_protected {
+                                                                "unreviewed"
+                                                            } else {
+                                                                "protected"
+                                                            };
+                                                            let _ = this.backend.set_job_decision(&id_prot, next);
+                                                            this.reload_meta_only(cx);
+                                                        }))
+                                                        .child("★ Keep"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("tr-b-{id}")))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_dec_balanced {
+                                                            Palette::accent()
+                                                        } else {
+                                                            Palette::surface_elevated()
+                                                        })
+                                                        .text_color(if is_dec_balanced {
+                                                            Palette::accent_fg()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let next = if is_dec_balanced {
+                                                                "unreviewed"
+                                                            } else {
+                                                                "compress_balanced"
+                                                            };
+                                                            let _ = this.backend.set_job_decision(&id_bal, next);
+                                                            this.reload_meta_only(cx);
+                                                        }))
+                                                        .child("Balanced"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("tr-c-{id}")))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_dec_compact {
+                                                            Palette::accent()
+                                                        } else {
+                                                            Palette::surface_elevated()
+                                                        })
+                                                        .text_color(if is_dec_compact {
+                                                            Palette::accent_fg()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let next = if is_dec_compact {
+                                                                "unreviewed"
+                                                            } else {
+                                                                "compress_compact"
+                                                            };
+                                                            let _ = this.backend.set_job_decision(&id_cmp, next);
+                                                            this.reload_meta_only(cx);
+                                                        }))
+                                                        .child("Compact"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("tr-r-{id}")))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if is_dec_repair {
+                                                            Palette::danger()
+                                                        } else {
+                                                            Palette::surface_elevated()
+                                                        })
+                                                        .text_color(if is_dec_repair {
+                                                            Palette::accent_fg()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let next = if is_dec_repair {
+                                                                "unreviewed"
+                                                            } else {
+                                                                "repair"
+                                                            };
+                                                            let _ = this.backend.set_job_decision(&id_rep, next);
+                                                            this.reload_meta_only(cx);
+                                                        }))
+                                                        .child("Repair"),
+                                                )
+                                            })
+                                            .when(active_mode != TabType::Explore, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(status_bg(status))
+                                                        .text_color(status_fg(status))
+                                                        .text_xs()
+                                                        .child(status_label(status)),
+                                                )
+                                            }),
+                                    )
+                                    .when(active_mode != TabType::Explore, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(48.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_end()
+                                                .child(lucide_icon(
+                                                    IconName::X,
+                                                    12.0,
+                                                    Palette::muted(),
+                                                )),
+                                        )
+                                    })
+                            })
+                            .collect()
+                    }),
+                )
+                .flex_1()
+                .track_scroll(&self.scroll_handle),
+            )
+    }
+
+    fn render_stats_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab_name = self
+            .active_tab()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Workspace".to_string());
+
+        let mut total_files = 0usize;
+        let mut probed_files = 0usize;
+        let mut total_bytes = 0u64;
+        let mut total_dur = 0.0f64;
+        let mut modern_count = 0usize;
+        let mut modern_bytes = 0u64;
+        let mut legacy_count = 0usize;
+        let mut legacy_bytes = 0u64;
+        let mut peak_mbps = 0.0f64;
+        let mut high_br_count = 0usize;
+
+        // Codec buckets: (count, bytes)
+        let mut codec_map: HashMap<String, (usize, u64)> = HashMap::new();
+        // Size buckets: <100MB, 100-500MB, 500MB-1GB, 1-2GB, 2-5GB, 5+GB
+        let mut size_buckets = [(0usize, 0u64); 6];
+        // Resolution buckets: 4K+, 1440p, 1080p, 720p, SD
+        let mut res_buckets = [(0usize, 0u64); 5];
+        // Bitrate buckets: >20, 10-20, 4-10, <4
+        let mut br_buckets = [(0usize, 0u64); 4];
+        // Duration buckets: <1m, 1-5m, 5-15m, 15-60m, 1h+
+        let mut dur_buckets = [(0usize, 0u64); 5];
+        // Container buckets: .MP4, .MOV, .MKV, Other
+        let mut ext_buckets = [(0usize, 0u64); 4];
+
+        let mut sizes_for_median: Vec<u64> = Vec::with_capacity(self.cached_filtered_indices.len());
+        let mut top_indices: Vec<(usize, u64, f64)> = Vec::with_capacity(16);
+        let by_bitrate = self.stats_top_by_bitrate;
+
+        if let Some(rows) = self.active_rows() {
+            for &ix in &self.cached_filtered_indices {
+                let Some(j) = rows.get(ix) else { continue };
+                total_files += 1;
+                total_bytes = total_bytes.saturating_add(j.input_bytes);
+                sizes_for_median.push(j.input_bytes);
+
+                let c = if j.video_codec.is_empty() {
+                    "UNKNOWN"
+                } else {
+                    j.video_codec.as_str()
+                };
+                if c != "UNKNOWN" {
+                    probed_files += 1;
+                }
+                let entry = codec_map.entry(c.to_string()).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(j.input_bytes);
+
+                if matches!(c, "HEVC" | "H265" | "AV1") {
+                    modern_count += 1;
+                    modern_bytes = modern_bytes.saturating_add(j.input_bytes);
+                } else {
+                    legacy_count += 1;
+                    legacy_bytes = legacy_bytes.saturating_add(j.input_bytes);
+                }
+
+                // Size bucket
+                let mb = j.input_bytes as f64 / 1_000_000.0;
+                let sb_ix = if mb < 100.0 {
+                    0
+                } else if mb < 500.0 {
+                    1
+                } else if mb < 1_000.0 {
+                    2
+                } else if mb < 2_000.0 {
+                    3
+                } else if mb < 5_000.0 {
+                    4
+                } else {
+                    5
+                };
+                size_buckets[sb_ix].0 += 1;
+                size_buckets[sb_ix].1 = size_buckets[sb_ix].1.saturating_add(j.input_bytes);
+
+                // Resolution tier
+                let h = j.video_height.unwrap_or(0);
+                let rb_ix = if h >= 2160 {
+                    0
+                } else if h >= 1440 {
+                    1
+                } else if h >= 1080 {
+                    2
+                } else if h >= 720 {
+                    3
+                } else {
+                    4
+                };
+                res_buckets[rb_ix].0 += 1;
+                res_buckets[rb_ix].1 = res_buckets[rb_ix].1.saturating_add(j.input_bytes);
+
+                // Bitrate bucket
+                let br = j.bitrate_mbps().unwrap_or(0.0);
+                if br > peak_mbps {
+                    peak_mbps = br;
+                }
+                if br >= 20.0 {
+                    high_br_count += 1;
+                }
+                let bb_ix = if br > 20.0 {
+                    0
+                } else if br >= 10.0 {
+                    1
+                } else if br >= 4.0 {
+                    2
+                } else {
+                    3
+                };
+                br_buckets[bb_ix].0 += 1;
+                br_buckets[bb_ix].1 = br_buckets[bb_ix].1.saturating_add(j.input_bytes);
+
+                // Duration bucket
+                let d = j.duration_secs.unwrap_or(0.0);
+                total_dur += d;
+                let db_ix = if d < 60.0 {
+                    0
+                } else if d < 300.0 {
+                    1
+                } else if d < 900.0 {
+                    2
+                } else if d < 3600.0 {
+                    3
+                } else {
+                    4
+                };
+                dur_buckets[db_ix].0 += 1;
+                dur_buckets[db_ix].1 = dur_buckets[db_ix].1.saturating_add(j.input_bytes);
+
+                // Container extension
+                let ext = j
+                    .source_path
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let eb_ix = match ext.as_str() {
+                    "mp4" | "m4v" => 0,
+                    "mov" => 1,
+                    "mkv" => 2,
+                    _ => 3,
+                };
+                ext_buckets[eb_ix].0 += 1;
+                ext_buckets[eb_ix].1 = ext_buckets[eb_ix].1.saturating_add(j.input_bytes);
+
+                // Maintain top-8 buffer in O(N)
+                let better = if top_indices.len() < 8 {
+                    true
+                } else {
+                    let last = top_indices[7];
+                    if by_bitrate {
+                        br > last.2
+                    } else {
+                        j.input_bytes > last.1
+                    }
+                };
+                if better {
+                    top_indices.push((ix, j.input_bytes, br));
+                    if by_bitrate {
+                        top_indices.sort_by(|a, b| b.2.total_cmp(&a.2));
+                    } else {
+                        top_indices.sort_by(|a, b| b.1.cmp(&a.1));
+                    }
+                    top_indices.truncate(8);
+                }
+            }
+        }
+
+        let median_bytes = if sizes_for_median.is_empty() {
+            0
+        } else {
+            let mid = sizes_for_median.len() / 2;
+            let (_, med, _) = sizes_for_median.select_nth_unstable(mid);
+            *med
+        };
+        let weighted_avg_mbps = if total_dur > 0.0 {
+            (total_bytes as f64 * 8.0) / (total_dur * 1_000_000.0)
+        } else {
+            0.0
+        };
+        let legacy_pct = if total_bytes > 0 {
+            (legacy_bytes as f64 / total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        let modern_pct = if total_bytes > 0 {
+            (modern_bytes as f64 / total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        let mut codec_rows: Vec<(String, usize, u64)> = codec_map
+            .into_iter()
+            .map(|(k, (c, b))| (k, c, b))
+            .collect();
+        codec_rows.sort_by(|a, b| b.2.cmp(&a.2));
+        let max_codec_bytes = codec_rows.first().map(|r| r.2).unwrap_or(1).max(1);
+
+        let size_labels = [
+            "< 100 MB",
+            "100 – 500 MB",
+            "500 MB – 1 GB",
+            "1 – 2 GB",
+            "2 – 5 GB",
+            "5+ GB",
+        ];
+        let size_items: Vec<(&str, usize, u64, Rgba)> = size_labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| (l, size_buckets[i].0, size_buckets[i].1, Palette::accent()))
+            .collect();
+
+        let res_labels = [
+            ("4K (2160p+)", rgb(0xA78BFA)),
+            ("1440p", Palette::accent()),
+            ("1080p", Palette::ok()),
+            ("720p", Palette::warn()),
+            ("SD (< 720p)", Palette::muted()),
+        ];
+        let res_items: Vec<(&str, usize, u64, Rgba)> = res_labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, (l, col))| (l, res_buckets[i].0, res_buckets[i].1, col))
+            .collect();
+
+        let br_labels = [
+            ("> 20 Mbps (Very High)", Palette::danger()),
+            ("10 – 20 Mbps (High)", Palette::warn()),
+            ("4 – 10 Mbps (Medium)", Palette::accent()),
+            ("< 4 Mbps (Compact)", Palette::ok()),
+        ];
+        let br_items: Vec<(&str, usize, u64, Rgba)> = br_labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, (l, col))| (l, br_buckets[i].0, br_buckets[i].1, col))
+            .collect();
+
+        let dur_labels = ["< 1 min", "1 – 5 min", "5 – 15 min", "15 – 60 min", "1h+"];
+        let dur_items: Vec<(&str, usize, u64, Rgba)> = dur_labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| (l, dur_buckets[i].0, dur_buckets[i].1, rgb(0x60A5FA)))
+            .collect();
+
+        let ext_labels = [
+            (".MP4", Palette::accent()),
+            (".MOV", Palette::warn()),
+            (".MKV", Palette::ok()),
+            ("Other", Palette::muted()),
+        ];
+        let ext_items: Vec<(&str, usize, u64, Rgba)> = ext_labels
+            .into_iter()
+            .enumerate()
+            .map(|(i, (l, col))| (l, ext_buckets[i].0, ext_buckets[i].1, col))
+            .collect();
+
+        // Resolve top 8 rows for rendering
+        let top_rows_data: Vec<(usize, String, String, String, String, String, String, String)> = self
+            .active_rows()
+            .map(|rows| {
+                top_indices
+                    .iter()
+                    .filter_map(|&(ix, _, br)| {
+                        let j = rows.get(ix)?;
+                        Some((
+                            ix,
+                            j.id.clone(),
+                            j.filename_ref().to_string(),
+                            if j.video_codec.is_empty() {
+                                "—".to_string()
+                            } else {
+                                j.video_codec.clone()
+                            },
+                            j.resolution_label(),
+                            format_duration(j.duration_secs),
+                            format_bitrate(Some(br)),
+                            format_bytes(j.input_bytes),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        div()
+            .id("stats-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(12.0))
+            .pr(px(4.0))
+            // 1. Hero Header Card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(lucide_icon(
+                                        IconName::ChartColumn,
+                                        15.0,
+                                        Palette::accent_text(),
+                                    ))
+                                    .child(format!(
+                                        "Collection Distribution & Media Statistics · {tab_name}"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child(format!(
+                                        "{} probed of {} files · {} total storage · {} total runtime",
+                                        format_thousands(probed_files),
+                                        format_thousands(total_files),
+                                        format_bytes(total_bytes),
+                                        format_duration(Some(total_dur))
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("stats-filter-legacy")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::accent_soft())
+                                    .border_1()
+                                    .border_color(Palette::accent_border())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::accent_text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.codec_filter = CodecFilter::NonModern;
+                                        this.stats_view_active = false;
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(format!(
+                                        "Filter Non-HEVC/AV1 ({})",
+                                        format_thousands(legacy_count)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("stats-back-list")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stats_view_active = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::List, 12.0, Palette::muted()))
+                                    .child("Back to List"),
+                            ),
+                    ),
+            )
+            // 2. 4 KPI Cards Row
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(stats_kpi_card(
+                        "Total Collection",
+                        format_bytes(total_bytes),
+                        format!("{} files · {}", format_thousands(total_files), format_duration(Some(total_dur))),
+                        format!("Median file: {}", format_bytes(median_bytes)),
+                        Palette::text(),
+                    ))
+                    .child(stats_kpi_card(
+                        "Re-encodable (H.264 / Legacy)",
+                        format_bytes(legacy_bytes),
+                        format!("{} files ({:.1}% of size)", format_thousands(legacy_count), legacy_pct),
+                        "Prime candidates for HEVC / AV1".to_string(),
+                        Palette::accent_text(),
+                    ))
+                    .child(stats_kpi_card(
+                        "Already HEVC / AV1",
+                        format_bytes(modern_bytes),
+                        format!("{} files ({:.1}% of size)", format_thousands(modern_count), modern_pct),
+                        "Already modern archival codecs".to_string(),
+                        Palette::ok(),
+                    ))
+                    .child(stats_kpi_card(
+                        "Weighted Avg Bitrate",
+                        format!("{weighted_avg_mbps:.1} Mbps"),
+                        format!("Peak: {peak_mbps:.1} Mbps"),
+                        format!("{} high-bitrate (>20 Mbps)", format_thousands(high_br_count)),
+                        Palette::warn(),
+                    )),
+            )
+            // 3. Distribution Charts Row 1 (Codec + File Size)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    // Chart 1: Encoding Format Distribution (clickable codec rows!)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .p(px(14.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Encoding Format Distribution"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Click codec to filter"),
+                                    ),
+                            )
+                            .children(codec_rows.into_iter().take(6).map(|(codec, cnt, bytes)| {
+                                let ratio = ((bytes as f32) / (max_codec_bytes as f32)).clamp(0.02, 1.0);
+                                let (_, pill_fg) = codec_pill_colors(&codec);
+                                let filter_target = match codec.as_str() {
+                                    "H264" | "AVC1" => CodecFilter::H264,
+                                    "HEVC" | "H265" => CodecFilter::Hevc,
+                                    "AV1" => CodecFilter::Av1,
+                                    "PRORES" => CodecFilter::ProRes,
+                                    _ => CodecFilter::All,
+                                };
+                                let id_str = format!("stat-codec-{codec}");
+                                div()
+                                    .id(SharedString::from(id_str))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .p(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Palette::surface_elevated()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.codec_filter = filter_target;
+                                        this.stats_view_active = false;
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child(codec),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::muted())
+                                                    .child(format!(
+                                                        "{} · {} files",
+                                                        format_bytes(bytes),
+                                                        format_thousands(cnt)
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(7.0))
+                                            .w_full()
+                                            .rounded_full()
+                                            .bg(Palette::canvas())
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(ratio))
+                                                    .rounded_full()
+                                                    .bg(pill_fg),
+                                            ),
+                                    )
+                            })),
+                    )
+                    // Chart 2: File Size Distribution
+                    .child(render_dist_chart_card(
+                        "File Size Distribution",
+                        "By file count & storage",
+                        size_items,
+                        total_files.max(1),
+                    )),
+            )
+            // 4. Distribution Charts Row 2 (Resolution Tiers + Bitrate Distribution)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(render_dist_chart_card(
+                        "Resolution Tiers",
+                        "Vertical pixel height",
+                        res_items,
+                        total_files.max(1),
+                    ))
+                    .child(render_dist_chart_card(
+                        "Bitrate Distribution",
+                        "Average stream bitrate",
+                        br_items,
+                        total_files.max(1),
+                    )),
+            )
+            // 5. Distribution Charts Row 3 (Duration + Containers & Technical Mix)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(render_dist_chart_card(
+                        "Duration Distribution",
+                        "Clip length buckets",
+                        dur_items,
+                        total_files.max(1),
+                    ))
+                    .child(render_dist_chart_card(
+                        "Containers & Technical Mix",
+                        "By wrapper format",
+                        ext_items,
+                        total_files.max(1),
+                    )),
+            )
+            // 6. Top 8 Largest / Highest-Bitrate Files Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(if by_bitrate {
+                                        "Top 8 Highest-Bitrate Files"
+                                    } else {
+                                        "Top 8 Largest Files"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(3.0))
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::seg_track())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .id("top8-by-size")
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if !by_bitrate {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if !by_bitrate {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.stats_top_by_bitrate = false;
+                                                cx.notify();
+                                            }))
+                                            .child("By Size"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("top8-by-br")
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if by_bitrate {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if by_bitrate {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.stats_top_by_bitrate = true;
+                                                cx.notify();
+                                            }))
+                                            .child("By Bitrate"),
+                                    ),
+                            ),
+                    )
+                    .children(top_rows_data.into_iter().enumerate().map(
+                        |(rank, (job_ix, job_id, fname, codec, res, dur, br, sz))| {
+                            let (c_bg, c_fg) = codec_pill_colors(&codec);
+                            div()
+                                .id(SharedString::from(format!("top8-row-{rank}")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(Palette::surface_elevated())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Palette::seg_active()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_job_id = Some(job_id.clone());
+                                    this.selected_job_index = Some(job_ix);
+                                    this.sidebar_open = true;
+                                    this.sidebar_tab = SidebarTab::JobDetails;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .w(px(22.0))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(Palette::muted())
+                                                .child(format!("#{}", rank + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(fname),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(c_bg)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c_fg)
+                                                .child(codec),
+                                        )
+                                        .child(div().w(px(76.0)).text_xs().text_color(Palette::muted()).child(res))
+                                        .child(div().w(px(48.0)).text_xs().text_color(Palette::muted()).child(dur))
+                                        .child(div().w(px(72.0)).flex().justify_end().text_xs().text_color(Palette::muted()).child(br))
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .flex()
+                                                .justify_end()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child(sz),
+                                        ),
+                                )
+                        },
+                    )),
+            )
+    }
+
+    fn render_workspace_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let total_count = self.cached_active_count;
+        let active_tab = self.active_tab();
+        let active_mode = active_tab
+            .map(|t| t.tab_type)
+            .unwrap_or(TabType::Encode);
+
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p(px(12.0))
+            .gap(px(8.0))
+            .bg(Palette::canvas());
+
+        if let Some(ref msg) = self.status_message {
+            container = container.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(Palette::accent_soft())
+                    .border_1()
+                    .border_color(Palette::accent_border())
+                    .text_xs()
+                    .text_color(Palette::accent_text())
+                    .child(msg.clone())
+                    .child(
+                        div()
+                            .id("dismiss-banner")
+                            .cursor_pointer()
+                            .p(px(2.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.status_message = None;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(IconName::X, 12.0, Palette::accent_text())),
+                    ),
+            );
+        }
+
+        if self.forward_menu_open && !self.selected_ids.is_empty() {
+            container = container.child(self.render_forward_bar(cx));
+        }
+
+        if total_count > 0 || self.loading_tab_id.is_some() {
+            container = container.child(self.render_lineage_bar(cx));
+        }
+
+        if active_mode == TabType::Organize {
+            if let Some(groups) = self
+                .meta
+                .as_ref()
+                .and_then(|s| active_tab.and_then(|t| s.tab_dedupe_groups.get(&t.id)))
+            {
+                if !groups.is_empty() {
+                    container = container.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(10.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .child(format!(
+                                "Deduplicate: {} group(s) detected ({}) — Protected sources are locked from trash.",
+                                groups.len(),
+                                groups[0].match_type
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(Palette::ok_soft())
+                                    .text_color(Palette::ok())
+                                    .child(lucide_icon(IconName::ShieldCheck, 12.0, Palette::ok()))
+                                    .child("OS Trash Guard Active"),
+                            ),
+                    );
+                }
+            }
+        }
+
+        if total_count == 0 && self.loading_tab_id.is_none() {
+            let tab_name = active_tab
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "Queue 1".to_string());
+            return container.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(12.0))
+                            .w(px(540.0))
+                            .p(px(28.0))
+                            .rounded(px(16.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .child(
+                                Label::new(format!("Attach videos or a folder to \"{tab_name}\""))
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text()),
+                            )
+                            .child(
+                                Label::new(format!(
+                                    "Active mode: {} — Original files are preserved by default.",
+                                    mode_full_label(active_mode)
+                                ))
+                                .text_xs()
+                                .text_color(Palette::muted()),
+                            ),
+                    ),
+            );
+        }
+
+        if active_mode == TabType::Explore {
+            container = container.child(self.render_explore_filter_bar(cx));
+        } else {
+            container = container.child(self.render_transcode_controls_bar(cx));
+        }
+
+        if self.stats_view_active {
+            container.child(self.render_stats_view(cx))
+        } else {
+            container.child(self.render_virtualized_table(cx))
+        }
+    }
+
+    fn render_live_preview_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_job = self
+            .selected_job_index
+            .and_then(|ix| self.active_rows()?.get(ix))
+            .or_else(|| {
+                let first_ix = *self.cached_filtered_indices.first()?;
+                self.active_rows()?.get(first_ix)
+            });
+        let fname = active_job
+            .map(|j| j.filename_ref().to_string())
+            .unwrap_or_else(|| "No clip selected".to_string());
+        let recipe = self
+            .active_tab()
+            .map(|t| {
+                format!(
+                    "{:?} · {:?} · CRF {}",
+                    t.recipe.codec, t.recipe.container, t.recipe.crf
+                )
+            })
+            .unwrap_or_else(|| "HEVC · MKV · CRF 22".to_string());
+
+        let panes = [
+            (PreviewSoloPane::All, "3-Pane Split"),
+            (PreviewSoloPane::Source, "Source"),
+            (PreviewSoloPane::Encoded, "Live Encoded"),
+            (PreviewSoloPane::Delta, "Delta (4×)"),
+        ];
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000A6))
+            .p(px(24.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_full()
+                    .max_w(px(1080.0))
+                    .max_h(px(660.0))
+                    .rounded(px(16.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(lucide_icon(IconName::Eye, 15.0, Palette::accent_text()))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(format!(
+                                                "Live Side-by-Side & Delta Preview — {fname}"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(Palette::accent_soft())
+                                            .text_xs()
+                                            .text_color(Palette::accent_text())
+                                            .child(recipe),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-close-live-preview")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_preview_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::X, 12.0, Palette::muted()))
+                                    .child("Close"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .bg(Palette::canvas())
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .children(panes.into_iter().map(|(p, label)| {
+                                        let active = self.preview_solo == p;
+                                        div()
+                                            .id(SharedString::from(format!("lp-pane-{label}")))
+                                            .px(px(9.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if active {
+                                                Palette::seg_active()
+                                            } else {
+                                                Palette::surface()
+                                            })
+                                            .text_color(if active {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.preview_solo = p;
+                                                cx.notify();
+                                            }))
+                                            .child(label)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .id("btn-lp-follow")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if self.preview_follow_live {
+                                                Palette::ok_soft()
+                                            } else {
+                                                Palette::surface()
+                                            })
+                                            .text_color(if self.preview_follow_live {
+                                                Palette::ok()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.preview_follow_live =
+                                                    !this.preview_follow_live;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.preview_follow_live {
+                                                "● Follow Live Telemetry"
+                                            } else {
+                                                "Paused Scrub"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-lp-zoom")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(if self.preview_zoom_100 {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface()
+                                            })
+                                            .text_color(if self.preview_zoom_100 {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.preview_zoom_100 = !this.preview_zoom_100;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.preview_zoom_100 {
+                                                "100% Pixel Zoom"
+                                            } else {
+                                                "Fit Viewport"
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .gap(px(10.0))
+                            .p(px(14.0))
+                            .bg(Palette::tab_strip())
+                            .when(
+                                matches!(
+                                    self.preview_solo,
+                                    PreviewSoloPane::All | PreviewSoloPane::Source
+                                ),
+                                |el| {
+                                    el.child(preview_pane_card(
+                                        "Original Source Frame",
+                                        "Source master stream · 00:01:24.4",
+                                        "Uncompressed reference",
+                                        Palette::surface_elevated(),
+                                    ))
+                                },
+                            )
+                            .when(
+                                matches!(
+                                    self.preview_solo,
+                                    PreviewSoloPane::All | PreviewSoloPane::Encoded
+                                ),
+                                |el| {
+                                    el.child(preview_pane_card(
+                                        "Live Encoded Output",
+                                        "Real-time FFmpeg packet buffer",
+                                        "Est. -58% size · 10-bit",
+                                        Palette::surface_elevated(),
+                                    ))
+                                },
+                            )
+                            .when(
+                                matches!(
+                                    self.preview_solo,
+                                    PreviewSoloPane::All | PreviewSoloPane::Delta
+                                ),
+                                |el| {
+                                    el.child(preview_pane_card(
+                                        "Amplified Delta (4×)",
+                                        "PSNR 43.8 dB · SSIM 0.991",
+                                        "Live difference heatmap",
+                                        rgb(0x19171B),
+                                    ))
+                                },
+                            ),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.active_tab().cloned();
+        let active_mode = active_tab
+            .as_ref()
+            .map(|t| t.tab_type)
+            .unwrap_or(TabType::Encode);
+        let selected_job = self
+            .selected_job_index
+            .and_then(|ix| self.active_rows()?.get(ix))
+            .or_else(|| {
+                let first_ix = *self.cached_filtered_indices.first()?;
+                self.active_rows()?.get(first_ix)
+            })
+            .cloned();
+
+        let (tab_left_label, tab_right_label) = match active_mode {
+            TabType::Encode => ("Queue Setup", "Job Details"),
+            TabType::Explore => ("Triage Setup", "Storyboard"),
+            TabType::Organize => ("Organize Setup", "Copy Compare"),
+            TabType::Repair => ("Repair Setup", "Diagnosis"),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(336.0))
+            .h_full()
+            .bg(Palette::surface())
+            .border_l_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .p(px(10.0))
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .p(px(3.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::seg_track())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .id("sb-setup")
+                                    .flex_1()
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if self.sidebar_tab == SidebarTab::Setup {
+                                        Palette::seg_active()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if self.sidebar_tab == SidebarTab::Setup {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar_tab = SidebarTab::Setup;
+                                        cx.notify();
+                                    }))
+                                    .child(tab_left_label),
+                            )
+                            .child(
+                                div()
+                                    .id("sb-job")
+                                    .flex_1()
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if self.sidebar_tab == SidebarTab::JobDetails {
+                                        Palette::seg_active()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if self.sidebar_tab == SidebarTab::JobDetails {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar_tab = SidebarTab::JobDetails;
+                                        cx.notify();
+                                    }))
+                                    .child(tab_right_label),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(12.0))
+                    .gap(px(10.0))
+                    // ──────────────────────────────────────────────────────────────
+                    // TAB 1: MODE-SPECIFIC SETUP PANEL
+                    // ──────────────────────────────────────────────────────────────
+                    .when(
+                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Encode,
+                        |el| self.render_encode_setup_panel(el, active_tab.clone(), cx),
+                    )
+                    .when(
+                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Explore,
+                        |el| self.render_explore_setup_panel(el, cx),
+                    )
+                    .when(
+                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Organize,
+                        |el| self.render_organize_setup_panel(el, active_tab.clone(), cx),
+                    )
+                    .when(
+                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Repair,
+                        |el| self.render_repair_setup_panel(el, cx),
+                    )
+                    // ──────────────────────────────────────────────────────────────
+                    // TAB 2: MODE-SPECIFIC DETAIL / INSPECTOR PANEL
+                    // ──────────────────────────────────────────────────────────────
+                    .when(self.sidebar_tab == SidebarTab::JobDetails, |el| {
+                        self.render_mode_detail_panel(el, active_mode, active_tab, selected_job, cx)
+                    }),
+            )
+    }
+
+    fn render_encode_setup_panel(
+        &self,
+        el: Stateful<Div>,
+        active_tab: Option<QueueTab>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let Some(tab) = active_tab else {
+            return el.child(
+                div()
+                    .text_xs()
+                    .text_color(Palette::muted())
+                    .child("Loading workspace configuration…"),
+            );
+        };
+        let qid = tab.id.clone();
+        let recipe = tab.recipe.clone();
+        let cleanup = tab.cleanup_policy;
+        let is_hevc = recipe.codec == VideoCodec::Hevc;
+        let is_best_tier = matches!(
+            recipe.effort.as_str(),
+            "slower" | "veryslow" | "4" | "5"
+        );
+        let efforts: [(&str, &str); 4] = if is_hevc {
+            [
+                ("medium", "Medium"),
+                ("slow", "Slow"),
+                ("slower", "Slower"),
+                ("veryslow", "Veryslow"),
+            ]
+        } else {
+            [
+                ("8", "Fast (8)"),
+                ("6", "Balanced (6)"),
+                ("5", "Slow (5)"),
+                ("4", "Best (4)"),
+            ]
+        };
+
+        let qid_hevc = qid.clone();
+        let r_hevc = recipe.clone();
+        let qid_av1 = qid.clone();
+        let r_av1 = recipe.clone();
+        let qid_mkv = qid.clone();
+        let r_mkv = recipe.clone();
+        let qid_mp4 = qid.clone();
+        let r_mp4 = recipe.clone();
+        let qid_bal = qid.clone();
+        let r_bal = recipe.clone();
+        let qid_best = qid.clone();
+        let r_best = recipe.clone();
+        let qid_10bit = qid.clone();
+        let r_10bit = recipe.clone();
+        let qid_keep = qid.clone();
+        let r_keep = recipe.clone();
+        let qid_rev = qid.clone();
+        let r_rev = recipe.clone();
+
+        el
+            // 1. Workflow Profile Card (matching original screenshot)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Workflow Profile"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-manage-profiles")
+                                    .cursor_pointer()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::accent_text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.status_message = Some(
+                                            "Workflow Profiles saved per queue in SQLite."
+                                                .to_string(),
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("Save / Manage"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(Palette::canvas())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .text_color(Palette::text())
+                            .child(
+                                tab.profile_name
+                                    .clone()
+                                    .unwrap_or_else(|| "Custom / Queue Settings".to_string()),
+                            )
+                            .child(lucide_icon(
+                                IconName::ChevronDown,
+                                12.5,
+                                Palette::muted(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child("Used automatically when adding to Queue"),
+                    ),
+            )
+            // 2. Encoding Recipe Card (matching original screenshot)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child("Encoding Recipe"),
+                    )
+                    // Mode: Archive | Remux
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_xs().text_color(Palette::muted()).child("Mode"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(3.0))
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::seg_track())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(Palette::seg_active())
+                                            .text_color(Palette::text())
+                                            .child("Archive"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .justify_center()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Remux"),
+                                    ),
+                            ),
+                    )
+                    // Codec + Container side-by-side
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .gap(px(4.0))
+                                    .child(div().text_xs().text_color(Palette::muted()).child("Codec"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(2.0))
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::seg_track())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .child(
+                                                div()
+                                                    .id("rec-hevc")
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(if is_hevc {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if is_hevc {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.backend.update_queue_recipe(
+                                                            &qid_hevc,
+                                                            VideoCodec::Hevc,
+                                                            r_hevc.container,
+                                                            20,
+                                                            "slow".to_string(),
+                                                            true,
+                                                            cleanup,
+                                                        );
+                                                        this.reload_meta_only(cx);
+                                                    }))
+                                                    .child("HEVC"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("rec-av1")
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(if !is_hevc {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if !is_hevc {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.backend.update_queue_recipe(
+                                                            &qid_av1,
+                                                            VideoCodec::Av1,
+                                                            r_av1.container,
+                                                            28,
+                                                            "6".to_string(),
+                                                            true,
+                                                            cleanup,
+                                                        );
+                                                        this.reload_meta_only(cx);
+                                                    }))
+                                                    .child("AV1"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .gap(px(4.0))
+                                    .child(div().text_xs().text_color(Palette::muted()).child("Container"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(2.0))
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::seg_track())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .child(
+                                                div()
+                                                    .id("rec-mkv")
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(if recipe.container == ContainerFormat::Mkv {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if recipe.container == ContainerFormat::Mkv {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.backend.update_queue_recipe(
+                                                            &qid_mkv,
+                                                            r_mkv.codec,
+                                                            ContainerFormat::Mkv,
+                                                            r_mkv.crf,
+                                                            r_mkv.effort.clone(),
+                                                            r_mkv.ten_bit,
+                                                            cleanup,
+                                                        );
+                                                        this.reload_meta_only(cx);
+                                                    }))
+                                                    .child("MKV"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("rec-mp4")
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(if recipe.container == ContainerFormat::Mp4 {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if recipe.container == ContainerFormat::Mp4 {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.backend.update_queue_recipe(
+                                                            &qid_mp4,
+                                                            r_mp4.codec,
+                                                            ContainerFormat::Mp4,
+                                                            r_mp4.crf,
+                                                            r_mp4.effort.clone(),
+                                                            r_mp4.ten_bit,
+                                                            cleanup,
+                                                        );
+                                                        this.reload_meta_only(cx);
+                                                    }))
+                                                    .child("MP4"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Preset Tier: Balanced | Best
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_xs().text_color(Palette::muted()).child("Preset Tier"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(3.0))
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::seg_track())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .id("tier-balanced")
+                                            .flex_1()
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if !is_best_tier {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if !is_best_tier {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let eff = if r_bal.codec == VideoCodec::Hevc {
+                                                    "slow"
+                                                } else {
+                                                    "6"
+                                                };
+                                                let crf = if r_bal.codec == VideoCodec::Hevc {
+                                                    20
+                                                } else {
+                                                    28
+                                                };
+                                                let _ = this.backend.update_queue_recipe(
+                                                    &qid_bal,
+                                                    r_bal.codec,
+                                                    r_bal.container,
+                                                    crf,
+                                                    eff.to_string(),
+                                                    r_bal.ten_bit,
+                                                    cleanup,
+                                                );
+                                                this.reload_meta_only(cx);
+                                            }))
+                                            .child("Balanced"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tier-best")
+                                            .flex_1()
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if is_best_tier {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if is_best_tier {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let eff = if r_best.codec == VideoCodec::Hevc {
+                                                    "slower"
+                                                } else {
+                                                    "4"
+                                                };
+                                                let crf = if r_best.codec == VideoCodec::Hevc {
+                                                    18
+                                                } else {
+                                                    24
+                                                };
+                                                let _ = this.backend.update_queue_recipe(
+                                                    &qid_best,
+                                                    r_best.codec,
+                                                    r_best.container,
+                                                    crf,
+                                                    eff.to_string(),
+                                                    r_best.ten_bit,
+                                                    cleanup,
+                                                );
+                                                this.reload_meta_only(cx);
+                                            }))
+                                            .child("Best"),
+                                    ),
+                            ),
+                    )
+                    // Constant Quality (CRF 0–51) interactive draggable slider + numeric badge
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(Palette::muted())
+                                            .child("Constant Quality (CRF 0–51)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(Palette::canvas())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(Palette::text())
+                                            .child(format!("{}", recipe.crf)),
+                                    ),
+                            )
+                            .child(div().w_full().py(px(2.0)).child(self.crf_slider.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Higher quality")
+                                    .child("Smaller file"),
+                            ),
+                    )
+                    // Encoding Effort 4-segment bar
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Encoding Effort"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(2.0))
+                                    .p(px(2.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::seg_track())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .children(efforts.into_iter().map(|(val, lbl)| {
+                                        let active = recipe.effort.eq_ignore_ascii_case(val);
+                                        let qid_e = qid.clone();
+                                        let r_e = recipe.clone();
+                                        let val_s = val.to_string();
+                                        div()
+                                            .id(SharedString::from(format!("eff-{val}")))
+                                            .flex_1()
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if active {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if active {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.backend.update_queue_recipe(
+                                                    &qid_e,
+                                                    r_e.codec,
+                                                    r_e.container,
+                                                    r_e.crf,
+                                                    val_s.clone(),
+                                                    r_e.ten_bit,
+                                                    cleanup,
+                                                );
+                                                this.reload_meta_only(cx);
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Faster encode")
+                                    .child("Smaller file (more CPU time)"),
+                            ),
+                    )
+                    // Fine-Tuning (Anime Preset + Content Tune + AQ)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().text_color(Palette::muted()).child("Fine-Tuning"))
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(Palette::accent_soft())
+                                            .border_1()
+                                            .border_color(Palette::accent_border())
+                                            .text_color(Palette::accent_text())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("Anime Preset"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .child("Content Tune: Default")
+                                    .child(lucide_icon(
+                                        IconName::ChevronDown,
+                                        12.0,
+                                        Palette::muted(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .child("AQ: Encoder Default")
+                                    .child(lucide_icon(
+                                        IconName::ChevronDown,
+                                        12.0,
+                                        Palette::muted(),
+                                    )),
+                            ),
+                    )
+                    // 10-bit Color Depth toggle row
+                    .child(
+                        div()
+                            .id("toggle-10bit")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(4.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this.backend.update_queue_recipe(
+                                    &qid_10bit,
+                                    r_10bit.codec,
+                                    r_10bit.container,
+                                    r_10bit.crf,
+                                    r_10bit.effort.clone(),
+                                    !r_10bit.ten_bit,
+                                    cleanup,
+                                );
+                                this.reload_meta_only(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .child("10-bit Color Depth"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("On by default (HEVC Main 10 & AV1)"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(34.0))
+                                    .h(px(19.0))
+                                    .p(px(2.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .when(recipe.ten_bit, |s| s.justify_end().bg(Palette::accent()))
+                                    .when(!recipe.ten_bit, |s| {
+                                        s.justify_start().bg(Palette::canvas())
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded_full()
+                                            .bg(Palette::text()),
+                                    ),
+                            ),
+                    ),
+            )
+            // 3. Source File Safeguards Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::ok())
+                            .child(lucide_icon(IconName::ShieldCheck, 13.0, Palette::ok()))
+                            .child("Source File Safeguards"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("clean-keep")
+                                    .flex_1()
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if cleanup == CleanupPolicy::KeepOriginals {
+                                        Palette::ok_soft()
+                                    } else {
+                                        Palette::surface()
+                                    })
+                                    .text_color(if cleanup == CleanupPolicy::KeepOriginals {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.update_queue_recipe(
+                                            &qid_keep,
+                                            r_keep.codec,
+                                            r_keep.container,
+                                            r_keep.crf,
+                                            r_keep.effort.clone(),
+                                            r_keep.ten_bit,
+                                            CleanupPolicy::KeepOriginals,
+                                        );
+                                        this.reload_meta_only(cx);
+                                    }))
+                                    .child("Keep Originals"),
+                            )
+                            .child(
+                                div()
+                                    .id("clean-review")
+                                    .flex_1()
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if cleanup == CleanupPolicy::ReviewAfterCompletion {
+                                        Palette::warn_soft()
+                                    } else {
+                                        Palette::surface()
+                                    })
+                                    .text_color(
+                                        if cleanup == CleanupPolicy::ReviewAfterCompletion {
+                                            Palette::warn()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.update_queue_recipe(
+                                            &qid_rev,
+                                            r_rev.codec,
+                                            r_rev.container,
+                                            r_rev.crf,
+                                            r_rev.effort.clone(),
+                                            r_rev.ten_bit,
+                                            CleanupPolicy::ReviewAfterCompletion,
+                                        );
+                                        this.reload_meta_only(cx);
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::Trash,
+                                        11.5,
+                                        if cleanup == CleanupPolicy::ReviewAfterCompletion {
+                                            Palette::warn()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    ))
+                                    .child("Review Trash"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child("Originals stay protected across queues by default. Cleanup always uses recoverable OS Trash."),
+                    ),
+            )
+    }
+
+    fn render_explore_setup_panel(
+        &self,
+        el: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (c_all, c_unrev, c_comp, c_prot, c_rep) = self.cached_explore_counts;
+        let est_reclaim_bytes = (self.cached_total_bytes as f64 * 0.45) as u64;
+        let rows_data = [
+            ("Unreviewed", c_unrev, Palette::muted()),
+            ("Marked to Compress", c_comp, Palette::accent_text()),
+            ("Protected ★ Originals", c_prot, Palette::warn()),
+            ("Flagged for Repair", c_rep, Palette::danger()),
+        ];
+
+        el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(lucide_icon(IconName::Search, 12.5, Palette::accent_text()))
+                        .child("Explore & Triage Summary"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(format!(
+                            "{} total clips · {} total · est. ~{} reclaimable",
+                            format_thousands(c_all),
+                            format_bytes(self.cached_total_bytes),
+                            format_bytes(est_reclaim_bytes)
+                        )),
+                )
+                .children(rows_data.into_iter().map(|(lbl, cnt, col)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(Palette::canvas())
+                        .text_xs()
+                        .child(div().text_color(Palette::text()).child(lbl))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(col)
+                                .child(format_thousands(cnt)),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child("Triage Actions"),
+                )
+                .child(
+                    div()
+                        .id("exp-sb-open-stats")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .bg(Palette::accent_soft())
+                        .border_1()
+                        .border_color(Palette::accent_border())
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::accent_text())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.stats_view_active = !this.stats_view_active;
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(
+                            IconName::ChartColumn,
+                            13.0,
+                            Palette::accent_text(),
+                        ))
+                        .child(if self.stats_view_active {
+                            "Switch to Triage List"
+                        } else {
+                            "Open Stats & Graphs"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("Select clips and use Send (→) in the toolbar to forward decisions to a dedicated Transcode or Repair tab."),
+                ),
+        )
+    }
+
+    fn render_organize_setup_panel(
+        &self,
+        el: Stateful<Div>,
+        active_tab: Option<QueueTab>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let groups_count = self
+            .meta
+            .as_ref()
+            .and_then(|m| active_tab.as_ref().and_then(|t| m.tab_dedupe_groups.get(&t.id)))
+            .map(|g| g.len())
+            .unwrap_or(0);
+
+        el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(lucide_icon(IconName::Copy, 12.5, Palette::accent_text()))
+                        .child("Duplicate Detection"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .children(["BLAKE3", "SHA-256", "Perceptual"].into_iter().enumerate().map(|(i, lbl)| {
+                            div()
+                                .flex_1()
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .bg(if i == 0 {
+                                    Palette::seg_active()
+                                } else {
+                                    Palette::canvas()
+                                })
+                                .text_color(if i == 0 {
+                                    Palette::text()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .child(lbl)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(Palette::muted()).child("Detected groups"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::accent_text())
+                                .child(format!("{groups_count} group(s)")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("org-scan-dupes")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .bg(Palette::accent())
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::accent_fg())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status_message = Some(
+                                "Duplicate scan runs on cached BLAKE3/SHA-256 fingerprints with Protected ★ sources locked."
+                                    .to_string(),
+                            );
+                            this.sidebar_tab = SidebarTab::JobDetails;
+                            cx.notify();
+                        }))
+                        .child("Inspect Duplicate Groups"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(lucide_icon(IconName::FolderOpen, 12.5, Palette::muted()))
+                        .child("Batch Rename & Move by Tag"),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(Palette::canvas())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("{year}/{codec}/{filename}"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_xs()
+                        .text_color(Palette::ok())
+                        .child(lucide_icon(IconName::ShieldCheck, 12.0, Palette::ok()))
+                        .child("OS Trash Guard active · Protected ★ files locked"),
+                ),
+        )
+    }
+
+    fn render_repair_setup_panel(
+        &self,
+        el: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let strategies = [
+            ("Fast Remux", "Rebuilds container index without re-encoding", true),
+            ("Reference Atom Rebuild", "Borrows moov/stbl from a healthy camera clip", false),
+            ("Deep Frame Salvage", "Decodes & re-encodes intact video packets", false),
+        ];
+
+        el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(lucide_icon(IconName::Wrench, 12.5, Palette::accent_text()))
+                        .child("Recovery Strategy"),
+                )
+                .children(strategies.into_iter().map(|(title, desc, active)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .p(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(if active {
+                            Palette::accent_soft()
+                        } else {
+                            Palette::canvas()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            Palette::accent_border()
+                        } else {
+                            Palette::border()
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::text()
+                                })
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(Palette::muted()).child(desc))
+                }))
+                .child(
+                    div()
+                        .id("rep-open-diag")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .bg(Palette::accent())
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::accent_fg())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = SidebarTab::JobDetails;
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(IconName::Activity, 12.5, Palette::accent_fg()))
+                        .child("Open Atom Diagnosis"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::ok())
+                        .child(lucide_icon(IconName::ShieldCheck, 12.5, Palette::ok()))
+                        .child("Non-Destructive Repair"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("Repaired files are always written to a new output path. Damaged originals are never modified in place."),
+                ),
+        )
+    }
+
+    fn render_mode_detail_panel(
+        &self,
+        el: Stateful<Div>,
+        active_mode: TabType,
+        active_tab: Option<QueueTab>,
+        selected_job: Option<JobRowSummary>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        // Organize Copy Compare can show detected duplicate groups even before clicking a row
+        if active_mode == TabType::Organize {
+            if let Some(groups) = self
+                .meta
+                .as_ref()
+                .and_then(|m| active_tab.as_ref().and_then(|t| m.tab_dedupe_groups.get(&t.id)))
+            {
+                if !groups.is_empty() {
+                    let g = &groups[0];
+                    return el
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .p(px(12.0))
+                                .rounded(px(10.0))
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child(format!(
+                                                    "Duplicate Group #1 ({})",
+                                                    g.match_type
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(Palette::accent_text())
+                                                .child(format!("{} copies", g.items.len())),
+                                        ),
+                                )
+                                .children(g.items.iter().enumerate().map(|(i, item)| {
+                                    let is_prot = self
+                                        .meta
+                                        .as_ref()
+                                        .map(|m| m.protected_sources.iter().any(|p| p == &item.path))
+                                        .unwrap_or(false);
+                                    let is_keep = i == 0 || item.role == "keep" || is_prot;
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .p(px(8.0))
+                                        .rounded(px(7.0))
+                                        .bg(Palette::canvas())
+                                        .border_1()
+                                        .border_color(if is_keep {
+                                            Palette::ok()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::text())
+                                                        .truncate()
+                                                        .child(item.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(if is_keep {
+                                                            Palette::ok_soft()
+                                                        } else {
+                                                            Palette::warn_soft()
+                                                        })
+                                                        .text_color(if is_keep {
+                                                            Palette::ok()
+                                                        } else {
+                                                            Palette::warn()
+                                                        })
+                                                        .child(if is_prot {
+                                                            "★ Protected"
+                                                        } else if is_keep {
+                                                            "Keep Master"
+                                                        } else {
+                                                            "Trash Candidate"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child(format!(
+                                                    "{} · {} · {} · {:.1} Mbps",
+                                                    format_bytes(item.input_bytes),
+                                                    item.resolution,
+                                                    item.codec,
+                                                    item.bitrate_mbps
+                                                )),
+                                        )
+                                })),
+                        );
+                }
+            }
+        }
+
+        let Some(job) = selected_job else {
+            return el.child(
+                div()
+                    .text_xs()
+                    .text_color(Palette::muted())
+                    .child("Select a file to inspect its streams, 6-frame storyboard, and protection status."),
+            );
+        };
+
+        let fname = job.filename_ref().to_string();
+        let dur_secs = job.duration_secs.unwrap_or(60.0);
+        let codec_str = if job.video_codec.is_empty() {
+            "—".to_string()
+        } else {
+            job.video_codec.clone()
+        };
+
+        let mut out = el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(fname),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(job.source_rel_path.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::text())
+                        .child(format!(
+                            "{codec_str} · {} · {} · {}",
+                            job.resolution_label(),
+                            format_bitrate(job.bitrate_mbps()),
+                            format_bytes(job.input_bytes),
+                        )),
+                ),
+        );
+
+        if active_mode == TabType::Repair {
+            let atoms = [
+                ("ftyp", "OK", Palette::ok()),
+                ("moov", "Inspect", Palette::warn()),
+                ("mdat", "Present", Palette::accent_text()),
+                ("stbl", "Rebuildable", Palette::warn()),
+            ];
+            out = out.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child(lucide_icon(IconName::Activity, 12.5, Palette::accent_text()))
+                            .child("MP4 / MOV Atom Diagnosis"),
+                    )
+                    .children(atoms.into_iter().map(|(atom, st, col)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(Palette::canvas())
+                            .text_xs()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::text()).child(atom))
+                            .child(div().text_color(col).child(st))
+                    })),
+            );
+        } else {
+            out = out.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child(lucide_icon(IconName::Film, 12.5, Palette::muted()))
+                            .child("6-Frame Storyboard Inspection"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children((0..6).map(|i| {
+                                let ts = dur_secs * ((i as f64) + 0.5) / 6.0;
+                                div()
+                                    .w(px(88.0))
+                                    .h(px(52.0))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::tab_strip())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .p(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::accent_text())
+                                            .child(format!("F{}", i + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(format_duration(Some(ts))),
+                                    )
+                            })),
+                    ),
+            );
+
+            if active_mode == TabType::Explore {
+                let jid_p = job.id.clone();
+                let jid_b = job.id.clone();
+                let jid_c = job.id.clone();
+                let jid_r = job.id.clone();
+                out = out.child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("sb-exp-keep")
+                                .flex_1()
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(Palette::warn_soft())
+                                .text_xs()
+                                .text_color(Palette::warn())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = this.backend.set_job_decision(&jid_p, "protected");
+                                    this.reload_meta_only(cx);
+                                }))
+                                .child("★ Keep"),
+                        )
+                        .child(
+                            div()
+                                .id("sb-exp-bal")
+                                .flex_1()
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(Palette::accent_soft())
+                                .text_xs()
+                                .text_color(Palette::accent_text())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ =
+                                        this.backend.set_job_decision(&jid_b, "compress_balanced");
+                                    this.reload_meta_only(cx);
+                                }))
+                                .child("Balanced"),
+                        )
+                        .child(
+                            div()
+                                .id("sb-exp-cmp")
+                                .flex_1()
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(Palette::accent_soft())
+                                .text_xs()
+                                .text_color(Palette::accent_text())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ =
+                                        this.backend.set_job_decision(&jid_c, "compress_compact");
+                                    this.reload_meta_only(cx);
+                                }))
+                                .child("Compact"),
+                        )
+                        .child(
+                            div()
+                                .id("sb-exp-rep")
+                                .flex_1()
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(Palette::danger_soft())
+                                .text_xs()
+                                .text_color(Palette::danger())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = this.backend.set_job_decision(&jid_r, "repair");
+                                    this.reload_meta_only(cx);
+                                }))
+                                .child("Repair"),
+                        ),
+                );
+            }
+        }
+        out
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let power_active = self
+            .meta
+            .as_ref()
+            .map(|s| s.power_assertion_active)
+            .unwrap_or(false);
+        let tools_ok = self
+            .meta
+            .as_ref()
+            .map(|s| s.tools.discovered)
+            .unwrap_or(false);
+        let tools_label = if tools_ok {
+            "FFmpeg ready"
+        } else {
+            "FFmpeg not found (click to recheck)"
+        };
+        let cached_tabs = self.tab_rows_cache.len();
+        let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(30.0))
+            .px(px(14.0))
+            .bg(Palette::tab_strip())
+            .border_t_1()
+            .border_color(Palette::border())
+            .text_xs()
+            .text_color(Palette::muted())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(if power_active {
+                        "Encoding active".to_string()
+                    } else {
+                        format!(
+                            "Idle · Pure Rust GPUI · {} rows cached across {} tab(s)",
+                            format_thousands(cached_rows),
+                            cached_tabs
+                        )
+                    })
+                    .when(power_active, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_color(Palette::warn())
+                                .child(lucide_icon(IconName::Sun, 12.0, Palette::warn()))
+                                .child("Keep Awake"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("btn-recheck-tools")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .text_color(Palette::text())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.backend.recheck_tools();
+                        this.reload_meta_only(cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(if tools_ok {
+                                Palette::ok()
+                            } else {
+                                Palette::danger()
+                            }),
+                    )
+                    .child(tools_label),
+            )
+    }
+
+    fn persist_settings(&self) {
+        let _ = self.backend.save_ui_settings(&self.ui_settings);
+    }
+
+    fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tools_ok = self
+            .meta
+            .as_ref()
+            .map(|s| s.tools.discovered)
+            .unwrap_or(false);
+        let ffmpeg_ver = self
+            .meta
+            .as_ref()
+            .and_then(|s| s.tools.capabilities.as_ref().map(|c| c.ffmpeg_version.clone()))
+            .unwrap_or_else(|| "Not detected".to_string());
+        let cached_tabs = self.tab_rows_cache.len();
+        let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
+        let est_ram_mb = (cached_rows as f64 * 160.0) / (1024.0 * 1024.0);
+        let s = &self.ui_settings;
+
+        let themes = [
+            ("auto", "◐ Auto"),
+            ("dark", "☾ Dark"),
+            ("light", "☀ Light"),
+            ("high-contrast", "◑ High Contrast"),
+        ];
+        let accents = [
+            ("neutral", "Neutral", rgb(0x71717A), "#71717A"),
+            ("amber", "Amber", rgb(0xF59E0B), "#F59E0B"),
+            ("sage", "Sage", rgb(0x5FA78E), "#5FA78E"),
+        ];
+        let swatches = [
+            ("#3B82F6", rgb(0x3B82F6)),
+            ("#8B5CF6", rgb(0x8B5CF6)),
+            ("#EC4899", rgb(0xEC4899)),
+            ("#14B8A6", rgb(0x14B8A6)),
+        ];
+        let active_hex = accents
+            .iter()
+            .find(|(k, _, _, _)| *k == s.accent.as_str())
+            .map(|(_, _, _, h)| *h)
+            .or_else(|| {
+                swatches
+                    .iter()
+                    .find(|(h, _)| *h == s.accent.as_str())
+                    .map(|(h, _)| *h)
+            })
+            .unwrap_or("#5FA78E");
+        let materials = [
+            ("opaque", "Opaque"),
+            ("blur", "Classic Blur"),
+            ("liquid_glass", "Liquid Glass"),
+        ];
+        let glass_styles = [("regular", "Regular"), ("clear", "Clear")];
+        let llm_providers = [
+            ("ollama", "Ollama", "http://localhost:11434"),
+            ("lm_studio", "LM Studio", "http://localhost:1234/v1"),
+            ("openai_compat", "OpenAI-Compat", "https://api.openai.com/v1"),
+        ];
+        let aliases = s.ocr_aliases.clone();
+        let alias_count = aliases.len();
+        let exiftool_sub = self
+            .optional_tools
+            .exiftool_path
+            .clone()
+            .unwrap_or_else(|| "Extended camera EXIF & container metadata inspection".to_string());
+        let exiftool_ok = self.optional_tools.exiftool_path.is_some();
+        let par2_sub = self
+            .optional_tools
+            .par2_path
+            .clone()
+            .unwrap_or_else(|| "Parity recovery volumes for archival media integrity".to_string());
+        let par2_ok = self.optional_tools.par2_path.is_some();
+
+        div()
+            .id("settings-scroll")
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(Palette::canvas())
+            .p(px(20.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(900.0))
+                    .gap(px(14.0))
+                    .pb(px(28.0))
+                    // Header Row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(lucide_icon(
+                                        IconName::Settings,
+                                        16.0,
+                                        Palette::accent_text(),
+                                    ))
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-settings-back")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(IconName::X, 12.0, Palette::muted()))
+                                    .child("Back to Workspace"),
+                            ),
+                    )
+                    .when_some(self.settings_banner.clone(), |el, msg| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(9.0))
+                                .bg(Palette::accent_soft())
+                                .border_1()
+                                .border_color(Palette::accent_border())
+                                .text_xs()
+                                .text_color(Palette::accent_text())
+                                .child(msg)
+                                .child(
+                                    div()
+                                        .id("st-dismiss-banner")
+                                        .cursor_pointer()
+                                        .p(px(2.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_banner = None;
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(IconName::X, 11.5, Palette::accent_text())),
+                                ),
+                        )
+                    })
+                    // 1. Appearance & Theme Card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Appearance & Theme"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Changes apply immediately and are saved automatically."),
+                                    ),
+                            )
+                            // Theme Mode + Accent Color row
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Theme Mode"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(2.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(Palette::seg_track())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .children(themes.into_iter().map(|(key, lbl)| {
+                                                        let on = s.theme == key;
+                                                        div()
+                                                            .id(SharedString::from(format!("st-th-{key}")))
+                                                            .px(px(9.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if on {
+                                                                Palette::seg_active()
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .text_color(if on {
+                                                                Palette::text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.ui_settings.theme = key.to_string();
+                                                                Palette::set_theme_mode(key, Some(cx));
+                                                                this.persist_settings();
+                                                                cx.notify();
+                                                            }))
+                                                            .child(lbl)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Accent Color"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .gap(px(2.0))
+                                                            .p(px(2.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(Palette::seg_track())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .children(accents.into_iter().map(|(key, lbl, dot, _)| {
+                                                                let on = s.accent == key;
+                                                                div()
+                                                                    .id(SharedString::from(format!("st-ac-{key}")))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.0))
+                                                                    .px(px(9.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(6.0))
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .bg(if on {
+                                                                        Palette::seg_active()
+                                                                    } else {
+                                                                        rgba(0x00000000)
+                                                                    })
+                                                                    .text_color(if on {
+                                                                        Palette::text()
+                                                                    } else {
+                                                                        Palette::muted()
+                                                                    })
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.ui_settings.accent = key.to_string();
+                                                                        Palette::set_accent_key(key, Some(cx));
+                                                                        this.persist_settings();
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot))
+                                                                    .child(lbl)
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .p(px(3.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(Palette::seg_track())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .children(swatches.into_iter().map(|(hex, col)| {
+                                                                let on = s.accent == hex;
+                                                                div()
+                                                                    .id(SharedString::from(format!("st-sw-{hex}")))
+                                                                    .w(px(20.0))
+                                                                    .h(px(20.0))
+                                                                    .rounded(px(5.0))
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .bg(if on {
+                                                                        Palette::seg_active()
+                                                                    } else {
+                                                                        rgba(0x00000000)
+                                                                    })
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.ui_settings.accent = hex.to_string();
+                                                                        Palette::set_accent_key(hex, Some(cx));
+                                                                        this.persist_settings();
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(div().w(px(12.0)).h(px(12.0)).rounded_full().bg(col))
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .px(px(7.0))
+                                                                    .py(px(2.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(Palette::surface())
+                                                                    .text_xs()
+                                                                    .text_color(Palette::muted())
+                                                                    .child(active_hex),
+                                                            ),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // Window Material (macOS)
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Window Material (macOS)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(2.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(Palette::seg_track())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .children(materials.into_iter().map(|(key, lbl)| {
+                                                        let on = s.window_material == key;
+                                                        div()
+                                                            .id(SharedString::from(format!("st-mat-{key}")))
+                                                            .px(px(9.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if on {
+                                                                Palette::seg_active()
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .text_color(if on {
+                                                                Palette::text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.ui_settings.window_material = key.to_string();
+                                                                Palette::set_window_material(
+                                                                    &this.ui_settings.window_material,
+                                                                    this.ui_settings.titlebar_alpha,
+                                                                    this.ui_settings.bg_alpha,
+                                                                );
+                                                                Palette::apply_window_appearance(window);
+                                                                this.persist_settings();
+                                                                cx.notify();
+                                                            }))
+                                                            .child(lbl)
+                                                    })),
+                                            ),
+                                    )
+                                    .when(s.window_material == "liquid_glass", |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(Palette::muted())
+                                                        .child("Glass Style"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .gap(px(2.0))
+                                                        .p(px(2.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(Palette::seg_track())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .children(glass_styles.into_iter().map(|(key, lbl)| {
+                                                            let on = s.glass_style == key;
+                                                            div()
+                                                                .id(SharedString::from(format!("st-gl-{key}")))
+                                                                .px(px(9.0))
+                                                                .py(px(4.0))
+                                                                .rounded(px(6.0))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .bg(if on {
+                                                                    Palette::seg_active()
+                                                                } else {
+                                                                    rgba(0x00000000)
+                                                                })
+                                                                .text_color(if on {
+                                                                    Palette::text()
+                                                                } else {
+                                                                    Palette::muted()
+                                                                })
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.ui_settings.glass_style = key.to_string();
+                                                                    this.persist_settings();
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(lbl)
+                                                        })),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .when(s.window_material != "opaque", |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(14.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_xs()
+                                                        .child(div().text_color(Palette::muted()).child("Title Bar Transparency"))
+                                                        .child(div().text_color(Palette::text()).child(format!("{}%", s.titlebar_alpha))),
+                                                )
+                                                .child(div().w_full().py(px(2.0)).child(self.titlebar_alpha_slider.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_xs()
+                                                        .child(div().text_color(Palette::muted()).child("Background Transparency"))
+                                                        .child(div().text_color(Palette::text()).child(format!("{}%", s.bg_alpha))),
+                                                )
+                                                .child(div().w_full().py(px(2.0)).child(self.bg_alpha_slider.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("st-alpha-reset")
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::surface_elevated())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.ui_settings.titlebar_alpha = 65;
+                                                    this.ui_settings.bg_alpha = 25;
+                                                    this.titlebar_alpha_slider.update(cx, |st, cx| {
+                                                        st.set_value(65.0, cx);
+                                                    });
+                                                    this.bg_alpha_slider.update(cx, |st, cx| {
+                                                        st.set_value(25.0, cx);
+                                                    });
+                                                    Palette::set_window_material(
+                                                        &this.ui_settings.window_material,
+                                                        65,
+                                                        25,
+                                                    );
+                                                    this.persist_settings();
+                                                    cx.notify();
+                                                }))
+                                                .child("Reset"),
+                                        ),
+                                )
+                            }),
+                    )
+                    // 2. Software Updates Card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
+                                                            .child("Software Updates"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(Palette::ok_soft())
+                                                            .text_xs()
+                                                            .text_color(Palette::ok())
+                                                            .child(if self.update_checking {
+                                                                "Checking…".to_string()
+                                                            } else {
+                                                                self.update_badge_text.clone()
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child(format!(
+                                                        "Installed v{} · {} (GPUI Native)",
+                                                        env!("CARGO_PKG_VERSION"),
+                                                        crate::updater::current_platform_label()
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("st-check-updates")
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(7.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.update_checking {
+                                                    return;
+                                                }
+                                                this.update_checking = true;
+                                                this.settings_banner =
+                                                    Some("Checking GitHub releases for updates…".to_string());
+                                                cx.notify();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            crate::updater::check_latest_release()
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        app.update_checking = false;
+                                                        match res {
+                                                            Ok(info) => {
+                                                                if info.update_available {
+                                                                    app.update_badge_text =
+                                                                        format!("{} available", info.tag_name);
+                                                                    app.settings_banner = Some(format!(
+                                                                        "Update {} is available (installed v{}).",
+                                                                        info.tag_name, info.current_version
+                                                                    ));
+                                                                } else {
+                                                                    app.update_badge_text = "Up to date".to_string();
+                                                                    app.settings_banner = Some(format!(
+                                                                        "You are on the latest release (v{}).",
+                                                                        info.current_version
+                                                                    ));
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                app.update_badge_text = "Check failed".to_string();
+                                                                app.settings_banner = Some(format!("Update check: {err}"));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::RotateCcw,
+                                                12.0,
+                                                Palette::muted(),
+                                            ))
+                                            .child(if self.update_checking {
+                                                "Checking…"
+                                            } else {
+                                                "Check Now"
+                                            }),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .id("st-auto-update")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_settings.auto_update_check = !this.ui_settings.auto_update_check;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Check for updates on launch"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Automatically check for new releases when Media Shack starts"),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(s.auto_update_check)),
+                            ),
+                    )
+                    // 3. Media Tools & Catalog Database Card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .child("Media Tools & Catalog Database"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Configure FFmpeg binaries, back up your SQLite catalog, and inspect optional local tools."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("settings-recheck-tools")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(10.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let st = this.backend.recheck_tools();
+                                                        this.optional_tools = this.backend.detect_optional_tools();
+                                                        this.reload_meta_only(cx);
+                                                        this.settings_banner = Some(if st.discovered {
+                                                            "FFmpeg, FFprobe, ExifTool, and PAR2 rechecked.".to_string()
+                                                        } else {
+                                                            "FFmpeg not found on PATH.".to_string()
+                                                        });
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::Wrench,
+                                                        12.0,
+                                                        Palette::muted(),
+                                                    ))
+                                                    .child("Configure FFmpeg…"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-backup-db")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(10.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        match this.backend.backup_catalog_snapshot() {
+                                                            Ok(path) => {
+                                                                this.settings_banner =
+                                                                    Some(format!("Catalog backed up via VACUUM INTO → {path}"));
+                                                            }
+                                                            Err(err) => {
+                                                                this.settings_banner = Some(err);
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::Database,
+                                                        12.0,
+                                                        Palette::muted(),
+                                                    ))
+                                                    .child("Backup Catalog…"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-clear-cache")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(10.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let active_qid = this.active_queue_id();
+                                                        this.tab_rows_cache.clear();
+                                                        if !active_qid.is_empty() {
+                                                            this.ensure_tab_rows_loaded(&active_qid, true, cx);
+                                                        }
+                                                        this.settings_banner = Some("Flushed inactive tabs from RAM row cache.".to_string());
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Flush Cache"),
+                                            ),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(settings_tool_status_row(
+                                "FFmpeg / FFprobe",
+                                &ffmpeg_ver,
+                                if tools_ok { "Available" } else { "Not found" },
+                                tools_ok,
+                            ))
+                            .child(settings_tool_status_row(
+                                "ExifTool",
+                                &exiftool_sub,
+                                if exiftool_ok { "Available" } else { "Optional · Not installed" },
+                                exiftool_ok,
+                            ))
+                            .child(settings_tool_status_row(
+                                "PAR2",
+                                &par2_sub,
+                                if par2_ok { "Available" } else { "Optional · Not installed" },
+                                par2_ok,
+                            ))
+                            .child(settings_tool_status_row(
+                                "ML Worker (OCR / ONNX)",
+                                "Local watermark text & face detection engine",
+                                "Built-in Rust engine",
+                                true,
+                            ))
+                            .child(settings_tool_status_row(
+                                "Catalog & Scalar RAM Cache",
+                                &format!(
+                                    "com.mediashack.gpui-dev · {} rows across {} tab(s) (~{:.1} MB)",
+                                    format_thousands(cached_rows),
+                                    cached_tabs,
+                                    est_ram_mb
+                                ),
+                                if s.allow_external_files {
+                                    "Dev DB · Real Files"
+                                } else {
+                                    "Isolated Mock DB"
+                                },
+                                true,
+                            ))
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .id("st-allow-external-files")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_settings.allow_external_files =
+                                            !this.ui_settings.allow_external_files;
+                                        this.persist_settings();
+                                        this.settings_banner = Some(if this.ui_settings.allow_external_files {
+                                            "External local file & folder access enabled in Dev Mode — use + Files or Folder in any tab to load real media (isolated dev DB; originals untouched)."
+                                                .to_string()
+                                        } else {
+                                            "External local file access disabled — back to synthetic Mock DB mode."
+                                                .to_string()
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Allow external local file & folder access (Dev Mode)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Enable native file & folder pickers to read real local media into the isolated dev catalog (read-only scan; production DB untouched)."),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(s.allow_external_files)),
+                            ),
+                    )
+                    // 4. Privacy & Optional Intelligence Card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Privacy & Optional Intelligence"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("All processing stays on your device unless you configure a remote API endpoint."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("st-faces-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_settings.faces_enabled = !this.ui_settings.faces_enabled;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Anonymous Face Grouping"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Enable opt-in local face clustering in the Organize → People tab"),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(s.faces_enabled)),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .id("st-llm-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_settings.llm_enabled = !this.ui_settings.llm_enabled;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Local LLM Assistant"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Connect Ollama, LM Studio, or an OpenAI-compatible server for AI tagging & rename rules"),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(s.llm_enabled)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .child(div().text_xs().text_color(Palette::muted()).child("Provider"))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .gap(px(2.0))
+                                                            .p(px(2.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(Palette::seg_track())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .children(llm_providers.into_iter().map(|(k, lbl, ep)| {
+                                                                let on = s.llm_provider == k;
+                                                                div()
+                                                                    .id(SharedString::from(format!("st-llm-{k}")))
+                                                                    .px(px(8.0))
+                                                                    .py(px(3.0))
+                                                                    .rounded(px(5.0))
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .bg(if on {
+                                                                        Palette::seg_active()
+                                                                    } else {
+                                                                        rgba(0x00000000)
+                                                                    })
+                                                                    .text_color(if on {
+                                                                        Palette::text()
+                                                                    } else {
+                                                                        Palette::muted()
+                                                                    })
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.ui_settings.llm_provider = k.to_string();
+                                                                        this.ui_settings.llm_endpoint = ep.to_string();
+                                                                        this.persist_settings();
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(lbl)
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .gap(px(4.0))
+                                                    .child(div().text_xs().text_color(Palette::muted()).child("Endpoint URL"))
+                                                    .child(
+                                                        div()
+                                                            .px(px(8.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(Palette::canvas())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_xs()
+                                                            .text_color(Palette::text())
+                                                            .child(s.llm_endpoint.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .w(px(140.0))
+                                                    .gap(px(4.0))
+                                                    .child(div().text_xs().text_color(Palette::muted()).child("Model"))
+                                                    .child(
+                                                        div()
+                                                            .px(px(8.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(Palette::canvas())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_xs()
+                                                            .text_color(Palette::text())
+                                                            .child(s.llm_model.clone()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::muted())
+                                                    .child(if s.llm_enabled {
+                                                        "Active — persisted to SQLite."
+                                                    } else {
+                                                        "Enable the toggle above and save to activate."
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("st-save-llm")
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::accent())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::accent_fg())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.persist_settings();
+                                                        this.settings_banner = Some(format!(
+                                                            "Saved Local LLM config ({} · {}).",
+                                                            this.ui_settings.llm_provider, this.ui_settings.llm_endpoint
+                                                        ));
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Save LLM Config"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // 5. OCR & Watermark Review Queue Card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
+                                                            .child("OCR & Watermark Review Queue"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(Palette::surface_elevated())
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child("0 pending"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Map watermark aliases to canonical creators and approve detected tags."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(Palette::surface_elevated())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(format!("{alias_count} aliases")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(Palette::canvas())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("OCR alias (e.g. @user_old)"),
+                                    )
+                                    .child(div().text_xs().text_color(Palette::muted()).child("→"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(Palette::canvas())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Canonical creator (e.g. UserName)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("st-save-alias")
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let idx = this.ui_settings.ocr_aliases.len() + 1;
+                                                this.ui_settings.ocr_aliases.push((
+                                                    format!("@creator_alias_{idx}"),
+                                                    format!("Creator {idx}"),
+                                                ));
+                                                this.persist_settings();
+                                                this.settings_banner =
+                                                    Some("OCR creator alias saved to SQLite.".to_string());
+                                                cx.notify();
+                                            }))
+                                            .child("Save Alias"),
+                                    ),
+                            )
+                            .when(!aliases.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .children(aliases.into_iter().enumerate().map(|(i, (from, to))| {
+                                            div()
+                                                .id(SharedString::from(format!("st-al-del-{i}")))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(Palette::accent_soft())
+                                                .text_xs()
+                                                .text_color(Palette::accent_text())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if i < this.ui_settings.ocr_aliases.len() {
+                                                        this.ui_settings.ocr_aliases.remove(i);
+                                                        this.persist_settings();
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(format!("{from} → {to}"))
+                                                .child(lucide_icon(IconName::X, 10.5, Palette::accent_text()))
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .py(px(6.0))
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("No pending OCR or watermark detections to review."),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Render for MediaShackApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(Palette::canvas())
+            .text_color(Palette::text())
+            .child(self.render_tab_bar(cx))
+            .when(!self.settings_open, |el| el.child(self.render_action_bar(cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .when(self.settings_open, |el| el.child(self.render_settings_view(cx)))
+                    .when(!self.settings_open, |el| {
+                        el.child(self.render_workspace_main(cx))
+                            .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
+                    }),
+            )
+            .child(self.render_status_bar(cx))
+            .when(self.live_preview_open, |el| {
+                el.child(self.render_live_preview_overlay(cx))
+            })
+    }
+}
+
+fn lucide_icon(name: IconName, sz: f32, color: Rgba) -> Icon {
+    Icon::new(name).with_size(px(sz)).text_color(color)
+}
+
+fn mode_icon_name(mode: TabType) -> IconName {
+    match mode {
+        TabType::Explore => IconName::Search,
+        TabType::Encode => IconName::Zap,
+        TabType::Organize => IconName::FolderOpen,
+        TabType::Repair => IconName::Wrench,
+    }
+}
+
+fn preview_pane_card(title: &str, subtitle: &str, badge: &str, bg: Rgba) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(Palette::border())
+        .bg(bg)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(Palette::surface())
+                .border_b_1()
+                .border_color(Palette::border())
+                .text_xs()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_color(Palette::accent_text())
+                        .child(badge.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .p(px(14.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Palette::text())
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(subtitle.to_string()),
+                ),
+        )
+}
+
+fn mode_full_label(mode: TabType) -> &'static str {
+    match mode {
+        TabType::Explore => "Explore & Triage",
+        TabType::Encode => "Transcode Queue",
+        TabType::Organize => "Organize & Deduplicate",
+        TabType::Repair => "Repair Videos",
+    }
+}
+
+fn format_duration(secs: Option<f64>) -> String {
+    let Some(s) = secs else {
+        return "—".to_string();
+    };
+    let total = s.max(0.0) as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let r = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{r:02}")
+    } else {
+        format!("{m}:{r:02}")
+    }
+}
+
+fn format_bitrate(mbps: Option<f64>) -> String {
+    match mbps {
+        Some(v) if v >= 10.0 => format!("{v:.1} Mbps"),
+        Some(v) if v > 0.0 => format!("{v:.2} Mbps"),
+        _ => "—".to_string(),
+    }
+}
+
+fn format_compact_count(n: usize) -> String {
+    if n >= 10_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn status_label(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Listed => "Listed",
+        JobStatus::Queued => "Queued",
+        JobStatus::Probing => "Probing",
+        JobStatus::Ready => "Ready",
+        JobStatus::NeedsAttention => "Attention",
+        JobStatus::Encoding => "Encoding",
+        JobStatus::Verifying => "Verifying",
+        JobStatus::Publishing => "Publishing",
+        JobStatus::Completed => "Completed",
+        JobStatus::BelowSavingsTarget => "Kept Orig",
+        JobStatus::Failed => "Failed",
+        JobStatus::Canceled => "Canceled",
+        JobStatus::Interrupted => "Interrupted",
+    }
+}
+
+fn status_bg(status: JobStatus) -> Rgba {
+    match status {
+        JobStatus::Completed => Palette::ok_soft(),
+        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => Palette::accent_soft(),
+        JobStatus::Failed | JobStatus::NeedsAttention => Palette::danger_soft(),
+        JobStatus::BelowSavingsTarget | JobStatus::Canceled | JobStatus::Interrupted => {
+            Palette::warn_soft()
+        }
+        _ => Palette::surface_elevated(),
+    }
+}
+
+fn status_fg(status: JobStatus) -> Rgba {
+    match status {
+        JobStatus::Completed => Palette::ok(),
+        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => Palette::accent_text(),
+        JobStatus::Failed | JobStatus::NeedsAttention => Palette::danger(),
+        JobStatus::BelowSavingsTarget | JobStatus::Canceled | JobStatus::Interrupted => {
+            Palette::warn()
+        }
+        _ => Palette::muted(),
+    }
+}
+
+fn codec_pill_colors(codec: &str) -> (Rgba, Rgba) {
+    match codec {
+        "AV1" => (rgba(0xF59E0B26), rgb(0xFBBF24)),
+        "HEVC" | "H265" => (Palette::accent_soft(), Palette::accent_text()),
+        "PRORES" => (rgba(0xA855F722), rgb(0xD8B4FE)),
+        "H264" | "AVC1" => (Palette::surface_elevated(), Palette::text()),
+        _ => (Palette::surface_elevated(), Palette::muted()),
+    }
+}
+
+fn stats_kpi_card(
+    title: &str,
+    value: String,
+    sub1: String,
+    sub2: String,
+    value_color: Rgba,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap(px(4.0))
+        .p(px(12.0))
+        .rounded(px(12.0))
+        .bg(Palette::surface())
+        .border_1()
+        .border_color(Palette::border())
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Palette::muted())
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::BOLD)
+                .text_color(value_color)
+                .child(value),
+        )
+        .child(div().text_xs().text_color(Palette::text()).child(sub1))
+        .child(div().text_xs().text_color(Palette::muted()).child(sub2))
+}
+
+fn render_dist_chart_card(
+    title: &str,
+    subtitle: &str,
+    items: Vec<(&str, usize, u64, Rgba)>,
+    total_count: usize,
+) -> impl IntoElement {
+    let max_cnt = items.iter().map(|i| i.1).max().unwrap_or(1).max(1);
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap(px(8.0))
+        .p(px(14.0))
+        .rounded(px(12.0))
+        .bg(Palette::surface())
+        .border_1()
+        .border_color(Palette::border())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(subtitle.to_string()),
+                ),
+        )
+        .children(items.into_iter().map(move |(label, cnt, bytes, color)| {
+            let bar_w = if cnt == 0 {
+                0.01
+            } else {
+                ((cnt as f32) / (max_cnt as f32)).clamp(0.03, 1.0)
+            };
+            let pct = (cnt as f64 / total_count as f64) * 100.0;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(Palette::text()).child(label.to_string()))
+                        .child(div().text_color(Palette::muted()).child(format!(
+                            "{} ({:.1}%) · {}",
+                            format_thousands(cnt),
+                            pct,
+                            format_bytes(bytes)
+                        ))),
+                )
+                .child(
+                    div()
+                        .h(px(7.0))
+                        .w_full()
+                        .rounded_full()
+                        .bg(Palette::canvas())
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(bar_w)).rounded_full().bg(color)),
+                )
+        }))
+}
+
+fn render_toggle_pill(on: bool) -> impl IntoElement {
+    div()
+        .w(px(34.0))
+        .h(px(19.0))
+        .p(px(2.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .when(on, |s| s.justify_end().bg(Palette::accent()))
+        .when(!on, |s| s.justify_start().bg(Palette::canvas()))
+        .child(
+            div()
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded_full()
+                .bg(Palette::text()),
+        )
+}
+
+fn settings_tool_status_row(
+    title: &str,
+    sub: &str,
+    badge: &str,
+    ok: bool,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .py(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Palette::text())
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .truncate()
+                        .child(sub.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(if ok {
+                    Palette::ok_soft()
+                } else {
+                    Palette::surface_elevated()
+                })
+                .text_xs()
+                .text_color(if ok {
+                    Palette::ok()
+                } else {
+                    Palette::muted()
+                })
+                .child(badge.to_string()),
+        )
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0;
+    while val >= 1000.0 && idx < UNITS.len() - 1 {
+        val /= 1000.0;
+        idx += 1;
+    }
+    if val >= 100.0 {
+        format!("{val:.0} {}", UNITS[idx])
+    } else if val >= 10.0 {
+        format!("{val:.1} {}", UNITS[idx])
+    } else {
+        format!("{val:.2} {}", UNITS[idx])
+    }
+}

@@ -12,7 +12,7 @@ pub struct Database {
 }
 
 impl Database {
-    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+    pub fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         self.conn.lock().map_err(|e| e.to_string())
     }
 
@@ -745,6 +745,13 @@ impl Database {
                  queue_id TEXT NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
                  dir_path TEXT NOT NULL,
                  mtime_ns INTEGER NOT NULL,
+                 PRIMARY KEY (queue_id, dir_path)
+             );
+             CREATE TABLE IF NOT EXISTS dir_scan_cache (
+                 queue_id TEXT NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
+                 dir_path TEXT NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 last_scan_at INTEGER NOT NULL,
                  PRIMARY KEY (queue_id, dir_path)
              );
              CREATE TABLE IF NOT EXISTS reviewed_action_plans (
@@ -2643,4 +2650,144 @@ pub struct CleanupIntentRecord {
     pub consent_id: Option<String>,
     pub state: String,
     pub error_message: Option<String>,
+}
+
+/// Compact scalar-only job row for high-speed virtualized UI tables (zero JSON blobs).
+#[derive(Debug, Clone)]
+pub struct JobRowSummary {
+    pub id: String,
+    pub queue_id: String,
+    pub position: i64,
+    pub source_path: String,
+    pub source_rel_path: String,
+    pub status: JobStatus,
+    pub input_bytes: u64,
+    pub output_bytes: Option<u64>,
+    pub video_codec: String,
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
+    pub duration_secs: Option<f64>,
+    pub bitrate_bps: Option<u64>,
+}
+
+impl JobRowSummary {
+    pub fn filename_ref(&self) -> &str {
+        self.source_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&self.source_path)
+    }
+
+    pub fn resolution_label(&self) -> String {
+        match (self.video_width, self.video_height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}×{h}"),
+            _ => "—".to_string(),
+        }
+    }
+
+    pub fn bitrate_mbps(&self) -> Option<f64> {
+        if let Some(br) = self.bitrate_bps {
+            if br > 0 {
+                return Some(br as f64 / 1_000_000.0);
+            }
+        }
+        if let Some(dur) = self.duration_secs {
+            if dur > 0.0 && self.input_bytes > 0 {
+                return Some((self.input_bytes as f64 * 8.0) / (dur * 1_000_000.0));
+            }
+        }
+        None
+    }
+}
+
+impl Database {
+    /// Lightweight scalar-only projection for virtualized UI tables (zero JSON deserialization).
+    pub fn list_job_rows_for_queue(&self, queue_id: &str) -> Result<Vec<JobRowSummary>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, queue_id, position, source_path, source_rel_path, status,
+                        input_bytes, output_bytes, video_codec, video_width, video_height,
+                        duration_secs, bitrate_bps
+                 FROM jobs
+                 WHERE queue_id = ?1
+                 ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![queue_id], |r| {
+                let st_s: String = r.get(5)?;
+                let video_codec = r
+                    .get::<_, Option<String>>(8)?
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
+                Ok(JobRowSummary {
+                    id: r.get(0)?,
+                    queue_id: r.get(1)?,
+                    position: r.get(2)?,
+                    source_path: r.get(3)?,
+                    source_rel_path: r.get(4)?,
+                    status: JobStatus::from_str(&st_s),
+                    input_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                    output_bytes: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                    video_codec,
+                    video_width: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
+                    video_height: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
+                    duration_secs: r.get(11)?,
+                    bitrate_bps: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_dir_scan_cache(
+        &self,
+        queue_id: &str,
+    ) -> Result<std::collections::HashMap<String, i64>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT dir_path, mtime_ns FROM dir_scan_cache WHERE queue_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![queue_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (p, m) = row.map_err(|e| e.to_string())?;
+            out.insert(p, m);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_dir_scan_cache(
+        &self,
+        queue_id: &str,
+        entries: &[(String, i64)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO dir_scan_cache (queue_id, dir_path, mtime_ns, last_scan_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(queue_id, dir_path) DO UPDATE SET
+                         mtime_ns = excluded.mtime_ns,
+                         last_scan_at = excluded.last_scan_at",
+                )
+                .map_err(|e| e.to_string())?;
+            for (dir_path, mtime_ns) in entries {
+                stmt.execute(params![queue_id, dir_path, mtime_ns, now])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
 }

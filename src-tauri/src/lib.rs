@@ -1,27 +1,11 @@
-pub mod analysis;
-pub mod catalog;
 pub mod catalog_commands;
-pub mod cleanup;
 pub mod commands;
-pub mod db;
-pub mod duplicates;
-pub mod integrity;
-pub mod intelligence;
-pub mod metadata_interop;
-pub mod models;
-pub mod organize;
-pub mod planner;
-pub mod platform;
-pub mod preview;
-pub mod recovery;
-pub mod repair;
-pub mod runner;
-pub mod scanner;
-pub mod scheduler;
-pub mod tasks;
-pub mod tools;
-pub mod updater;
-pub mod verify;
+
+pub use media_shack_core::{
+    analysis, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop, models,
+    organize, planner, platform, preview, recovery, repair, runner, scanner, scheduler, tasks,
+    tools, updater, verify,
+};
 
 use commands::AppState;
 use db::Database;

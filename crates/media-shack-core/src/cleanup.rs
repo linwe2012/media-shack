@@ -189,7 +189,7 @@ pub fn sync_protection_entry(
     Ok(())
 }
 
-pub(crate) fn find_blocking_job_reference(
+pub fn find_blocking_job_reference(
     all_jobs: &[JobRecord],
     exclude_job_id: Option<&str>,
     exclude_job_ids: Option<&HashSet<String>>,

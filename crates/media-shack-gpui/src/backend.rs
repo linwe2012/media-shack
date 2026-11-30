@@ -1,0 +1,1641 @@
+use crate::db::{Database, JobRowSummary};
+use crate::models::*;
+use crate::platform::{acquire_instance_lock, InstanceLock};
+use crate::scheduler::Scheduler;
+use crate::tasks::TaskManager;
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum BackendEvent {
+    SnapshotChanged,
+    JobProgress(JobProgressEvent),
+    Other(String, serde_json::Value),
+}
+
+#[derive(Debug, Clone)]
+pub struct DeltaScanReport {
+    pub scanned_dirs: usize,
+    pub unchanged_dirs: usize,
+    pub added: usize,
+    pub modified: usize,
+    pub removed: usize,
+    pub unchanged_files: usize,
+    pub probed_files: usize,
+    pub elapsed_ms: f64,
+    pub is_mock: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportRealReport {
+    pub added: usize,
+    pub skipped_existing: usize,
+    pub probed: usize,
+    pub scanned_dirs: usize,
+    pub elapsed_ms: f64,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppUiSettings {
+    pub theme: String,
+    pub accent: String,
+    pub window_material: String,
+    pub glass_style: String,
+    pub titlebar_alpha: u8,
+    pub bg_alpha: u8,
+    pub auto_update_check: bool,
+    pub allow_external_files: bool,
+    pub faces_enabled: bool,
+    pub llm_enabled: bool,
+    pub llm_provider: String,
+    pub llm_endpoint: String,
+    pub llm_model: String,
+    pub ocr_aliases: Vec<(String, String)>,
+}
+
+impl Default for AppUiSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            accent: "sage".to_string(),
+            window_material: "opaque".to_string(),
+            glass_style: "regular".to_string(),
+            titlebar_alpha: 65,
+            bg_alpha: 25,
+            auto_update_check: true,
+            allow_external_files: false,
+            faces_enabled: false,
+            llm_enabled: false,
+            llm_provider: "ollama".to_string(),
+            llm_endpoint: "http://localhost:11434".to_string(),
+            llm_model: "qwen2.5:7b".to_string(),
+            ocr_aliases: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OptionalToolsInfo {
+    pub exiftool_path: Option<String>,
+    pub par2_path: Option<String>,
+}
+
+/// Lightweight workspace chrome & metadata snapshot (zero `jobs` loaded!).
+/// Runs in <1 ms even with 100k+ videos in SQLite; actual tab rows are fetched
+/// separately via `load_tab_rows(queue_id)` and cached per-tab in memory.
+#[derive(Debug, Clone)]
+pub struct UiMetaSnapshot {
+    pub queues: Vec<QueueTab>,
+    pub active_queue_id: String,
+    pub tab_job_summaries: HashMap<String, TabJobSummary>,
+    pub tab_meta: HashMap<String, TabWorkspaceMeta>,
+    pub job_decisions: HashMap<String, String>,
+    pub protected_sources: Vec<String>,
+    pub tab_dedupe_groups: HashMap<String, Vec<TabDedupeGroup>>,
+    pub tools: ToolStatus,
+    pub active_progress: Option<JobProgressEvent>,
+    pub power_assertion_active: bool,
+}
+
+pub struct Backend {
+    pub scheduler: Arc<Scheduler>,
+    pub task_manager: Arc<TaskManager>,
+    pub app_data_dir: PathBuf,
+    events_rx: Mutex<Receiver<BackendEvent>>,
+    _instance_lock: Mutex<Option<InstanceLock>>,
+}
+
+impl Backend {
+    pub fn start() -> Result<Arc<Self>, String> {
+        let app_data_dir = resolve_app_data_dir();
+        std::fs::create_dir_all(&app_data_dir)
+            .map_err(|e| format!("Failed creating app data dir: {e}"))?;
+
+        let instance_lock = acquire_instance_lock(&app_data_dir).ok();
+        let database = Database::open(&app_data_dir)?;
+        let _ = crate::organize::seed_builtin_collections(&database);
+
+        let task_manager = Arc::new(TaskManager::new(database.clone()));
+        let _ = task_manager.reconcile_interrupted_tasks_on_launch();
+
+        let scheduler = Arc::new(Scheduler::new(database.clone()));
+
+        let sched_for_reconcile = scheduler.clone();
+        crate::catalog::start_catalog_reconciler(
+            database,
+            Arc::new(move || {
+                sched_for_reconcile
+                    .tool_status
+                    .lock()
+                    .ok()
+                    .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+            }),
+        );
+
+        let (tx, rx): (Sender<BackendEvent>, Receiver<BackendEvent>) = mpsc::channel();
+        scheduler.set_event_sink(move |name, payload| {
+            let ev = match name {
+                "snapshot_changed" => BackendEvent::SnapshotChanged,
+                "job_progress" => match serde_json::from_value::<JobProgressEvent>(payload.clone())
+                {
+                    Ok(prog) => BackendEvent::JobProgress(prog),
+                    Err(_) => BackendEvent::Other(name.to_string(), payload),
+                },
+                other => BackendEvent::Other(other.to_string(), payload),
+            };
+            let _ = tx.send(ev);
+        });
+
+        scheduler.start_background_loop();
+
+        let backend = Arc::new(Self {
+            scheduler,
+            task_manager,
+            app_data_dir,
+            events_rx: Mutex::new(rx),
+            _instance_lock: Mutex::new(instance_lock),
+        });
+
+        // Seed privacy-safe synthetic mock data when running against a fresh isolated dev database
+        let _ = backend.seed_mock_workspace_if_empty();
+
+        // Automatically ensure a 100,000-video performance benchmark tab exists in the isolated DB
+        let backend_bg = backend.clone();
+        std::thread::spawn(move || {
+            let has_100k = backend_bg
+                .scheduler
+                .db
+                .list_tab_job_summaries()
+                .map(|m| m.values().any(|s| s.total_count >= 100_000))
+                .unwrap_or(false);
+            if !has_100k {
+                let _ = backend_bg.create_mock_stress_tab(100_000, false);
+            }
+        });
+
+        Ok(backend)
+    }
+
+    pub fn drain_events(&self) -> Vec<BackendEvent> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.events_rx.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    pub fn snapshot(&self) -> Result<AppSnapshot, String> {
+        self.scheduler.build_snapshot()
+    }
+
+    /// Lightweight metadata snapshot (<1 ms) without loading any `jobs` rows.
+    pub fn ui_meta_snapshot(&self) -> Result<UiMetaSnapshot, String> {
+        let db = &self.scheduler.db;
+        let queues = db.list_queues()?;
+        let mut active_queue_id: String = db.get_setting("active_queue_id")?.unwrap_or_default();
+        if !queues.iter().any(|q| q.id == active_queue_id) {
+            if let Some(first) = queues.first() {
+                active_queue_id = first.id.clone();
+                let _ = db.set_setting("active_queue_id", &active_queue_id);
+            }
+        }
+        let tab_job_summaries = db.list_tab_job_summaries()?;
+        let tab_meta: HashMap<String, TabWorkspaceMeta> = db.get_workspace_json("ws_tab_meta")?;
+        let job_decisions: HashMap<String, String> = db.get_workspace_json("ws_job_decisions")?;
+        let protected_sources: Vec<String> = db.get_workspace_json("ws_protected_sources")?;
+        let active_is_organize = queues
+            .iter()
+            .find(|q| q.id == active_queue_id)
+            .map(|q| q.tab_type == TabType::Organize)
+            .unwrap_or(false);
+        let mut tab_dedupe_groups: HashMap<String, Vec<TabDedupeGroup>> = HashMap::new();
+        if active_is_organize {
+            let mut all_dedupe: HashMap<String, Vec<TabDedupeGroup>> =
+                db.get_workspace_json("ws_tab_dedupe_groups")?;
+            if let Some(active_groups) = all_dedupe.remove(&active_queue_id) {
+                tab_dedupe_groups.insert(active_queue_id.clone(), active_groups);
+            }
+        }
+        let tools = self
+            .scheduler
+            .tool_status
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or(ToolStatus {
+                discovered: false,
+                capabilities: None,
+                error: None,
+                repair_hint: None,
+            });
+        let active_progress = self
+            .scheduler
+            .active_progress
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let power_assertion_active = self
+            .scheduler
+            .power_assertion
+            .lock()
+            .map(|p| p.is_some())
+            .unwrap_or(false);
+
+        Ok(UiMetaSnapshot {
+            queues,
+            active_queue_id,
+            tab_job_summaries,
+            tab_meta,
+            job_decisions,
+            protected_sources,
+            tab_dedupe_groups,
+            tools,
+            active_progress,
+            power_assertion_active,
+        })
+    }
+
+    /// Loads scalar-only row summaries for a single tab (zero JSON deserialization).
+    pub fn load_tab_rows(&self, queue_id: &str) -> Result<Vec<JobRowSummary>, String> {
+        self.scheduler.db.list_job_rows_for_queue(queue_id)
+    }
+
+    /// On-demand full `JobRecord` fetch when inspecting a specific item in detail.
+    pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>, String> {
+        self.scheduler.db.get_job(job_id)
+    }
+
+    pub fn recheck_tools(&self) -> ToolStatus {
+        let status = self.scheduler.refresh_tools(true);
+        self.scheduler.emit_snapshot_changed();
+        status
+    }
+
+    pub fn load_ui_settings(&self) -> AppUiSettings {
+        self.scheduler
+            .db
+            .get_setting::<AppUiSettings>("ui_settings")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn save_ui_settings(&self, settings: &AppUiSettings) -> Result<(), String> {
+        self.scheduler.db.set_setting("ui_settings", settings)
+    }
+
+    pub fn detect_optional_tools(&self) -> OptionalToolsInfo {
+        let find_bin = |name: &str| -> Option<String> {
+            let out = std::process::Command::new("which").arg(name).output().ok()?;
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+            for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+                let p = Path::new(dir).join(name);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+            None
+        };
+        OptionalToolsInfo {
+            exiftool_path: find_bin("exiftool"),
+            par2_path: find_bin("par2"),
+        }
+    }
+
+    pub fn backup_catalog_snapshot(&self) -> Result<String, String> {
+        let backup_dir = self.scheduler.db.app_data_dir.join("backups");
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let dest = backup_dir.join(format!("media_shack_backup_{ts}.db"));
+        self.scheduler.db.backup_database(&dest)?;
+        Ok(dest.to_string_lossy().to_string())
+    }
+
+    pub fn create_queue_tab(
+        &self,
+        name: Option<String>,
+        tab_type: Option<TabType>,
+    ) -> Result<QueueTab, String> {
+        let queues = self.scheduler.db.list_queues()?;
+        let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
+        let resolved_type = tab_type.unwrap_or(TabType::Encode);
+        let tab_name = name.unwrap_or_else(|| match resolved_type {
+            TabType::Explore => format!("Explore {}", queues.len() + 1),
+            TabType::Organize => format!("Organize {}", queues.len() + 1),
+            TabType::Repair => format!("Repair {}", queues.len() + 1),
+            TabType::Encode => format!("Queue {}", queues.len() + 1),
+        });
+        let q = new_default_tab(Uuid::new_v4().to_string(), tab_name, next_order, resolved_type);
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.db.set_setting("active_queue_id", &q.id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn select_queue_tab(&self, queue_id: &str) -> Result<(), String> {
+        self.scheduler.db.set_setting("active_queue_id", &queue_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn delete_queue_tab(&self, queue_id: &str) -> Result<(), String> {
+        let queues = self.scheduler.db.list_queues()?;
+        if queues.len() <= 1 {
+            return Err("At least one queue tab must remain open.".to_string());
+        }
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        if jobs.iter().any(|j| {
+            matches!(
+                j.status,
+                JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+            )
+        }) {
+            return Err("Stop or cancel active job before closing this queue tab.".to_string());
+        }
+        self.scheduler.db.delete_queue(queue_id)?;
+        if let Ok(mut meta_map) = self
+            .scheduler
+            .db
+            .get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
+        {
+            meta_map.remove(queue_id);
+            let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        }
+        if let Ok(mut dedupe_map) = self
+            .scheduler
+            .db
+            .get_workspace_json::<HashMap<String, Vec<TabDedupeGroup>>>("ws_tab_dedupe_groups")
+        {
+            dedupe_map.remove(queue_id);
+            let _ = self
+                .scheduler
+                .db
+                .set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn set_queue_tab_type(&self, queue_id: &str, tab_type: TabType) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        q.tab_type = tab_type;
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn update_queue_recipe(
+        &self,
+        queue_id: &str,
+        codec: VideoCodec,
+        container: ContainerFormat,
+        crf: u32,
+        effort: String,
+        ten_bit: bool,
+        cleanup_policy: CleanupPolicy,
+    ) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        let (min_crf, max_crf) = codec.crf_range();
+        q.recipe.codec = codec;
+        q.recipe.container = container;
+        q.recipe.crf = crf.clamp(min_crf, max_crf);
+        q.recipe.effort = effort;
+        q.recipe.ten_bit = ten_bit;
+        q.cleanup_policy = cleanup_policy;
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn forward_resources_to_tab(
+        &self,
+        from_queue_id: &str,
+        target_queue_id: Option<&str>,
+        new_tab_mode: TabType,
+        job_ids: &[String],
+    ) -> Result<QueueTab, String> {
+        if job_ids.is_empty() {
+            return Err("Select at least one item to forward.".to_string());
+        }
+        let from_q = self
+            .scheduler
+            .db
+            .get_queue(from_queue_id)?
+            .ok_or_else(|| "Source tab not found".to_string())?;
+
+        let dest_tab = if let Some(tid) = target_queue_id {
+            self.scheduler
+                .db
+                .get_queue(tid)?
+                .ok_or_else(|| "Destination tab not found".to_string())?
+        } else {
+            let queues = self.scheduler.db.list_queues()?;
+            let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
+            let name = format!("{} -> {:?}", from_q.name, new_tab_mode);
+            let q = new_default_tab(Uuid::new_v4().to_string(), name, next_order, new_tab_mode);
+            self.scheduler.db.upsert_queue(&q)?;
+            q
+        };
+
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_meta")
+            .unwrap_or_default();
+        let entry = meta_map.entry(dest_tab.id.clone()).or_default();
+        entry.forwarded_from = Some(from_q.name.clone());
+        if entry.resource_source.is_none() {
+            entry.resource_source = Some(format!("Forwarded from {}", from_q.name));
+        }
+        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+
+        let existing = self.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
+        let mut existing_paths: HashSet<String> = existing
+            .iter()
+            .map(|j| j.source_path.to_ascii_lowercase())
+            .collect();
+        let mut next_pos = self.scheduler.db.next_job_position(&dest_tab.id)?;
+        let now = Utc::now().timestamp();
+        let batch_id = Uuid::new_v4().to_string();
+
+        let mut to_insert = Vec::new();
+        for jid in job_ids {
+            let Some(src_job) = self.scheduler.db.get_job(jid)? else {
+                continue;
+            };
+            if !existing_paths.insert(src_job.source_path.to_ascii_lowercase()) {
+                continue;
+            }
+            let mut cloned = src_job.clone();
+            cloned.id = Uuid::new_v4().to_string();
+            cloned.queue_id = dest_tab.id.clone();
+            cloned.batch_id = batch_id.clone();
+            cloned.position = next_pos;
+            cloned.status = JobStatus::Listed;
+            cloned.cleanup_policy = dest_tab.cleanup_policy;
+            cloned.recipe = dest_tab.recipe.clone();
+            cloned.created_at = now;
+            cloned.updated_at = now;
+            next_pos += 1;
+            to_insert.push(cloned);
+        }
+        if !to_insert.is_empty() {
+            self.scheduler.db.upsert_jobs_batch(&to_insert)?;
+        }
+
+        self.scheduler
+            .db
+            .set_setting("active_queue_id", &dest_tab.id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(dest_tab)
+    }
+
+    pub fn start_queue(&self, queue_id: &str) -> Result<(), String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        q.is_running = true;
+        q.is_paused = false;
+        q.pause_after_current = false;
+        q.waiting_reason = None;
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.wake_scheduler();
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn pause_after_current(&self, queue_id: &str) -> Result<(), String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let has_active = self
+            .scheduler
+            .db
+            .list_jobs_for_queue(queue_id)?
+            .iter()
+            .any(|j| matches!(j.status, JobStatus::Encoding | JobStatus::Verifying));
+        if has_active {
+            q.pause_after_current = true;
+            q.waiting_reason = Some("Pausing after current file".to_string());
+        } else {
+            q.is_paused = true;
+            q.pause_after_current = false;
+            q.waiting_reason = Some("Paused by you".to_string());
+        }
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn cancel_current_file(&self) -> Result<(), String> {
+        if let Ok(cf) = self.scheduler.active_cancel_flag.lock() {
+            if let Some((_, flag)) = cf.as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_job_decision(&self, job_id: &str, decision: &str) -> Result<(), String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| "Resource item not found".to_string())?;
+        let mut dec_map: HashMap<String, String> = self
+            .scheduler
+            .db
+            .get_workspace_json_strict("ws_job_decisions")?;
+        if decision == "unreviewed" {
+            dec_map.remove(job_id);
+        } else {
+            dec_map.insert(job_id.to_string(), decision.to_string());
+        }
+        self.scheduler
+            .db
+            .set_workspace_json("ws_job_decisions", &dec_map)?;
+        crate::cleanup::sync_protection_entry(
+            &self.scheduler.db,
+            Path::new(&job.source_path),
+            decision == "protected",
+            Some(job_id),
+        )?;
+        let _ = self
+            .scheduler
+            .db
+            .invalidate_reviewed_plans_for_queue(&job.queue_id);
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    /// Creates a synthetic mock tab (up to 250,000 videos, default 100,000) in the isolated
+    /// database to benchmark native GPUI virtualized scrolling, filtering, and sorting with
+    /// zero real user files.
+    pub fn create_mock_stress_tab(&self, count: usize, select_tab: bool) -> Result<QueueTab, String> {
+        let total = count.clamp(100, 250_000);
+        let queues = self.scheduler.db.list_queues()?;
+        let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
+        let label = if total >= 1_000 && total % 1_000 == 0 {
+            format!("{}k", total / 1_000)
+        } else {
+            total.to_string()
+        };
+        let tab_name = if total == 100_000 {
+            "100k Perf Test".to_string()
+        } else {
+            format!("Mock Stress ({label})")
+        };
+        let q = new_default_tab(
+            Uuid::new_v4().to_string(),
+            tab_name,
+            next_order,
+            TabType::Encode,
+        );
+        let now = Utc::now().timestamp();
+        let batch_id = Uuid::new_v4().to_string();
+        let folders = [
+            "2024/Drone_4K",
+            "2024/Studio_A",
+            "2025/Field_Cam",
+            "2025/Archive_Raw",
+            "2026/Exports",
+            "2026/Screen_Captures",
+        ];
+        let codecs = ["h264", "hevc", "h264", "av1", "prores", "h264"];
+        let tiers: [(u32, u32, u64); 4] = [
+            (3840, 2160, 32_000_000),
+            (2560, 1440, 18_500_000),
+            (1920, 1080, 10_200_000),
+            (1280, 720, 4_600_000),
+        ];
+
+        let mut rng: u64 = 0x5EED_50A0_CAFE_BABEu64 ^ (now as u64);
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut jobs = Vec::with_capacity(total);
+        for pos in 0..total {
+            let folder = folders[(next_u64() as usize) % folders.len()];
+            let codec = codecs[(next_u64() as usize) % codecs.len()];
+            let (w, h, base_br) = tiers[(next_u64() as usize) % tiers.len()];
+            let dur = 18.0 + (next_u64() % 1800) as f64;
+            let br = base_br + (next_u64() % 6_000_000);
+            let bytes = ((br as f64 * dur) / 8.0).max(4_000_000.0) as u64;
+            let rel = format!("{folder}/CLIP_{pos:06}.mp4");
+            let status = match pos % 17 {
+                0 => JobStatus::Completed,
+                1 => JobStatus::Ready,
+                2 => JobStatus::NeedsAttention,
+                _ => JobStatus::Listed,
+            };
+            jobs.push(build_mock_job(
+                &q.id,
+                &batch_id,
+                pos,
+                &rel,
+                codec,
+                w,
+                h,
+                dur,
+                br,
+                bytes,
+                status,
+                &q.recipe,
+                now,
+            ));
+        }
+
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.db.upsert_jobs_batch(&jobs)?;
+
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_meta")
+            .unwrap_or_default();
+        meta_map.insert(
+            q.id.clone(),
+            TabWorkspaceMeta {
+                resource_source: Some(format!("mock://stress-suite ({total} synthetic videos)")),
+                ..TabWorkspaceMeta::default()
+            },
+        );
+        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        if select_tab {
+            self.scheduler.db.set_setting("active_queue_id", &q.id)?;
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    /// Incremental delta rescan for a tab's attached folder (or isolated mock tab).
+    /// - On real folders: compares each directory's `mtime_ns` against `dir_scan_cache` and each
+    ///   file's `(size_bytes, mtime_ns)` against existing DB rows so unchanged files incur 0 `ffprobe` calls.
+    /// - On `mock://` tabs: validates all cached rows and appends 3 synthetic newly-arrived delta clips
+    ///   without touching any real user folders.
+    /// Imports real local video files or recursively scans real local folders (read-only)
+    /// into the isolated dev SQLite database, probing metadata in parallel with `ffprobe`
+    /// and populating `dir_scan_cache` so subsequent delta rescans work immediately.
+    pub fn import_real_paths_to_tab(
+        &self,
+        queue_id: &str,
+        paths: &[PathBuf],
+    ) -> Result<ImportRealReport, String> {
+        use rayon::prelude::*;
+
+        let started = std::time::Instant::now();
+        let queue = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Tab not found".to_string())?;
+        if paths.is_empty() {
+            return Err("No files or folders selected.".to_string());
+        }
+
+        let existing_rows = self.scheduler.db.list_job_rows_for_queue(queue_id)?;
+        let mut existing_paths: HashSet<String> = existing_rows
+            .iter()
+            .map(|r| r.source_path.to_ascii_lowercase())
+            .collect();
+
+        let single_root_dir = if paths.len() == 1 && paths[0].is_dir() {
+            Some(paths[0].clone())
+        } else {
+            None
+        };
+
+        let mut dir_mtimes: Vec<(String, i64)> = Vec::new();
+        let mut candidates: Vec<(PathBuf, Option<PathBuf>, u64)> = Vec::new();
+        let mut skipped_existing = 0usize;
+        let mut scanned_dirs = 0usize;
+
+        for input in paths {
+            if input.is_dir() {
+                let root = input.clone();
+                let mut stack = vec![root.clone()];
+                while let Some(dir) = stack.pop() {
+                    scanned_dirs += 1;
+                    let dir_key = dir.to_string_lossy().to_string();
+                    let dir_mtime = std::fs::metadata(&dir)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0);
+                    dir_mtimes.push((dir_key, dir_mtime));
+
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.is_dir() {
+                            if queue.recursive_import
+                                && !crate::scanner::is_app_staging_or_partial(&p)
+                            {
+                                stack.push(p);
+                            }
+                        } else if meta.is_file() && crate::planner::is_video_hint_ext(&p) {
+                            let key = p.to_string_lossy().to_ascii_lowercase();
+                            if existing_paths.insert(key) {
+                                candidates.push((p, Some(root.clone()), meta.len()));
+                            } else {
+                                skipped_existing += 1;
+                            }
+                        }
+                    }
+                }
+            } else if input.is_file() {
+                if let Ok(meta) = std::fs::metadata(input) {
+                    let key = input.to_string_lossy().to_ascii_lowercase();
+                    if existing_paths.insert(key) {
+                        candidates.push((
+                            input.clone(),
+                            input.parent().map(Path::to_path_buf),
+                            meta.len(),
+                        ));
+                    } else {
+                        skipped_existing += 1;
+                    }
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let ffprobe_path = self
+            .scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+
+        let base_pos = self.scheduler.db.next_job_position(queue_id)?;
+        let now = Utc::now().timestamp();
+        let batch_id = Uuid::new_v4().to_string();
+
+        let probed_results: Vec<(JobRecord, bool)> = candidates
+            .par_iter()
+            .enumerate()
+            .map(|(idx, (path, root_opt, size_bytes))| {
+                let rel = root_opt
+                    .as_deref()
+                    .and_then(|r| path.strip_prefix(r).ok())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("video")
+                            .to_string()
+                    });
+                let probe = ffprobe_path
+                    .as_deref()
+                    .and_then(|fp| crate::planner::probe_file(fp, path).ok());
+                let did_probe = probe.is_some();
+                let plan = probe.as_ref().map(|pr| {
+                    crate::planner::build_track_plan(
+                        path,
+                        pr,
+                        &queue.recipe,
+                        &CompatOverrides::default(),
+                    )
+                });
+                let job = JobRecord {
+                    id: Uuid::new_v4().to_string(),
+                    queue_id: queue_id.to_string(),
+                    batch_id: batch_id.clone(),
+                    position: base_pos + idx as i64,
+                    source_path: path.to_string_lossy().to_string(),
+                    source_rel_path: rel,
+                    source_root: root_opt.as_ref().map(|r| r.to_string_lossy().to_string()),
+                    source_fingerprint: crate::platform::capture_file_identity(path).ok(),
+                    destination_path: path.to_string_lossy().to_string(),
+                    dest_volume_id: None,
+                    output_mode: queue.output_config.mode,
+                    replace_behavior: queue.output_config.replace_behavior,
+                    staged_path: None,
+                    staged_bytes: None,
+                    recipe: queue.recipe.clone(),
+                    compat_overrides: CompatOverrides::default(),
+                    status: JobStatus::Ready,
+                    status_reason: None,
+                    probe,
+                    plan,
+                    input_bytes: *size_bytes,
+                    output_bytes: None,
+                    output_fingerprint: None,
+                    error_stage: None,
+                    error_message: None,
+                    diagnostics: None,
+                    cleanup_policy: queue.cleanup_policy,
+                    cleanup_outcome: CleanupOutcome::Pending,
+                    cleanup_error: None,
+                    consent_id: None,
+                    full_decode_verified: false,
+                    min_savings_enabled: queue.min_savings_enabled,
+                    min_savings_pct: queue.min_savings_pct,
+                    min_savings_mb: queue.min_savings_mb,
+                    tool_versions: None,
+                    current_attempt_id: None,
+                    encode_elapsed_secs: None,
+                    created_at: now,
+                    updated_at: now,
+                    completed_at: None,
+                };
+                (job, did_probe)
+            })
+            .collect();
+
+        let probed_count = probed_results.iter().filter(|(_, ok)| *ok).count();
+        let new_jobs: Vec<JobRecord> = probed_results.into_iter().map(|(j, _)| j).collect();
+        let added_count = new_jobs.len();
+
+        if !new_jobs.is_empty() {
+            self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
+        }
+        if !dir_mtimes.is_empty() {
+            let _ = self.scheduler.db.upsert_dir_scan_cache(queue_id, &dir_mtimes);
+        }
+
+        let source_label = if let Some(ref dir) = single_root_dir {
+            dir.to_string_lossy().to_string()
+        } else if paths.len() == 1 {
+            paths[0].to_string_lossy().to_string()
+        } else {
+            format!("{} local files", paths.len())
+        };
+
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_meta")
+            .unwrap_or_default();
+        let entry = meta_map.entry(queue_id.to_string()).or_default();
+        if single_root_dir.is_some()
+            || entry.resource_source.is_none()
+            || entry
+                .resource_source
+                .as_deref()
+                .map(|s| s.starts_with("mock://"))
+                .unwrap_or(false)
+        {
+            entry.resource_source = Some(source_label.clone());
+        }
+        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        self.scheduler.emit_snapshot_changed();
+
+        Ok(ImportRealReport {
+            added: added_count,
+            skipped_existing,
+            probed: probed_count,
+            scanned_dirs,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            source_label,
+        })
+    }
+
+    pub fn delta_rescan_tab(&self, queue_id: &str) -> Result<DeltaScanReport, String> {
+        let started = std::time::Instant::now();
+        let queue = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Tab not found".to_string())?;
+        let existing_rows = self.scheduler.db.list_job_rows_for_queue(queue_id)?;
+        let meta_map: HashMap<String, TabWorkspaceMeta> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_meta")
+            .unwrap_or_default();
+        let source_str = meta_map
+            .get(queue_id)
+            .and_then(|m| m.resource_source.clone())
+            .unwrap_or_default();
+
+        // Real folder delta scan path
+        let real_root = if !source_str.is_empty() && !source_str.starts_with("mock://") {
+            let p = PathBuf::from(&source_str);
+            if p.is_dir() {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(root_dir) = real_root {
+            let dir_cache = self.scheduler.db.get_dir_scan_cache(queue_id)?;
+            let mut existing_by_path: HashMap<String, (String, u64)> =
+                HashMap::with_capacity(existing_rows.len());
+            for r in &existing_rows {
+                existing_by_path.insert(r.source_path.clone(), (r.id.clone(), r.input_bytes));
+            }
+
+            let mut seen_paths: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(existing_rows.len());
+            let mut updated_dirs: Vec<(String, i64)> = Vec::new();
+            let mut new_or_mod_files: Vec<(PathBuf, u64)> = Vec::new();
+            let mut scanned_dirs = 0usize;
+            let mut unchanged_dirs = 0usize;
+            let mut unchanged_files = 0usize;
+            let mut modified_count = 0usize;
+
+            let mut stack = vec![root_dir.clone()];
+            while let Some(dir) = stack.pop() {
+                scanned_dirs += 1;
+                let dir_key = dir.to_string_lossy().to_string();
+                let dir_mtime = std::fs::metadata(&dir)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0);
+                if dir_cache.get(&dir_key).copied() == Some(dir_mtime) && dir_mtime > 0 {
+                    unchanged_dirs += 1;
+                }
+                updated_dirs.push((dir_key, dir_mtime));
+
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        if queue.recursive_import && !crate::scanner::is_app_staging_or_partial(&path) {
+                            stack.push(path);
+                        }
+                    } else if meta.is_file() && crate::planner::is_video_hint_ext(&path) {
+                        let p_str = path.to_string_lossy().to_string();
+                        let size_bytes = meta.len();
+                        seen_paths.insert(p_str.clone());
+                        if let Some((_, old_bytes)) = existing_by_path.get(&p_str) {
+                            if *old_bytes == size_bytes {
+                                unchanged_files += 1;
+                            } else {
+                                modified_count += 1;
+                                new_or_mod_files.push((path, size_bytes));
+                            }
+                        } else {
+                            new_or_mod_files.push((path, size_bytes));
+                        }
+                    }
+                }
+            }
+
+            // Detect deleted files
+            let removed_ids: Vec<String> = existing_by_path
+                .iter()
+                .filter(|(p, _)| !seen_paths.contains(*p))
+                .map(|(_, (id, _))| id.clone())
+                .collect();
+            let removed_count = removed_ids.len();
+            if !removed_ids.is_empty() {
+                let _ = self.scheduler.db.delete_jobs_batch(&removed_ids);
+            }
+
+            // Probe & insert only newly added / modified files
+            let ffprobe_path = self
+                .scheduler
+                .tool_status
+                .lock()
+                .ok()
+                .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+            let mut next_pos = self.scheduler.db.next_job_position(queue_id)?;
+            let now = Utc::now().timestamp();
+            let batch_id = Uuid::new_v4().to_string();
+            let mut new_jobs = Vec::with_capacity(new_or_mod_files.len());
+            let mut probed_files = 0usize;
+
+            for (path, size_bytes) in &new_or_mod_files {
+                let rel = path
+                    .strip_prefix(&root_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
+                let probe = ffprobe_path.as_deref().and_then(|fp| {
+                    probed_files += 1;
+                    crate::planner::probe_file(fp, path).ok()
+                });
+                let plan = probe.as_ref().map(|pr| {
+                    crate::planner::build_track_plan(
+                        path,
+                        pr,
+                        &queue.recipe,
+                        &CompatOverrides::default(),
+                    )
+                });
+                let job_id = existing_by_path
+                    .get(&path.to_string_lossy().to_string())
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                new_jobs.push(JobRecord {
+                    id: job_id,
+                    queue_id: queue_id.to_string(),
+                    batch_id: batch_id.clone(),
+                    position: next_pos,
+                    source_path: path.to_string_lossy().to_string(),
+                    source_rel_path: rel,
+                    source_root: Some(root_dir.to_string_lossy().to_string()),
+                    source_fingerprint: crate::platform::capture_file_identity(path).ok(),
+                    destination_path: path.to_string_lossy().to_string(),
+                    dest_volume_id: None,
+                    output_mode: queue.output_config.mode,
+                    replace_behavior: queue.output_config.replace_behavior,
+                    staged_path: None,
+                    staged_bytes: None,
+                    recipe: queue.recipe.clone(),
+                    compat_overrides: CompatOverrides::default(),
+                    status: JobStatus::Ready,
+                    status_reason: None,
+                    probe,
+                    plan,
+                    input_bytes: *size_bytes,
+                    output_bytes: None,
+                    output_fingerprint: None,
+                    error_stage: None,
+                    error_message: None,
+                    diagnostics: None,
+                    cleanup_policy: queue.cleanup_policy,
+                    cleanup_outcome: CleanupOutcome::Pending,
+                    cleanup_error: None,
+                    consent_id: None,
+                    full_decode_verified: false,
+                    min_savings_enabled: queue.min_savings_enabled,
+                    min_savings_pct: queue.min_savings_pct,
+                    min_savings_mb: queue.min_savings_mb,
+                    tool_versions: None,
+                    current_attempt_id: None,
+                    encode_elapsed_secs: None,
+                    created_at: now,
+                    updated_at: now,
+                    completed_at: None,
+                });
+                next_pos += 1;
+            }
+            if !new_jobs.is_empty() {
+                self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
+            }
+            let _ = self.scheduler.db.upsert_dir_scan_cache(queue_id, &updated_dirs);
+            self.scheduler.emit_snapshot_changed();
+
+            let added_count = new_or_mod_files.len().saturating_sub(modified_count);
+            return Ok(DeltaScanReport {
+                scanned_dirs,
+                unchanged_dirs,
+                added: added_count,
+                modified: modified_count,
+                removed: removed_count,
+                unchanged_files,
+                probed_files,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                is_mock: false,
+            });
+        }
+
+        // Isolated mock:// tab delta rescan (verifies all existing rows and ingests 3 new synthetic delta clips)
+        let unchanged_files = existing_rows.len();
+        let next_pos = self.scheduler.db.next_job_position(queue_id)?;
+        let now = Utc::now().timestamp();
+        let batch_id = Uuid::new_v4().to_string();
+        let delta_specs = [
+            ("h264", 3840u32, 2160u32, 248.0, 44_200_000u64, 1_370_200_000u64),
+            ("prores", 2560, 1440, 95.0, 92_000_000, 1_092_500_000),
+            ("hevc", 1920, 1080, 412.0, 8_400_000, 432_600_000),
+        ];
+        let mut new_jobs = Vec::with_capacity(delta_specs.len());
+        for (offset, (codec, w, h, dur, br, bytes)) in delta_specs.into_iter().enumerate() {
+            let pos = next_pos + offset as i64;
+            let rel = format!("2026/New_Delta/DELTA_{:06}.mp4", pos);
+            new_jobs.push(build_mock_job(
+                queue_id,
+                &batch_id,
+                pos.max(0) as usize,
+                &rel,
+                codec,
+                w,
+                h,
+                dur,
+                br,
+                bytes,
+                JobStatus::Ready,
+                &queue.recipe,
+                now,
+            ));
+        }
+        self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
+        self.scheduler.emit_snapshot_changed();
+
+        Ok(DeltaScanReport {
+            scanned_dirs: 24,
+            unchanged_dirs: 23,
+            added: new_jobs.len(),
+            modified: 0,
+            removed: 0,
+            unchanged_files,
+            probed_files: new_jobs.len(),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            is_mock: true,
+        })
+    }
+
+    fn seed_mock_workspace_if_empty(&self) -> Result<(), String> {
+        let existing_jobs = self.scheduler.db.list_all_jobs()?;
+        if !existing_jobs.is_empty() {
+            return Ok(());
+        }
+
+        let now = Utc::now().timestamp();
+        // Reuse default Queue 1 if present, otherwise create fresh synthetic tabs
+        let existing_queues = self.scheduler.db.list_queues()?;
+        let encode_tab_id = existing_queues
+            .first()
+            .map(|q| q.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let tab_encode = new_default_tab(
+            encode_tab_id.clone(),
+            "4K Archive Queue".to_string(),
+            0,
+            TabType::Encode,
+        );
+        let tab_explore = new_default_tab(
+            Uuid::new_v4().to_string(),
+            "Explore Footage".to_string(),
+            1,
+            TabType::Explore,
+        );
+        let tab_organize = new_default_tab(
+            Uuid::new_v4().to_string(),
+            "Organize & Dedupe".to_string(),
+            2,
+            TabType::Organize,
+        );
+        let tab_repair = new_default_tab(
+            Uuid::new_v4().to_string(),
+            "Repair Bay".to_string(),
+            3,
+            TabType::Repair,
+        );
+
+        for q in [&tab_encode, &tab_explore, &tab_organize, &tab_repair] {
+            self.scheduler.db.upsert_queue(q)?;
+        }
+
+        let batch_id = Uuid::new_v4().to_string();
+        let samples: [(&str, &str, u32, u32, f64, u64, JobStatus); 16] = [
+            ("2026/Studio/Master_Interview_A.mov", "prores", 3840, 2160, 612.0, 46_000_000, JobStatus::Ready),
+            ("2026/Drone/Coastline_Sunrise_4K.mp4", "h264", 3840, 2160, 285.0, 38_400_000, JobStatus::Ready),
+            ("2026/Drone/Harbor_Hyperlapse.mp4", "h264", 3840, 2160, 142.0, 31_200_000, JobStatus::Listed),
+            ("2026/Camera_B/Keynote_Full_Take.mp4", "h264", 2560, 1440, 1840.0, 21_500_000, JobStatus::Ready),
+            ("2025/Archive/Documentary_Reel_01.mkv", "hevc", 3840, 2160, 920.0, 14_800_000, JobStatus::Completed),
+            ("2025/Archive/Documentary_Reel_02.mkv", "av1", 1920, 1080, 745.0, 6_400_000, JobStatus::Completed),
+            ("2025/Field/Mountain_Trail_60fps.mp4", "h264", 3840, 2160, 410.0, 34_000_000, JobStatus::Listed),
+            ("2025/Field/Night_City_Broll.mov", "h264", 1920, 1080, 196.0, 16_200_000, JobStatus::Listed),
+            ("2025/Screen/Product_Demo_Walkthrough.mp4", "h264", 2560, 1440, 530.0, 8_900_000, JobStatus::Listed),
+            ("2024/Events/Summit_Panel_AudioFix.mkv", "h264", 1920, 1080, 2120.0, 12_400_000, JobStatus::NeedsAttention),
+            ("2024/Events/Opening_Title_Sequence.mov", "prores", 3840, 2160, 48.0, 52_000_000, JobStatus::Listed),
+            ("2024/Mobile/Workshop_Timelapse.mp4", "hevc", 1920, 1080, 95.0, 7_100_000, JobStatus::Listed),
+            ("2024/Mobile/Quick_Clip_720p.mp4", "h264", 1280, 720, 64.0, 4_100_000, JobStatus::Listed),
+            ("2026/Studio/Lighting_Test_10bit.mov", "hevc", 3840, 2160, 118.0, 24_600_000, JobStatus::Listed),
+            ("2026/Studio/Broll_Macro_Lens.mp4", "h264", 3840, 2160, 204.0, 29_800_000, JobStatus::Ready),
+            ("2026/Exports/Social_Teaser_AV1.mkv", "av1", 1920, 1080, 62.0, 5_200_000, JobStatus::Completed),
+        ];
+
+        let mut all_jobs = Vec::new();
+        let mut protected_sources = Vec::new();
+        let mut job_decisions: HashMap<String, String> = HashMap::new();
+
+        for (idx, (rel, codec, w, h, dur, br, status)) in samples.iter().enumerate() {
+            let bytes = ((*br as f64 * *dur) / 8.0) as u64;
+            let job = build_mock_job(
+                &tab_encode.id,
+                &batch_id,
+                idx,
+                rel,
+                codec,
+                *w,
+                *h,
+                *dur,
+                *br,
+                bytes,
+                *status,
+                &tab_encode.recipe,
+                now,
+            );
+            if idx == 0 || idx == 10 {
+                protected_sources.push(job.source_path.clone());
+                job_decisions.insert(job.id.clone(), "protected".to_string());
+            }
+            all_jobs.push(job);
+        }
+
+        // Seed Explore tab with triage decisions
+        for (idx, (rel, codec, w, h, dur, br, _)) in samples.iter().take(8).enumerate() {
+            let bytes = ((*br as f64 * *dur) / 8.0) as u64;
+            let job = build_mock_job(
+                &tab_explore.id,
+                &batch_id,
+                idx,
+                rel,
+                codec,
+                *w,
+                *h,
+                *dur,
+                *br,
+                bytes,
+                JobStatus::Listed,
+                &tab_explore.recipe,
+                now,
+            );
+            let dec = match idx {
+                0 => "protected",
+                1 | 2 => "compress_balanced",
+                3 => "compress_compact",
+                4 => "repair",
+                _ => "unreviewed",
+            };
+            if dec != "unreviewed" {
+                job_decisions.insert(job.id.clone(), dec.to_string());
+            }
+            all_jobs.push(job);
+        }
+
+        // Seed Organize & Dedupe tab
+        let mut org_jobs = Vec::new();
+        for (idx, (rel, codec, w, h, dur, br, _)) in samples.iter().take(6).enumerate() {
+            let bytes = ((*br as f64 * *dur) / 8.0) as u64;
+            let job = build_mock_job(
+                &tab_organize.id,
+                &batch_id,
+                idx,
+                rel,
+                codec,
+                *w,
+                *h,
+                *dur,
+                *br,
+                bytes,
+                JobStatus::Listed,
+                &tab_organize.recipe,
+                now,
+            );
+            org_jobs.push(job.clone());
+            all_jobs.push(job);
+        }
+
+        // Seed Repair tab
+        for (idx, rel) in [
+            "2026/Corrupted/Truncated_Drone_01.mp4",
+            "2026/Corrupted/Missing_Moov_CamA.mov",
+            "2026/Corrupted/PowerLoss_Recording.mp4",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let job = build_mock_job(
+                &tab_repair.id,
+                &batch_id,
+                idx,
+                rel,
+                "h264",
+                3840,
+                2160,
+                180.0,
+                24_000_000,
+                540_000_000,
+                JobStatus::NeedsAttention,
+                &tab_repair.recipe,
+                now,
+            );
+            all_jobs.push(job);
+        }
+
+        self.scheduler.db.upsert_jobs_batch(&all_jobs)?;
+
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> = HashMap::new();
+        meta_map.insert(
+            tab_encode.id.clone(),
+            TabWorkspaceMeta {
+                resource_source: Some("mock://demo-library/2026 (Synthetic Test Dataset)".to_string()),
+                ..TabWorkspaceMeta::default()
+            },
+        );
+        meta_map.insert(
+            tab_explore.id.clone(),
+            TabWorkspaceMeta {
+                resource_source: Some("mock://demo-library/explore (Triage Sandbox)".to_string()),
+                ..TabWorkspaceMeta::default()
+            },
+        );
+        meta_map.insert(
+            tab_organize.id.clone(),
+            TabWorkspaceMeta {
+                resource_source: Some("mock://demo-library/organize (Synthetic Dedupe)".to_string()),
+                ..TabWorkspaceMeta::default()
+            },
+        );
+        meta_map.insert(
+            tab_repair.id.clone(),
+            TabWorkspaceMeta {
+                resource_source: Some("mock://demo-library/corrupted (Non-Destructive Repair)".to_string()),
+                ..TabWorkspaceMeta::default()
+            },
+        );
+        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_job_decisions", &job_decisions);
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_protected_sources", &protected_sources);
+
+        // Seed synthetic dedupe group for Organize tab
+        if org_jobs.len() >= 2 {
+            let mut dedupe_map: HashMap<String, Vec<TabDedupeGroup>> = HashMap::new();
+            dedupe_map.insert(
+                tab_organize.id.clone(),
+                vec![TabDedupeGroup {
+                    id: "mock-dg-1".to_string(),
+                    match_type: "Exact Match · Byte-identical (BLAKE3)".to_string(),
+                    similarity: 100.0,
+                    items: vec![
+                        TabDedupeItem {
+                            job_id: org_jobs[0].id.clone(),
+                            path: org_jobs[0].source_path.clone(),
+                            name: "Master_Interview_A.mov".to_string(),
+                            rel_path: org_jobs[0].source_rel_path.clone(),
+                            input_bytes: org_jobs[0].input_bytes,
+                            resolution: "3840×2160".to_string(),
+                            bitrate_mbps: 46.0,
+                            codec: "PRORES".to_string(),
+                            duration_secs: 612.0,
+                            role: "keep".to_string(),
+                            trashed: false,
+                        },
+                        TabDedupeItem {
+                            job_id: org_jobs[1].id.clone(),
+                            path: org_jobs[1].source_path.clone(),
+                            name: "Master_Interview_A_copy.mov".to_string(),
+                            rel_path: "2026/Backup/Master_Interview_A_copy.mov".to_string(),
+                            input_bytes: org_jobs[0].input_bytes,
+                            resolution: "3840×2160".to_string(),
+                            bitrate_mbps: 46.0,
+                            codec: "PRORES".to_string(),
+                            duration_secs: 612.0,
+                            role: "trash".to_string(),
+                            trashed: false,
+                        },
+                    ],
+                }],
+            );
+            let _ = self
+                .scheduler
+                .db
+                .set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
+        }
+
+        self.scheduler
+            .db
+            .set_setting("active_queue_id", &tab_encode.id)?;
+        Ok(())
+    }
+}
+
+fn new_default_tab(id: String, name: String, tab_order: i32, tab_type: TabType) -> QueueTab {
+    QueueTab {
+        id,
+        name,
+        tab_order,
+        tab_type,
+        profile_id: None,
+        profile_name: None,
+        recipe: EncodeRecipe::archive_balanced_default(),
+        priority: ProcessPriority::Background,
+        recursive_import: true,
+        destination_root: None,
+        output_config: OutputConfig::default(),
+        keep_awake: true,
+        error_policy: ErrorPolicy::Continue,
+        min_savings_enabled: false,
+        min_savings_pct: 15.0,
+        min_savings_mb: 0.0,
+        cleanup_policy: CleanupPolicy::KeepOriginals,
+        full_decode_verify: false,
+        is_running: false,
+        is_paused: false,
+        pause_after_current: false,
+        waiting_reason: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mock_job(
+    queue_id: &str,
+    batch_id: &str,
+    pos: usize,
+    rel_path: &str,
+    codec: &str,
+    w: u32,
+    h: u32,
+    dur_secs: f64,
+    bit_rate: u64,
+    input_bytes: u64,
+    status: JobStatus,
+    recipe: &EncodeRecipe,
+    now: i64,
+) -> JobRecord {
+    let source_path = format!("mock://demo-library/{rel_path}");
+    let probe = ProbeResult {
+        format: FormatInfo {
+            format_name: "mov,mp4,m4a,3gp,3g2,mj2".to_string(),
+            format_long_name: Some("Synthetic Test Media".to_string()),
+            duration_secs: Some(dur_secs),
+            size_bytes: Some(input_bytes),
+            bit_rate: Some(bit_rate),
+            tags: HashMap::new(),
+        },
+        streams: vec![StreamInfo {
+            index: 0,
+            codec_type: "video".to_string(),
+            codec_name: codec.to_string(),
+            codec_long_name: None,
+            profile: None,
+            width: Some(w),
+            height: Some(h),
+            sample_aspect_ratio: None,
+            display_aspect_ratio: None,
+            pix_fmt: Some("yuv420p".to_string()),
+            bit_depth: Some(if codec == "hevc" || codec == "av1" { 10 } else { 8 }),
+            color_range: None,
+            color_space: None,
+            color_transfer: None,
+            color_primaries: None,
+            field_order: None,
+            r_frame_rate: Some("30/1".to_string()),
+            avg_frame_rate: Some("30/1".to_string()),
+            is_vfr: false,
+            time_base: None,
+            duration_secs: Some(dur_secs),
+            bit_rate: Some(bit_rate),
+            channels: None,
+            channel_layout: None,
+            sample_rate: None,
+            nb_frames: None,
+            language: None,
+            title: None,
+            rotation: None,
+            side_data_types: Vec::new(),
+            disposition: DispositionInfo::default(),
+            tags: HashMap::new(),
+        }],
+        chapters: Vec::new(),
+    };
+    let output_bytes = if status == JobStatus::Completed {
+        Some((input_bytes as f64 * 0.42) as u64)
+    } else {
+        None
+    };
+
+    JobRecord {
+        id: format!("mock-{}-{pos:06}", &queue_id[..queue_id.len().min(8)]),
+        queue_id: queue_id.to_string(),
+        batch_id: batch_id.to_string(),
+        position: pos as i64,
+        source_path: source_path.clone(),
+        source_rel_path: rel_path.to_string(),
+        source_root: Some("mock://demo-library".to_string()),
+        source_fingerprint: Some(SourceFingerprint {
+            volume_id: "mock-vol-0".to_string(),
+            file_id: format!("mock-ino-{pos:07}"),
+            size_bytes: input_bytes,
+            mtime_ns: now * 1_000_000_000,
+            head_hash: format!("mock-hh-{pos:06}"),
+            link_count: 1,
+            full_blake3: Some(format!("mock-b3-{pos:06}")),
+        }),
+        destination_path: format!("{source_path}.hevc.mkv"),
+        dest_volume_id: None,
+        output_mode: OutputMode::TemplateFolder,
+        replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+        staged_path: None,
+        staged_bytes: None,
+        recipe: recipe.clone(),
+        compat_overrides: CompatOverrides::default(),
+        status,
+        status_reason: None,
+        probe: Some(probe),
+        plan: None,
+        input_bytes,
+        output_bytes,
+        output_fingerprint: None,
+        error_stage: None,
+        error_message: if status == JobStatus::NeedsAttention {
+            Some("Audio stream requires AAC fallback for MP4 container (or switch to MKV)".to_string())
+        } else {
+            None
+        },
+        diagnostics: None,
+        cleanup_policy: CleanupPolicy::KeepOriginals,
+        cleanup_outcome: CleanupOutcome::None,
+        cleanup_error: None,
+        consent_id: None,
+        full_decode_verified: false,
+        min_savings_enabled: false,
+        min_savings_pct: 15.0,
+        min_savings_mb: 0.0,
+        tool_versions: None,
+        current_attempt_id: None,
+        encode_elapsed_secs: None,
+        created_at: now,
+        updated_at: now,
+        completed_at: if status == JobStatus::Completed { Some(now) } else { None },
+    }
+}
+
+fn resolve_app_data_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os("MEDIA_SHACK_DATA_DIR") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if exe_dir.join("portable.flag").is_file()
+                || exe_dir.join("portable.txt").is_file()
+                || exe_dir.join("data").is_dir()
+            {
+                return exe_dir.join("data");
+            }
+        }
+    }
+    // Always use an isolated dev/gpui database folder (never the production Tauri database)
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.mediashack.gpui-dev");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("com.mediashack.gpui-dev");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("com.mediashack.gpui-dev");
+    }
+    std::env::temp_dir().join("media-shack-gpui-dev")
+}

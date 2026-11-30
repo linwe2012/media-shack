@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 APP_NAME="Media Shack.app"
-BUNDLE_PATH="$ROOT_DIR/src-tauri/target/release/bundle/macos/$APP_NAME"
+BUNDLE_PATH="$ROOT_DIR/target/release/bundle/macos/$APP_NAME"
 INSTALL_PATH="/Applications/$APP_NAME"
 
 CURRENT_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
