@@ -4534,8 +4534,6 @@ export function startApp() {
       skipBtn.classList.toggle("hidden", alreadyHevc.length === 0);
       if (alreadyHevc.length > 0) skipBtn.textContent = `Remove ${alreadyHevc.length} HEVC/AV1`;
 
-      const hasEncoding = loadedJobs.some((j) => j.status === "encoding");
-      $("btn-live-monitor").classList.toggle("hidden", !hasEncoding);
       const hasRetryable = loadedJobs.some((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
       const hasFinished = loadedJobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status));
       $("btn-retry-failed").classList.toggle("hidden", !hasRetryable);
@@ -4603,9 +4601,6 @@ export function startApp() {
     const skipBtn = $("btn-triage-skip-hevc");
     skipBtn.classList.toggle("hidden", alreadyHevc.length === 0);
     if (alreadyHevc.length > 0) skipBtn.textContent = `Remove ${alreadyHevc.length} HEVC/AV1`;
-
-    const hasEncoding = allJobs.some((j) => j.status === "encoding");
-    $("btn-live-monitor").classList.toggle("hidden", !hasEncoding);
 
     const hasRetryable = allJobs.some((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
     const hasFinished = allJobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status));
@@ -4682,6 +4677,9 @@ export function startApp() {
       }
       if (job.source_path && !job.source_path.startsWith("mock://")) {
         actions.push({ id: "reveal-source", label: "Open in Finder", title: "Open in Finder", className: "btn btn-ghost btn-sm row-finder-btn" });
+        if (!["encoding", "verifying", "publishing"].includes(job.status)) {
+          overflowActions.push({ id: "reload-probe", label: "Reload ffprobe data", title: "Clear cached probe metadata and re-run ffprobe for this file", className: "btn btn-sm btn-secondary" });
+        }
       }
       if (!["probing", "encoding", "verifying", "publishing"].includes(job.status)) {
         actions.push({ id: "remove", label: "×", title: "Remove from file list (keeps file on disk)", className: "btn btn-ghost btn-sm row-remove-x" });
@@ -4837,6 +4835,7 @@ export function startApp() {
             if (action === "live") { openLivePreviewModal(id); return; }
             if (action === "show") { invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
             if (action === "reveal-source") { invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
+            if (action === "reload-probe") { void reloadFfprobeData({ jobIds: [id], label: jobFileName(job) }); return; }
             if (action === "requeue") { void requeueJobsWithCurrentSetup(q, [id]); return; }
             if (action === "replace-orig") { void replaceOriginalWithCompletedJob(job); return; }
             if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }); return; }
@@ -6000,107 +5999,31 @@ export function startApp() {
     return URL.createObjectURL(new Blob([toByteArray(bytes)], { type: imageMimeFromPath(mediaPath) }));
   }
 
-  async function openMediaPreviewModal(item) {
-    const path = item.source_path || item.path || "";
-    const name = item.name || (item.source_rel_path || path).split(/[\\/]/).pop() || "Media";
-    const isImg = isImagePath(path);
-    const dur = Math.max(1, Math.floor(item.duration_secs || item.probe?.format?.duration_secs || 60));
-    let seekT = Math.min(Math.floor(dur * 0.25), Math.max(0, dur - 1));
-    let activeBlobUrl = null;
+  function jobMediaStreamUrl(jobId: string): string {
+    const protoBase = navigator.userAgent.includes("Windows") ? "http://preview.localhost" : "preview://localhost";
+    return `${protoBase}/job/${encodeURIComponent(jobId)}`;
+  }
 
-    const wrap = document.createElement("div");
-    wrap.className = "sidebar-panel-stack";
-    wrap.innerHTML = `
-      <div class="inline-row" style="justify-content:space-between;font-size:12px;flex-wrap:wrap;gap:6px;">
-        <span class="mono muted truncate" style="max-width:460px;">${escapeHtml(path)}</span>
-        <span class="badge">${isImg ? "Image" : "Video"}${item.input_bytes ? " · " + fmtBytes(item.input_bytes) : ""}</span>
-      </div>
-      <div class="media-preview-stage" style="min-height:240px;">
-        <span id="mprev-status" class="muted" style="font-size:12px;">Loading preview…</span>
-        <img id="mprev-img" class="hidden" alt="${escapeHtml(name)}" />
-      </div>
-      ${isImg ? "" : `
-        <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-          <input type="range" id="mprev-seek" min="0" max="${dur}" step="1" value="${seekT}" style="flex:1;min-width:160px;" />
-          <span id="mprev-time" class="mono muted tabular-nums" style="font-size:11px;min-width:52px;">${fmtDuration(seekT)}</span>
-          <button type="button" class="btn btn-sm btn-secondary" data-jump="0.1">10%</button>
-          <button type="button" class="btn btn-sm btn-secondary" data-jump="0.5">50%</button>
-          <button type="button" class="btn btn-sm btn-secondary" data-jump="0.8">80%</button>
-        </div>
-      `}
-    `;
-
-    const imgEl = queryHtml(wrap, "#mprev-img");
-    const statusEl = queryHtml(wrap, "#mprev-status");
-
-    const loadFrame = async (tSec) => {
-      if (String(path || "").startsWith("mock://")) {
-        statusEl.textContent = "Synthetic mock video (virtual filesystem — no disk media to decode).";
-        statusEl.classList.remove("hidden");
-        return;
-      }
-      statusEl.textContent = "Loading preview…";
-      statusEl.classList.remove("hidden");
-      try {
-        let nextUrl;
-        if (isImg) {
-          nextUrl = await loadLocalImageUrl(path);
-        } else {
-          const bytes = await invoke<unknown>("get_comparison_frame", {
-            mediaPath: path,
-            timestampSecs: tSec,
-            fullResolution: false,
-          });
-          nextUrl = URL.createObjectURL(new Blob([toByteArray(bytes)], { type: "image/jpeg" }));
-        }
-        if (activeBlobUrl) URL.revokeObjectURL(activeBlobUrl);
-        activeBlobUrl = nextUrl;
-        imgEl.src = nextUrl;
-        imgEl.classList.remove("hidden");
-        statusEl.classList.add("hidden");
-      } catch (err) {
-        statusEl.textContent = `Preview unavailable: ${String(err)}`;
-        imgEl.classList.add("hidden");
-      }
-    };
-
-    if (!isImg) {
-      const seekInp = queryHtml(wrap, "#mprev-seek");
-      const timeLbl = queryHtml(wrap, "#mprev-time");
-      seekInp.oninput = (e) => {
-        seekT = Number(controlValue(e));
-        timeLbl.textContent = fmtDuration(seekT);
-      };
-      seekInp.onchange = () => loadFrame(seekT);
-      queryHtmlAll(wrap, "[data-jump]").forEach((b) => {
-        b.onclick = () => {
-          seekT = Math.max(0, Math.floor(dur * Number(b.getAttribute("data-jump"))));
-          seekInp.value = String(seekT);
-          timeLbl.textContent = fmtDuration(seekT);
-          loadFrame(seekT);
-        };
+  async function reloadFfprobeData(opts: { queueId?: string | null; jobIds?: string[]; label?: string }) {
+    try {
+      const count = await invoke<number>("reload_ffprobe_data", {
+        queueId: opts.queueId ?? null,
+        jobIds: opts.jobIds ?? null,
       });
+      if (count > 0) {
+        showToast(
+          opts.label
+            ? `Reloading ffprobe data for ${opts.label}…`
+            : `Reloading ffprobe data for ${count.toLocaleString()} item${count === 1 ? "" : "s"}…`,
+          "info"
+        );
+      } else {
+        showToast("No eligible local files to re-probe.", "info");
+      }
+      await refreshSnapshot();
+    } catch (err) {
+      showToast(`Failed to reload ffprobe data: ${String(err)}`, "warn");
     }
-
-    const buttons = [];
-    if (!isImg && path) {
-      buttons.push({
-        label: "Open in Default Player",
-        cls: "btn btn-secondary",
-        onClick: () => invoke("open_output_player", { path }),
-      });
-    }
-    buttons.push({
-      label: "Close",
-      cls: "btn btn-primary",
-      onClick: () => {
-        if (activeBlobUrl) URL.revokeObjectURL(activeBlobUrl);
-        closeModal();
-      },
-    });
-
-    openModalEl(`Preview · ${name}`, wrap, buttons, { wide: true });
-    loadFrame(seekT);
   }
 
   function renderJobTagsHtml(jobId: string, tags: string[], inline = false) {
@@ -6141,7 +6064,6 @@ export function startApp() {
               <div style="font-size:13px;font-weight:700;">${fmtBytes(j.input_bytes)}</div>
               <div class="muted" style="font-size:11px;">${escapeHtml(subLine)}</div>
             </div>
-            <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
           </div>
         </div>
       </article>
@@ -6233,14 +6155,6 @@ export function startApp() {
         if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
         renderOrganizeView(q, activeQueueJobs());
         renderActionBar();
-      };
-    });
-    queryHtmlAll(vitems, "[data-preview-job]").forEach((btn) => {
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const jid = btn.getAttribute("data-preview-job");
-        const j = (jid && (localJobById.get(jid) || buf.jobsById.get(jid))) || null;
-        if (j) openMediaPreviewModal(j);
       };
     });
     queryHtmlAll(vitems, "[data-org-job-card]").forEach((card) => {
@@ -6739,7 +6653,6 @@ export function startApp() {
                           <div style="font-size:12px;font-weight:600;">${fmtBytes(it.input_bytes)}</div>
                           <div class="muted" style="font-size:10.5px;">${escapeHtml(it.resolution)} · ${it.bitrate_mbps} Mbps</div>
                         </div>
-                        ${j ? `<button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>` : ""}
                       </div>
                     </div>
                   `;
@@ -6893,7 +6806,6 @@ export function startApp() {
                       <div class="mono muted truncate" style="font-size:11px;margin-top:2px;">${escapeHtml(h.path)} @ ${fmtDuration(h.timestamp_secs || 0)}</div>
                     </div>
                     <div class="inline-row" style="gap:6px;">
-                      ${matchedJob ? `<button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(matchedJob.id)}">Preview</button>` : ""}
                       ${matchedJob && suggested ? `<button type="button" class="btn btn-sm btn-primary" data-apply-wm-tag="${escapeHtml(matchedJob.id)}::${escapeHtml(suggested)}">Tag "${escapeHtml(suggested)}"</button>` : ""}
                     </div>
                   </div>
@@ -6922,7 +6834,7 @@ export function startApp() {
             const visibleWmJobs = wmSourceJobs.slice(wmPage.start, wmPage.end);
             return `${wmPage.html}<div class="sidebar-panel-stack" style="gap:6px;margin-top:8px;">
             ${visibleWmJobs.map((j) => `
-              <div class="inline-row" style="justify-content:space-between;padding:8px 10px;border-radius:9px;background:var(--surface-2);border:1px solid var(--border);gap:10px;">
+              <div class="inline-row" data-org-job-card="${escapeHtml(j.id)}" style="justify-content:space-between;padding:8px 10px;border-radius:9px;background:var(--surface-2);border:1px solid ${selectedJobId === j.id ? "var(--accent-border)" : "var(--border)"};gap:10px;cursor:pointer;">
                 <div class="min-w-0" style="flex:1;">
                   <div class="inline-row" style="gap:6px;">
                     <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} />
@@ -6930,7 +6842,6 @@ export function startApp() {
                   </div>
                   ${renderJobTagsHtml(j.id, ov.job_tags?.[j.id] || [])}
                 </div>
-                <button type="button" class="btn btn-sm btn-secondary" data-preview-job="${escapeHtml(j.id)}">Preview</button>
               </div>
             `).join("")}
           </div>${wmPage.html}${wmSentinelHtml}`;
@@ -7111,12 +7022,17 @@ export function startApp() {
       };
     });
 
-    // Wire preview buttons (both images and videos)
+    // Select job and show inline preview in sidebar (no popup modal)
     queryHtmlAll(el, "[data-preview-job]").forEach((btn) => {
       btn.onclick = (ev) => {
         ev.stopPropagation();
-        const j = jobById.get(btn.getAttribute("data-preview-job"));
-        if (j) openMediaPreviewModal(j);
+        const jid = btn.getAttribute("data-preview-job");
+        if (jid) {
+          selectedJobId = jid;
+          sidebarMode = "job";
+          sidebarOpen = true;
+          renderSidebar();
+        }
       };
     });
 
@@ -7427,11 +7343,11 @@ export function startApp() {
     const jobs = activeQueueJobs();
 
     const labels = {
-      encode: ["Queue Setup", "Job Details"],
+      encode: ["Queue Setup", "Preview"],
       explore: ["Tab Resources", "Inspect & Decide"],
-      organize: ["Organize Rules", "Tags & Preview"],
+      organize: ["Organize Rules", "Preview & Tags"],
       repair: ["Repair Policy", "Diagnosis"],
-    }[mode] || ["Setup", "Details"];
+    }[mode] || ["Setup", "Preview"];
 
     $("sidebar-tab-setup").textContent = labels[0];
     $("sidebar-tab-job").textContent = labels[1];
@@ -7542,8 +7458,11 @@ export function startApp() {
       recoverable: isPublishRecoverableJob(job),
       outputBytes,
       ratio: fmtRatio(job.input_bytes, outputBytes),
-      preview: () => openSamplePreviewModal(job),
-      watchLive: () => openLivePreviewModal(job.id),
+      isImage: isImagePath(job.source_path),
+      isMock: String(job.source_path || "").startsWith("mock://"),
+      mediaUrl: jobMediaStreamUrl(job.id),
+      openExternal: () => { void invoke("open_output_player", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); },
+      reloadProbe: () => { void reloadFfprobeData({ jobIds: [job.id], label: jobFileName(job) }); },
       forward: () => openForwardModal([job.id], job.status === "needs_attention" ? "repair" : "explore", "selected file", job.status === "completed"),
       resolve: () => { void openResolveStagedModal(job.id); },
       reveal: () => { void invoke("reveal_staged_file", { jobId: job.id }).catch((error) => showToast(String(error), "warn")); },
@@ -7679,17 +7598,31 @@ export function startApp() {
 
     if (mode === "organize") {
       if (!j) {
-        el.innerHTML = `<div class="setup-card" style="text-align:center;padding:24px;"><span class="muted" style="font-size:12px;">Select a file in Organize to preview or edit tags.</span></div>`;
+        el.innerHTML = `<div class="setup-card" style="text-align:center;padding:24px;"><span class="muted" style="font-size:12px;">Select a file in Organize to play it inline or edit tags.</span></div>`;
         return;
       }
       const tags = (organizeOverview && organizeOverviewQueueId === q.id ? organizeOverview.job_tags?.[j.id] : []) || [];
+      const isImg = isImagePath(j.source_path);
+      const isMock = String(j.source_path || "").startsWith("mock://");
+      const mediaUrl = jobMediaStreamUrl(j.id);
+      const info = jobVideoInfo(j);
       el.innerHTML = `
         <div class="setup-card">
-          <span class="setup-kicker">Selected Resource</span>
-          <div style="font-size:13px;font-weight:700;">${escapeHtml(jobFileName(j))}</div>
+          <div class="setup-card-head">
+            <span class="setup-kicker">Preview</span>
+            ${!isMock ? `<button type="button" id="org-ins-reprobe" class="btn-link" title="Re-run ffprobe for this file">Reload ffprobe</button>` : ""}
+          </div>
+          <div id="org-inline-stage" class="inline-player-stage">
+            ${isMock
+              ? `<div class="inline-player-fallback"><span>Synthetic mock video (virtual filesystem — no disk media to play).</span></div>`
+              : isImg
+                ? `<img id="org-inline-img" src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(jobFileName(j))}" />`
+                : `<video id="org-inline-video" controls playsinline preload="metadata" src="${escapeHtml(mediaUrl)}"></video>`
+            }
+          </div>
+          <div style="font-size:13px;font-weight:700;word-break:break-all;">${escapeHtml(jobFileName(j))}</div>
           <div class="mono muted" style="font-size:11px;word-break:break-all;">${escapeHtml(j.source_path)}</div>
-          <div class="muted tabular-nums" style="font-size:11.5px;">${fmtBytes(j.input_bytes)} · ${isImagePath(j.source_path) ? "Image" : `${jobVideoInfo(j).res} · ${jobVideoInfo(j).dur}`}</div>
-          <button type="button" id="org-ins-preview" class="btn btn-sm btn-primary">Preview ${isImagePath(j.source_path) ? "Image" : "Video"}</button>
+          <div class="muted tabular-nums" style="font-size:11.5px;">${fmtBytes(j.input_bytes)} · ${isImg ? "Image" : `${escapeHtml(info.res)} · ${fmtDuration(info.dur)}`}</div>
         </div>
         <div class="setup-card">
           <span class="setup-kicker">Tags (${tags.length})</span>
@@ -7702,7 +7635,20 @@ export function startApp() {
           </div>
         </div>
       `;
-      queryHtml(el, "#org-ins-preview").onclick = () => openMediaPreviewModal(j);
+      const vid = queryHtml(el, "#org-inline-video");
+      if (vid) {
+        vid.onerror = () => {
+          const stage = queryHtml(el, "#org-inline-stage");
+          if (!stage) return;
+          stage.innerHTML = `<div class="inline-player-fallback"><span>This container/codec isn't natively playable in the embedded player.</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
+          queryHtml(stage, "#org-inline-ext")?.addEventListener("click", () => {
+            void invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
+          });
+        };
+      }
+      queryHtml(el, "#org-ins-reprobe")?.addEventListener("click", () => {
+        void reloadFfprobeData({ jobIds: [j.id], label: jobFileName(j) });
+      });
       queryHtmlAll(el, "[data-ins-untag]").forEach((b) => {
         b.onclick = async () => {
           await invoke("tab_untag_resource", { jobId: j.id, tagName: b.getAttribute("data-ins-untag") });
@@ -8655,7 +8601,7 @@ export function startApp() {
     });
     const wrap = document.createElement("div");
     const errHtml = rep.blocking_errors?.length
-      ? `<div class="banner-card warn" style="border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.08);margin-bottom:10px;"><div><strong>Blocking Preflight Issues:</strong><ul style="margin:4px 0 0 18px;padding:0;font-size:12px;">${rep.blocking_errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul></div></div>`
+      ? `<div class="banner-card warn" style="border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.08);margin-bottom:10px;"><div style="flex:1;min-width:0;"><strong>Blocking Preflight Issues:</strong><ul style="margin:4px 0 0 18px;padding:0;font-size:12px;">${rep.blocking_errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul></div><button type="button" id="pf-reload-ffprobe" class="btn btn-sm btn-secondary" style="flex-shrink:0;">Reload ffprobe data</button></div>`
       : "";
     const warnHtml = rep.warnings?.length
       ? `<div class="banner-card warn" style="margin-bottom:10px;"><div><strong>Filesystem &amp; Safety Advisories:</strong><ul style="margin:4px 0 0 18px;padding:0;font-size:12px;">${rep.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div></div>`
@@ -8681,7 +8627,14 @@ export function startApp() {
         </div>
       ` : `<p class="muted">No pending files in this tab yet.</p>`}
     `;
-    openModalEl("Preflight & Output Path Preview", wrap, [{ label: "Close", cls: "btn btn-primary", onClick: closeModal }], { wide: true });
+    queryHtml(wrap, "#pf-reload-ffprobe")?.addEventListener("click", () => {
+      closeModal();
+      void reloadFfprobeData({ queueId: q.id });
+    });
+    openModalEl("Preflight & Output Path Preview", wrap, [
+      { label: "Reload ffprobe data", cls: "btn btn-secondary", onClick: () => { closeModal(); void reloadFfprobeData({ queueId: q.id }); } },
+      { label: "Close", cls: "btn btn-primary", onClick: closeModal },
+    ], { wide: true });
   }
 
   async function openStagedCompareModal(info: StagedOutputInfo) {
@@ -9205,6 +9158,19 @@ export function startApp() {
     settingsTabOpen = true;
     renderTabs();
   });
+  window.addEventListener("ms-reload-ffprobe", (e) => {
+    const detail = (e as CustomEvent<{ scope?: string }>).detail || {};
+    const q = activeQueue();
+    if (detail.scope === "selected") {
+      const jobs = activeQueueJobs();
+      const target = jobs.find((x) => x.id === selectedJobId) || jobs[0];
+      if (!target) { showToast("No video selected.", "info"); return; }
+      void reloadFfprobeData({ jobIds: [target.id], label: jobFileName(target) });
+    } else {
+      if (!q) { showToast("No active tab.", "info"); return; }
+      void reloadFfprobeData({ queueId: q.id });
+    }
+  });
   window.addEventListener("ms-dev-create-mock-organize-50k", async (e) => {
     const detail = (e as CustomEvent<{ count?: number }>).detail || {};
     const count = Number(detail.count || 50000);
@@ -9410,10 +9376,6 @@ export function startApp() {
 
   $<HTMLButtonElement>("btn-pause-after").onclick = () => invoke("pause_after_current", { queueId: activeQueue().id });
   $<HTMLButtonElement>("btn-cancel-current").onclick = () => invoke("cancel_current_file", { jobId: null });
-  $<HTMLButtonElement>("btn-live-monitor").onclick = () => {
-    const enc = activeQueueJobs().find((j) => j.status === "encoding");
-    if (enc) openLivePreviewModal(enc.id);
-  };
   $<HTMLButtonElement>("btn-reset-col-sort")?.addEventListener("click", () => {
     encodeSort = { col: null, dir: "desc" };
     renderQueueList(activeQueue(), activeQueueJobs());

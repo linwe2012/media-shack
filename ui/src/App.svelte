@@ -221,10 +221,6 @@
                   <button id="btn-desel-all" class="btn btn-sm btn-ghost hidden" type="button">Clear Selection</button>
                   <button id="btn-reset-col-sort" class="btn btn-sm btn-ghost hidden" type="button" title="Restore original queue order">Reset Sort</button>
                   <button id="btn-triage-skip-hevc" class="btn btn-sm btn-warn-outline hidden" type="button">Skip already-HEVC</button>
-                  <button id="btn-live-monitor" class="btn btn-sm btn-secondary hidden" type="button">
-                    <span class="dot pulse"></span>
-                    <span>Live Preview</span>
-                  </button>
                   <button id="btn-retry-failed" class="btn btn-ghost btn-sm hidden" type="button">Retry failed</button>
                   <button id="btn-clear-completed" class="btn btn-ghost btn-sm hidden" type="button">Remove finished</button>
                 </div>

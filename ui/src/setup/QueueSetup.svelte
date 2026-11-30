@@ -355,7 +355,17 @@
     <div id="out-preflight-box" class="out-preflight-box">
       <div class="setup-row-between" style="gap:6px;">
         <span id="lbl-preflight-status" class="badge" style="font-size:10px;">Preflight ready</span>
-        <button id="btn-preflight-preview" onclick={() => run(() => setup?.previewPaths())} class="btn-link" type="button" style="font-size:11px;">Preview paths…</button>
+        <div class="inline-row" style="gap:6px;">
+          <button id="btn-preflight-preview" onclick={() => run(() => setup?.previewPaths())} class="btn-link" type="button" style="font-size:11px;">Preview paths…</button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost qp-row-menu-trigger"
+            style="height:20px;min-width:22px;padding:0 4px;font-size:12px;"
+            title="Reload ffprobe data for this tab"
+            aria-label="Reload ffprobe data for this tab"
+            onclick={() => window.dispatchEvent(new CustomEvent('ms-reload-ffprobe', { detail: { scope: 'tab' } }))}
+          >⋯</button>
+        </div>
       </div>
       <div id="lbl-out-preview-sample" class="mono muted truncate" style="font-size:10.5px;margin-top:4px;">—</div>
     </div>

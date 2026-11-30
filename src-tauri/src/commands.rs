@@ -243,6 +243,68 @@ pub fn resume_pending_probes(app: tauri::AppHandle, state: State<'_, AppState>) 
     Ok(enqueue_background_probes(app, state.scheduler.clone(), all_jobs, 0))
 }
 
+#[tauri::command]
+pub fn reload_ffprobe_data(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    queue_id: Option<String>,
+    job_ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let _ = state.scheduler.refresh_tools(true);
+    let all_jobs = state.scheduler.db.list_all_jobs()?;
+    let id_filter: Option<HashSet<String>> = job_ids
+        .filter(|v| !v.is_empty())
+        .map(|v| v.into_iter().collect());
+    let now = Utc::now().timestamp();
+    let mut targets = Vec::new();
+
+    for mut j in all_jobs {
+        if let Some(ref ids) = id_filter {
+            if !ids.contains(&j.id) {
+                continue;
+            }
+        } else if let Some(ref qid) = queue_id {
+            if &j.queue_id != qid {
+                continue;
+            }
+        }
+        if matches!(
+            j.status,
+            JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+        ) {
+            continue;
+        }
+        if j.source_path.starts_with("mock://") {
+            continue;
+        }
+        j.probe = None;
+        j.plan = None;
+        if matches!(
+            j.error_stage.as_deref(),
+            Some("probe" | "preflight")
+        ) || matches!(j.status, JobStatus::NeedsAttention | JobStatus::Failed)
+        {
+            j.error_stage = None;
+            j.error_message = None;
+            j.status = JobStatus::Listed;
+        }
+        j.status_reason = Some("Computing media stats…".to_string());
+        j.updated_at = now;
+        let _ = state.scheduler.db.upsert_job(&j);
+        targets.push(j);
+    }
+
+    if !targets.is_empty() {
+        let _ = app.emit("snapshot_changed", ());
+    }
+    Ok(enqueue_background_probes(
+        app,
+        state.scheduler.clone(),
+        targets,
+        0,
+    ))
+}
+
 pub struct AppState {
     pub scheduler: Arc<Scheduler>,
     pub task_manager: Arc<crate::tasks::TaskManager>,

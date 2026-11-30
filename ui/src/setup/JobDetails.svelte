@@ -5,12 +5,57 @@
   const detail = $derived(chromeState.jobDetails);
   const job = $derived(detail?.job);
   const editable = ['queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
+
+  let mediaError = $state(false);
+  let lastJobId = $state<string | null>(null);
+
+  $effect(() => {
+    const jid = job?.id ?? null;
+    if (jid !== lastJobId) {
+      lastJobId = jid;
+      mediaError = false;
+    }
+  });
 </script>
 
 <div id="side-panel-content" class="sidebar-panel-stack hidden">
   {#if detail && job}
     <div class="setup-card">
-      <span class="setup-kicker">Selected Job</span>
+      <div class="setup-card-head">
+        <span class="setup-kicker">Preview</span>
+        {#if !detail.isMock}
+          <button type="button" class="btn-link" onclick={detail.reloadProbe} title="Re-run ffprobe for this file">Reload ffprobe</button>
+        {/if}
+      </div>
+
+      <div class="inline-player-stage">
+        {#if detail.isMock}
+          <div class="inline-player-fallback">
+            <span>Synthetic mock video (virtual filesystem — no disk media to play).</span>
+          </div>
+        {:else if detail.isImage}
+          {#key job.id}
+            <img src={detail.mediaUrl} alt={detail.name} onerror={() => { mediaError = true; }} />
+          {/key}
+        {:else if mediaError}
+          <div class="inline-player-fallback">
+            <span>This container/codec isn't natively playable in the embedded player.</span>
+            <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
+          </div>
+        {:else}
+          {#key job.id}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video
+              controls
+              playsinline
+              preload="metadata"
+              src={detail.mediaUrl}
+              onerror={() => { mediaError = true; }}
+            ></video>
+          {/key}
+        {/if}
+      </div>
+
       <div style="font-size:12.5px;font-weight:600;word-break:break-all;">{detail.name}</div>
       <div class="muted tabular-nums" style:font-size="11px">
         {formatBytes(job.input_bytes)} · {formatDuration(detail.duration)} · {detail.codec}{detail.bitrateMbps > 0 ? ` ${detail.bitrateMbps} Mbps` : ''}
@@ -21,12 +66,7 @@
         </div>
       {/if}
       <div class="inline-row" style:gap="6px">
-        <button type="button" id="jd-preview" class="accent-pill-btn" style:flex="1" onclick={detail.preview}>Preview 15s</button>
-        {#if job.status === 'encoding'}
-          <button type="button" id="jd-live" class="btn btn-sm btn-secondary" style:flex="1" onclick={detail.watchLive}>Live View</button>
-        {:else}
-          <button type="button" id="jd-fwd" class="btn btn-sm btn-secondary" style:flex="1" onclick={detail.forward}>Forward →</button>
-        {/if}
+        <button type="button" id="jd-fwd" class="btn btn-sm btn-secondary" style:flex="1" onclick={detail.forward}>Forward →</button>
       </div>
     </div>
 
@@ -87,6 +127,6 @@
       </div>
     {/if}
   {:else}
-    <div class="setup-card" style="text-align:center;padding:24px;"><span class="muted" style:font-size="12px">Select a file to inspect its stream plan, output path, and FFmpeg command.</span></div>
+    <div class="setup-card" style="text-align:center;padding:24px;"><span class="muted" style:font-size="12px">Select a video to play it inline and inspect its stream plan, output path, and FFmpeg command.</span></div>
   {/if}
 </div>

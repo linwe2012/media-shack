@@ -23,41 +23,87 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_decorum::init())
         .register_uri_scheme_protocol("preview", |ctx, req| {
-            // Serve sample media files strictly from the app's preview directory with full HTTP Range support
+            use std::io::{Read, Seek, SeekFrom};
+            // Serve either:
+            //  1. `job/<job_id>` — registered source media file for inline playback (streaming HTTP Range)
+            //  2. `<filename>`   — sample media files strictly from the app's preview directory
             let state = ctx.app_handle().state::<AppState>();
-            let preview_root = state.scheduler.previews.preview_dir.clone();
             let raw_path = req.uri().path().trim_start_matches('/');
             let decoded = percent_decode(raw_path);
-            let candidate = preview_root.join(decoded);
-            if let (Ok(root_c), Ok(cand_c)) = (preview_root.canonicalize(), candidate.canonicalize()) {
-                if cand_c.starts_with(&root_c) && cand_c.is_file() {
-                    if let Ok(bytes) = std::fs::read(&cand_c) {
-                        let total_len = bytes.len();
-                        let mime = match cand_c.extension().and_then(|e| e.to_str()) {
+            let target_file: Option<PathBuf> = if let Some(job_id) = decoded.strip_prefix("job/") {
+                let jid = job_id.split('/').next().unwrap_or("");
+                state
+                    .scheduler
+                    .db
+                    .get_job(jid)
+                    .ok()
+                    .flatten()
+                    .map(|j| PathBuf::from(j.source_path))
+                    .filter(|p| p.is_file())
+            } else {
+                let preview_root = state.scheduler.previews.preview_dir.clone();
+                let candidate = preview_root.join(&decoded);
+                match (preview_root.canonicalize(), candidate.canonicalize()) {
+                    (Ok(root_c), Ok(cand_c)) if cand_c.starts_with(&root_c) && cand_c.is_file() => {
+                        Some(cand_c)
+                    }
+                    _ => None,
+                }
+            };
+
+            if let Some(file_path) = target_file {
+                if let Ok(mut file) = std::fs::File::open(&file_path) {
+                    if let Ok(meta) = file.metadata() {
+                        let total_len = meta.len() as usize;
+                        let ext = file_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase());
+                        let mime = match ext.as_deref() {
                             Some("mkv") => "video/x-matroska",
+                            Some("mov") => "video/quicktime",
+                            Some("webm") => "video/webm",
+                            Some("avi") => "video/x-msvideo",
                             Some("jpg") | Some("jpeg") => "image/jpeg",
+                            Some("png") => "image/png",
+                            Some("webp") => "image/webp",
+                            Some("gif") => "image/gif",
                             _ => "video/mp4",
                         };
                         if let Some(range_hdr) = req.headers().get("range").and_then(|v| v.to_str().ok()) {
-                            if let Some((start, end)) = parse_byte_range(range_hdr, total_len) {
-                                let slice = bytes[start..=end].to_vec();
-                                return tauri::http::Response::builder()
-                                    .status(206)
-                                    .header("Content-Type", mime)
-                                    .header("Accept-Ranges", "bytes")
-                                    .header("Content-Range", format!("bytes {start}-{end}/{total_len}"))
-                                    .header("Content-Length", slice.len().to_string())
-                                    .body(slice)
-                                    .unwrap();
+                            if let Some((start, raw_end)) = parse_byte_range(range_hdr, total_len) {
+                                // Cap single streaming chunk to 2 MiB so large 4K files seek instantly
+                                let max_chunk = 2 * 1024 * 1024;
+                                let end = raw_end.min(start.saturating_add(max_chunk - 1)).min(total_len.saturating_sub(1));
+                                let len = end.saturating_sub(start) + 1;
+                                if file.seek(SeekFrom::Start(start as u64)).is_ok() {
+                                    let mut buf = Vec::with_capacity(len);
+                                    if (&mut file).take(len as u64).read_to_end(&mut buf).is_ok() {
+                                        let actual_end = start + buf.len().saturating_sub(1);
+                                        return tauri::http::Response::builder()
+                                            .status(206)
+                                            .header("Content-Type", mime)
+                                            .header("Accept-Ranges", "bytes")
+                                            .header("Content-Range", format!("bytes {start}-{actual_end}/{total_len}"))
+                                            .header("Content-Length", buf.len().to_string())
+                                            .body(buf)
+                                            .unwrap();
+                                    }
+                                }
                             }
                         }
-                        return tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", mime)
-                            .header("Accept-Ranges", "bytes")
-                            .header("Content-Length", total_len.to_string())
-                            .body(bytes)
-                            .unwrap();
+                        // For non-Range requests on large files, stream first 16 MiB or full small file
+                        let cap = total_len.min(16 * 1024 * 1024);
+                        let mut buf = Vec::with_capacity(cap);
+                        if (&mut file).take(cap as u64).read_to_end(&mut buf).is_ok() {
+                            return tauri::http::Response::builder()
+                                .status(200)
+                                .header("Content-Type", mime)
+                                .header("Accept-Ranges", "bytes")
+                                .header("Content-Length", buf.len().to_string())
+                                .body(buf)
+                                .unwrap();
+                        }
                     }
                 }
             }
@@ -196,6 +242,7 @@ pub fn run() {
             commands::cancel_import_scan,
             commands::commit_staged_import,
             commands::resume_pending_probes,
+            commands::reload_ffprobe_data,
             commands::update_pending_job,
             commands::reorder_jobs,
             commands::remove_pending_jobs,

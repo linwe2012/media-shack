@@ -40,8 +40,11 @@ export interface JobDetailsView {
   recoverable: boolean;
   outputBytes: number;
   ratio: string;
-  preview: () => void;
-  watchLive: () => void;
+  isImage: boolean;
+  isMock: boolean;
+  mediaUrl: string;
+  openExternal: () => void;
+  reloadProbe: () => void;
   forward: () => void;
   resolve: () => void;
   reveal: () => void;

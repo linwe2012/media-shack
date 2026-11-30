@@ -1445,6 +1445,109 @@ impl Backend {
             .set_setting("active_queue_id", &tab_encode.id)?;
         Ok(())
     }
+
+    pub fn extract_inline_preview_frame(
+        &self,
+        source_path: &str,
+        timestamp_secs: f64,
+    ) -> Result<PathBuf, String> {
+        if source_path.starts_with("mock://") {
+            return Err("Synthetic mock video (virtual filesystem — no disk media to play).".to_string());
+        }
+        let src = Path::new(source_path);
+        if !src.is_file() {
+            return Err("Source file not found on disk.".to_string());
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif") {
+            return Ok(src.to_path_buf());
+        }
+        let ffmpeg_bin = self
+            .scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        source_path.hash(&mut h);
+        let ds = (timestamp_secs.max(0.0) * 10.0).round() as u64;
+        let cache_dir = std::env::temp_dir().join("media_shack_gpui_preview");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let out_path = cache_dir.join(format!("{:016x}_{ds}.jpg", h.finish()));
+        if out_path.is_file() && std::fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false) {
+            return Ok(out_path);
+        }
+        let out = std::process::Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                &format!("{:.2}", timestamp_secs.max(0.0)),
+                "-i",
+                source_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=640:-2",
+                "-q:v",
+                "5",
+            ])
+            .arg(&out_path)
+            .output()
+            .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
+        if !out.status.success() || !out_path.is_file() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Unable to decode video frame.".to_string()
+            } else {
+                stderr
+            });
+        }
+        Ok(out_path)
+    }
+
+    pub fn open_in_default_player(&self, source_path: &str) -> Result<(), String> {
+        if source_path.starts_with("mock://") {
+            return Err("Mock video has no file on disk.".to_string());
+        }
+        media_shack_core::platform::open_in_default_player(Path::new(source_path))
+    }
+
+    pub fn reload_ffprobe_for_job(&self, job_id: &str) -> Result<(), String> {
+        let _ = self.scheduler.refresh_tools(true);
+        let Some(mut job) = self.scheduler.db.get_job(job_id)? else {
+            return Err("Job not found.".to_string());
+        };
+        if job.source_path.starts_with("mock://") {
+            return Err("Cannot probe synthetic mock video.".to_string());
+        }
+        let ffprobe_bin = self
+            .scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+            .ok_or_else(|| "ffprobe is not configured.".to_string())?;
+        let probe = media_shack_core::planner::probe_file(&ffprobe_bin, Path::new(&job.source_path))?;
+        job.probe = Some(probe);
+        job.error_stage = None;
+        job.error_message = None;
+        job.updated_at = chrono::Utc::now().timestamp();
+        self.scheduler.db.upsert_job(&job)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
 }
 
 fn new_default_tab(id: String, name: String, tab_order: i32, tab_type: TabType) -> QueueTab {
