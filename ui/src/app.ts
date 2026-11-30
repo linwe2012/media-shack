@@ -1601,12 +1601,19 @@ export function startApp() {
       chromeState.probeProgress = null;
       return;
     }
-    const total = Math.max(jobs.length, progress?.total ?? 0);
-    const done = Math.max(0, total - pending, progress && progress.total >= total ? progress.done : 0);
+    // Always trust backend progress counts when active: for paged tabs (>500 items),
+    // `jobs` only holds the first 200 rows so `pending` drops to 0 while files 201..N
+    // are still being probed, which previously pinned the bar at N/N (100%).
+    const hasBackendProgress = Boolean(progress && progress.total > 0);
+    const total = hasBackendProgress ? progress!.total : jobs.length;
+    const done = hasBackendProgress
+      ? Math.min(total, Math.max(0, progress!.done))
+      : Math.max(0, total - pending);
+    const pct = total > 0 ? Math.min(99, Math.floor((100 * done) / total)) : 0;
     chromeState.probeProgress = {
       label: `Stats ${done.toLocaleString()}/${total.toLocaleString()}`,
       file: progress?.current_file ? `· ${progress.current_file}` : "",
-      percent: Math.min(100, Math.round(100 * done / total)),
+      percent: done >= total ? 100 : pct,
     };
   }
 
