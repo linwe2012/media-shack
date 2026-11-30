@@ -55,8 +55,8 @@
   let activeFilters = $state(untrack(() => props.activeFilters));
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
-  let virtualTopPx = $state(untrack(() => props.virtualTopPx ?? 0));
-  let virtualBottomPx = $state(untrack(() => props.virtualBottomPx ?? 0));
+  let virtualTotalPx = $state(untrack(() => props.virtualTotalPx ?? 0));
+  let virtualOffsetPx = $state(untrack(() => props.virtualOffsetPx ?? 0));
   let openMenuRowId = $state<string | null>(null);
   let masterInput: HTMLInputElement;
   let tableElement: HTMLTableElement;
@@ -81,8 +81,8 @@
     activeFilters = next.activeFilters;
     allChecked = next.allChecked;
     someChecked = next.someChecked;
-    virtualTopPx = next.virtualTopPx ?? 0;
-    virtualBottomPx = next.virtualBottomPx ?? 0;
+    virtualTotalPx = next.virtualTotalPx ?? 0;
+    virtualOffsetPx = next.virtualOffsetPx ?? 0;
   }
 
   export function update(next: EncodeQueueSurfaceState): void {
@@ -201,7 +201,9 @@
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
-<table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact}>
+<div class:tc-virtual-track={virtualTotalPx > 0} style:height={virtualTotalPx > 0 ? `${virtualTotalPx}px` : undefined}>
+<div class:tc-virtual-viewport={virtualTotalPx > 0}>
+<table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact} class:tc-virtual-table={virtualTotalPx > 0}>
   <thead>
     <tr>
       <th class="col-chk" style="width:36px;" onclick={(event) => {
@@ -224,13 +226,8 @@
       {#if compact}<th>Actions</th>{:else}<th style="width:132px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
-  {#if virtualTopPx > 0}
-    <tbody class="tc-virtual-spacer" aria-hidden="true">
-      <tr><td colspan={compact ? 10 : 9}><div class="tc-virtual-spacer-box" style:height={`${virtualTopPx}px`}></div></td></tr>
-    </tbody>
-  {/if}
   {#each rowGroups as group, groupIndex (groupIndex)}
-    <tbody class:tc-compact-group={compact} style={compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined}>
+    <tbody class:tc-compact-group={compact} style={virtualTotalPx > 0 ? `transform:translateY(${virtualOffsetPx}px);will-change:transform;` : (compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined)}>
     {#each group as state (state.id)}
       {@const row = state.data}
       {@const progress = row.progress}
@@ -362,9 +359,6 @@
     {/each}
     </tbody>
   {/each}
-  {#if virtualBottomPx > 0}
-    <tbody class="tc-virtual-spacer" aria-hidden="true">
-      <tr><td colspan={compact ? 10 : 9}><div class="tc-virtual-spacer-box" style:height={`${virtualBottomPx}px`}></div></td></tr>
-    </tbody>
-  {/if}
 </table>
+</div>
+</div>

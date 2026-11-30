@@ -37,6 +37,6 @@ export type EncodeQueueSurfaceState = {
   activeFilters: Record<string, boolean>;
   allChecked: boolean;
   someChecked: boolean;
-  virtualTopPx?: number;
-  virtualBottomPx?: number;
+  virtualTotalPx?: number;
+  virtualOffsetPx?: number;
 };
