@@ -265,6 +265,33 @@
       </div>
 
       <div class="field-block">
+        <div class="setup-row-between" style="gap:6px;">
+          <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
+            <label for="inp-custom-flags">Custom FFmpeg Flags</label>
+            <button type="button" class="help-q-btn" data-help-toggle="help-custom-flags-box" aria-expanded={Boolean(help["help-custom-flags-box"])} class:active={help["help-custom-flags-box"]} onclick={() => help["help-custom-flags-box"] = !help["help-custom-flags-box"]} title="How custom FFmpeg output flags work">?</button>
+          </span>
+          {#if recipe?.custom_flags?.trim()}
+            <button type="button" class="btn-link" style="font-size:10.5px;" onclick={() => setRecipe("custom_flags", null)}>Clear</button>
+          {/if}
+        </div>
+        <input
+          id="inp-custom-flags"
+          type="text"
+          class="full-input mono"
+          style="font-size:11px;"
+          placeholder='e.g. -vf "scale=-2:1080" -x265-params "deblock=-1,-1"'
+          value={recipe?.custom_flags ?? ""}
+          onchange={(event) => {
+            const cleaned = event.currentTarget.value.trim();
+            setRecipe("custom_flags", cleaned ? cleaned : null);
+          }}
+        />
+        <div id="help-custom-flags-box" class="help-tip-box" class:hidden={!help["help-custom-flags-box"]}>
+          <strong>Custom FFmpeg Output Flags:</strong><br>Appended to the FFmpeg output command for this queue (supports single/double quotes).<br>• Examples: <code>-vf "scale=-2:1080"</code>, <code>-svtav1-params tune=0:film-grain=8</code>, <code>-b:a 128k</code>, <code>-threads 4</code>.<br>• Saved automatically with queue profiles and named presets. Click <strong>Apply to Waiting</strong> to update already-queued items.
+        </div>
+      </div>
+
+      <div class="field-block">
         <span class="field-label">Saved Presets</span>
         <div class="inline-row">
           <select

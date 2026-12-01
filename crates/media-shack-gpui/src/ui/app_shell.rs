@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 enum SidebarTab {
     Setup,
     JobDetails,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +126,11 @@ pub struct MediaShackApp {
     explore_filter: ExploreFilter,
     sort_by: SortBy,
     forward_menu_open: bool,
+    enc_actions_menu_open: bool,
+    ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
+    ocr_downloading: bool,
+    ocr_download_error: Option<String>,
+    reloading_ffprobe_tab: bool,
     preview_job_id: Option<String>,
     preview_playing: bool,
     preview_time_secs: f64,
@@ -147,6 +153,7 @@ impl MediaShackApp {
         );
         Palette::apply_window_appearance(window);
         let optional_tools = backend.detect_optional_tools();
+        let ocr_engine = backend.get_ocr_engine_status().ok();
         let initial_meta = backend.ui_meta_snapshot().ok();
         let initial_crf = initial_meta
             .as_ref()
@@ -350,6 +357,11 @@ impl MediaShackApp {
             explore_filter: ExploreFilter::All,
             sort_by: SortBy::Order,
             forward_menu_open: false,
+            enc_actions_menu_open: false,
+            ocr_engine,
+            ocr_downloading: false,
+            ocr_download_error: None,
+            reloading_ffprobe_tab: false,
             preview_job_id: None,
             preview_playing: false,
             preview_time_secs: 0.0,
@@ -359,8 +371,38 @@ impl MediaShackApp {
             preview_playback_gen: 0,
             status_message: None,
         };
+        let init_qid = app.active_queue_id();
+        if !init_qid.is_empty() {
+            app.selected_ids = app.backend.load_checked_jobs(&init_qid);
+        }
         app.rebuild_filtered_cache();
         app
+    }
+
+    fn persist_selected_ids(&self) {
+        let qid = self.active_queue_id();
+        if !qid.is_empty() {
+            self.backend.save_checked_jobs(&qid, &self.selected_ids);
+        }
+    }
+
+    fn has_paused_waiting_jobs(&self) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        if !tab.is_paused {
+            return false;
+        }
+        self.active_rows()
+            .map(|rows| {
+                rows.iter().any(|j| {
+                    matches!(
+                        j.status,
+                        JobStatus::Ready | JobStatus::Queued | JobStatus::Interrupted
+                    )
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// Reloads ONLY lightweight metadata (<1 ms) without touching SQLite `jobs` rows.
@@ -823,8 +865,9 @@ impl MediaShackApp {
                                 this.settings_open = false;
                                 this.selected_job_id = None;
                                 this.selected_job_index = None;
-                                this.selected_ids.clear();
+                                this.selected_ids = this.backend.load_checked_jobs(&qid_select);
                                 this.forward_menu_open = false;
+                                this.enc_actions_menu_open = false;
                                 this.ensure_tab_rows_loaded(&qid_select, false, cx);
                             }))
                             .child(lucide_icon(
@@ -962,32 +1005,39 @@ impl MediaShackApp {
                                 "Mock DB"
                             }),
                     )
-                    .child(
-                        div()
-                            .id("btn-open-settings-tab")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .bg(if self.settings_open {
-                                Palette::seg_active()
-                            } else {
-                                Palette::surface_elevated()
-                            })
-                            .border_1()
-                            .border_color(Palette::border())
-                            .text_xs()
-                            .text_color(Palette::text())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = !this.settings_open;
-                                cx.notify();
-                            }))
-                            .child(lucide_icon(IconName::Settings, 13.0, Palette::muted()))
-                            .child("Settings"),
-                    ),
+                    .when(!self.ui_settings.show_status_bar, |el| {
+                        el.child(
+                            div()
+                                .id("btn-open-settings-tab-top")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(if self.settings_open {
+                                    Palette::seg_active()
+                                } else {
+                                    Palette::surface_elevated()
+                                })
+                                .border_1()
+                                .border_color(Palette::border())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_open = !this.settings_open;
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(
+                                    IconName::Settings,
+                                    13.5,
+                                    if self.settings_open {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                )),
+                        )
+                    }),
             )
     }
 
@@ -1513,6 +1563,8 @@ impl MediaShackApp {
                                 }))
                                 .child(if sel_count > 0 {
                                     format!("Start ({sel_count})")
+                                } else if self.has_paused_waiting_jobs() {
+                                    "Resume Queue".to_string()
                                 } else {
                                     "Start".to_string()
                                 }),
@@ -1928,102 +1980,241 @@ impl MediaShackApp {
                             })
                             .child(
                                 div()
-                                    .id("btn-sel-non-modern")
+                                    .id("btn-enc-actions-menu")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .px(px(9.0))
                                     .py(px(4.0))
                                     .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(if self.enc_actions_menu_open {
+                                        Palette::accent_soft()
+                                    } else {
+                                        Palette::surface_elevated()
+                                    })
+                                    .border_1()
+                                    .border_color(if self.enc_actions_menu_open {
+                                        Palette::accent_border()
+                                    } else {
+                                        Palette::border()
+                                    })
+                                    .text_xs()
+                                    .text_color(if self.enc_actions_menu_open {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.enc_actions_menu_open = !this.enc_actions_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child("Actions")
+                                    .child(lucide_icon(
+                                        if self.enc_actions_menu_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        },
+                                        12.0,
+                                        Palette::muted(),
+                                    )),
+                            ),
+                    ),
+            )
+            .when(self.enc_actions_menu_open, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(9.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border_strong())
+                        .child(
+                            div()
+                                .id("btn-sel-non-modern")
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::text())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(rows) = this.active_rows().cloned() {
+                                        for &ix in &this.cached_filtered_indices {
+                                            if let Some(j) = rows.get(ix) {
+                                                let c = j.video_codec.as_str();
+                                                if c != "HEVC" && c != "H265" && c != "AV1" {
+                                                    this.selected_ids.insert(j.id.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    this.persist_selected_ids();
+                                    this.enc_actions_menu_open = false;
+                                    cx.notify();
+                                }))
+                                .child("Select Non-HEVC/AV1"),
+                        )
+                        .when(sel_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-desel-all")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .bg(Palette::surface_elevated())
                                     .border_1()
                                     .border_color(Palette::border())
                                     .text_xs()
-                                    .text_color(Palette::text())
+                                    .text_color(Palette::muted())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(rows) = this.active_rows().cloned() {
-                                            for &ix in &this.cached_filtered_indices {
-                                                if let Some(j) = rows.get(ix) {
-                                                    let c = j.video_codec.as_str();
-                                                    if c != "HEVC" && c != "H265" && c != "AV1" {
-                                                        this.selected_ids.insert(j.id.clone());
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        this.selected_ids.clear();
+                                        this.persist_selected_ids();
+                                        this.forward_menu_open = false;
+                                        this.enc_actions_menu_open = false;
                                         cx.notify();
                                     }))
-                                    .child("Select Non-HEVC/AV1"),
+                                    .child("Clear Selection"),
                             )
-                            .when(self.cached_modern_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("btn-triage-skip-hevc")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::warn_soft())
-                                        .border_1()
-                                        .border_color(Palette::warn())
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(Palette::warn())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.codec_filter = CodecFilter::NonModern;
-                                            this.rebuild_filtered_cache();
+                        })
+                        .when(self.cached_modern_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-triage-skip-hevc")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::warn_soft())
+                                    .border_1()
+                                    .border_color(Palette::warn())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::warn())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.codec_filter = CodecFilter::NonModern;
+                                        this.enc_actions_menu_open = false;
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(format!(
+                                        "Remove {} HEVC/AV1",
+                                        format_thousands(self.cached_modern_count)
+                                    )),
+                            )
+                        })
+                        .when(self.sort_by != SortBy::Order, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-reset-col-sort")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sort_by = SortBy::Order;
+                                        this.enc_actions_menu_open = false;
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::RotateCcw,
+                                        11.5,
+                                        Palette::muted(),
+                                    ))
+                                    .child("Reset Sort"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("btn-reload-ffprobe-tab")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::text())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.reloading_ffprobe_tab {
+                                        return;
+                                    }
+                                    let qid = this.active_queue_id();
+                                    if qid.is_empty() {
+                                        return;
+                                    }
+                                    this.enc_actions_menu_open = false;
+                                    this.reloading_ffprobe_tab = true;
+                                    this.status_message =
+                                        Some("Reloading ffprobe metadata for tab…".to_string());
+                                    cx.notify();
+                                    let backend = this.backend.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let qid_bg = qid.clone();
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let counts = backend.reload_ffprobe_for_tab(&qid_bg)?;
+                                                let meta = backend.ui_meta_snapshot()?;
+                                                let rows = backend.load_tab_rows(&qid_bg)?;
+                                                Ok::<_, String>((counts, meta, rows))
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |app, cx| {
+                                            app.reloading_ffprobe_tab = false;
+                                            match res {
+                                                Ok(((ok, fail), meta, rows)) => {
+                                                    app.active_progress = meta.active_progress.clone();
+                                                    app.meta = Some(meta);
+                                                    app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                                                    app.last_from_cache = false;
+                                                    app.rebuild_filtered_cache();
+                                                    app.status_message = Some(format!(
+                                                        "Reloaded ffprobe metadata: {} updated{}.",
+                                                        format_thousands(ok),
+                                                        if fail > 0 { format!(", {fail} failed") } else { String::new() }
+                                                    ));
+                                                }
+                                                Err(err) => app.status_message = Some(err),
+                                            }
                                             cx.notify();
-                                        }))
-                                        .child(format!(
-                                            "Remove {} HEVC/AV1",
-                                            format_thousands(self.cached_modern_count)
-                                        )),
-                                )
-                            })
-                            .when(sel_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("btn-desel-all")
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.selected_ids.clear();
-                                            this.forward_menu_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child("Clear Selection"),
-                                )
-                            })
-                            .when(self.sort_by != SortBy::Order, |el| {
-                                el.child(
-                                    div()
-                                        .id("btn-reset-col-sort")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sort_by = SortBy::Order;
-                                            this.rebuild_filtered_cache();
-                                            cx.notify();
-                                        }))
-                                        .child(lucide_icon(
-                                            IconName::RotateCcw,
-                                            11.5,
-                                            Palette::muted(),
-                                        ))
-                                        .child("Reset Sort"),
-                                )
-                            }),
-                    ),
-            )
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                                .child(lucide_icon(IconName::RotateCcw, 11.5, Palette::accent_text()))
+                                .child(if self.reloading_ffprobe_tab {
+                                    "Reloading ffprobe…"
+                                } else {
+                                    "Reload ffprobe data"
+                                }),
+                        ),
+                )
+            })
             .when(self.filters_drawer_open, |el| {
                 el.child(self.render_filters_drawer(cx))
             })
@@ -3336,6 +3527,7 @@ impl MediaShackApp {
                                                         } else {
                                                             this.selected_ids.insert(id_chk.clone());
                                                         }
+                                                        this.persist_selected_ids();
                                                         this.selected_job_id = Some(id_chk.clone());
                                                         this.selected_job_index = Some(job_ix);
                                                         cx.notify();
@@ -4440,6 +4632,49 @@ impl MediaShackApp {
             );
         }
 
+        if self.has_paused_waiting_jobs() {
+            if let Some(tab) = active_tab {
+                let qid_resume = tab.id.clone();
+                let reason = tab
+                    .waiting_reason
+                    .clone()
+                    .unwrap_or_else(|| "Queue is paused with waiting jobs ready to resume.".to_string());
+                container = container.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .rounded(px(9.0))
+                        .bg(Palette::warn_soft())
+                        .border_1()
+                        .border_color(Palette::warn())
+                        .text_xs()
+                        .child(div().text_color(Palette::warn()).child(reason))
+                        .child(
+                            div()
+                                .id("bn-resume-queue")
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(Palette::accent())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::accent_fg())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = this.backend.start_queue(&qid_resume) {
+                                        this.status_message = Some(err);
+                                    }
+                                    this.reload_meta_only(cx);
+                                }))
+                                .child("Resume Queue"),
+                        ),
+                );
+            }
+        }
+
         if self.forward_menu_open && !self.selected_ids.is_empty() {
             container = container.child(self.render_forward_bar(cx));
         }
@@ -4544,6 +4779,12 @@ impl MediaShackApp {
     }
 
     fn sync_inline_preview_for_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_settings.show_inline_preview {
+            self.preview_playing = false;
+            self.preview_frame_loading = false;
+            self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
+            return;
+        }
         let job = self
             .selected_job_index
             .and_then(|ix| self.active_rows()?.get(ix))
@@ -4722,6 +4963,7 @@ impl MediaShackApp {
         let jid_reprobe = job.id.clone();
         let sp_ext = job.source_path.clone();
 
+        let show_preview = self.ui_settings.show_inline_preview;
         div()
             .flex()
             .flex_col()
@@ -4747,43 +4989,81 @@ impl MediaShackApp {
                             .child(lucide_icon(IconName::Film, 12.5, Palette::accent_text()))
                             .child("Preview"),
                     )
-                    .when(!is_mock, |el| {
-                        el.child(
-                            div()
-                                .id("btn-inline-reload-ffprobe")
-                                .cursor_pointer()
-                                .text_color(Palette::accent_text())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let backend = this.backend.clone();
-                                    let jid = jid_reprobe.clone();
-                                    this.status_message = Some("Reloading ffprobe data…".to_string());
-                                    cx.notify();
-                                    cx.spawn(async move |this, cx| {
-                                        let res = cx
-                                            .background_executor()
-                                            .spawn(async move { backend.reload_ffprobe_for_job(&jid) })
-                                            .await;
-                                        let _ = this.update(cx, |app, cx| {
-                                            match res {
-                                                Ok(()) => {
-                                                    app.status_message = Some("Reloaded ffprobe metadata.".to_string());
-                                                    let qid = app.active_queue_id();
-                                                    app.reload_meta_only(cx);
-                                                    if !qid.is_empty() {
-                                                        app.ensure_tab_rows_loaded(&qid, true, cx);
-                                                    }
-                                                }
-                                                Err(err) => app.status_message = Some(err),
-                                            }
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(!is_mock, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-inline-reload-ffprobe")
+                                        .cursor_pointer()
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let backend = this.backend.clone();
+                                            let jid = jid_reprobe.clone();
+                                            this.status_message = Some("Reloading ffprobe data…".to_string());
                                             cx.notify();
-                                        });
-                                    })
-                                    .detach();
-                                }))
-                                .child("Reload ffprobe"),
-                        )
-                    }),
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move { backend.reload_ffprobe_for_job(&jid) })
+                                                    .await;
+                                                let _ = this.update(cx, |app, cx| {
+                                                    match res {
+                                                        Ok(()) => {
+                                                            app.status_message = Some("Reloaded ffprobe metadata.".to_string());
+                                                            let qid = app.active_queue_id();
+                                                            app.reload_meta_only(cx);
+                                                            if !qid.is_empty() {
+                                                                app.ensure_tab_rows_loaded(&qid, true, cx);
+                                                            }
+                                                        }
+                                                        Err(err) => app.status_message = Some(err),
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        }))
+                                        .child("Reload ffprobe"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-toggle-inline-preview")
+                                    .cursor_pointer()
+                                    .text_color(Palette::muted())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_settings.show_inline_preview =
+                                            !this.ui_settings.show_inline_preview;
+                                        this.persist_settings();
+                                        this.sync_inline_preview_for_selected(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(if show_preview {
+                                        "Hide Preview"
+                                    } else {
+                                        "Show Preview"
+                                    }),
+                            ),
+                    ),
             )
+            .when(!show_preview, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("Inline preview hidden (click Show Preview to re-enable)."),
+                )
+            })
+            .when(show_preview, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
             // Inline 16:9 video stage
             .child(
                 div()
@@ -4944,7 +5224,8 @@ impl MediaShackApp {
                                 )
                             }),
                     ),
-            )
+                )
+            })
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5045,7 +5326,37 @@ impl MediaShackApp {
                                         cx.notify();
                                     }))
                                     .child(tab_right_label),
-                            ),
+                            )
+                            .when(active_mode == TabType::Organize, |el| {
+                                el.child(
+                                    div()
+                                        .id("sb-settings")
+                                        .flex_1()
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .justify_center()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(if self.sidebar_tab == SidebarTab::Settings {
+                                            Palette::seg_active()
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_color(if self.sidebar_tab == SidebarTab::Settings {
+                                            Palette::text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar_tab = SidebarTab::Settings;
+                                            cx.notify();
+                                        }))
+                                        .child("Settings"),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -5082,8 +5393,248 @@ impl MediaShackApp {
                     // ──────────────────────────────────────────────────────────────
                     .when(self.sidebar_tab == SidebarTab::JobDetails, |el| {
                         self.render_mode_detail_panel(el, active_mode, active_tab, selected_job, cx)
+                    })
+                    // ──────────────────────────────────────────────────────────────
+                    // TAB 3: CONTEXTUAL GLOBAL SETTINGS (ORGANIZE)
+                    // ──────────────────────────────────────────────────────────────
+                    .when(self.sidebar_tab == SidebarTab::Settings, |el| {
+                        self.render_organize_settings_panel(el, cx)
                     }),
             )
+    }
+
+    fn render_organize_settings_panel(
+        &self,
+        el: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let ocr_eng = self.ocr_engine.clone();
+        let ocr_mode = ocr_eng
+            .as_ref()
+            .map(|e| e.mode.as_str())
+            .unwrap_or("auto");
+        let ocr_label = ocr_eng
+            .as_ref()
+            .map(|e| e.active_engine_label.clone())
+            .unwrap_or_else(|| "Checking…".to_string());
+        let ocr_ai_active = ocr_eng
+            .as_ref()
+            .map(|e| e.active_engine == "rust_ai" || e.active_engine == "python_rapidocr")
+            .unwrap_or(false);
+        let models_ready = ocr_eng.as_ref().map(|e| e.rust_models_ready).unwrap_or(false);
+        let models_bytes = ocr_eng.as_ref().map(|e| e.rust_models_bytes).unwrap_or(0);
+        let modes = [
+            ("auto", "Auto"),
+            ("rust_ai", "Rust AI"),
+            ("python_rapidocr", "Python"),
+            ("heuristic_only", "Heuristic"),
+        ];
+
+        el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("AI OCR Engine (Global)"),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(if ocr_ai_active {
+                                    Palette::ok_soft()
+                                } else {
+                                    Palette::surface()
+                                })
+                                .text_color(if ocr_ai_active {
+                                    Palette::ok()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .child(ocr_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("Native Rust AI OCR (PP-OCRv6, 50+ languages) runs locally without Python. Subtitle HTML/ASS markup is stripped automatically."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .children(modes.into_iter().map(|(k, lbl)| {
+                            let on = ocr_mode == k;
+                            div()
+                                .id(SharedString::from(format!("sb-ocr-mode-{k}")))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(if on {
+                                    Palette::accent_soft()
+                                } else {
+                                    Palette::surface()
+                                })
+                                .border_1()
+                                .border_color(if on {
+                                    Palette::accent_border()
+                                } else {
+                                    Palette::border()
+                                })
+                                .text_color(if on {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match this.backend.set_ocr_engine_mode(k) {
+                                        Ok(st) => {
+                                            this.ocr_engine = Some(st);
+                                            this.ocr_download_error = None;
+                                        }
+                                        Err(e) => this.ocr_download_error = Some(e),
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(lbl)
+                        })),
+                )
+                .when(!models_ready, |card| {
+                    card.child(
+                        div()
+                            .id("sb-ocr-download")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(Palette::accent())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::accent_fg())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.ocr_downloading {
+                                    return;
+                                }
+                                this.ocr_downloading = true;
+                                this.ocr_download_error = None;
+                                cx.notify();
+                                let backend = this.backend.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move { backend.download_ppocrv6_models() })
+                                        .await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.ocr_downloading = false;
+                                        match res {
+                                            Ok(st) => app.ocr_engine = Some(st),
+                                            Err(e) => app.ocr_download_error = Some(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }))
+                            .child(if self.ocr_downloading {
+                                "Downloading PP-OCRv6…"
+                            } else {
+                                "Download AI OCR Models"
+                            }),
+                    )
+                })
+                .when(models_ready, |card| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::ok())
+                            .child(format!("PP-OCRv6 ready ({})", format_bytes(models_bytes))),
+                    )
+                })
+                .when_some(self.ocr_download_error.clone(), |card, err| {
+                    card.child(div().text_xs().text_color(Palette::danger()).child(err))
+                }),
+        )
+        .child(
+            div()
+                .id("sb-org-faces-toggle")
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ui_settings.faces_enabled = !this.ui_settings.faces_enabled;
+                    this.persist_settings();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Anonymous Face Grouping"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child("Opt-in local face clustering across tabs"),
+                        ),
+                )
+                .child(render_toggle_pill(self.ui_settings.faces_enabled)),
+        )
+        .child(
+            div()
+                .id("sb-open-full-settings")
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .text_xs()
+                .text_color(Palette::text())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_open = true;
+                    cx.notify();
+                }))
+                .child(lucide_icon(IconName::Settings, 12.5, Palette::muted()))
+                .child("Open Full Settings"),
+        )
     }
 
     fn render_encode_setup_panel(
@@ -6661,17 +7212,34 @@ impl MediaShackApp {
         let tools_label = if tools_ok {
             "FFmpeg ready"
         } else {
-            "FFmpeg not found (click to recheck)"
+            "FFmpeg not found"
         };
         let cached_tabs = self.tab_rows_cache.len();
         let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
+
+        let mut active_tasks: Vec<&'static str> = Vec::new();
+        if self.is_generating_stress {
+            active_tasks.push("Generating 100k…");
+        }
+        if self.is_rescanning {
+            active_tasks.push("Rescanning…");
+        }
+        if self.reloading_ffprobe_tab {
+            active_tasks.push("Reloading ffprobe…");
+        }
+        if self.ocr_downloading {
+            active_tasks.push("Downloading PP-OCRv6…");
+        }
+        if self.loading_tab_id.is_some() {
+            active_tasks.push("Loading tab…");
+        }
 
         div()
             .flex()
             .items_center()
             .justify_between()
-            .h(px(30.0))
-            .px(px(14.0))
+            .h(px(26.0))
+            .px(px(10.0))
             .bg(Palette::tab_strip())
             .border_t_1()
             .border_color(Palette::border())
@@ -6681,58 +7249,120 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(if power_active {
-                        "Encoding active".to_string()
-                    } else {
-                        format!(
-                            "Idle · Pure Rust GPUI · {} rows cached across {} tab(s)",
-                            format_thousands(cached_rows),
-                            cached_tabs
-                        )
-                    })
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(if power_active {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::muted()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .child(if power_active { "Encoding" } else { "Idle" }),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    .child(format!(
+                        "{} rows · {} tab(s)",
+                        format_thousands(cached_rows),
+                        cached_tabs
+                    ))
                     .when(power_active, |el| {
                         el.child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(3.0))
                                 .text_color(Palette::warn())
-                                .child(lucide_icon(IconName::Sun, 12.0, Palette::warn()))
+                                .child(lucide_icon(IconName::Sun, 11.5, Palette::warn()))
                                 .child("Keep Awake"),
                         )
-                    }),
+                    })
+                    .children(active_tasks.into_iter().map(|lbl| {
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(Palette::accent_soft())
+                            .text_color(Palette::accent_text())
+                            .child(lbl)
+                    })),
             )
             .child(
                 div()
-                    .id("btn-recheck-tools")
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(2.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .text_color(Palette::text())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let _ = this.backend.recheck_tools();
-                        this.reload_meta_only(cx);
-                    }))
+                    .h_full()
                     .child(
                         div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(if tools_ok {
-                                Palette::ok()
-                            } else {
-                                Palette::danger()
-                            }),
+                            .id("btn-recheck-tools")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(7.0))
+                            .h_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.backend.recheck_tools();
+                                this.reload_meta_only(cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(if tools_ok {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::danger()
+                                    }),
+                            )
+                            .child(tools_label),
                     )
-                    .child(tools_label),
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    .child(
+                        div()
+                            .id("btn-open-settings-tab")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(26.0))
+                            .h_full()
+                            .cursor_pointer()
+                            .bg(if self.settings_open {
+                                Palette::accent_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = !this.settings_open;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(
+                                IconName::Settings,
+                                14.0,
+                                if self.settings_open {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::muted()
+                                },
+                            )),
+                    ),
             )
     }
 
@@ -6784,10 +7414,17 @@ impl MediaShackApp {
                     .map(|(h, _)| *h)
             })
             .unwrap_or("#5FA78E");
+        #[cfg(target_os = "windows")]
+        let materials = [
+            ("opaque", "Opaque"),
+            ("blur", "Acrylic"),
+            ("mica", "Mica"),
+        ];
+        #[cfg(not(target_os = "windows"))]
         let materials = [
             ("opaque", "Opaque"),
             ("blur", "Classic Blur"),
-            ("liquid_glass", "Liquid Glass"),
+            ("liquid_glass", "Liquid Glass (26+)"),
         ];
         let glass_styles = [("regular", "Regular"), ("clear", "Clear")];
         let llm_providers = [
@@ -7107,7 +7744,11 @@ impl MediaShackApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(Palette::muted())
-                                                    .child("Window Material (macOS)"),
+                                                    .child(if cfg!(target_os = "windows") {
+                                                        "Window Material (Windows)"
+                                                    } else {
+                                                        "Window Material (macOS)"
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -7273,7 +7914,79 @@ impl MediaShackApp {
                                                 .child("Reset"),
                                         ),
                                 )
-                            }),
+                            })
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .id("st-show-status-bar")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_settings.show_status_bar =
+                                            !this.ui_settings.show_status_bar;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Show bottom status bar"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Display power status, background progress, FFmpeg status, and Settings icon at the bottom"),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(s.show_status_bar)),
+                            )
+                            .child(
+                                div()
+                                    .id("st-show-inline-preview")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_settings.show_inline_preview =
+                                            !this.ui_settings.show_inline_preview;
+                                        this.persist_settings();
+                                        this.sync_inline_preview_for_selected(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Show inline preview"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Display the embedded video preview in the side panel"),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(s.show_inline_preview)),
+                            ),
                     )
                     // 2. Software Updates Card
                     .child(
@@ -7596,12 +8309,173 @@ impl MediaShackApp {
                                 if par2_ok { "Available" } else { "Optional · Not installed" },
                                 par2_ok,
                             ))
-                            .child(settings_tool_status_row(
-                                "ML Worker (OCR / ONNX)",
-                                "Local watermark text & face detection engine",
-                                "Built-in Rust engine",
-                                true,
-                            ))
+                            .child({
+                                let ocr_eng = self.ocr_engine.clone();
+                                let ocr_mode = ocr_eng.as_ref().map(|e| e.mode.as_str()).unwrap_or("auto");
+                                let ocr_label = ocr_eng
+                                    .as_ref()
+                                    .map(|e| e.active_engine_label.clone())
+                                    .unwrap_or_else(|| "Checking…".to_string());
+                                let ocr_ok = ocr_eng
+                                    .as_ref()
+                                    .map(|e| e.active_engine == "rust_ai" || e.active_engine == "python_rapidocr")
+                                    .unwrap_or(false);
+                                let models_ready = ocr_eng.as_ref().map(|e| e.rust_models_ready).unwrap_or(false);
+                                let models_bytes = ocr_eng.as_ref().map(|e| e.rust_models_bytes).unwrap_or(0);
+                                let ocr_modes = [
+                                    ("auto", "Auto"),
+                                    ("rust_ai", "Rust AI (PP-OCRv6)"),
+                                    ("python_rapidocr", "Python RapidOCR"),
+                                    ("heuristic_only", "Heuristic Only"),
+                                ];
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .py(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("AI OCR & Watermark Engine"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child("Cross-platform native Rust AI OCR (PP-OCRv6, 50+ languages, no Python required)"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(if ocr_ok {
+                                                        Palette::ok_soft()
+                                                    } else {
+                                                        Palette::surface_elevated()
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if ocr_ok {
+                                                        Palette::ok()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .child(ocr_label),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(ocr_modes.into_iter().map(|(k, lbl)| {
+                                                let on = ocr_mode == k;
+                                                div()
+                                                    .id(SharedString::from(format!("st-ocr-mode-{k}")))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if on {
+                                                        Palette::accent_soft()
+                                                    } else {
+                                                        Palette::surface_elevated()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if on {
+                                                        Palette::accent_border()
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .text_color(if on {
+                                                        Palette::accent_text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match this.backend.set_ocr_engine_mode(k) {
+                                                            Ok(st) => {
+                                                                this.ocr_engine = Some(st);
+                                                                this.ocr_download_error = None;
+                                                            }
+                                                            Err(e) => this.ocr_download_error = Some(e),
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lbl)
+                                            }))
+                                            .when(!models_ready, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("st-ocr-download")
+                                                        .px(px(9.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(6.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::accent())
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::accent_fg())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if this.ocr_downloading {
+                                                                return;
+                                                            }
+                                                            this.ocr_downloading = true;
+                                                            this.ocr_download_error = None;
+                                                            cx.notify();
+                                                            let backend = this.backend.clone();
+                                                            cx.spawn(async move |this, cx| {
+                                                                let res = cx
+                                                                    .background_executor()
+                                                                    .spawn(async move { backend.download_ppocrv6_models() })
+                                                                    .await;
+                                                                let _ = this.update(cx, |app, cx| {
+                                                                    app.ocr_downloading = false;
+                                                                    match res {
+                                                                        Ok(st) => app.ocr_engine = Some(st),
+                                                                        Err(e) => app.ocr_download_error = Some(e),
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .detach();
+                                                        }))
+                                                        .child(if self.ocr_downloading {
+                                                            "Downloading PP-OCRv6…"
+                                                        } else {
+                                                            "Download AI OCR Models"
+                                                        }),
+                                                )
+                                            })
+                                            .when(models_ready, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(Palette::ok())
+                                                        .child(format!("PP-OCRv6 ready ({})", format_bytes(models_bytes))),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(self.ocr_download_error.clone(), |row, err| {
+                                        row.child(div().text_xs().text_color(Palette::danger()).child(err))
+                                    })
+                            })
                             .child(settings_tool_status_row(
                                 "Catalog & Scalar RAM Cache",
                                 &format!(
@@ -8081,7 +8955,9 @@ impl Render for MediaShackApp {
                             .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
                     }),
             )
-            .child(self.render_status_bar(cx))
+            .when(self.ui_settings.show_status_bar, |el| {
+                el.child(self.render_status_bar(cx))
+            })
     }
 }
 

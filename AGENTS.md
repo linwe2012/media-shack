@@ -33,8 +33,8 @@
 - Keep versions synchronized across `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`media-shack`), `src-tauri/tauri.conf.json`, and `RELEASE_CHECKLIST.md` when releasing.
 - **Tagging & deleting bad releases:**
   - Tags (`v*`) trigger `.github/workflows/build.yml` to build `.dmg` / `.exe` installers and publish a GitHub Release.
-  - If a tag/release needs to be pulled immediately before users upgrade, remove it with `gh release delete vX.Y.Z --yes --cleanup-tag && git tag -d vX.Y.Z`.
-  - Once a version has been live, prefer cutting a new **patch** version (e.g. `v0.3.1`) rather than re-tagging, because the in-app updater checks `is_newer_version(latest, current)` strictly.
+  - **Fatal-bug release removal (required):** Whenever fixing a fatal bug (e.g., broken in-app updater, startup crash, or data-loss regression), you **must** delete the corresponding GitHub Release(s) carrying that fatal bug (`gh release delete vX.Y.Z --yes --cleanup-tag`, and `git tag -d vX.Y.Z` locally) so users are never offered or left on the broken release.
+  - Once a non-fatal version has been live, prefer cutting a new **patch** version (e.g. `v0.3.1`) rather than re-tagging, because the in-app updater checks `is_newer_version(latest, current)` strictly.
   - Mark experimental/test builds as GitHub **prereleases** (or `-rc.1` tags) so the in-app updater ignores them.
 - **GitHub Actions workflow edits:** Pushing changes to `.github/workflows/*.yml` requires a token with `workflow` scope (`gh auth refresh -s workflow`) or SSH push access.
 

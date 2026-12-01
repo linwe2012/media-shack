@@ -1029,6 +1029,11 @@ fn assemble_ffmpeg_argv(
         }
     }
 
+    let extra_flags = recipe.parsed_custom_flags();
+    if !extra_flags.is_empty() {
+        args.extend(extra_flags);
+    }
+
     args.push("-avoid_negative_ts".to_string());
     args.push("make_zero".to_string());
 

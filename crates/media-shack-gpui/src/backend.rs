@@ -50,6 +50,8 @@ pub struct AppUiSettings {
     pub glass_style: String,
     pub titlebar_alpha: u8,
     pub bg_alpha: u8,
+    pub show_status_bar: bool,
+    pub show_inline_preview: bool,
     pub auto_update_check: bool,
     pub allow_external_files: bool,
     pub faces_enabled: bool,
@@ -69,6 +71,8 @@ impl Default for AppUiSettings {
             glass_style: "regular".to_string(),
             titlebar_alpha: 65,
             bg_alpha: 25,
+            show_status_bar: true,
+            show_inline_preview: true,
             auto_update_check: true,
             allow_external_files: false,
             faces_enabled: false,
@@ -1547,6 +1551,103 @@ impl Backend {
         self.scheduler.db.upsert_job(&job)?;
         self.scheduler.emit_snapshot_changed();
         Ok(())
+    }
+
+    pub fn reload_ffprobe_for_tab(&self, queue_id: &str) -> Result<(usize, usize), String> {
+        use rayon::prelude::*;
+
+        let _ = self.scheduler.refresh_tools(true);
+        let ffprobe_bin = self
+            .scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+            .ok_or_else(|| "ffprobe is not configured.".to_string())?;
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let real_jobs: Vec<JobRecord> = jobs
+            .into_iter()
+            .filter(|j| !j.source_path.starts_with("mock://"))
+            .collect();
+        if real_jobs.is_empty() {
+            return Err("No real local videos in this tab to probe (synthetic mock clips are skipped).".to_string());
+        }
+        let now = Utc::now().timestamp();
+        let results: Vec<Result<JobRecord, ()>> = real_jobs
+            .into_par_iter()
+            .map(|mut job| {
+                match media_shack_core::planner::probe_file(&ffprobe_bin, Path::new(&job.source_path)) {
+                    Ok(probe) => {
+                        job.plan = Some(media_shack_core::planner::build_track_plan(
+                            Path::new(&job.source_path),
+                            &probe,
+                            &job.recipe,
+                            &job.compat_overrides,
+                        ));
+                        job.probe = Some(probe);
+                        job.error_stage = None;
+                        job.error_message = None;
+                        job.updated_at = now;
+                        Ok(job)
+                    }
+                    Err(_) => Err(()),
+                }
+            })
+            .collect();
+        let mut updated = Vec::new();
+        let mut failed = 0usize;
+        for r in results {
+            match r {
+                Ok(j) => updated.push(j),
+                Err(()) => failed += 1,
+            }
+        }
+        let ok_count = updated.len();
+        if !updated.is_empty() {
+            self.scheduler.db.upsert_jobs_batch(&updated)?;
+            self.scheduler.emit_snapshot_changed();
+        }
+        Ok((ok_count, failed))
+    }
+
+    pub fn get_ocr_engine_status(&self) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
+        media_shack_core::intelligence::get_ocr_engine_status(&self.scheduler.db)
+    }
+
+    pub fn set_ocr_engine_mode(&self, mode: &str) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
+        media_shack_core::intelligence::set_ocr_engine_mode(&self.scheduler.db, mode)
+    }
+
+    pub fn download_ppocrv6_models(&self) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
+        media_shack_core::intelligence::download_ppocrv6_models(&self.scheduler.db)
+    }
+
+    pub fn load_checked_jobs(&self, queue_id: &str) -> HashSet<String> {
+        let map: HashMap<String, Vec<String>> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_checked_jobs")
+            .unwrap_or_default();
+        map.get(queue_id)
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn save_checked_jobs(&self, queue_id: &str, ids: &HashSet<String>) {
+        if queue_id.is_empty() {
+            return;
+        }
+        let mut map: HashMap<String, Vec<String>> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_checked_jobs")
+            .unwrap_or_default();
+        if ids.is_empty() {
+            map.remove(queue_id);
+        } else {
+            map.insert(queue_id.to_string(), ids.iter().cloned().collect());
+        }
+        let _ = self.scheduler.db.set_workspace_json("ws_checked_jobs", &map);
     }
 }
 

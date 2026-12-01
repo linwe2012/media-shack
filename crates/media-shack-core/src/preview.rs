@@ -247,6 +247,11 @@ impl PreviewManager {
             args.push("passthrough".to_string());
         }
 
+        let extra_flags = job.recipe.parsed_custom_flags();
+        if !extra_flags.is_empty() {
+            args.extend(extra_flags);
+        }
+
         if job.recipe.container == ContainerFormat::Mp4 {
             // Ensure compatible audio if original audio isn't MP4 friendly for sample preview
             if let Some(ref plan) = job.plan {

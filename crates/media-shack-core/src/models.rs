@@ -103,6 +103,8 @@ pub struct EncodeRecipe {
     pub ten_bit: bool,
     #[serde(default)]
     pub aq_mode: Option<u8>,
+    #[serde(default)]
+    pub custom_flags: Option<String>,
     pub is_custom: bool,
     pub preset_name: Option<String>,
 }
@@ -140,6 +142,7 @@ impl EncodeRecipe {
             tune: None,
             ten_bit: family == PresetFamily::Archive,
             aq_mode: None,
+            custom_flags: None,
             is_custom: false,
             preset_name: None,
         }
@@ -161,6 +164,11 @@ impl EncodeRecipe {
             && self.tune.as_deref().unwrap_or("").is_empty()
             && self.ten_bit == base.ten_bit
             && self.aq_mode.is_none()
+            && self.custom_flags.as_deref().map(str::trim).unwrap_or("").is_empty()
+    }
+
+    pub fn parsed_custom_flags(&self) -> Vec<String> {
+        parse_custom_ffmpeg_flags(self.custom_flags.as_deref())
     }
 
     pub fn filename_tag(&self) -> String {
@@ -169,6 +177,60 @@ impl EncodeRecipe {
             PresetFamily::Archive => self.codec.short_tag().to_string(),
         }
     }
+}
+
+/// Parse a user-supplied custom FFmpeg flags string into argv tokens,
+/// supporting single quotes, double quotes, and backslash escapes.
+pub fn parse_custom_ffmpeg_flags(raw: Option<&str>) -> Vec<String> {
+    let Some(input) = raw else {
+        return Vec::new();
+    };
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            has_token = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            has_token = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            has_token = true;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+            continue;
+        }
+        current.push(ch);
+        has_token = true;
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

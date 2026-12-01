@@ -6,10 +6,11 @@ const defaults = {
 } as const;
 
 export function isCustomRecipe(recipe: EncodeRecipe) {
-  if (recipe.family === "remux") return false;
+  if (recipe.family === "remux") return Boolean(recipe.custom_flags?.trim());
   const [crf, effort] = defaults[recipe.variant][recipe.codec];
   return recipe.crf !== crf || recipe.effort !== effort
-    || Boolean(recipe.tune) || !recipe.ten_bit || Boolean(recipe.aq_mode);
+    || Boolean(recipe.tune) || !recipe.ten_bit || Boolean(recipe.aq_mode)
+    || Boolean(recipe.custom_flags?.trim());
 }
 
 export function applyCodecDefaults(recipe: EncodeRecipe) {
