@@ -7929,3 +7929,69 @@ input[type="password"].full-input,
   padding: 0;
 }
 
+/* ==========================================================================
+   Shared Action-Bar Primitive (.ms-toolbar-group & .ms-toolbar-btn)
+   Both #tab-mode-switcher and + Files | Folder use the exact same container
+   and button class so their outer height, inner height, border, radius,
+   padding, and vertical alignment are guaranteed identical.
+   ========================================================================== */
+.ms-toolbar-group {
+  display: inline-flex !important;
+  align-items: stretch !important;
+  height: var(--ms-ctrl-h) !important;
+  min-height: var(--ms-ctrl-h) !important;
+  max-height: var(--ms-ctrl-h) !important;
+  padding: 2px !important;
+  gap: 2px !important;
+  margin: 0 !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--ms-ctrl-radius) !important;
+  background: var(--seg-track-bg) !important;
+  overflow: visible !important;
+  box-sizing: border-box !important;
+}
+
+.ms-toolbar-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  height: var(--ms-ctrl-h) !important;
+  min-height: var(--ms-ctrl-h) !important;
+  max-height: var(--ms-ctrl-h) !important;
+  margin: 0 !important;
+  padding: 0 var(--ms-ctrl-pad-x) !important;
+  gap: 5px !important;
+  border-radius: var(--ms-ctrl-radius) !important;
+  font-size: 12px !important;
+  line-height: 1 !important;
+  box-sizing: border-box !important;
+}
+
+.ms-toolbar-btn.action-icon-btn {
+  width: var(--ms-ctrl-h) !important;
+  padding: 0 !important;
+}
+
+.ms-toolbar-btn.primary-cta-btn {
+  padding: 0 11px !important;
+}
+
+.ms-toolbar-group > .ms-toolbar-btn {
+  height: 100% !important;
+  min-height: 0 !important;
+  max-height: 100% !important;
+  margin: 0 !important;
+  padding: 0 var(--ms-ctrl-pad-x) !important;
+  border: none !important;
+  border-left: none !important;
+  border-radius: var(--ms-ctrl-inner-radius) !important;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ms-toolbar-group > .ms-toolbar-btn:not(.active):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  box-shadow: none;
+}
+
+

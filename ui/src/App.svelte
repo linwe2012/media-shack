@@ -83,20 +83,20 @@
       <!-- Streamlined Connected Action Bar -->
       <section class="action-bar" aria-label="Tab Mode and Resource Actions">
         <div class="action-bar-left">
-          <div id="tab-mode-switcher" class="mode-switcher" role="tablist" aria-label="Tab action mode">
-            <button data-tab-mode="explore" class="tab-mode-btn" class:active={actions.mode === "explore"} type="button">
+          <div id="tab-mode-switcher" class="mode-switcher ms-toolbar-group" role="tablist" aria-label="Tab action mode">
+            <button data-tab-mode="explore" class="tab-mode-btn ms-toolbar-btn" class:active={actions.mode === "explore"} type="button">
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
               <span>Explore</span>
             </button>
-            <button data-tab-mode="encode" class="tab-mode-btn" class:active={actions.mode === "encode"} type="button">
+            <button data-tab-mode="encode" class="tab-mode-btn ms-toolbar-btn" class:active={actions.mode === "encode"} type="button">
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
               <span>Transcode</span>
             </button>
-            <button data-tab-mode="organize" class="tab-mode-btn" class:active={actions.mode === "organize"} type="button">
+            <button data-tab-mode="organize" class="tab-mode-btn ms-toolbar-btn" class:active={actions.mode === "organize"} type="button">
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 9.776c.112-.017.227-.026.344-.026h15.812c.117 0 .232.009.344.026m-16.5 0a2.25 2.25 0 0 0-1.883 2.542l.857 6a2.25 2.25 0 0 0 2.227 1.932H19.05a2.25 2.25 0 0 0 2.227-1.932l.857-6a2.25 2.25 0 0 0-1.883-2.542m-16.5 0V6A2.25 2.25 0 0 1 6 3.75h3.879a1.5 1.5 0 0 1 1.06.44l2.122 2.12a1.5 1.5 0 0 0 1.06.44H18A2.25 2.25 0 0 1 20.25 9v.776"/></svg>
               <span>Organize</span>
             </button>
-            <button data-tab-mode="repair" class="tab-mode-btn" class:active={actions.mode === "repair"} type="button">
+            <button data-tab-mode="repair" class="tab-mode-btn ms-toolbar-btn" class:active={actions.mode === "repair"} type="button">
               <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.repair.iconPath}/></svg>
               <span>Repair</span>
             </button>
@@ -104,13 +104,13 @@
 
           <div class="divider-v"></div>
 
-          <div class="btn-segmented-group">
-            <button id="btn-add-files" class="btn btn-secondary" type="button">
-              <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>
+          <div class="btn-segmented-group ms-toolbar-group">
+            <button id="btn-add-files" class="btn btn-secondary ms-toolbar-btn" type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>
               <span>Files</span>
             </button>
-            <button id="btn-add-folder" class="btn btn-secondary" type="button">
-              <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
+            <button id="btn-add-folder" class="btn btn-secondary ms-toolbar-btn" type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
               <span>Folder</span>
             </button>
           </div>
@@ -119,25 +119,25 @@
         <div class="action-bar-right">
           <div id="filter-pills-container" class="inline-row">
             {#if actions.reviewCount > 0}
-              <button type="button" class="pill-filter-btn" class:active={actions.reviewActive} onclick={actions.toggleReview}>
+              <button type="button" class="pill-filter-btn ms-toolbar-btn" class:active={actions.reviewActive} onclick={actions.toggleReview}>
                 {actions.reviewCount} need review
               </button>
             {/if}
           </div>
-          <button id="btn-counts-filter" class="counts-pill hidden" type="button"><span id="lbl-counts">0 ready</span></button>
+          <button id="btn-counts-filter" class="counts-pill ms-toolbar-btn hidden" type="button"><span id="lbl-counts">0 ready</span></button>
 
-          <button id="btn-forward-tab" class="btn btn-secondary btn-sm action-icon-btn" disabled={actions.forwardDisabled} type="button" aria-label={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected` : "Forward selected items"} title={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected item${actions.forwardCount === 1 ? "" : "s"} to another tab` : "Select items to forward to another tab"}>
+          <button id="btn-forward-tab" class="btn btn-secondary btn-sm action-icon-btn ms-toolbar-btn" disabled={actions.forwardDisabled} type="button" aria-label={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected` : "Forward selected items"} title={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected item${actions.forwardCount === 1 ? "" : "s"} to another tab` : "Select items to forward to another tab"}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
           </button>
 
-          <button id="btn-view-encode-stats" class="btn btn-secondary btn-sm action-icon-btn" class:hidden={!actions.statsLabel} class:active={actions.statsActive} aria-pressed={actions.statsActive} aria-label={actions.statsActive ? "Back to Video List" : "Stats & Graphs"} type="button" title={actions.statsActive ? "Back to Video List" : "Stats & Graphs"}>
+          <button id="btn-view-encode-stats" class="btn btn-secondary btn-sm action-icon-btn ms-toolbar-btn" class:hidden={!actions.statsLabel} class:active={actions.statsActive} aria-pressed={actions.statsActive} aria-label={actions.statsActive ? "Back to Video List" : "Stats & Graphs"} type="button" title={actions.statsActive ? "Back to Video List" : "Stats & Graphs"}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
           </button>
-          <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
-          <button id="btn-pause-after" class="btn btn-sm btn-warn-outline" class:hidden={!actions.pauseLabel} type="button">{actions.pauseLabel}</button>
-          <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel} type="button">Cancel file</button>
-          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} type="button">{actions.startLabel}</button>
-          <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
+          <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm ms-toolbar-btn" class:hidden={!actions.queueLabel} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
+          <button id="btn-pause-after" class="btn btn-sm btn-warn-outline ms-toolbar-btn" class:hidden={!actions.pauseLabel} type="button">{actions.pauseLabel}</button>
+          <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline ms-toolbar-btn" class:hidden={!actions.pauseLabel} type="button">Cancel file</button>
+          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn ms-toolbar-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} type="button">{actions.startLabel}</button>
+          <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn ms-toolbar-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
           </button>
         </div>
