@@ -2239,17 +2239,10 @@ export function startApp() {
       const w = document.createElement("div");
       w.className = "banner-card warn";
       const txt = q.waiting_reason || `Waiting: "${otherRunning.name}" is using the single-encoder engine.`;
-      const showResumeBtn = !otherRunning && hasPausedWaitingJobs(q, jobs);
       w.innerHTML = `
         <span style="font-size:12px;">${escapeHtml(txt)}</span>
-        <span class="inline-row" style="gap:8px;">
-          ${showResumeBtn ? `<button type="button" id="bn-resume-queue" class="btn btn-sm btn-primary">Resume Queue</button>` : ""}
-          ${otherRunning ? `<button type="button" id="bn-jump-active" class="btn-link">View ${escapeHtml(otherRunning.name)} →</button>` : ""}
-        </span>
+        ${otherRunning ? `<span class="inline-row" style="gap:8px;"><button type="button" id="bn-jump-active" class="btn-link">View ${escapeHtml(otherRunning.name)} →</button></span>` : ""}
       `;
-      queryHtml(w, "#bn-resume-queue")?.addEventListener("click", () => {
-        void resumeQueueWithConsent(q);
-      });
       queryHtml(w, "#bn-jump-active")?.addEventListener("click", () => invoke("select_queue_tab", { queueId: otherRunning.id }));
       area.appendChild(w);
     }
