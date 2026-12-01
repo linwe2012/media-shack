@@ -4044,6 +4044,48 @@ pub async fn tab_extract_watermarks(
 }
 
 #[tauri::command]
+pub async fn tab_suggest_tags(
+    state: State<'_, AppState>,
+    queue_id: String,
+    auto_index_visual: Option<bool>,
+) -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
+    let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
+    let (ff_opt, fp_opt) = {
+        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
+        ts.capabilities
+            .as_ref()
+            .map(|c| (Some(PathBuf::from(&c.ffmpeg_path)), Some(PathBuf::from(&c.ffprobe_path))))
+            .unwrap_or((None, None))
+    };
+    let db = state.scheduler.db.clone();
+    let auto_idx = auto_index_visual.unwrap_or(true);
+    tokio::task::spawn_blocking(move || -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
+        let mut fkeys = Vec::new();
+        for j in jobs.into_iter().take(120) {
+            let p = Path::new(&j.source_path);
+            if !p.exists() {
+                continue;
+            }
+            if let Ok((fk, _)) = crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref()) {
+                fkeys.push(fk);
+            }
+        }
+        if fkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        crate::intelligence::suggest_tags_from_user_history(
+            &db,
+            ff_opt.as_deref(),
+            &fkeys,
+            auto_idx,
+            5,
+        )
+    })
+    .await
+    .map_err(|e| format!("tab_suggest_tags task failed: {e}"))?
+}
+
+#[tauri::command]
 pub fn tab_tag_resources(
     state: State<'_, AppState>,
     job_ids: Vec<String>,
@@ -5329,6 +5371,7 @@ pub struct WindowMaterialInfo {
     pub macos_major: Option<u32>,
     pub supports_blur: bool,
     pub supports_liquid_glass: bool,
+    pub supports_mica: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -5358,15 +5401,27 @@ pub fn get_window_material_info() -> WindowMaterialInfo {
             macos_major,
             supports_blur: true,
             supports_liquid_glass,
+            supports_mica: false,
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        WindowMaterialInfo {
+            platform: "windows".to_string(),
+            macos_major: None,
+            supports_blur: true,
+            supports_liquid_glass: false,
+            supports_mica: true,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         WindowMaterialInfo {
             platform: std::env::consts::OS.to_string(),
             macos_major: None,
             supports_blur: false,
             supports_liquid_glass: false,
+            supports_mica: false,
         }
     }
 }
@@ -5418,7 +5473,41 @@ pub fn set_window_material(
             other => Err(format!("Unsupported window material: {other}")),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use window_vibrancy::{
+            apply_acrylic, apply_blur, apply_mica, clear_acrylic, clear_blur, clear_mica,
+            clear_tabbed,
+        };
+
+        let _ = glass_style;
+        let _ = clear_mica(&window);
+        let _ = clear_tabbed(&window);
+        let _ = clear_acrylic(&window);
+        let _ = clear_blur(&window);
+
+        match mode.as_str() {
+            "opaque" => Ok("opaque".to_string()),
+            "blur" => {
+                apply_acrylic(&window, None)
+                    .or_else(|_| apply_blur(&window, None))
+                    .map_err(|e| format!("Failed applying Windows acrylic/blur: {e}"))?;
+                Ok("blur".to_string())
+            }
+            "mica" => {
+                if apply_mica(&window, None).is_ok() {
+                    return Ok("mica".to_string());
+                }
+                // Fall back to Acrylic/Blur on Windows 10 where Mica is unavailable
+                apply_acrylic(&window, None)
+                    .or_else(|_| apply_blur(&window, None))
+                    .map_err(|e| format!("Failed applying Windows acrylic fallback: {e}"))?;
+                Ok("blur".to_string())
+            }
+            other => Err(format!("Unsupported window material: {other}")),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (&window, &mode, &glass_style);
         Ok("opaque".to_string())

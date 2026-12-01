@@ -7,7 +7,7 @@ import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domai
 import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrome/modes";
 import { flushSync, mount, unmount } from "svelte";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
-import { settingsView } from "./settings-view.svelte";
+import { settingsView, type TagSuggestionRecord } from "./settings-view.svelte";
 import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import EncodeQueueRows from './EncodeQueueRows.svelte';
@@ -882,6 +882,8 @@ export function startApp() {
   };
   const ocrScanningQueues = new Set<string>();
   const faceScanningQueues = new Set<string>();
+  const tagSuggestingQueues = new Set<string>();
+  const tabTagSuggestionsByQueue = new Map<string, TagSuggestionRecord[]>();
   const tabDedupeProgressByQueue = new Map<string, DedupeProgress>(); // queue_id -> { phase, done, total, pct, current_file }
   const tabDedupeCompletedQueues = new Set<string>();
   const tabOcrCompletedQueues = new Set<string>();
@@ -6917,20 +6919,52 @@ export function startApp() {
 
       const ocrEng = settingsView.ocrEngine;
       const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
+      const visionEng = settingsView.visionEngine;
+      const visionAiActive = visionEng && visionEng.active_engine === "rust_ai";
+      const qTagSuggesting = tagSuggestingQueues.has(q.id);
+      const tagSuggestions = tabTagSuggestionsByQueue.get(q.id) || [];
       mainHtml = `
         <div class="summary-hero-card">
           <div>
             <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
               <strong style="font-size:14px;">Watermark Extraction &amp; Tagging</strong>
               ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : ""}
+              ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng.active_engine_label)}</span>` : ""}
             </div>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Scans corner &amp; frame regions on videos and images to extract channel handles, watermarks, and studio overlays into searchable SQLite tags.</div>
+            <div class="muted" style="font-size:12px;margin-top:3px;">Scans watermarks &amp; learns from tags you assign to suggest matching tags for visually similar, co-tagged, or related videos.</div>
           </div>
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
             ${ocrEng && !ocrEng.rust_models_ready ? `<button type="button" id="org-ocr-download" class="btn btn-sm btn-secondary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading AI OCR…" : "Download AI OCR Models"}</button>` : ""}
+            <button type="button" id="org-suggest-tags" class="btn btn-sm btn-secondary" ${qTagSuggesting || totalTabCount === 0 ? "disabled" : ""}>${qTagSuggesting ? "Suggesting Tags…" : "Suggest Tags"}</button>
             <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${qOcrScanning || totalTabCount === 0 ? "disabled" : ""}>${qOcrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
           </div>
         </div>
+        ${tagSuggestions.length > 0 ? `
+          <div class="setup-card">
+            <span class="setup-kicker">Suggested Tags · Learned from Your Tags (${tagSuggestions.length})</span>
+            <div class="sidebar-panel-stack" style="gap:8px;">
+              ${tagSuggestions.map((s) => {
+                const matchedJob = jobByPath.get(s.path) || wmSourceJobs.find((x) => s.path.endsWith("/" + jobFileName(x)));
+                return `
+                  <div class="dedupe-member-row">
+                    <div class="min-w-0" style="flex:1;">
+                      <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+                        <strong style="font-size:12.5px;">${escapeHtml(s.tag_name)}</strong>
+                        <span class="badge badge-ok">${Math.round((s.score || 0) * 100)}%</span>
+                        <span class="muted" style="font-size:11.5px;">${escapeHtml(s.filename)}</span>
+                      </div>
+                      <div class="muted truncate" style="font-size:11px;margin-top:2px;" title="${escapeHtml(s.reason)}">${escapeHtml(s.reason)}</div>
+                    </div>
+                    <div class="inline-row" style="gap:6px;">
+                      ${matchedJob ? `<button type="button" class="btn btn-sm btn-primary" data-accept-tab-sug="${escapeHtml(matchedJob.id)}::${escapeHtml(s.asset_id)}::${escapeHtml(s.tag_name)}">Accept</button>` : ""}
+                      <button type="button" class="btn btn-sm btn-ghost" data-dismiss-tab-sug="${escapeHtml(s.asset_id)}::${escapeHtml(s.tag_name)}">Dismiss</button>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        ` : ""}
         ${hits.length > 0 ? `
           <div class="setup-card">
             <span class="setup-kicker">Detected Watermarks &amp; Text (${hits.length})</span>
@@ -7254,8 +7288,37 @@ export function startApp() {
     });
 
     queryHtml(el, "#org-ocr-scan")?.addEventListener("click", () => triggerTabWatermarkScan(q));
+    queryHtml(el, "#org-suggest-tags")?.addEventListener("click", () => triggerTabTagSuggestions(q));
     queryHtml(el, "#org-ocr-download")?.addEventListener("click", () => {
       window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
+    });
+    queryHtmlAll(el, "[data-accept-tab-sug]").forEach((btn) => {
+      btn.onclick = async () => {
+        const raw = btn.getAttribute("data-accept-tab-sug") || "";
+        const parts = raw.split("::");
+        const jobId = parts[0];
+        const assetId = parts[1];
+        const tag = parts.slice(2).join("::");
+        if (!jobId || !tag) return;
+        await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
+        const cur = tabTagSuggestionsByQueue.get(q.id) || [];
+        tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
+        showToast(`Applied tag "${tag}"`, "success");
+        await loadOrganizeOverview(q.id, true);
+      };
+    });
+    queryHtmlAll(el, "[data-dismiss-tab-sug]").forEach((btn) => {
+      btn.onclick = async () => {
+        const raw = btn.getAttribute("data-dismiss-tab-sug") || "";
+        const parts = raw.split("::");
+        const assetId = parts[0];
+        const tag = parts.slice(1).join("::");
+        if (!assetId || !tag) return;
+        await invoke("tags_dismiss_suggestion", { assetId, tagName: tag });
+        const cur = tabTagSuggestionsByQueue.get(q.id) || [];
+        tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
+        renderOrganizeView(q, jobs);
+      };
     });
 
     queryHtmlAll(el, "[data-apply-wm-tag]").forEach((btn) => {
@@ -7540,6 +7603,8 @@ export function startApp() {
     const el = $("panel-mode-settings");
     const ocrEng = settingsView.ocrEngine;
     const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
+    const visionEng = settingsView.visionEngine;
+    const visionAiActive = visionEng && visionEng.active_engine === "rust_ai";
     const tabNames: Record<OrganizeSideTab, string> = {
       largest: "Largest Files",
       duplicates: "Duplicates",
@@ -7582,6 +7647,29 @@ export function startApp() {
           </div>
           ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
         </div>
+        <div class="setup-card">
+          <div class="setup-row-between">
+            <span class="setup-kicker" style="margin:0;">Visual Tagging Engine (Global)</span>
+            ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-top:4px;">Learns from tags you assign and matches similar videos via native Rust SigLIP 2 ONNX embeddings.</div>
+          <label class="field-block" style="margin-top:8px;">
+            <span class="field-label">Vision Mode</span>
+            <select id="side-set-vision-mode" class="full-input">
+              <option value="auto" ${(!visionEng || visionEng.mode === "auto") ? "selected" : ""}>Auto (Use SigLIP 2 if Downloaded)</option>
+              <option value="rust_ai" ${visionEng?.mode === "rust_ai" ? "selected" : ""}>Native Rust Neural (SigLIP 2 ONNX)</option>
+              <option value="fast_rust" ${visionEng?.mode === "fast_rust" ? "selected" : ""}>Fast Built-in Vector (No Download)</option>
+            </select>
+          </label>
+          <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+            ${visionEng && !visionEng.rust_model_ready
+              ? `<button type="button" id="side-set-vision-dl" class="btn btn-sm btn-primary" ${settingsView.visionDownloading ? "disabled" : ""}>${settingsView.visionDownloading ? "Downloading SigLIP 2…" : "Download Vision Model"}</button>`
+              : visionEng?.rust_model_ready
+                ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
+                : ""}
+          </div>
+          ${settingsView.visionDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.visionDownloadError)}</div>` : ""}
+        </div>
       `;
     } else if (sideTab === "faces" || sideTab === "catalog_people") {
       bodyHtml = `
@@ -7614,11 +7702,12 @@ export function startApp() {
     } else if (sideTab === "folder" || sideTab === "batch" || sideTab === "library") {
       bodyHtml = `
         <div class="setup-card">
-          <span class="setup-kicker">Metadata &amp; Local LLM (Global)</span>
+          <span class="setup-kicker">Metadata &amp; Local AI (Global)</span>
           <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
             <div class="setup-row-between"><span>ExifTool Metadata</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
             <div class="setup-row-between"><span>Local LLM Assistant</span><span class="badge ${settingsView.llm.enabled ? "badge-ok" : ""}">${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Disabled"}</span></div>
             <div class="setup-row-between"><span>AI OCR Engine</span><span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng?.active_engine_label || "Checking…")}</span></div>
+            <div class="setup-row-between"><span>Visual Tagging</span><span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng?.active_engine_label || "Checking…")}</span></div>
           </div>
         </div>
       `;
@@ -7659,6 +7748,13 @@ export function startApp() {
     });
     queryHtml(el, "#side-set-ocr-dl")?.addEventListener("click", () => {
       window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
+    });
+    queryHtml(el, "#side-set-vision-mode")?.addEventListener("change", (ev) => {
+      const mode = (ev.currentTarget as HTMLSelectElement).value;
+      window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode } }));
+    });
+    queryHtml(el, "#side-set-vision-dl")?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("ms-settings-vision-download"));
     });
     queryHtml(el, "#side-set-faces-enabled")?.addEventListener("change", (ev) => {
       const enabled = (ev.currentTarget as HTMLInputElement).checked;
@@ -9502,6 +9598,32 @@ export function startApp() {
     }
   }
 
+  async function triggerTabTagSuggestions(q) {
+    if (!q || tagSuggestingQueues.has(q.id)) return;
+    tagSuggestingQueues.add(q.id);
+    renderAll();
+    try {
+      const suggestions = await invoke<TagSuggestionRecord[]>("tab_suggest_tags", {
+        queueId: q.id,
+        autoIndexVisual: true,
+        limitPerFile: 5,
+      });
+      tabTagSuggestionsByQueue.set(q.id, suggestions || []);
+      showToast(
+        suggestions.length > 0
+          ? `Found ${suggestions.length} tag suggestion${suggestions.length === 1 ? "" : "s"} from your tagging history.`
+          : "No new tag suggestions yet — tag a few videos first so Media Shack can learn your tags.",
+        suggestions.length > 0 ? "success" : "info"
+      );
+      await loadOrganizeOverview(q.id, true);
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      tagSuggestingQueues.delete(q.id);
+      renderAll();
+    }
+  }
+
   async function triggerTabFaceScan(q) {
     if (!q || faceScanningQueues.has(q.id)) return;
     faceScanningQueues.add(q.id);
@@ -9700,6 +9822,13 @@ export function startApp() {
     }
   });
   window.addEventListener("ms-ocr-engine-changed", () => {
+    const q = activeQueue();
+    if (q && activeMode(q) === "organize") {
+      if (organizeSideTab === "watermarks") renderOrganizeView(q, activeQueueJobs());
+      renderSidebar();
+    }
+  });
+  window.addEventListener("ms-vision-engine-changed", () => {
     const q = activeQueue();
     if (q && activeMode(q) === "organize") {
       if (organizeSideTab === "watermarks") renderOrganizeView(q, activeQueueJobs());

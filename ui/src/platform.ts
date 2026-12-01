@@ -30,6 +30,9 @@ import {
   type SettingsLlmConfig,
   type SettingsOcrDetection,
   type SettingsOcrEngineStatus,
+  type SettingsVisionEngineStatus,
+  type TagSuggestionRecord,
+  type VisionEngineMode,
   type SettingsUpdateCheck,
   type SettingsUpdateProgress,
   type ThemeMode,
@@ -46,6 +49,7 @@ interface WindowMaterialInfo {
   macos_major: number | null;
   supports_blur: boolean;
   supports_liquid_glass: boolean;
+  supports_mica: boolean;
 }
 
 type CatalogEntry = LibraryItem & { asset_id: string; file_key: string; tags: Array<LibraryItem['tags'][number]> };
@@ -396,15 +400,15 @@ export function startPlatform() {
     });
   }
 
-  // Window material & transparency management (macOS Classic Blur & macOS 26+ Liquid Glass)
+  // Window material & transparency management (macOS Classic Blur / Liquid Glass & Windows Acrylic / Mica)
   const savedMaterial = localStorage.getItem("ms_window_material") || "opaque";
-  let currentWindowMaterial: WindowMaterialMode = (["opaque", "blur", "liquid_glass"].includes(savedMaterial) ? savedMaterial : "opaque") as WindowMaterialMode;
+  let currentWindowMaterial: WindowMaterialMode = (["opaque", "blur", "liquid_glass", "mica"].includes(savedMaterial) ? savedMaterial : "opaque") as WindowMaterialMode;
   const savedGlassStyle = localStorage.getItem("ms_glass_style") || "regular";
   let currentGlassStyle: WindowGlassStyle = (savedGlassStyle === "clear" ? "clear" : "regular");
   const clampPct = (val: number, fallback: number): number => (Number.isFinite(val) ? Math.max(0, Math.min(100, Math.round(val))) : fallback);
   let currentTitlebarTransparency = clampPct(Number(localStorage.getItem("ms_titlebar_transparency") ?? 65), 65);
   let currentBgTransparency = clampPct(Number(localStorage.getItem("ms_bg_transparency") ?? 25), 25);
-  let windowMaterialCaps: WindowMaterialInfo = { platform: "", macos_major: null, supports_blur: false, supports_liquid_glass: false };
+  let windowMaterialCaps: WindowMaterialInfo = { platform: "", macos_major: null, supports_blur: false, supports_liquid_glass: false, supports_mica: false };
 
   function applyTransparencyCssVars() {
     const st = document.documentElement.style;
@@ -427,12 +431,12 @@ export function startPlatform() {
     try {
       const effective = await invoke<string>("set_window_material", { mode, glassStyle });
       const resolvedMode: WindowMaterialMode =
-        effective === "liquid_glass" || effective === "blur" ? effective : "opaque";
+        effective === "liquid_glass" || effective === "blur" || effective === "mica" ? effective : "opaque";
       currentWindowMaterial = resolvedMode;
       if (resolvedMode === "opaque") {
         document.documentElement.removeAttribute("data-backdrop");
       } else {
-        document.documentElement.setAttribute("data-backdrop", resolvedMode);
+        document.documentElement.setAttribute("data-backdrop", resolvedMode === "liquid_glass" ? "liquid_glass" : "blur");
       }
       updateSettingsView({
         windowMaterial: resolvedMode,
@@ -455,12 +459,12 @@ export function startPlatform() {
         windowMaterialMacosMajor: info.macos_major,
         supportsBlur: info.supports_blur,
         supportsLiquidGlass: info.supports_liquid_glass,
+        supportsMica: Boolean(info.supports_mica),
       });
-      if (info.supports_blur || info.supports_liquid_glass) {
-        const initialMode: WindowMaterialMode =
-          currentWindowMaterial === "liquid_glass" && !info.supports_liquid_glass
-            ? "blur"
-            : currentWindowMaterial;
+      if (info.supports_blur || info.supports_liquid_glass || info.supports_mica) {
+        let initialMode: WindowMaterialMode = currentWindowMaterial;
+        if (initialMode === "liquid_glass" && !info.supports_liquid_glass) initialMode = "blur";
+        if (initialMode === "mica" && !info.supports_mica) initialMode = "blur";
         if (initialMode !== "opaque") {
           void applyWindowMaterial(initialMode, currentGlassStyle);
         } else {
@@ -812,6 +816,7 @@ export function startPlatform() {
         <div class="side-section">
           <h3>Tags</h3>
           <div id="insp-tags-wrap">${tagChips || '<span class="muted">No tags</span>'}</div>
+          <div id="insp-suggested-tags-wrap" style="margin-top:6px"></div>
           <div class="inline-row" style="margin-top:6px">
             <input id="insp-add-tag" type="text" list="dl-tag-suggest" placeholder="creator:Name or tag…" style="flex:1;padding:4px 6px" />
             <datalist id="dl-tag-suggest"></datalist>
@@ -899,6 +904,43 @@ export function startPlatform() {
           loadInspector(e.file_key);
         };
       });
+
+      void invoke<TagSuggestionRecord[]>("tags_suggest_for_files", {
+        fileKeys: [e.file_key],
+        autoIndexVisual: false,
+        limitPerFile: 5,
+      })
+        .then((suggestions) => {
+          const wrap = $("insp-suggested-tags-wrap");
+          if (!wrap || !suggestions || suggestions.length === 0) return;
+          wrap.innerHTML = `<div class="muted" style="font-size:11px;margin-bottom:4px;">Suggested (from your tags):</div>` +
+            suggestions
+              .map((s) => `<span class="tag-chip ai" title="${esc(s.reason)} (${Math.round(s.score * 100)}%)"><button type="button" data-accept-sug="${esc(s.tag_name)}" title="Accept tag">+ ${esc(s.tag_name)}</button><button type="button" data-dismiss-sug="${esc(s.tag_name)}" title="Dismiss suggestion">×</button></span>`)
+              .join("");
+          wrap.querySelectorAll<HTMLElement>("[data-accept-sug]").forEach((btn) => {
+            btn.onclick = async () => {
+              const tagName = btn.dataset.acceptSug;
+              if (!tagName) return;
+              await invoke("tags_assign_bulk", {
+                assetIds: [e.asset_id],
+                tagNames: [tagName],
+                source: "manual",
+                confidence: 1.0,
+              });
+              refreshLibrary();
+              loadInspector(e.file_key);
+            };
+          });
+          wrap.querySelectorAll<HTMLElement>("[data-dismiss-sug]").forEach((btn) => {
+            btn.onclick = async () => {
+              const tagName = btn.dataset.dismissSug;
+              if (!tagName) return;
+              await invoke("tags_dismiss_suggestion", { assetId: e.asset_id, tagName });
+              loadInspector(e.file_key);
+            };
+          });
+        })
+        .catch(() => {});
       $("insp-sync-os").onclick = async () => {
         const rep = await invoke<MetadataSyncReport>("metadata_sync_os_tags", { fileKey: e.file_key, direction: "push", policy: control("insp-sync-policy").value });
         alert(`${rep.target}: ${rep.status} — ${rep.message}`);
@@ -1886,9 +1928,10 @@ export function startPlatform() {
   }
 
   async function refreshSettingsView() {
-    const [tools, ocrEngine, faceEnabled, llm, ocr, aliases] = await Promise.all([
+    const [tools, ocrEngine, visionEngine, faceEnabled, llm, ocr, aliases] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
+      invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
       invoke<boolean>("faces_get_enabled"),
       invoke<SettingsLlmConfig>("llm_get_config"),
       invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
@@ -1897,6 +1940,7 @@ export function startPlatform() {
     updateSettingsView({
       tools,
       ocrEngine,
+      visionEngine,
       facesEnabled: faceEnabled,
       llm,
       ocr,
@@ -1920,6 +1964,7 @@ export function startPlatform() {
   window.addEventListener("ms-settings-window-material", (event) => {
     const { mode } = (event as CustomEvent<{ mode: WindowMaterialMode }>).detail;
     if (mode === "liquid_glass" && !windowMaterialCaps.supports_liquid_glass) return;
+    if (mode === "mica" && !windowMaterialCaps.supports_mica) return;
     void applyWindowMaterial(mode, currentGlassStyle);
   });
   window.addEventListener("ms-settings-glass-style", (event) => {
@@ -2023,6 +2068,29 @@ export function startPlatform() {
       window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { downloading: false, error: String(err) } }));
     }
   });
+  window.addEventListener("ms-settings-vision-mode", async (event) => {
+    const { mode } = (event as CustomEvent<{ mode: VisionEngineMode }>).detail;
+    try {
+      const visionEngine = await invoke<SettingsVisionEngineStatus>("vision_set_engine_mode", { mode });
+      updateSettingsView({ visionEngine, visionDownloadError: null });
+      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine } }));
+    } catch (err) {
+      updateSettingsView({ visionDownloadError: String(err) });
+    }
+  });
+  window.addEventListener("ms-settings-vision-download", async () => {
+    if (settingsRune.visionDownloading) return;
+    updateSettingsView({ visionDownloading: true, visionDownloadError: null });
+    window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { downloading: true } }));
+    try {
+      const visionEngine = await invoke<SettingsVisionEngineStatus>("vision_download_model");
+      updateSettingsView({ visionEngine, visionDownloading: false, visionDownloadError: null });
+      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine, downloading: false } }));
+    } catch (err) {
+      updateSettingsView({ visionDownloading: false, visionDownloadError: String(err) });
+      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { downloading: false, error: String(err) } }));
+    }
+  });
 
   // Listen to backend catalog/tasks/duplicates events
   event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
@@ -2057,6 +2125,12 @@ export function startPlatform() {
     .then((ocrEngine) => {
       updateSettingsView({ ocrEngine });
       window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine } }));
+    })
+    .catch(() => {});
+  invoke<SettingsVisionEngineStatus>("vision_get_engine_status")
+    .then((visionEngine) => {
+      updateSettingsView({ visionEngine });
+      window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine } }));
     })
     .catch(() => {});
   invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools")

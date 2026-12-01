@@ -17,14 +17,16 @@ use crate::integrity::{
     list_integrity_history, verify_file_integrity, IntegrityCheckRecord,
 };
 use crate::intelligence::{
-    download_ppocrv6_models, exclude_face_observation, generate_llm_organization_proposal,
-    get_creator_aliases, get_llm_config, get_ocr_engine_status, index_semantic_embeddings,
+    dismiss_tag_suggestion, download_ppocrv6_models, download_vision_model,
+    exclude_face_observation, generate_llm_organization_proposal, get_creator_aliases,
+    get_llm_config, get_ocr_engine_status, get_vision_engine_status, index_semantic_embeddings,
     is_face_grouping_enabled, label_face_group, list_face_groups, list_face_observations,
     list_ocr_detections, merge_face_groups, purge_all_biometric_data, review_ocr_detections_batch,
     run_face_grouping_for_files, run_ocr_and_watermark_analysis, save_creator_alias,
     save_llm_config, semantic_media_search, set_face_grouping_enabled, set_ocr_engine_mode,
-    split_face_observation, FaceGroupRecord, FaceObservationRecord, LlmConfig,
-    LlmOrganizationProposal, OcrDetectionRecord, OcrEngineStatus, SemanticSearchHit,
+    set_vision_engine_mode, split_face_observation, suggest_tags_from_user_history,
+    FaceGroupRecord, FaceObservationRecord, LlmConfig, LlmOrganizationProposal, OcrDetectionRecord,
+    OcrEngineStatus, SemanticSearchHit, TagSuggestionRecord, VisionEngineStatus,
 };
 use crate::metadata_interop::{
     discover_exiftool, export_sidecars_for_file, import_sidecar_for_file, sync_os_tags_for_file,
@@ -1096,6 +1098,64 @@ pub async fn ocr_download_models(state: State<'_, AppState>) -> Result<OcrEngine
     tokio::task::spawn_blocking(move || download_ppocrv6_models(&db))
         .await
         .map_err(|e| format!("ocr_download_models task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vision_get_engine_status(
+    state: State<'_, AppState>,
+) -> Result<VisionEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || get_vision_engine_status(&db))
+        .await
+        .map_err(|e| format!("vision_get_engine_status task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vision_set_engine_mode(
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<VisionEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || set_vision_engine_mode(&db, &mode))
+        .await
+        .map_err(|e| format!("vision_set_engine_mode task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn vision_download_model(
+    state: State<'_, AppState>,
+) -> Result<VisionEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || download_vision_model(&db))
+        .await
+        .map_err(|e| format!("vision_download_model task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn tags_suggest_for_files(
+    state: State<'_, AppState>,
+    file_keys: Vec<String>,
+    auto_index_visual: Option<bool>,
+    limit_per_file: Option<usize>,
+) -> Result<Vec<TagSuggestionRecord>, String> {
+    let (ffmpeg_opt, _) = tool_paths(&state);
+    let db = state.scheduler.db.clone();
+    let auto_idx = auto_index_visual.unwrap_or(false);
+    let lim = limit_per_file.unwrap_or(6);
+    tokio::task::spawn_blocking(move || {
+        suggest_tags_from_user_history(&db, ffmpeg_opt.as_deref(), &file_keys, auto_idx, lim)
+    })
+    .await
+    .map_err(|e| format!("tags_suggest_for_files task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn tags_dismiss_suggestion(
+    state: State<'_, AppState>,
+    asset_id: String,
+    tag_name: String,
+) -> Result<(), String> {
+    dismiss_tag_suggestion(&state.scheduler.db, &asset_id, &tag_name)
 }
 
 #[tauri::command]

@@ -1,6 +1,6 @@
 [package]
 name = "media-shack-core"
-version = "0.3.66"
+version = "0.3.67"
 description = "Shared Rust core engine for Media Shack (SQLite catalog, FFmpeg runner, scanner, scheduler, recovery)"
 authors = ["Media Shack Contributors"]
 edition = "2021"
@@ -22,6 +22,7 @@ rayon = "1.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ureq = { version = "2.10", features = ["json"] }
 pure-onnx-ocr = "0.3.2"
+tract-onnx = "0.23.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [

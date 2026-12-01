@@ -43,7 +43,7 @@ export interface SettingsOcrDetection {
 }
 
 export type ThemeMode = 'auto' | 'dark' | 'light' | 'high-contrast';
-export type WindowMaterialMode = 'opaque' | 'blur' | 'liquid_glass';
+export type WindowMaterialMode = 'opaque' | 'blur' | 'liquid_glass' | 'mica';
 export type WindowGlassStyle = 'regular' | 'clear';
 export type OcrEngineMode = 'auto' | 'rust_ai' | 'python_rapidocr' | 'heuristic_only';
 
@@ -58,6 +58,29 @@ export interface SettingsOcrEngineStatus {
   python_rapidocr_ready: boolean;
 }
 
+export type VisionEngineMode = 'auto' | 'rust_ai' | 'fast_rust';
+
+export interface SettingsVisionEngineStatus {
+  mode: VisionEngineMode;
+  active_engine: string;
+  active_engine_label: string;
+  rust_model_ready: boolean;
+  rust_model_path: string;
+  rust_model_bytes: number;
+}
+
+export interface TagSuggestionRecord {
+  file_key: string;
+  asset_id: string;
+  path: string;
+  filename: string;
+  tag_name: string;
+  score: number;
+  reason: string;
+  matched_examples: string[];
+  signals: string[];
+}
+
 export interface SettingsViewState {
   theme: ThemeMode;
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
@@ -70,6 +93,7 @@ export interface SettingsViewState {
   windowMaterialMacosMajor: number | null;
   supportsBlur: boolean;
   supportsLiquidGlass: boolean;
+  supportsMica: boolean;
   updateCheck: SettingsUpdateCheck | null;
   updateProgress: SettingsUpdateProgress | null;
   updateChecking: boolean;
@@ -84,6 +108,9 @@ export interface SettingsViewState {
   ocrEngine: SettingsOcrEngineStatus | null;
   ocrDownloading: boolean;
   ocrDownloadError: string | null;
+  visionEngine: SettingsVisionEngineStatus | null;
+  visionDownloading: boolean;
+  visionDownloadError: string | null;
   facesEnabled: boolean;
   llm: SettingsLlmConfig;
   ocr: SettingsOcrDetection[];
@@ -102,6 +129,7 @@ export const settingsView = $state<SettingsViewState>({
   windowMaterialMacosMajor: null,
   supportsBlur: false,
   supportsLiquidGlass: false,
+  supportsMica: false,
   updateCheck: null,
   updateProgress: null,
   updateChecking: false,
@@ -116,6 +144,9 @@ export const settingsView = $state<SettingsViewState>({
   ocrEngine: null,
   ocrDownloading: false,
   ocrDownloadError: null,
+  visionEngine: null,
+  visionDownloading: false,
+  visionDownloadError: null,
   facesEnabled: false,
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
   ocr: [],

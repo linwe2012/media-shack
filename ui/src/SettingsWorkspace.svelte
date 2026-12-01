@@ -79,11 +79,11 @@
     </div>
   </div>
 
-  {#if settingsView.supportsBlur || settingsView.supportsLiquidGlass}
+  {#if settingsView.supportsBlur || settingsView.supportsLiquidGlass || settingsView.supportsMica}
     <div class="settings-backdrop-section">
       <div class="settings-appearance-row" style="margin-top:0;">
         <div class="field-block settings-field">
-          <span class="field-label">Window Material (macOS)</span>
+          <span class="field-label">Window Material ({settingsView.windowMaterialPlatform === 'windows' ? 'Windows' : 'macOS'})</span>
           <div class="mode-switcher settings-seg" role="group" aria-label="Window Material">
             <button
               type="button"
@@ -92,23 +92,43 @@
               aria-pressed={settingsView.windowMaterial === 'opaque'}
               onclick={() => emit('ms-settings-window-material', { mode: 'opaque' })}
             >Opaque</button>
-            <button
-              type="button"
-              class="tab-mode-btn"
-              class:active={settingsView.windowMaterial === 'blur'}
-              aria-pressed={settingsView.windowMaterial === 'blur'}
-              onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
-              title="Classic macOS NSVisualEffectView frosted blur"
-            >Classic Blur</button>
-            <button
-              type="button"
-              class="tab-mode-btn"
-              class:active={settingsView.windowMaterial === 'liquid_glass'}
-              aria-pressed={settingsView.windowMaterial === 'liquid_glass'}
-              disabled={!settingsView.supportsLiquidGlass}
-              onclick={() => emit('ms-settings-window-material', { mode: 'liquid_glass' })}
-              title={settingsView.supportsLiquidGlass ? 'macOS 26+ NSGlassEffectView Liquid Glass' : `Requires macOS 26 or later${settingsView.windowMaterialMacosMajor ? ` (detected macOS ${settingsView.windowMaterialMacosMajor})` : ''}`}
-            >Liquid Glass{#if !settingsView.supportsLiquidGlass} <span class="muted" style="font-size:10px;">(26+)</span>{/if}</button>
+            {#if settingsView.windowMaterialPlatform === 'windows'}
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={settingsView.windowMaterial === 'blur'}
+                aria-pressed={settingsView.windowMaterial === 'blur'}
+                onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
+                title="Windows translucent Acrylic frosted glass backdrop (falls back to Blur on older builds)"
+              >Acrylic</button>
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={settingsView.windowMaterial === 'mica'}
+                aria-pressed={settingsView.windowMaterial === 'mica'}
+                disabled={!settingsView.supportsMica}
+                onclick={() => emit('ms-settings-window-material', { mode: 'mica' })}
+                title="Windows 11 Mica wallpaper-tinted translucent material"
+              >Mica</button>
+            {:else}
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={settingsView.windowMaterial === 'blur'}
+                aria-pressed={settingsView.windowMaterial === 'blur'}
+                onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
+                title="Classic macOS NSVisualEffectView frosted blur"
+              >Classic Blur</button>
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={settingsView.windowMaterial === 'liquid_glass'}
+                aria-pressed={settingsView.windowMaterial === 'liquid_glass'}
+                disabled={!settingsView.supportsLiquidGlass}
+                onclick={() => emit('ms-settings-window-material', { mode: 'liquid_glass' })}
+                title={settingsView.supportsLiquidGlass ? 'macOS 26+ NSGlassEffectView Liquid Glass' : `Requires macOS 26 or later${settingsView.windowMaterialMacosMajor ? ` (detected macOS ${settingsView.windowMaterialMacosMajor})` : ''}`}
+              >Liquid Glass{#if !settingsView.supportsLiquidGlass} <span class="muted" style="font-size:10px;">(26+)</span>{/if}</button>
+            {/if}
           </div>
         </div>
 
@@ -397,6 +417,50 @@
             class="badge"
             class:badge-ok={settingsView.ocrEngine.active_engine === 'rust_ai' || settingsView.ocrEngine.active_engine === 'python_rapidocr'}
           >{settingsView.ocrEngine.active_engine_label}</span>
+        {:else}
+          <span class="badge">Checking…</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="settings-status-row" style="align-items:flex-start;">
+      <div class="min-w-0">
+        <div class="check-title">Visual Tagging &amp; Similarity Engine</div>
+        <div class="check-sub">Learn-from-Your-Tags visual matching via native Rust SigLIP 2 ONNX (no Python required)</div>
+        {#if settingsView.visionEngine}
+          <div class="inline-row" style="gap:6px;margin-top:6px;flex-wrap:wrap;">
+            <select
+              class="compact-sel"
+              aria-label="Visual Tagging Engine Mode"
+              value={settingsView.visionEngine.mode}
+              onchange={(event) => emit('ms-settings-vision-mode', { mode: event.currentTarget.value })}
+            >
+              <option value="auto">Auto (Use SigLIP 2 if Downloaded)</option>
+              <option value="rust_ai">Native Rust Neural (SigLIP 2 ONNX)</option>
+              <option value="fast_rust">Fast Built-in Vector (No Download)</option>
+            </select>
+            {#if !settingsView.visionEngine.rust_model_ready}
+              <button
+                class="btn btn-primary btn-sm"
+                type="button"
+                disabled={settingsView.visionDownloading}
+                onclick={() => emit('ms-settings-vision-download')}
+              >{settingsView.visionDownloading ? 'Downloading SigLIP 2…' : 'Download Vision Model'}</button>
+            {:else}
+              <span class="muted mono" style="font-size:11px;">SigLIP 2 ready ({formatBytes(settingsView.visionEngine.rust_model_bytes)})</span>
+            {/if}
+          </div>
+          {#if settingsView.visionDownloadError}
+            <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.visionDownloadError}</div>
+          {/if}
+        {/if}
+      </div>
+      <div class="settings-status-right">
+        {#if settingsView.visionEngine}
+          <span
+            class="badge"
+            class:badge-ok={settingsView.visionEngine.active_engine === 'rust_ai'}
+          >{settingsView.visionEngine.active_engine_label}</span>
         {:else}
           <span class="badge">Checking…</span>
         {/if}
