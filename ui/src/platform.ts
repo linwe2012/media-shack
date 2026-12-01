@@ -231,6 +231,7 @@ export function startPlatform() {
     updateDownloadedPath: null as string | null,
     dupScanProgress: null as { state?: string; phase?: string; done?: number; total?: number; pct?: number; current_file?: string; label?: string } | null,
     autoUpdateCheck: localStorage.getItem("ms_auto_update_check") !== "false",
+    showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
   };
 
   function esc(s) {
@@ -364,17 +365,27 @@ export function startPlatform() {
     void invoke("set_app_icon_theme", { theme: effectiveTheme }).catch(() => {});
   }
 
+  function applyStatusBarVisibility() {
+    if (state.showStatusBar) {
+      document.documentElement.removeAttribute("data-status-bar");
+    } else {
+      document.documentElement.setAttribute("data-status-bar", "hidden");
+    }
+    updateSettingsView({ showStatusBar: state.showStatusBar });
+  }
+
   function applyTheme() {
     if (state.theme === "dark" || state.theme === "light" || state.theme === "high-contrast") {
       document.documentElement.setAttribute("data-theme", state.theme);
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck });
+    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
     syncAppIconTheme();
   }
   applyTheme();
+  applyStatusBarVisibility();
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
       if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
@@ -1871,6 +1882,7 @@ export function startPlatform() {
       updateDownloading: state.updateDownloading,
       updateDownloadedPath: state.updateDownloadedPath,
       autoUpdateCheck: state.autoUpdateCheck,
+      showStatusBar: state.showStatusBar,
       theme: state.theme as ThemeMode,
       accent: currentAccent,
       customHex: currentCustomHex,
@@ -1932,6 +1944,11 @@ export function startPlatform() {
     state.autoUpdateCheck = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
     localStorage.setItem("ms_auto_update_check", state.autoUpdateCheck ? "true" : "false");
     refreshSettingsCardUpdatesOnly();
+  });
+  window.addEventListener("ms-settings-show-status-bar", (event) => {
+    state.showStatusBar = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+    localStorage.setItem("ms_show_status_bar", state.showStatusBar ? "true" : "false");
+    applyStatusBarVisibility();
   });
   window.addEventListener("ms-settings-check-updates", () => runUpdateCheck({ silent: false }));
   window.addEventListener("ms-settings-download-update", (event) => {

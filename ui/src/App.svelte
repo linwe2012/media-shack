@@ -11,6 +11,7 @@
   import JobDetails from './setup/JobDetails.svelte';
   import QueueSetup from './setup/QueueSetup.svelte';
   import { chromeState } from './chrome/chrome.svelte';
+  import { settingsView } from './settings-view.svelte';
   import { MODES, WORKSPACE_MODES } from './chrome/modes';
 
   const actions = $derived(chromeState.actions);
@@ -568,7 +569,7 @@
     </div>
 
     <!-- Footer Status -->
-    <footer class="status-bar">
+    <footer class="status-bar" class:hidden={!settingsView.showStatusBar}>
       <div class="status-bar-left">
         <span id="lbl-power-status">{chromeState.footer.powerStatus}</span>
         <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">☀ Keep Awake</span>

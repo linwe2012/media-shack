@@ -4066,6 +4066,11 @@ input[type="radio"] {
   display: flex;
   flex-direction: column;
   gap: 11px;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(62vh, calc(100vh - 210px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .fr-head {
@@ -7316,6 +7321,17 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   font-size: 11.5px;
   color: var(--muted);
 }
+
+:root[data-status-bar="hidden"] .toast-container {
+  bottom: 14px;
+}
+
+@media (max-width: 1140px) {
+  :root[data-status-bar="hidden"] .side-panel {
+    bottom: 0;
+  }
+}
+
 
 
 

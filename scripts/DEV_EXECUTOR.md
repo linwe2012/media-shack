@@ -33,30 +33,28 @@ Read `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-execu
   > Could you start `./scripts/dev-executor.sh` (or `./scripts/dev-executor.sh -a` if you want me to cut releases too) in a terminal at the repo root?
 
 ### 2. Submit a command
-Write a request to `.dev-executor/request`. Either a plain single-line command:
+**Multi-agent queue (recommended when `.dev-executor/capabilities` has `MULTI_AGENT_QUEUE=1`):**
+Write a uniquely named file to `.dev-executor/requests/<id>.req`:
 
 ```text
-cargo test --lib bundled_theme_icons_decode_to_rgba
-```
-
-Or key-value format (recommended so you can match your exact `ID` in the response):
-
-```text
-ID=check-01
+ID=agentA-check-01
 CWD=src-tauri
 CMD=cargo check --all-targets
 ```
 
+**Legacy single-file format (still supported):**
+Write to `.dev-executor/request` (plain single-line command or key-value format).
+
 Defaults:
-- `ID`: auto-generated timestamp if omitted.
+- `ID`: filename stem (for `.req` files) or auto-generated timestamp if omitted.
 - `CWD`: `src-tauri` for `cargo`, repo root (`.`) for `gh`, `git`, and `release`. Any `CWD` must be a directory inside the repository root.
 
-The executor deletes `.dev-executor/request` immediately when it picks up the job.
+The executor deletes the request file immediately when it picks up the job and executes queued `.req` files in FIFO order.
 
 ### 3. Wait for completion and read the result
-Poll `.dev-executor/state` until it shows `done id=<your_id> exit=<code>` (while running it shows `running id=<your_id>`).
+Poll `.dev-executor/responses/<your_id>.state` (or legacy `.dev-executor/state`) until it shows `done id=<your_id> exit=<code>` (while running it shows `running id=<your_id>`).
 
-Then read `.dev-executor/response.log`, which contains:
+Then read `.dev-executor/responses/<your_id>.log` (or legacy `.dev-executor/response.log`), which contains:
 
 ```text
 REQUEST_ID=check-01

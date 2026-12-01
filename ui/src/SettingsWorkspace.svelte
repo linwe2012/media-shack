@@ -183,6 +183,15 @@
       {/if}
     </div>
   {/if}
+
+  <div class="hairline-h" style="margin:12px 0 10px;"></div>
+  <label class="check-row-card" style="cursor:pointer;">
+    <div class="min-w-0">
+      <div class="check-title">Show bottom status bar</div>
+      <div class="check-sub">Display power status, background progress, scheduler, and FFmpeg status at the bottom of the window</div>
+    </div>
+    <input type="checkbox" class="switch-chk" checked={settingsView.showStatusBar} onchange={(event) => emit('ms-settings-show-status-bar', { enabled: event.currentTarget.checked })} />
+  </label>
 </div>
 
 <div class="card-panel">

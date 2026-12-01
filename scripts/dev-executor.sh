@@ -6,6 +6,8 @@ cd "$ROOT_DIR"
 
 STATE_DIR="$ROOT_DIR/.dev-executor"
 REQUEST_FILE="$STATE_DIR/request"
+REQUESTS_DIR="$STATE_DIR/requests"
+RESPONSES_DIR="$STATE_DIR/responses"
 RESPONSE_FILE="$STATE_DIR/response.log"
 STATE_FILE="$STATE_DIR/state"
 HEARTBEAT_FILE="$STATE_DIR/heartbeat"
@@ -21,8 +23,12 @@ usage() {
 Usage: ./scripts/dev-executor.sh [options]
 
 Host-side allowlisted command runner for sandboxed agents.
-Watches .dev-executor/request and writes results to .dev-executor/response.log
-and .dev-executor/state.
+Supports both multi-agent queued requests:
+  .dev-executor/requests/<id>.req  ->  .dev-executor/responses/<id>.state
+                                       .dev-executor/responses/<id>.log
+and legacy single-file requests:
+  .dev-executor/request            ->  .dev-executor/state
+                                       .dev-executor/response.log
 
 Allowed executables:
   - cargo    (default CWD: src-tauri)
@@ -30,7 +36,7 @@ Allowed executables:
   - git      (safe subcommands only; default CWD: repo root)
   - release  (runs ./scripts/release.sh; requires -a / --allow-release)
 
-Request file format (.dev-executor/request):
+Request file format (.dev-executor/requests/<id>.req or .dev-executor/request):
   Plain single-line command:
     cargo test --lib bundled_theme_icons_decode_to_rgba
     gh run list --limit 5
@@ -38,7 +44,7 @@ Request file format (.dev-executor/request):
     release -m "Fix Windows CI icon decoding"   (only with -a)
 
   Or key-value lines:
-    ID=req-001
+    ID=agentA-check-01
     CWD=src-tauri
     CMD=cargo clippy --all-targets
 
@@ -76,7 +82,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$REQUESTS_DIR" "$RESPONSES_DIR"
 
 trim() {
   local s="$1"
@@ -85,12 +91,45 @@ trim() {
   printf '%s' "$s"
 }
 
+sanitize_id() {
+  local raw="$1"
+  local clean
+  clean="$(printf '%s' "$raw" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^_*//; s/_*$//')"
+  if [[ -z "$clean" ]]; then
+    clean="req-$(date '+%Y%m%d%H%M%S')"
+  fi
+  printf '%s' "$clean"
+}
+
+prune_old_responses() {
+  # Keep the 120 most recent per-request response/state files so .dev-executor/responses stays tidy
+  local files=()
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && files+=("$f")
+  done < <(ls -1t "$RESPONSES_DIR" 2>/dev/null || true)
+  local count="${#files[@]}"
+  if (( count > 120 )); then
+    local i
+    for (( i = 120; i < count; i++ )); do
+      rm -f "$RESPONSES_DIR/${files[$i]}"
+    done
+  fi
+}
+
+write_state_files() {
+  local req_id="$1"
+  local state_line="$2"
+  printf '%s\n' "$state_line" > "$STATE_FILE"
+  printf '%s\n' "$state_line" > "$RESPONSES_DIR/${req_id}.state"
+}
+
 write_error_response() {
   local req_id="$1"
   local cmd_str="$2"
   local msg="$3"
   local ts
   ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  local per_log="$RESPONSES_DIR/${req_id}.log"
   {
     echo "REQUEST_ID=$req_id"
     echo "COMMAND=$cmd_str"
@@ -100,8 +139,9 @@ write_error_response() {
     echo "ERROR: $msg"
     echo "--- END ---"
     echo "EXIT_CODE=126"
-  } > "$RESPONSE_FILE"
-  printf 'done id=%s exit=126\n' "$req_id" > "$STATE_FILE"
+  } > "$per_log"
+  cp "$per_log" "$RESPONSE_FILE"
+  write_state_files "$req_id" "done id=$req_id exit=126"
   echo "[$ts] Rejected ($req_id): $msg" >&2
 }
 
@@ -126,13 +166,16 @@ resolve_cwd() {
   printf '%s' "$resolved"
 }
 
-process_request() {
+process_request_file() {
+  local req_path="$1"
+  local fallback_id="$2"
+
   local raw_content=""
-  if [[ -f "$REQUEST_FILE" ]]; then
-    raw_content="$(cat "$REQUEST_FILE")"
+  if [[ -f "$req_path" ]]; then
+    raw_content="$(cat "$req_path")"
   fi
-  # Consume immediately so a new write during execution queues next
-  rm -f "$REQUEST_FILE"
+  # Consume immediately so another agent can enqueue the next request while this runs
+  rm -f "$req_path"
 
   local req_id=""
   local req_cwd=""
@@ -161,8 +204,13 @@ process_request() {
   done <<< "$raw_content"
 
   if [[ -z "$req_id" ]]; then
-    req_id="req-$(date '+%Y%m%d%H%M%S')"
+    if [[ -n "$fallback_id" ]]; then
+      req_id="$fallback_id"
+    else
+      req_id="req-$(date '+%Y%m%d%H%M%S')"
+    fi
   fi
+  req_id="$(sanitize_id "$req_id")"
 
   if [[ -z "$req_cmd" ]]; then
     write_error_response "$req_id" "" "Empty request."
@@ -287,12 +335,14 @@ for p in parts:
 
   local started_at
   started_at="$(date '+%Y-%m-%d %H:%M:%S')"
-  printf 'running id=%s\n' "$req_id" > "$STATE_FILE"
+  write_state_files "$req_id" "running id=$req_id"
 
   echo ""
   echo "============================================================"
   echo "[$started_at] [$req_id] ($req_cwd) $ ${argv[*]}"
   echo "============================================================"
+
+  local per_log="$RESPONSES_DIR/${req_id}.log"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     {
@@ -305,12 +355,14 @@ for p in parts:
       echo "[dry-run] Would execute: ${argv[*]}"
       echo "--- END ---"
       echo "EXIT_CODE=0"
-    } > "$RESPONSE_FILE"
-    printf 'done id=%s exit=0\n' "$req_id" > "$STATE_FILE"
+    } > "$per_log"
+    cp "$per_log" "$RESPONSE_FILE"
+    write_state_files "$req_id" "done id=$req_id exit=0"
+    prune_old_responses
     return 0
   fi
 
-  local tmp_out="$STATE_DIR/response.tmp"
+  local tmp_out="$RESPONSES_DIR/${req_id}.tmp"
   {
     echo "REQUEST_ID=$req_id"
     echo "COMMAND=${argv[*]}"
@@ -335,8 +387,10 @@ for p in parts:
     echo "EXIT_CODE=$status"
   } >> "$tmp_out"
 
-  mv "$tmp_out" "$RESPONSE_FILE"
-  printf 'done id=%s exit=%s\n' "$req_id" "$status" > "$STATE_FILE"
+  mv "$tmp_out" "$per_log"
+  cp "$per_log" "$RESPONSE_FILE"
+  write_state_files "$req_id" "done id=$req_id exit=$status"
+  prune_old_responses
   echo "[$finished_at] [$req_id] Finished with exit code $status."
 }
 
@@ -351,7 +405,10 @@ trap cleanup INT TERM EXIT
 
 echo "$$" > "$PID_FILE"
 printf 'idle\n' > "$STATE_FILE"
-printf 'ALLOW_RELEASE=%s\n' "$ALLOW_RELEASE" > "$CAPABILITIES_FILE"
+{
+  printf 'ALLOW_RELEASE=%s\n' "$ALLOW_RELEASE"
+  printf 'MULTI_AGENT_QUEUE=1\n'
+} > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
 
 ALLOWED_DISPLAY="cargo, gh, git"
@@ -359,18 +416,31 @@ ALLOWED_DISPLAY="cargo, gh, git"
 
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Allowed commands : $ALLOWED_DISPLAY"
-echo "  Request file     : $REQUEST_FILE"
-echo "  Response log     : $RESPONSE_FILE"
-echo "  State file       : $STATE_FILE"
+echo "  Queue directory  : $REQUESTS_DIR/<id>.req"
+echo "  Responses dir    : $RESPONSES_DIR/<id>.{state,log}"
+echo "  Legacy request   : $REQUEST_FILE"
 echo "  Poll interval    : ${POLL_INTERVAL}s"
 echo "Press Ctrl+C to stop."
 
 while true; do
   date '+%s' > "$HEARTBEAT_FILE"
+  # 1. Process legacy single-file request if present
   if [[ -e "$REQUEST_FILE" ]]; then
-    # Brief debounce so multi-line writes finish cleanly
     sleep 0.2
-    process_request
+    process_request_file "$REQUEST_FILE" ""
+  fi
+  # 2. Process queued per-agent requests (.dev-executor/requests/*.req) in FIFO order
+  shopt -s nullglob
+  queued_reqs=("$REQUESTS_DIR"/*.req)
+  shopt -u nullglob
+  if (( ${#queued_reqs[@]} > 0 )); then
+    for req_file in "${queued_reqs[@]}"; do
+      [[ -e "$req_file" ]] || continue
+      sleep 0.1
+      base_name="$(basename "$req_file" .req)"
+      process_request_file "$req_file" "$base_name"
+      date '+%s' > "$HEARTBEAT_FILE"
+    done
   fi
   sleep "$POLL_INTERVAL"
 done

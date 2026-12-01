@@ -66,6 +66,7 @@ export interface SettingsViewState {
   updateDownloading: boolean;
   updateDownloadedPath: string | null;
   autoUpdateCheck: boolean;
+  showStatusBar: boolean;
   tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
   facesEnabled: boolean;
   llm: SettingsLlmConfig;
@@ -93,6 +94,7 @@ export const settingsView = $state<SettingsViewState>({
   updateDownloading: false,
   updateDownloadedPath: null,
   autoUpdateCheck: true,
+  showStatusBar: true,
   tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
   facesEnabled: false,
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },

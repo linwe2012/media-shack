@@ -1,10 +1,12 @@
 # Media Shack — Agent & Contributor Guidelines
 
+> **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
+
 ## Architecture & Platform Targets
-- **Stack:** Tauri 2 + Rust backend (`src-tauri/`) with a Svelte 5 and TypeScript frontend (`ui/src/`). Vite builds the frontend with Runes Mode required.
+- **Stack:** Single Cargo workspace with shared core (`crates/media-shack-core/`), Tauri 2 desktop app (`src-tauri/` + Svelte 5 Runes / TypeScript frontend in `ui/src/`), and an alpha native GPUI frontend (`crates/media-shack-gpui/`, local-only, excluded from CI).
 - **Supported Targets:** macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`).
 - **Window Chrome:** Cross-platform Chrome-style overlay titlebar via `tauri-plugin-decorum` (`titleBarStyle: Overlay` + `hiddenTitle: true` on macOS; frameless Snap Layout controls in `#window-controls-slot` on Windows).
-- **In-App Updates:** `src-tauri/src/updater.rs` queries GitHub Releases (`linwe2012/media-shack`), compares semver strictly, skips drafts and prereleases, and downloads the matching `.dmg` / `-setup.exe` installer into `app_data_dir/updates/`.
+- **In-App Updates:** `crates/media-shack-core/src/updater.rs` (`check_latest_release_for_version`) queries GitHub Releases (`linwe2012/media-shack`), compares semver strictly against `src-tauri`'s `CARGO_PKG_VERSION`, skips drafts and prereleases, and downloads the matching `.dmg` / `-setup.exe` installer into `app_data_dir/updates/`.
 
 ## Cross-Platform Rust & Compiler Warning Rules
 - Keep builds warning-free on **both** macOS and Windows:
@@ -36,5 +38,5 @@
 - **GitHub Actions workflow edits:** Pushing changes to `.github/workflows/*.yml` requires a token with `workflow` scope (`gh auth refresh -s workflow`) or SSH push access.
 
 ## Host-Side Dev Executor & Release Watcher
-- **Running `cargo` / `gh` (and optional `release`) from a sandboxed agent:** If `cargo` or `gh` is unavailable in the agent shell, use the host-side allowlisted executor (`scripts/dev-executor.sh`, or `./scripts/dev-executor.sh -a` to also allow `release`). See `scripts/DEV_EXECUTOR.md` for how to check `.dev-executor/heartbeat` and `.dev-executor/capabilities`, write requests to `.dev-executor/request`, and read `.dev-executor/state` + `.dev-executor/response.log`.
+- **Sandboxed agents only:** If `cargo` or `gh` is unavailable in your shell, use the host-side allowlisted executor (`scripts/dev-executor.sh`, or `./scripts/dev-executor.sh -a` to also allow `release`). See `task_mode.md` and `scripts/DEV_EXECUTOR.md` for the multi-agent queue directory (`.dev-executor/requests/<id>.req` → `.dev-executor/responses/<id>.{state,log}`) and legacy single-file protocol.
 - **Standalone release watcher (optional):** Write release notes to `.release-trigger` if `scripts/release-watch.sh` is running separately (logs to `.release-watch.log`).
