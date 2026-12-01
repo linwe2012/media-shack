@@ -30,31 +30,39 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 Sandboxed agents cannot directly access the host's Cargo toolchain, SSH Git credentials, `/Applications`, or authenticated `gh` CLI. Use `.dev-executor/` instead:
 
 ### Step 1: Verify the executor is active
-Check `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-executor/capabilities` (`ALLOW_RELEASE=0|1`, `MULTI_AGENT_QUEUE=1`). If stale (>10s old) or missing, ask the user to start `./scripts/dev-executor.sh -a` in a terminal at the repo root.
+Check `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-executor/capabilities` (`ALLOW_RELEASE=0|1`, `MULTI_AGENT_QUEUE=1`, `READONLY_CONCURRENT_QUEUE=1`). If stale (>10s old) or missing, ask the user to start `./scripts/dev-executor.sh -a` in a terminal at the repo root.
 
-### Step 2: Submit a request (Multi-Agent Queue Preferred)
-When `.dev-executor/capabilities` includes `MULTI_AGENT_QUEUE=1`, write a uniquely named file to **`.dev-executor/requests/<id>.req`** (e.g., `.dev-executor/requests/agentB-gpui-01.req`):
+### Step 2: Choose the right queue and submit a request
+1. **Concurrent Read-Only Queue (`.dev-executor/readonly/<id>.req`)** — preferred for fast, independent read-only checks when `READONLY_CONCURRENT_QUEUE=1` is present in `.dev-executor/capabilities`. Runs **in parallel** (up to 6 concurrent jobs) even while a long sequential `cargo build` or `release` is running:
+   ```text
+   ID=agentB-ci-01
+   CWD=.
+   CMD=gh run list --limit 5
+   ```
+   - **Read-only allowlist**: `df`, `du`, `ls`, read-only `git` (`status`, `log`, `diff`, `show`, `rev-parse`, `describe`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, read-only `branch`/`remote`/`tag`/`stash`), and read-only `gh` (`status`, `auth status`, `search`, `run|release|workflow list|view`, `pr list|view|checks|diff|status`, `issue list|view|status`, `repo list|view`, GET-only `api`).
+   - **When NOT to use `readonly/`**: If a read-only command must execute **after** a queued write, build, or release (for example, checking `git status` after a queued `git pull` or `release`), submit it to `.dev-executor/requests/<id>.req` instead so it stays ordered in the sequential FIFO queue.
 
-```text
-ID=agentB-gpui-01
-CWD=.
-CMD=cargo build -p media-shack-gpui
-```
+2. **Sequential Queue (`.dev-executor/requests/<id>.req`)** — strictly FIFO, 1 job at a time. Required for builds, tests, writes, releases, and ordered post-write reads:
+   ```text
+   ID=agentB-gpui-01
+   CWD=.
+   CMD=cargo build -p media-shack-gpui
+   ```
+   - **Allowlisted commands**: `cargo`, `npm`, `gh`, `df`, `du`, `ls`, safe `git` subcommands (`status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`), and `release` (when `ALLOW_RELEASE=1`).
 
-- **Allowlisted commands**: `cargo`, `gh`, safe `git` subcommands (`status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`), and `release` (when `ALLOW_RELEASE=1`).
 - **Blocked shell metacharacters** (`EXIT_CODE=126`): `;`, `|`, `&`, `` ` ``, `$(`, `>`, `<`. **Watch out for `&` in release notes or commit messages** — write `and` instead of `&`.
-- **Default `CWD`**: `src-tauri` for `cargo`, `.` for `gh`, `git`, and `release`. Any `CWD` must be inside the repo root.
+- **Default `CWD`**: `src-tauri` for `cargo`, `.` for `npm`, `gh`, `git`, `df`, `du`, `ls`, and `release`. Any `CWD` must be inside the repo root.
 
 ### Step 3: Poll and read your own isolated response
 1. Poll **`.dev-executor/responses/<id>.state`** until it contains `done id=<id> exit=<code>`.
-2. Read **`.dev-executor/responses/<id>.log`** — isolated per request ID so concurrent agents never overwrite each other's output.
+2. Read **`.dev-executor/responses/<id>.log`** — isolated per request ID so concurrent agents never overwrite each other's output (both `requests/` and `readonly/` write here).
 3. *(Legacy fallback)* If `MULTI_AGENT_QUEUE=1` is absent from `.dev-executor/capabilities` (older running executor instance), fall back to `.dev-executor/request` → `.dev-executor/state` + `.dev-executor/response.log`, and wait for `.dev-executor/state` not to be `running` before writing.
 
 ---
 
 ## 3. Multi-Agent Coordination & Queued Releases (IMPORTANT)
 
-With `MULTI_AGENT_QUEUE=1` (via `./scripts/dev-executor.sh -a`), multiple agents can safely enqueue commands in `.dev-executor/requests/<id>.req` and read back their own `.dev-executor/responses/<id>.{state,log}` in FIFO order without clobbering each other's requests or logs.
+With `MULTI_AGENT_QUEUE=1` and `READONLY_CONCURRENT_QUEUE=1` (via `./scripts/dev-executor.sh -a`), multiple agents can run independent read-only queries concurrently in `.dev-executor/readonly/<id>.req` while mutating/build/release commands execute FIFO in `.dev-executor/requests/<id>.req`, with every job writing to its own `.dev-executor/responses/<id>.{state,log}`.
 
 Because agents still share the same working tree and `target/` directory, follow these rules:
 1. **Use unique agent-prefixed IDs**: e.g., `ID=agentA-test-01`, `ID=agentB-gpui-01`.
@@ -79,10 +87,11 @@ Because agents still share the same working tree and `target/` directory, follow
 
 | Goal | How to Run |
 | --- | --- |
+| Check GitHub Actions CI (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=gh run list --limit 5` |
+| Inspect git status / log / diff (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=git status --short` |
 | Frontend typecheck & build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=npm run check` and `CMD=npm run build` |
 | Rust check (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo check -p media-shack-core -p media-shack --all-targets` |
 | Rust tests (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo test -p media-shack-core -p media-shack` |
 | GPUI local build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo build -p media-shack-gpui` |
-| Check GitHub Actions CI | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=gh run list --limit 5` |
 | Queue scoped release (auto-bumps patch, safe with concurrent agents) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |
 | Cut full-tree release (only when `git status` has no other agent's edits) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary"` |
