@@ -1034,6 +1034,8 @@ impl MediaShackApp {
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                // Save outgoing tab's selection before switching tabs.
+                                this.persist_selected_ids();
                                 // Instant in-memory switch: update active_queue_id locally, persist in DB,
                                 // and hit `tab_rows_cache` directly (zero SQLite query on cache hit!).
                                 if let Some(ref mut meta) = this.meta {
@@ -1089,6 +1091,7 @@ impl MediaShackApp {
                                         .hover(|s| s.bg(Palette::surface_elevated()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.persist_selected_ids();
                                             if let Err(err) =
                                                 this.backend.delete_queue_tab(&qid_close)
                                             {
@@ -1100,7 +1103,13 @@ impl MediaShackApp {
                                             this.reload_meta_only(cx);
                                             let next_qid = this.active_queue_id();
                                             if !next_qid.is_empty() {
+                                                this.selected_job_id = None;
+                                                this.selected_job_index = None;
+                                                this.selected_ids =
+                                                    this.backend.load_checked_jobs(&next_qid);
                                                 this.ensure_tab_rows_loaded(&next_qid, false, cx);
+                                            } else {
+                                                this.selected_ids.clear();
                                             }
                                         }))
                                         .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
@@ -1121,6 +1130,7 @@ impl MediaShackApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.persist_selected_ids();
                                 this.settings_open = false;
                                 match this.backend.create_queue_tab(None, Some(TabType::Encode)) {
                                     Ok(new_tab) => {
@@ -3456,6 +3466,7 @@ impl MediaShackApp {
                                                 }
                                             }
                                         }
+                                        this.persist_selected_ids();
                                         this.rebuild_filtered_cache();
                                         cx.notify();
                                     }))
@@ -3480,6 +3491,7 @@ impl MediaShackApp {
                                                 }
                                             }
                                         }
+                                        this.persist_selected_ids();
                                         this.rebuild_filtered_cache();
                                         cx.notify();
                                     }))
@@ -3504,6 +3516,7 @@ impl MediaShackApp {
                                                 }
                                             }
                                         }
+                                        this.persist_selected_ids();
                                         this.rebuild_filtered_cache();
                                         cx.notify();
                                     }))
@@ -3757,8 +3770,10 @@ impl MediaShackApp {
                                             dest.name
                                         ));
                                         this.selected_ids.clear();
+                                        this.persist_selected_ids();
                                         this.forward_menu_open = false;
                                         this.reload_meta_only(cx);
+                                        this.selected_ids = this.backend.load_checked_jobs(&dest_id);
                                         this.ensure_tab_rows_loaded(&dest_id, true, cx);
                                     }
                                     Err(err) => {

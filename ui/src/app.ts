@@ -923,6 +923,7 @@ export function startApp() {
   }
 
   function persistCheckedJobsForQueue(queueId: string) {
+    if (!queueId || checkedJobsLoadedQueueId !== queueId) return;
     try {
       localStorage.setItem(checkedJobsStorageKey(queueId), JSON.stringify(Array.from(checkedJobIds)));
     } catch {
@@ -1450,6 +1451,9 @@ export function startApp() {
             window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
           }
           if (snapshot && q.id !== snapshot.active_queue_id) {
+            if (checkedJobsLoadedQueueId) {
+              persistCheckedJobsForQueue(checkedJobsLoadedQueueId);
+            }
             saveCurrentSubtabScroll();
             pendingActiveQueueId = q.id;
             snapshot.active_queue_id = q.id;
@@ -1461,6 +1465,7 @@ export function startApp() {
               selectedJobId = qJobs[0]?.id || null;
             }
             applySavedTabFilters(q.id);
+            syncCheckedJobsForQueue(q.id, qJobs);
             renderAll();
             if (activeMode(q) === "organize") {
               loadOrganizeOverview(q.id, false);
@@ -1482,6 +1487,9 @@ export function startApp() {
           saveCurrentSubtabScroll();
           setActiveEncodeSubView(q, "queue");
           if (snapshot && q.id !== snapshot.active_queue_id) {
+            if (checkedJobsLoadedQueueId) {
+              persistCheckedJobsForQueue(checkedJobsLoadedQueueId);
+            }
             pendingActiveQueueId = q.id;
             snapshot.active_queue_id = q.id;
             resetPagedCachesForSnapshot();
@@ -1492,6 +1500,7 @@ export function startApp() {
               selectedJobId = tabJobs[0]?.id || null;
             }
             applySavedTabFilters(q.id);
+            syncCheckedJobsForQueue(q.id, tabJobs);
             renderAll();
             invoke("select_queue_tab", { queueId: q.id })
               .then(() => { void refreshSnapshot(); })
