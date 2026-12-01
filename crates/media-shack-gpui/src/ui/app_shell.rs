@@ -1130,57 +1130,14 @@ impl MediaShackApp {
                             .child(lucide_icon(IconName::Plus, 14.0, Palette::muted())),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .pb(px(5.0))
-                    .when(cfg!(debug_assertions), |el| {
-                        let sandbox_on = !self.ui_settings.allow_external_files;
-                        el.child(
-                            div()
-                                .id("badge-dev-mode")
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(if sandbox_on {
-                                    Palette::accent_soft()
-                                } else {
-                                    Palette::warn_soft()
-                                })
-                                .text_xs()
-                                .text_color(if sandbox_on {
-                                    Palette::accent_text()
-                                } else {
-                                    Palette::warn()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_open = true;
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon(
-                                    IconName::Database,
-                                    11.5,
-                                    if sandbox_on {
-                                        Palette::accent_text()
-                                    } else {
-                                        Palette::warn()
-                                    },
-                                ))
-                                .child(if sandbox_on {
-                                    "Sandbox"
-                                } else {
-                                    "Sandbox: Off"
-                                }),
-                        )
-                    })
-                    .when(!self.ui_settings.show_status_bar, |el| {
-                        el.child(
+            .when(!self.ui_settings.show_status_bar, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pb(px(5.0))
+                        .child(
                             div()
                                 .id("btn-open-settings-tab-top")
                                 .flex()
@@ -1210,9 +1167,9 @@ impl MediaShackApp {
                                         Palette::muted()
                                     },
                                 )),
-                        )
-                    }),
-            )
+                        ),
+                )
+            })
     }
 
     fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

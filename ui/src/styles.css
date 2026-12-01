@@ -7742,14 +7742,18 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   color: var(--text);
 }
 
-
-
-
-
-
-
-
-
-
-
-
+/* Configurable Table Font Size (default 11px) */
+.transcode-table,
+.transcode-table td,
+.dense-table,
+.dense-table td {
+  font-size: var(--table-font-size, 11px);
+}
+.transcode-table thead th,
+.dense-table th,
+.transcode-table .tc-sub,
+.transcode-table .job-sub,
+.transcode-table .tc-path,
+.transcode-table .badge {
+  font-size: var(--table-sub-font-size, 10px);
+}

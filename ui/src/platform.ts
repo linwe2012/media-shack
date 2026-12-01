@@ -241,6 +241,7 @@ export function startPlatform() {
     autoUpdateCheck: localStorage.getItem("ms_auto_update_check") !== "false",
     showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
     showInlinePreview: localStorage.getItem("ms_show_inline_preview") !== "false",
+    tableFontSize: Math.min(16, Math.max(9, Number(localStorage.getItem("ms_table_font_size")) || 11)),
   };
 
   function esc(s) {
@@ -374,6 +375,14 @@ export function startPlatform() {
     void invoke("set_app_icon_theme", { theme: effectiveTheme }).catch(() => {});
   }
 
+  function applyTableFontSize() {
+    const size = Math.min(16, Math.max(9, Math.round(state.tableFontSize || 11)));
+    state.tableFontSize = size;
+    document.documentElement.style.setProperty("--table-font-size", `${size}px`);
+    document.documentElement.style.setProperty("--table-sub-font-size", `${Math.max(9, size - 1)}px`);
+    updateSettingsView({ tableFontSize: size });
+  }
+
   function applyStatusBarVisibility() {
     if (state.showStatusBar) {
       document.documentElement.removeAttribute("data-status-bar");
@@ -389,12 +398,13 @@ export function startPlatform() {
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview });
+    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview, tableFontSize: state.tableFontSize });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
     syncAppIconTheme();
   }
   applyTheme();
   applyStatusBarVisibility();
+  applyTableFontSize();
   if (window.matchMedia) {
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
       if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
@@ -1926,6 +1936,7 @@ export function startPlatform() {
       autoUpdateCheck: state.autoUpdateCheck,
       showStatusBar: state.showStatusBar,
       showInlinePreview: state.showInlinePreview,
+      tableFontSize: state.tableFontSize,
       theme: state.theme as ThemeMode,
       accent: currentAccent,
       customHex: currentCustomHex,
@@ -2004,6 +2015,12 @@ export function startPlatform() {
     state.showInlinePreview = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
     localStorage.setItem("ms_show_inline_preview", state.showInlinePreview ? "true" : "false");
     updateSettingsView({ showInlinePreview: state.showInlinePreview });
+  });
+  window.addEventListener("ms-settings-table-font-size", (event) => {
+    const raw = (event as CustomEvent<{ size: number }>).detail?.size;
+    state.tableFontSize = Math.min(16, Math.max(9, Number(raw) || 11));
+    localStorage.setItem("ms_table_font_size", String(state.tableFontSize));
+    applyTableFontSize();
   });
   window.addEventListener("ms-settings-check-updates", () => runUpdateCheck({ silent: false }));
   window.addEventListener("ms-settings-download-update", (event) => {

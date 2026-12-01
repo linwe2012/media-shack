@@ -42,6 +42,13 @@ impl MediaSlider {
         }
     }
 
+    pub fn set_range_and_value(&mut self, min: f32, max: f32, value: f32, cx: &mut Context<Self>) {
+        self.min = min;
+        self.max = max.max(min + 1.0);
+        self.value = value.clamp(self.min, self.max);
+        cx.notify();
+    }
+
     fn ratio(&self) -> f32 {
         let span = (self.max - self.min).max(f32::EPSILON);
         ((self.value - self.min) / span).clamp(0.0, 1.0)

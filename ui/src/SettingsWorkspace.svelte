@@ -39,10 +39,10 @@
   ] as const;
 </script>
 
-<div class="card-panel">
-  <div style="margin-bottom:8px;">
-    <h3 style="margin:0;">Appearance &amp; Theme</h3>
-    <div class="muted" style="font-size:12px;">Choose light, dark, or high contrast mode, accent palette, and macOS window transparency.</div>
+<div class="card-panel settings-card">
+  <div class="settings-card-intro">
+    <h2 class="settings-card-title">Appearance &amp; Theme</h2>
+    <div class="muted settings-card-sub">Choose light, dark, or high contrast mode, accent palette, and window transparency.</div>
   </div>
   <div class="settings-appearance-row">
     <div class="field-block settings-field">
@@ -216,28 +216,48 @@
     </div>
   {/if}
 
-  <div class="hairline-h" style="margin:12px 0 10px;"></div>
-  <label class="check-row-card" style="cursor:pointer;">
+  <div class="hairline-h settings-divider"></div>
+  <div class="settings-toggles-grid">
+    <label class="check-row-card settings-toggle-tile">
+      <div class="min-w-0">
+        <div class="check-title">Show bottom status bar</div>
+        <div class="check-sub">Power, background progress, scheduler, and FFmpeg status</div>
+      </div>
+      <input type="checkbox" class="switch-chk" checked={settingsView.showStatusBar} onchange={(event) => emit('ms-settings-show-status-bar', { enabled: event.currentTarget.checked })} />
+    </label>
+    <label class="check-row-card settings-toggle-tile">
+      <div class="min-w-0">
+        <div class="check-title">Show inline preview</div>
+        <div class="check-sub">Embedded side-panel preview and background thumbnail warming</div>
+      </div>
+      <input type="checkbox" class="switch-chk" checked={settingsView.showInlinePreview} onchange={(event) => emit('ms-settings-show-inline-preview', { enabled: event.currentTarget.checked })} />
+    </label>
+  </div>
+  <div class="hairline-h settings-divider"></div>
+  <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
     <div class="min-w-0">
-      <div class="check-title">Show bottom status bar</div>
-      <div class="check-sub">Display power status, background progress, scheduler, and FFmpeg status at the bottom of the window</div>
+      <div class="check-title">Table Font Size</div>
+      <div class="check-sub">Adjust text size for queue, explore, and library tables (default 11px)</div>
     </div>
-    <input type="checkbox" class="switch-chk" checked={settingsView.showStatusBar} onchange={(event) => emit('ms-settings-show-status-bar', { enabled: event.currentTarget.checked })} />
-  </label>
-  <label class="check-row-card" style="cursor:pointer;margin-top:8px;">
-    <div class="min-w-0">
-      <div class="check-title">Show inline preview</div>
-      <div class="check-sub">Display the embedded video and image preview in the side panel and warm preview thumbnails in the background</div>
+    <div class="seg-group" role="group" aria-label="Table Font Size">
+      {#each [10, 11, 12, 13, 14] as sz (sz)}
+        <button
+          type="button"
+          class="seg-btn"
+          class:active={settingsView.tableFontSize === sz}
+          aria-pressed={settingsView.tableFontSize === sz}
+          onclick={() => emit('ms-settings-table-font-size', { size: sz })}
+        >{sz}px</button>
+      {/each}
     </div>
-    <input type="checkbox" class="switch-chk" checked={settingsView.showInlinePreview} onchange={(event) => emit('ms-settings-show-inline-preview', { enabled: event.currentTarget.checked })} />
-  </label>
+  </div>
 </div>
 
-<div class="card-panel">
+<div class="card-panel settings-card">
   <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;">
     <div style="min-width:0;">
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-        <h3 style="margin:0;">Software Updates</h3>
+        <h2 class="settings-card-title">Software Updates</h2>
         {#if settingsView.updateChecking}
           <span class="badge">Checking…</span>
         {:else if settingsView.updateError}
@@ -323,8 +343,8 @@
     <div class="update-release-notes">{update.release_notes}</div>
   {/if}
 
-  <div class="hairline-h" style="margin:12px 0 10px;"></div>
-  <label class="check-row-card" style="cursor:pointer;">
+  <div class="hairline-h settings-divider"></div>
+  <label class="check-row-card settings-toggle-tile">
     <div class="min-w-0">
       <div class="check-title">Check for updates on launch</div>
       <div class="check-sub">Automatically check for new releases when Media Shack starts</div>
@@ -333,11 +353,11 @@
   </label>
 </div>
 
-<div class="card-panel">
+<div class="card-panel settings-card">
   <div class="settings-card-head">
     <div class="min-w-0">
-      <h3 style="margin:0;">Media Tools &amp; Catalog Database</h3>
-      <div class="muted" style="font-size:12px;margin-top:3px;">Configure FFmpeg binaries, back up your SQLite catalog, and inspect optional local tools.</div>
+      <h2 class="settings-card-title">Media Tools &amp; Local Intelligence</h2>
+      <div class="muted settings-card-sub">Configure FFmpeg binaries, back up your SQLite catalog, and choose local AI or classical engines.</div>
     </div>
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
       <button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-open-tools')}>
@@ -357,38 +377,41 @@
     </div>
   </div>
 
-  <div class="hairline-h" style="margin:12px 0 6px;"></div>
+  <div class="hairline-h settings-divider"></div>
 
-  <div class="settings-status-list">
-    <div class="settings-status-row">
+  <div class="settings-tools-grid">
+    <div class="settings-tool-tile">
       <div class="min-w-0">
         <div class="check-title">ExifTool</div>
-        <div class="check-sub">Extended camera EXIF &amp; container metadata inspection</div>
+        <div class="check-sub">Extended EXIF &amp; container metadata</div>
       </div>
       <div class="settings-status-right">
         {#if settingsView.tools.exiftool_path}
-          <span class="mono muted truncate settings-tool-path" title={settingsView.tools.exiftool_path}>{settingsView.tools.exiftool_path}</span>
-          <span class="badge badge-ok">Available</span>
+          <span class="badge badge-ok" title={settingsView.tools.exiftool_path}>Available</span>
         {:else}
-          <span class="badge">Optional · Not installed</span>
+          <span class="badge">Optional</span>
         {/if}
       </div>
     </div>
 
-    <div class="settings-status-row">
+    <div class="settings-tool-tile">
       <div class="min-w-0">
         <div class="check-title">PAR2</div>
-        <div class="check-sub">Parity recovery volumes for archival media integrity</div>
+        <div class="check-sub">Archival parity recovery volumes</div>
       </div>
       <div class="settings-status-right">
         {#if settingsView.tools.par2_path}
-          <span class="mono muted truncate settings-tool-path" title={settingsView.tools.par2_path}>{settingsView.tools.par2_path}</span>
-          <span class="badge badge-ok">Available</span>
+          <span class="badge badge-ok" title={settingsView.tools.par2_path}>Available</span>
         {:else}
-          <span class="badge">Optional · Not installed</span>
+          <span class="badge">Optional</span>
         {/if}
       </div>
     </div>
+  </div>
+
+  <div class="settings-section-kicker">Local Intelligence Engines</div>
+
+  <div class="settings-status-list">
 
     <div class="settings-status-row" style="align-items:flex-start;">
       <div class="min-w-0">
@@ -574,70 +597,76 @@
   </div>
 </div>
 
-<div class="card-panel">
-  <div style="margin-bottom:10px;">
-    <h3 style="margin:0;">Privacy &amp; Optional Intelligence</h3>
-    <div class="muted" style="font-size:12px;margin-top:3px;">All processing stays on your device unless you configure a remote API endpoint.</div>
+<div class="card-panel settings-card">
+  <div class="settings-card-intro">
+    <h2 class="settings-card-title">Privacy &amp; Optional Intelligence</h2>
+    <div class="muted settings-card-sub">All processing stays on your device unless you configure a remote API endpoint.</div>
   </div>
 
   <div class="settings-toggle-stack">
-    <label class="check-row-card" style="cursor:pointer;">
-      <div class="min-w-0">
-        <div class="check-title">Anonymous Face Grouping</div>
-        <div class="check-sub">Enable opt-in local face clustering in the Organize → People tab</div>
-      </div>
-      <input type="checkbox" class="switch-chk" checked={settingsView.facesEnabled} onchange={(event) => emit('ms-settings-faces-enabled', { enabled: event.currentTarget.checked })} />
-    </label>
+    <div class="settings-toggles-grid">
+      <label class="check-row-card settings-toggle-tile">
+        <div class="min-w-0">
+          <div class="check-title">Anonymous Face Grouping</div>
+          <div class="check-sub">Opt-in local face clustering in Organize → People</div>
+        </div>
+        <input type="checkbox" class="switch-chk" checked={settingsView.facesEnabled} onchange={(event) => emit('ms-settings-faces-enabled', { enabled: event.currentTarget.checked })} />
+      </label>
 
-    <div class="hairline-h"></div>
-
-    <label class="check-row-card" style="cursor:pointer;">
-      <div class="min-w-0">
-        <div class="check-title">Local LLM Assistant</div>
-        <div class="check-sub">Connect Ollama, LM Studio, or an OpenAI-compatible server for AI tagging &amp; rename rules</div>
-      </div>
-      <input type="checkbox" class="switch-chk" checked={settingsView.llm.enabled} onchange={(event) => { settingsView.llm.enabled = event.currentTarget.checked; }} />
-    </label>
-
-    <div class="settings-subpanel" class:is-dimmed={!settingsView.llm.enabled}>
-      <div class="settings-llm-grid">
-        <label class="field-block">
-          <span class="field-label">Provider</span>
-          <select class="full-input" bind:value={settingsView.llm.provider} aria-label="LLM provider">
-            <option value="ollama">Ollama</option>
-            <option value="lm_studio">LM Studio</option>
-            <option value="openai_compat">OpenAI-Compat</option>
-          </select>
-        </label>
-        <label class="field-block">
-          <span class="field-label">Endpoint URL</span>
-          <input class="full-input mono" type="text" bind:value={settingsView.llm.endpoint_url} placeholder="Local server URL" aria-label="LLM endpoint URL" />
-        </label>
-        <label class="field-block">
-          <span class="field-label">Model</span>
-          <input class="full-input mono" type="text" bind:value={settingsView.llm.model_name} placeholder="Model name" aria-label="LLM model name" />
-        </label>
-        <label class="field-block">
-          <span class="field-label">API Key (optional)</span>
-          <input class="full-input" type="password" bind:value={settingsView.llm.api_key} placeholder="Optional API key" aria-label="LLM API key" />
-        </label>
-      </div>
-      <div class="settings-subpanel-foot">
-        <span class="muted" style="font-size:11.5px;">{settingsView.llm.enabled ? 'Changes take effect after saving.' : 'Enable the toggle above and save to activate.'}</span>
-        <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-save-llm', { config: { ...settingsView.llm } })}>Save LLM Config</button>
-      </div>
+      <label class="check-row-card settings-toggle-tile">
+        <div class="min-w-0">
+          <div class="check-title">Local LLM Assistant</div>
+          <div class="check-sub">Connect Ollama, LM Studio, or OpenAI-compat server</div>
+        </div>
+        <input type="checkbox" class="switch-chk" checked={settingsView.llm.enabled} onchange={(event) => {
+          const enabled = event.currentTarget.checked;
+          settingsView.llm.enabled = enabled;
+          if (!enabled) emit('ms-settings-save-llm', { config: { ...settingsView.llm, enabled: false } });
+        }} />
+      </label>
     </div>
+
+    {#if settingsView.llm.enabled}
+      <div class="settings-subpanel">
+        <div class="settings-llm-grid">
+          <label class="field-block">
+            <span class="field-label">Provider</span>
+            <select class="full-input" bind:value={settingsView.llm.provider} aria-label="LLM provider">
+              <option value="ollama">Ollama</option>
+              <option value="lm_studio">LM Studio</option>
+              <option value="openai_compat">OpenAI-Compat</option>
+            </select>
+          </label>
+          <label class="field-block">
+            <span class="field-label">Endpoint URL</span>
+            <input class="full-input mono" type="text" bind:value={settingsView.llm.endpoint_url} placeholder="Local server URL" aria-label="LLM endpoint URL" />
+          </label>
+          <label class="field-block">
+            <span class="field-label">Model</span>
+            <input class="full-input mono" type="text" bind:value={settingsView.llm.model_name} placeholder="Model name" aria-label="LLM model name" />
+          </label>
+          <label class="field-block">
+            <span class="field-label">API Key (optional)</span>
+            <input class="full-input" type="password" bind:value={settingsView.llm.api_key} placeholder="Optional API key" aria-label="LLM API key" />
+          </label>
+        </div>
+        <div class="settings-subpanel-foot">
+          <span class="muted" style="font-size:11.5px;">Changes take effect after saving.</span>
+          <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-save-llm', { config: { ...settingsView.llm } })}>Save LLM Config</button>
+        </div>
+      </div>
+    {/if}
   </div>
 </div>
 
-<div class="card-panel">
+<div class="card-panel settings-card">
   <div class="settings-card-head">
     <div class="min-w-0">
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-        <h3 style="margin:0;">OCR &amp; Watermark Review Queue</h3>
+        <h2 class="settings-card-title">OCR &amp; Watermark Review Queue</h2>
         <span class="badge" class:badge-active={settingsView.ocr.length > 0}>{settingsView.ocr.length} pending</span>
       </div>
-      <div class="muted" style="font-size:12px;margin-top:3px;">Map watermark aliases to canonical creators and approve detected tags.</div>
+      <div class="muted settings-card-sub">Map watermark aliases to canonical creators and approve detected tags.</div>
     </div>
     <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
       <span class="badge">{settingsView.aliasCount} {settingsView.aliasCount === 1 ? 'alias' : 'aliases'}</span>

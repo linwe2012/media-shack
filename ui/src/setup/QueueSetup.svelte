@@ -153,9 +153,9 @@
 
     <div class="field-block">
       <span class="field-label">Mode</span>
-      <div class="seg-grid-2" data-seg="family">
-        <button type="button" data-val="archive" class="seg-btn" class:active={recipe?.family === "archive"} onclick={() => setRecipe("family", "archive")}>Archive</button>
-        <button type="button" data-val="remux" class="seg-btn" class:active={recipe?.family === "remux"} onclick={() => setRecipe("family", "remux")}>Remux</button>
+      <div class="seg-grid-2" data-seg="family" role="group" aria-label="Encoding Mode">
+        <button type="button" data-val="archive" class="seg-btn" class:active={recipe?.family === "archive"} aria-pressed={recipe?.family === "archive"} onclick={() => setRecipe("family", "archive")}>Archive</button>
+        <button type="button" data-val="remux" class="seg-btn" class:active={recipe?.family === "remux"} aria-pressed={recipe?.family === "remux"} onclick={() => setRecipe("family", "remux")}>Remux</button>
       </div>
     </div>
 
@@ -163,25 +163,25 @@
       <div class="seg-pair-grid">
         <div class="field-block">
           <span class="field-label">Codec</span>
-          <div class="seg-grid-2" data-seg="codec">
-            <button type="button" data-val="hevc" class="seg-btn" class:active={recipe?.codec === "hevc"} onclick={() => setRecipe("codec", "hevc")}>HEVC</button>
-            <button type="button" data-val="av1" class="seg-btn" class:active={recipe?.codec === "av1"} onclick={() => setRecipe("codec", "av1")}>AV1</button>
+          <div class="seg-grid-2" data-seg="codec" role="group" aria-label="Video Codec">
+            <button type="button" data-val="hevc" class="seg-btn" class:active={recipe?.codec === "hevc"} aria-pressed={recipe?.codec === "hevc"} onclick={() => setRecipe("codec", "hevc")}>HEVC</button>
+            <button type="button" data-val="av1" class="seg-btn" class:active={recipe?.codec === "av1"} aria-pressed={recipe?.codec === "av1"} onclick={() => setRecipe("codec", "av1")}>AV1</button>
           </div>
         </div>
         <div class="field-block">
           <span class="field-label">Container</span>
-          <div class="seg-grid-2" data-seg="container">
-            <button type="button" data-val="mkv" class="seg-btn" class:active={recipe?.container === "mkv"} onclick={() => setRecipe("container", "mkv")}>MKV</button>
-            <button type="button" data-val="mp4" class="seg-btn" class:active={recipe?.container === "mp4"} onclick={() => setRecipe("container", "mp4")}>MP4</button>
+          <div class="seg-grid-2" data-seg="container" role="group" aria-label="Container Format">
+            <button type="button" data-val="mkv" class="seg-btn" class:active={recipe?.container === "mkv"} aria-pressed={recipe?.container === "mkv"} onclick={() => setRecipe("container", "mkv")}>MKV</button>
+            <button type="button" data-val="mp4" class="seg-btn" class:active={recipe?.container === "mp4"} aria-pressed={recipe?.container === "mp4"} onclick={() => setRecipe("container", "mp4")}>MP4</button>
           </div>
         </div>
       </div>
 
       <div class="field-block">
         <span class="field-label">Preset Tier</span>
-        <div class="seg-grid-2" data-seg="variant">
-          <button type="button" data-val="balanced" class="seg-btn" class:active={recipe?.variant === "balanced"} onclick={() => setRecipe("variant", "balanced")}>Balanced</button>
-          <button type="button" data-val="best" class="seg-btn" class:active={recipe?.variant === "best"} onclick={() => setRecipe("variant", "best")}>Best</button>
+        <div class="seg-grid-2" data-seg="variant" role="group" aria-label="Preset Tier">
+          <button type="button" data-val="balanced" class="seg-btn" class:active={recipe?.variant === "balanced"} aria-pressed={recipe?.variant === "balanced"} onclick={() => setRecipe("variant", "balanced")}>Balanced</button>
+          <button type="button" data-val="best" class="seg-btn" class:active={recipe?.variant === "best"} aria-pressed={recipe?.variant === "best"} onclick={() => setRecipe("variant", "best")}>Best</button>
         </div>
       </div>
 
@@ -193,7 +193,7 @@
           </span>
           <input id="inp-crf" class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} />
         </div>
-        <input id="rng-crf" type="range" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
+        <input id="rng-crf" type="range" aria-label="Constant Quality CRF slider" min="0" max={crfMax} step="1" bind:value={crfDraft} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
         <div class="crf-hints"><span>Higher quality</span><span>Smaller file</span></div>
         <div id="help-crf-box" class="help-tip-box" class:hidden={!help["help-crf-box"]}>
           {#if av1}
@@ -209,9 +209,9 @@
           <span>Encoding Effort</span>
           <button type="button" class="help-q-btn" data-help-toggle="help-effort-box" aria-expanded={Boolean(help["help-effort-box"])} class:active={help["help-effort-box"]} onclick={() => help["help-effort-box"] = !help["help-effort-box"]} title="What does Encoding Effort change?">?</button>
         </span>
-        <div id="effort-pills" class="seg-grid-4">
+        <div id="effort-pills" class="seg-grid-4" role="group" aria-label="Encoding Effort">
           {#each efforts as effort (effort.key)}
-            <button type="button" class="seg-btn" class:active={recipe?.effort === effort.key} title={effort.title} onclick={() => setRecipe("effort", effort.key)}>{effort.label}</button>
+            <button type="button" class="seg-btn" class:active={recipe?.effort === effort.key} aria-pressed={recipe?.effort === effort.key} title={effort.title} onclick={() => setRecipe("effort", effort.key)}>{effort.label}</button>
           {/each}
         </div>
         <div class="crf-hints"><span>Faster encode</span><span>Smaller file (more CPU time)</span></div>
@@ -232,17 +232,19 @@
           </span>
           <button type="button" id="btn-anime-preset-quick" onclick={animePreset} class="accent-pill-btn" class:hidden={av1} style="padding:2px 8px;font-size:10.5px;white-space:nowrap;" title="Sets Tune: Animation + 10-bit + AQ Mode 3">Anime Preset</button>
         </div>
-        <select id="sel-tune" onchange={(event) => setRecipe("tune", event.currentTarget.value || null)} class="full-input" disabled={av1} value={av1 ? "" : recipe?.tune ?? ""}>
-          <option value="">Content Tune: Default</option>
-          <option value="animation">Tune: Anime / Animation</option>
-          <option value="grain">Tune: Film / Grain</option>
-          <option value="fastdecode">Tune: Fast Playback</option>
-        </select>
-        <select id="sel-aq-mode" onchange={(event) => setRecipe("aq_mode", Number(event.currentTarget.value) || null)} class="full-input" disabled={av1} value={av1 || !recipe?.aq_mode ? "" : String(recipe.aq_mode)} title="Adaptive Quantization bit allocation">
-          <option value="">AQ: Encoder Default</option>
-          <option value="3">AQ 3: Dark &amp; Flat Guard (Anime)</option>
-          <option value="1">AQ 1: Uniform Variance</option>
-        </select>
+        <div class="seg-pair-grid">
+          <select id="sel-tune" aria-label="Content Tune" onchange={(event) => setRecipe("tune", event.currentTarget.value || null)} class="full-input" disabled={av1} value={av1 ? "" : recipe?.tune ?? ""}>
+            <option value="">Tune: Default</option>
+            <option value="animation">Tune: Anime</option>
+            <option value="grain">Tune: Film / Grain</option>
+            <option value="fastdecode">Tune: Fast Decode</option>
+          </select>
+          <select id="sel-aq-mode" aria-label="Adaptive Quantization Mode" onchange={(event) => setRecipe("aq_mode", Number(event.currentTarget.value) || null)} class="full-input" disabled={av1} value={av1 || !recipe?.aq_mode ? "" : String(recipe.aq_mode)} title="Adaptive Quantization bit allocation">
+            <option value="">AQ: Default</option>
+            <option value="3">AQ 3: Dark/Flat</option>
+            <option value="1">AQ 1: Uniform</option>
+          </select>
+        </div>
         <div id="help-tune-box" class="help-tip-box" class:hidden={!help["help-tune-box"]}>
           <strong>HEVC Fine-Tuning (libx265):</strong><br>• <strong>Animation</strong> (`-tune animation`): tunes deblocking and B-frames for flat cel colors and crisp line art.<br>• <strong>AQ 3</strong> (`aq-mode=3`): shifts extra bits into dark shadows &amp; smooth areas where banding shows up first.<br>• <strong>Film / Grain</strong> retains organic noise; <strong>Fast Playback</strong> eases decode load.
         </div>
@@ -319,9 +321,9 @@
 
     <div class="field-block">
       <span class="field-label">Where to Put Encoded Files</span>
-      <div class="seg-grid-2" id="seg-output-mode">
-        <button type="button" data-out-mode="template_folder" onclick={() => setOutput("mode", "template_folder")} class="seg-btn" class:active={!replacing}>Save to Folder</button>
-        <button type="button" data-out-mode="replace_original" onclick={() => setOutput("mode", "replace_original")} class="seg-btn" class:active={replacing}>Replace Original</button>
+      <div class="seg-grid-2" id="seg-output-mode" role="group" aria-label="Output Mode">
+        <button type="button" data-out-mode="template_folder" onclick={() => setOutput("mode", "template_folder")} class="seg-btn" class:active={!replacing} aria-pressed={!replacing}>Save to Folder</button>
+        <button type="button" data-out-mode="replace_original" onclick={() => setOutput("mode", "replace_original")} class="seg-btn" class:active={replacing} aria-pressed={replacing}>Replace Original</button>
       </div>
     </div>
 

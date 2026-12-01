@@ -5311,6 +5311,8 @@ version = "0.4.0-alpha.1"
 dependencies = [
  "chrono",
  "gpui-kit",
+ "image",
+ "libloading 0.8.9",
  "media-shack-core",
  "objc2 0.6.5",
  "rayon",

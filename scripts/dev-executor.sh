@@ -12,6 +12,8 @@ STATE_DIR="$ROOT_DIR/.dev-executor"
 REQUEST_FILE="$STATE_DIR/request"
 REQUESTS_DIR="$STATE_DIR/requests"
 READONLY_DIR="$STATE_DIR/readonly"
+BG_DIR="$STATE_DIR/background"
+BG_PIDS_DIR="$STATE_DIR/bg-pids"
 INFLIGHT_DIR="$STATE_DIR/.inflight"
 RESPONSES_DIR="$STATE_DIR/responses"
 RESPONSE_FILE="$STATE_DIR/response.log"
@@ -24,25 +26,31 @@ POLL_INTERVAL=1
 DRY_RUN=0
 ALLOW_RELEASE=0
 MAX_READONLY_JOBS=6
+MAX_BG_JOBS=4
 
 SEQ_PID=""
 RO_PIDS=()
+BG_PIDS=()
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/dev-executor.sh [options]
 
 Host-side allowlisted command runner for sandboxed agents.
-Supports two multi-agent queues plus legacy single-file requests:
+Supports three multi-agent queues plus legacy single-file requests:
   1. Sequential queue (FIFO, 1 at a time, all allowlisted commands):
-       .dev-executor/requests/<id>.req  ->  .dev-executor/responses/<id>.state
-                                            .dev-executor/responses/<id>.log
+       .dev-executor/requests/<id>.req    ->  .dev-executor/responses/<id>.state
+                                              .dev-executor/responses/<id>.log
   2. Concurrent read-only queue (runs in parallel even during builds/releases):
-       .dev-executor/readonly/<id>.req  ->  .dev-executor/responses/<id>.state
-                                            .dev-executor/responses/<id>.log
-  3. Legacy single-file request (sequential):
-       .dev-executor/request            ->  .dev-executor/state
-                                            .dev-executor/response.log
+       .dev-executor/readonly/<id>.req    ->  .dev-executor/responses/<id>.state
+                                              .dev-executor/responses/<id>.log
+  3. Background queue (long-running GUI/dev servers, non-blocking, auto-replaces by ID):
+       .dev-executor/background/<id>.req  ->  .dev-executor/responses/<id>.state
+                                              .dev-executor/responses/<id>.log (live-streamed)
+       Send CMD=stop with the same ID to terminate a running background task.
+  4. Legacy single-file request (sequential):
+       .dev-executor/request              ->  .dev-executor/state
+                                              .dev-executor/response.log
 
 Allowed executables (sequential queue):
   - cargo      (default CWD: src-tauri)
@@ -119,8 +127,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$STATE_DIR" "$REQUESTS_DIR" "$READONLY_DIR" "$INFLIGHT_DIR" "$RESPONSES_DIR"
-rm -f "$INFLIGHT_DIR"/* 2>/dev/null || true
+mkdir -p "$STATE_DIR" "$REQUESTS_DIR" "$READONLY_DIR" "$BG_DIR" "$BG_PIDS_DIR" "$INFLIGHT_DIR" "$RESPONSES_DIR"
+rm -f "$INFLIGHT_DIR"/* "$BG_PIDS_DIR"/* 2>/dev/null || true
 
 trim() {
   local s="$1"
@@ -162,6 +170,37 @@ write_state_files() {
     printf '%s\n' "$state_line" > "$STATE_FILE"
   fi
   printf '%s\n' "$state_line" > "$RESPONSES_DIR/${req_id}.state"
+}
+
+stop_background_task() {
+  local req_id="$1"
+  local pid_file="$BG_PIDS_DIR/${req_id}.pid"
+  if [[ ! -f "$pid_file" ]]; then
+    return 1
+  fi
+  local pid
+  pid="$(cat "$pid_file" 2>/dev/null || true)"
+  rm -f "$pid_file"
+  if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  # Stop child processes (e.g., cargo run -> media-shack-gpui) then parent
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -P "$pid" 2>/dev/null || true
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  local waited=0
+  while kill -0 "$pid" 2>/dev/null && (( waited < 15 )); do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -KILL -P "$pid" 2>/dev/null || true
+    fi
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  return 0
 }
 
 write_error_response() {
@@ -483,6 +522,29 @@ for p in parts:
 
   local bin="${argv[0]}"
 
+  if [[ "$queue_mode" == "background" && "$bin" == "stop" ]]; then
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    local stop_msg="No running background task found for id '$req_id'."
+    if stop_background_task "$req_id"; then
+      stop_msg="Stopped background task '$req_id'."
+    fi
+    {
+      echo "REQUEST_ID=$req_id"
+      echo "QUEUE=background"
+      echo "COMMAND=stop"
+      echo "STARTED_AT=$ts"
+      echo "FINISHED_AT=$ts"
+      echo "--- OUTPUT ---"
+      echo "$stop_msg"
+      echo "--- END ---"
+      echo "EXIT_CODE=0"
+    } > "$RESPONSES_DIR/${req_id}.log"
+    write_state_files "$req_id" "done id=$req_id exit=0" "background"
+    echo "[$ts] [background:$req_id] $stop_msg"
+    return 0
+  fi
+
   if [[ "$queue_mode" == "readonly" ]]; then
     if ! validate_readonly_argv "${argv[@]}"; then
       write_error_response "$req_id" "$req_cmd" "$VALIDATE_ERR" "$queue_mode"
@@ -542,6 +604,10 @@ for p in parts:
         done
         ;;
       release)
+        if [[ "$queue_mode" == "background" ]]; then
+          write_error_response "$req_id" "$req_cmd" "'release' must be submitted to the sequential queue (.dev-executor/requests/), not the background queue." "$queue_mode"
+          return 0
+        fi
         if [[ "$ALLOW_RELEASE" -ne 1 ]]; then
           write_error_response "$req_id" "$req_cmd" "'release' is disabled. Restart with ./scripts/dev-executor.sh -a to allow releases." "$queue_mode"
           return 0
@@ -576,16 +642,18 @@ for p in parts:
   started_at="$(date '+%Y-%m-%d %H:%M:%S')"
   write_state_files "$req_id" "running id=$req_id" "$queue_mode"
 
+  local per_log="$RESPONSES_DIR/${req_id}.log"
+
   if [[ "$queue_mode" == "sequential" ]]; then
     echo ""
     echo "============================================================"
     echo "[$started_at] [seq:$req_id] ($req_cwd) $ ${argv[*]}"
     echo "============================================================"
+  elif [[ "$queue_mode" == "background" ]]; then
+    echo "[$started_at] [background:$req_id] ($req_cwd) $ ${argv[*]}"
   else
     echo "[$started_at] [readonly:$req_id] ($req_cwd) $ ${argv[*]}"
   fi
-
-  local per_log="$RESPONSES_DIR/${req_id}.log"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     {
@@ -604,6 +672,47 @@ for p in parts:
       cp "$per_log" "$RESPONSE_FILE"
     fi
     write_state_files "$req_id" "done id=$req_id exit=0" "$queue_mode"
+    return 0
+  fi
+
+  if [[ "$queue_mode" == "background" ]]; then
+    # Auto-replace any previous background task with the same ID
+    stop_background_task "$req_id" || true
+    {
+      echo "REQUEST_ID=$req_id"
+      echo "QUEUE=background"
+      echo "COMMAND=${argv[*]}"
+      echo "CWD=$resolved_cwd"
+      echo "STARTED_AT=$started_at"
+      echo "--- OUTPUT ---"
+    } > "$per_log"
+
+    local child_pid=""
+    set +e
+    (
+      cd "$resolved_cwd"
+      exec "${argv[@]}"
+    ) >> "$per_log" 2>&1 &
+    child_pid=$!
+    echo "$child_pid" > "$BG_PIDS_DIR/${req_id}.pid"
+    write_state_files "$req_id" "running id=$req_id pid=$child_pid" "background"
+    wait "$child_pid"
+    local status=$?
+    set -e
+
+    local finished_at
+    finished_at="$(date '+%Y-%m-%d %H:%M:%S')"
+    # Only update pid/state if we weren't already replaced by a newer task with the same ID
+    if [[ -f "$BG_PIDS_DIR/${req_id}.pid" && "$(cat "$BG_PIDS_DIR/${req_id}.pid" 2>/dev/null || true)" == "$child_pid" ]]; then
+      rm -f "$BG_PIDS_DIR/${req_id}.pid"
+      {
+        echo "--- END ---"
+        echo "FINISHED_AT=$finished_at"
+        echo "EXIT_CODE=$status"
+      } >> "$per_log"
+      write_state_files "$req_id" "done id=$req_id exit=$status" "background"
+    fi
+    echo "[$finished_at] [background:$req_id] Exited with code $status."
     return 0
   fi
 
@@ -679,6 +788,24 @@ reap_workers() {
     fi
   fi
 
+  if (( ${#BG_PIDS[@]} > 0 )); then
+    local next_bg_pids=()
+    local pid
+    for pid in "${BG_PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        next_bg_pids+=("$pid")
+      else
+        wait "$pid" 2>/dev/null || true
+        reaped=1
+      fi
+    done
+    if (( ${#next_bg_pids[@]} > 0 )); then
+      BG_PIDS=("${next_bg_pids[@]}")
+    else
+      BG_PIDS=()
+    fi
+  fi
+
   if (( reaped == 1 )); then
     prune_old_responses
   fi
@@ -696,7 +823,21 @@ cleanup() {
       fi
     done
   fi
-  rm -f "$INFLIGHT_DIR"/* 2>/dev/null || true
+  local pf bg_id
+  for pf in "$BG_PIDS_DIR"/*.pid; do
+    [[ -f "$pf" ]] || continue
+    bg_id="$(basename "$pf" .pid)"
+    stop_background_task "$bg_id" || true
+  done
+  if (( ${#BG_PIDS[@]} > 0 )); then
+    local pid
+    for pid in "${BG_PIDS[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+      fi
+    done
+  fi
+  rm -f "$INFLIGHT_DIR"/* "$BG_PIDS_DIR"/* 2>/dev/null || true
   rm -f "$PID_FILE" "$HEARTBEAT_FILE" "$CAPABILITIES_FILE"
   printf 'stopped\n' > "$STATE_FILE"
   echo ""
@@ -711,7 +852,9 @@ printf 'idle\n' > "$STATE_FILE"
   printf 'ALLOW_RELEASE=%s\n' "$ALLOW_RELEASE"
   printf 'MULTI_AGENT_QUEUE=1\n'
   printf 'READONLY_CONCURRENT_QUEUE=1\n'
+  printf 'BACKGROUND_QUEUE=1\n'
   printf 'MAX_READONLY_JOBS=%s\n' "$MAX_READONLY_JOBS"
+  printf 'MAX_BG_JOBS=%s\n' "$MAX_BG_JOBS"
 } > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
 
@@ -721,6 +864,7 @@ ALLOWED_DISPLAY="cargo, npm, gh, git, df, du, ls"
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Sequential queue : $REQUESTS_DIR/<id>.req ($ALLOWED_DISPLAY)"
 echo "  Read-only queue  : $READONLY_DIR/<id>.req (concurrent, max $MAX_READONLY_JOBS)"
+echo "  Background queue : $BG_DIR/<id>.req (long-running, auto-replace by ID, max $MAX_BG_JOBS)"
 echo "  Responses dir    : $RESPONSES_DIR/<id>.{state,log}"
 echo "  Legacy request   : $REQUEST_FILE"
 echo "  Poll interval    : ${POLL_INTERVAL}s"
@@ -780,6 +924,24 @@ while true; do
         RO_PIDS+=("$!")
       fi
     done < <(ls -1tr "$READONLY_DIR"/*.req 2>/dev/null || true)
+  fi
+
+  # 3. Dispatch long-running background jobs (GUI apps, dev servers) without blocking sequential builds
+  if (( ${#BG_PIDS[@]} < MAX_BG_JOBS )); then
+    while IFS= read -r bg_file; do
+      [[ -n "$bg_file" && -e "$bg_file" ]] || continue
+      if (( ${#BG_PIDS[@]} >= MAX_BG_JOBS )); then
+        break
+      fi
+      sleep 0.05
+      base_name="$(basename "$bg_file" .req)"
+      INFLIGHT_SEQ=$((INFLIGHT_SEQ + 1))
+      inflight_file="$INFLIGHT_DIR/bg-${INFLIGHT_SEQ}-${base_name}.req"
+      if mv "$bg_file" "$inflight_file" 2>/dev/null; then
+        process_request_file "$inflight_file" "$base_name" "background" &
+        BG_PIDS+=("$!")
+      fi
+    done < <(ls -1tr "$BG_DIR"/*.req 2>/dev/null || true)
   fi
 
   sleep "$POLL_INTERVAL"

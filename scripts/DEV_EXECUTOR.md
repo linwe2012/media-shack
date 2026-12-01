@@ -25,12 +25,13 @@ Optional flags:
 
 ---
 
-## Two Queues: Sequential vs. Concurrent Read-Only
+## Three Queues: Sequential, Concurrent Read-Only, and Background
 
 | Queue | Request Path | Execution | Use When |
 | --- | --- | --- | --- |
 | **Sequential** | `.dev-executor/requests/<id>.req` | Strictly FIFO, **1 at a time** | Builds (`cargo`, `npm`), mutating `git`/`gh` commands, `release`, **or any read-only command that must run after a queued write/build/release** |
 | **Concurrent Read-Only** | `.dev-executor/readonly/<id>.req` | **Parallel** (up to `MAX_READONLY_JOBS`, default `6`), even while a sequential build or release is running | Fast read-only checks (`gh run list`, `gh run view`, `git status`, `git log`, `git diff`, `df`, `du`, `ls`) that do not depend on a pending write |
+| **Background** | `.dev-executor/background/<id>.req` | **Non-blocking**, live-streamed `.log`, auto-replaces any prior task with the same `ID` (max `4`) | Long-running GUI apps or dev servers (`cargo run -p media-shack-gpui`, `npm run tauri dev`, `npm run dev`). Send `CMD=stop` with the same `ID` to stop it. |
 | **Legacy Single-File** | `.dev-executor/request` | Sequential (runs before `.dev-executor/requests/`) | Backward compatibility |
 
 Both queues write isolated results to `.dev-executor/responses/<id>.state` and `.dev-executor/responses/<id>.log` (read-only jobs do not overwrite legacy `.dev-executor/state` or `.dev-executor/response.log`, and their stdout is written directly to their `.log` file so they never interleave with a running build's terminal output).
@@ -40,7 +41,7 @@ Both queues write isolated results to `.dev-executor/responses/<id>.state` and `
 ## For Agents: How to Check, Ask, and Execute
 
 ### 1. Check if the executor is running
-Read `.dev-executor/heartbeat` (Unix epoch updated every second, even during long builds/releases) and `.dev-executor/capabilities` (`ALLOW_RELEASE=0|1`, `MULTI_AGENT_QUEUE=1`, `READONLY_CONCURRENT_QUEUE=1`, `MAX_READONLY_JOBS=<n>`):
+Read `.dev-executor/heartbeat` (Unix epoch updated every second, even during long builds/releases) and `.dev-executor/capabilities` (`ALLOW_RELEASE=0|1`, `MULTI_AGENT_QUEUE=1`, `READONLY_CONCURRENT_QUEUE=1`, `BACKGROUND_QUEUE=1`, `MAX_READONLY_JOBS=<n>`, `MAX_BG_JOBS=<n>`):
 - If `.dev-executor/heartbeat` exists and its timestamp is within the last ~10 seconds, the executor is **active**.
 - If it is missing or stale, **ask the user to launch it**:
   > Could you start `./scripts/dev-executor.sh` (or `./scripts/dev-executor.sh -a` if you want me to cut releases too) in a terminal at the repo root?
@@ -122,4 +123,6 @@ Enforces a strict read-only allowlist (mutating or build commands are rejected w
 | Run a single unit test | `.dev-executor/requests/<id>.req` | `cargo test --lib bundled_theme_icons_decode_to_rgba` |
 | Run Clippy | `.dev-executor/requests/<id>.req` | `cargo clippy --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` |
 | Pull/rebase from remote | `.dev-executor/requests/<id>.req` | `git pull --rebase origin main` |
+| Launch/relaunch GPUI alpha app in background | `.dev-executor/background/gpui-dev.req` | `CWD=crates/media-shack-gpui` + `CMD=cargo run -p media-shack-gpui` |
+| Stop a running background task | `.dev-executor/background/gpui-dev.req` | `CMD=stop` |
 | Cut & push a scoped patch release (`-a` only) | `.dev-executor/requests/<id>.req` | `release -m "Fix Windows CI build" --files path/to/file.rs` |

@@ -118,6 +118,7 @@ export interface SettingsViewState {
   autoUpdateCheck: boolean;
   showStatusBar: boolean;
   showInlinePreview: boolean;
+  tableFontSize: number;
   tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
   ocrEngine: SettingsOcrEngineStatus | null;
   ocrDownloading: boolean;
@@ -157,6 +158,7 @@ export const settingsView = $state<SettingsViewState>({
   autoUpdateCheck: true,
   showStatusBar: true,
   showInlinePreview: true,
+  tableFontSize: 11,
   tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
   ocrEngine: null,
   ocrDownloading: false,

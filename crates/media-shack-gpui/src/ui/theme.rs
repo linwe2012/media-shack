@@ -29,7 +29,13 @@ impl Palette {
     pub fn sync_gpui_theme(cx: &mut App) {
         let accent: Hsla = Self::accent().into();
         let thumb: Hsla = rgb(0xFFFFFF).into();
+        let root_bg: Hsla = if Self::is_translucent() {
+            rgba(0x00000000).into()
+        } else {
+            Self::canvas().into()
+        };
         let theme = cx.global_mut::<Theme>();
+        theme.colors.background = root_bg;
         theme.colors.slider_bar = accent;
         theme.colors.slider_thumb = thumb;
         theme.colors.primary = accent;
@@ -73,7 +79,7 @@ impl Palette {
 
     pub fn set_window_material(material: &str, titlebar_transparency: u8, bg_transparency: u8) {
         let code = match material {
-            "blur" => MAT_BLUR,
+            "blur" | "mica" => MAT_BLUR,
             "liquid_glass" => MAT_LIQUID_GLASS,
             _ => MAT_OPAQUE,
         };
@@ -82,13 +88,14 @@ impl Palette {
         BG_TRANSPARENCY.store(bg_transparency.min(100), Ordering::Relaxed);
     }
 
-    pub fn apply_window_appearance(window: &mut Window) {
+    pub fn apply_window_appearance(window: &mut Window, cx: &mut App) {
         let mat = WINDOW_MATERIAL.load(Ordering::Relaxed);
         let appearance = match mat {
             MAT_BLUR | MAT_LIQUID_GLASS => WindowBackgroundAppearance::Blurred,
             _ => WindowBackgroundAppearance::Opaque,
         };
         window.set_background_appearance(appearance);
+        Self::sync_gpui_theme(cx);
     }
 
     fn mode() -> u8 {
@@ -107,7 +114,7 @@ impl Palette {
         };
         if Self::is_translucent() {
             let t = TITLEBAR_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t).clamp(0.06, 0.96))
+            with_alpha(base, (1.0 - t).clamp(0.04, 0.92))
         } else {
             rgb(base)
         }
@@ -123,11 +130,11 @@ impl Palette {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
             // Liquid Glass lets slightly more frosted light through than Classic Blur
             let boost = if WINDOW_MATERIAL.load(Ordering::Relaxed) == MAT_LIQUID_GLASS {
-                1.15
+                1.18
             } else {
                 1.0
             };
-            with_alpha(base, (1.0 - t * boost).clamp(0.08, 0.96))
+            with_alpha(base, (1.0 - t * boost).clamp(0.05, 0.92))
         } else {
             rgb(base)
         }
@@ -141,7 +148,7 @@ impl Palette {
         };
         if Self::is_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t * 0.65).clamp(0.28, 0.96))
+            with_alpha(base, (1.0 - t * 0.72).clamp(0.16, 0.92))
         } else {
             rgb(base)
         }
@@ -155,9 +162,25 @@ impl Palette {
         };
         if Self::is_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t * 0.45).clamp(0.45, 0.96))
+            with_alpha(base, (1.0 - t * 0.55).clamp(0.24, 0.92))
         } else {
             rgb(base)
+        }
+    }
+
+    pub fn hover_bg() -> Rgba {
+        match Self::mode() {
+            MODE_LIGHT => rgba(0x0000000D),
+            MODE_HIGH_CONTRAST => rgba(0xFFFFFF26),
+            _ => rgba(0xFFFFFF12),
+        }
+    }
+
+    pub fn tab_hover() -> Rgba {
+        match Self::mode() {
+            MODE_LIGHT => rgba(0x0000000B),
+            MODE_HIGH_CONTRAST => rgba(0xFFFFFF20),
+            _ => rgba(0xFFFFFF10),
         }
     }
 
@@ -197,7 +220,7 @@ impl Palette {
         match Self::mode() {
             MODE_LIGHT => rgb(0x18181B),
             MODE_HIGH_CONTRAST => rgb(0xFFFFFF),
-            _ => rgb(0xF4F4F2),
+            _ => rgb(0xD4D4D2),
         }
     }
 
@@ -205,7 +228,7 @@ impl Palette {
         match Self::mode() {
             MODE_LIGHT => rgb(0x63636E),
             MODE_HIGH_CONTRAST => rgb(0xD4D4D8),
-            _ => rgb(0xA1A1AA),
+            _ => rgb(0x8A8A93),
         }
     }
 
@@ -235,9 +258,9 @@ impl Palette {
             let db = (b * 0.72) as u32;
             rgb((dr << 16) | (dg << 8) | db)
         } else {
-            let lr = (r + (255.0 - r) * 0.16).min(255.0) as u32;
-            let lg = (g + (255.0 - g) * 0.16).min(255.0) as u32;
-            let lb = (b + (255.0 - b) * 0.16).min(255.0) as u32;
+            let lr = (r + (255.0 - r) * 0.06).min(255.0) as u32;
+            let lg = (g + (255.0 - g) * 0.06).min(255.0) as u32;
+            let lb = (b + (255.0 - b) * 0.06).min(255.0) as u32;
             rgb((lr << 16) | (lg << 8) | lb)
         }
     }
@@ -306,7 +329,7 @@ impl Palette {
     pub fn slider_thumb() -> Rgba {
         match Self::mode() {
             MODE_LIGHT | MODE_HIGH_CONTRAST => rgb(0xFFFFFF),
-            _ => rgb(0xF4F4F2),
+            _ => rgb(0xDCDCD8),
         }
     }
 }

@@ -52,6 +52,10 @@ pub struct AppUiSettings {
     pub bg_alpha: u8,
     pub show_status_bar: bool,
     pub show_inline_preview: bool,
+    /// GPUI-specific preview player mode: "internal_mpv" | "external"
+    pub preview_player: String,
+    /// Configurable table font size in pixels (default 11px)
+    pub table_font_size: u8,
     pub auto_update_check: bool,
     pub allow_external_files: bool,
     pub faces_enabled: bool,
@@ -73,6 +77,8 @@ impl Default for AppUiSettings {
             bg_alpha: 25,
             show_status_bar: true,
             show_inline_preview: true,
+            preview_player: "internal_mpv".to_string(),
+            table_font_size: 11,
             auto_update_check: true,
             allow_external_files: false,
             faces_enabled: false,
@@ -103,6 +109,9 @@ pub struct UiMetaSnapshot {
     pub job_decisions: HashMap<String, String>,
     pub protected_sources: Vec<String>,
     pub tab_dedupe_groups: HashMap<String, Vec<TabDedupeGroup>>,
+    pub profiles: Vec<Profile>,
+    pub named_presets: Vec<NamedPreset>,
+    pub volumes: Vec<VolumeSpaceInfo>,
     pub tools: ToolStatus,
     pub active_progress: Option<JobProgressEvent>,
     pub power_assertion_active: bool,
@@ -253,6 +262,10 @@ impl Backend {
             .map(|p| p.is_some())
             .unwrap_or(false);
 
+        let profiles = db.list_profiles().unwrap_or_default();
+        let named_presets = db.list_named_presets().unwrap_or_default();
+        let volumes = self.scheduler.collect_volume_infos(&queues, &[]);
+
         Ok(UiMetaSnapshot {
             queues,
             active_queue_id,
@@ -261,6 +274,9 @@ impl Backend {
             job_decisions,
             protected_sources,
             tab_dedupe_groups,
+            profiles,
+            named_presets,
+            volumes,
             tools,
             active_progress,
             power_assertion_active,
@@ -425,10 +441,108 @@ impl Backend {
         q.recipe.crf = crf.clamp(min_crf, max_crf);
         q.recipe.effort = effort;
         q.recipe.ten_bit = ten_bit;
+        q.recipe.is_custom = !q.recipe.matches_builtin_defaults();
         q.cleanup_policy = cleanup_policy;
         self.scheduler.db.upsert_queue(&q)?;
         self.scheduler.emit_snapshot_changed();
         Ok(q)
+    }
+
+    pub fn update_queue_tab(&self, tab: &QueueTab) -> Result<QueueTab, String> {
+        let mut q = tab.clone();
+        let (min_crf, max_crf) = q.recipe.codec.crf_range();
+        q.recipe.crf = q.recipe.crf.clamp(min_crf, max_crf);
+        q.recipe.is_custom = !q.recipe.matches_builtin_defaults();
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn apply_profile_to_queue(
+        &self,
+        queue_id: &str,
+        profile_id: Option<&str>,
+    ) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        if let Some(pid) = profile_id {
+            let profiles = self.scheduler.db.list_profiles()?;
+            let p = profiles
+                .into_iter()
+                .find(|p| p.id == pid)
+                .ok_or_else(|| "Workflow profile not found".to_string())?;
+            q.profile_id = Some(p.id);
+            q.profile_name = Some(p.name);
+            q.recipe = p.recipe;
+            q.priority = p.priority;
+            q.recursive_import = p.recursive_import;
+            q.destination_root = p.destination_root;
+            q.output_config = p.output_config;
+            q.keep_awake = p.keep_awake;
+            q.error_policy = p.error_policy;
+            q.min_savings_enabled = p.min_savings_enabled;
+            q.min_savings_pct = p.min_savings_pct;
+            q.min_savings_mb = p.min_savings_mb;
+            q.cleanup_policy = p.cleanup_policy;
+            q.full_decode_verify = p.full_decode_verify;
+        } else {
+            q.profile_id = None;
+            q.profile_name = None;
+        }
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn apply_named_preset_to_queue(
+        &self,
+        queue_id: &str,
+        preset_id: &str,
+    ) -> Result<QueueTab, String> {
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        let presets = self.scheduler.db.list_named_presets()?;
+        let preset = presets
+            .into_iter()
+            .find(|p| p.id == preset_id)
+            .ok_or_else(|| "Saved preset not found".to_string())?;
+        q.recipe = preset.recipe;
+        q.recipe.preset_name = Some(preset.name);
+        q.recipe.is_custom = !q.recipe.matches_builtin_defaults();
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(q)
+    }
+
+    pub fn apply_recipe_to_waiting_jobs(&self, queue_id: &str) -> Result<usize, String> {
+        let q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue tab not found".to_string())?;
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let mut updated = 0usize;
+        for mut job in jobs {
+            if job.status.is_pending_editable() {
+                job.recipe = q.recipe.clone();
+                job.cleanup_policy = q.cleanup_policy;
+                job.min_savings_enabled = q.min_savings_enabled;
+                job.min_savings_pct = q.min_savings_pct;
+                job.min_savings_mb = q.min_savings_mb;
+                job.output_mode = q.output_config.mode;
+                job.replace_behavior = q.output_config.replace_behavior;
+                self.scheduler.db.upsert_job(&job)?;
+                updated += 1;
+            }
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(updated)
     }
 
     pub fn forward_resources_to_tab(

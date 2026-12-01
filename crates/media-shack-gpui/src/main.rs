@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod backend;
+pub mod mpv_player;
 pub mod ui;
 
 // Re-export shared core modules at the crate root so backend/ui files keep
@@ -127,6 +128,7 @@ fn main() {
                 initial_settings.titlebar_alpha,
                 initial_settings.bg_alpha,
             );
+            crate::ui::theme::Palette::sync_gpui_theme(cx);
             let initial_bg = if initial_settings.window_material == "opaque" {
                 WindowBackgroundAppearance::Opaque
             } else {
