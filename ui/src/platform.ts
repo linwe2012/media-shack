@@ -471,24 +471,16 @@ export function startPlatform() {
     .catch(() => {});
 
   // Primary navigation (Resource Tabs + Settings)
-  const openSettingsTabBtn = $("btn-open-settings-tab");
   const updatePillBtn = $("btn-update-pill");
   if (updatePillBtn) {
     updatePillBtn.addEventListener("click", () => {
       startAppUpdate(true);
     });
   }
-  if (openSettingsTabBtn) {
-    openSettingsTabBtn.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-open-settings-tab"));
-      switchView("settings");
-    });
-  }
 
   function switchView(view) {
     const next = view === "settings" ? "settings" : "transcode";
     state.currentView = next;
-    if (openSettingsTabBtn) openSettingsTabBtn.classList.toggle("active", next === "settings");
     document.querySelectorAll<HTMLElement>(".nav-view").forEach((el) => {
       el.classList.toggle("hidden", el.id !== `view-${next}`);
     });

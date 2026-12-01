@@ -98,7 +98,10 @@
       label: 'Open Settings',
       category: 'Workspace',
       keywords: 'preferences theme updates ffmpeg privacy',
-      run: () => clickEl('#btn-open-settings-tab'),
+      run: () => {
+        emit('ms-open-settings-tab');
+        emit('ms-request-switch-view', { view: 'settings' });
+      },
     },
     {
       id: 'mode-explore',
@@ -222,7 +225,8 @@
       category: 'Tools',
       keywords: 'release version github download',
       run: () => {
-        clickEl('#btn-open-settings-tab');
+        emit('ms-open-settings-tab');
+        emit('ms-request-switch-view', { view: 'settings' });
         emit('ms-settings-check-updates');
       },
     },

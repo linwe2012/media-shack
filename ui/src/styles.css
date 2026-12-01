@@ -7332,6 +7332,33 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   }
 }
 
+.chrome-right .panel-toggle-btn.icon-only-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  justify-content: center;
+}
+
+.status-bar-icon-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.status-bar-icon-btn:hover {
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.status-bar-icon-btn.active {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+
 
 
 

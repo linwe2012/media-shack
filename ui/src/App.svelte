@@ -18,6 +18,11 @@
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
   let encActionsMenuOpen = $state(false);
 
+  function openSettingsTab(): void {
+    window.dispatchEvent(new CustomEvent('ms-open-settings-tab'));
+    window.dispatchEvent(new CustomEvent('ms-request-switch-view', { detail: { view: 'settings' } }));
+  }
+
   onMount(() => {
     startApp();
     startPlatform();
@@ -54,10 +59,19 @@
         </button>
 
 
-        <button id="btn-open-settings-tab" class="btn btn-sm panel-toggle-btn" type="button" title="Open Settings Tab (Theme, Accent, Updates, FFmpeg, Privacy)">
-          <SettingsIcon />
-          <span>Settings</span>
-        </button>
+        {#if !settingsView.showStatusBar}
+          <button
+            id="btn-open-settings-tab"
+            class="btn btn-sm panel-toggle-btn icon-only-btn"
+            class:active={Boolean(chromeState.settings?.active)}
+            type="button"
+            title="Open Settings Tab (Theme, Accent, Updates, FFmpeg, Privacy)"
+            aria-label="Settings"
+            onclick={openSettingsTab}
+          >
+            <SettingsIcon />
+          </button>
+        {/if}
       </div>
       <div id="window-controls-slot" class="window-controls-slot" data-tauri-decorum-tb></div>
     </header>
@@ -598,6 +612,19 @@
           <span class="dot" class:ok={chromeState.footer.toolsTone === "ok"} class:err={chromeState.footer.toolsTone === "err"} id="tool-dot"></span>
           <span id="tool-label">{chromeState.footer.toolsLabel}</span>
         </button>
+        {#if settingsView.showStatusBar}
+          <button
+            id="btn-open-settings-tab"
+            class="tool-pill status-bar-icon-btn"
+            class:active={Boolean(chromeState.settings?.active)}
+            type="button"
+            title="Open Settings Tab (Theme, Accent, Updates, FFmpeg, Privacy)"
+            aria-label="Settings"
+            onclick={openSettingsTab}
+          >
+            <SettingsIcon size={13} />
+          </button>
+        {/if}
       </div>
     </footer>
   </div>
