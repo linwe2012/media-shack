@@ -4822,14 +4822,23 @@ export function startApp() {
       }
 
       let error: EncodeQueueRow['error'] = null;
-      if (job.status === "needs_attention" && job.error_message) {
+      if (["failed", "needs_attention"].includes(job.status) && (job.error_message || job.diagnostics)) {
         const recoverable = isPublishRecoverableJob(job);
         const sameCount = recoverable ? allJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
         const issueDetails = job.plan?.issues?.[0]?.details;
-        const message = issueDetails && !job.error_message.includes(issueDetails)
-          ? `${job.error_message} — ${issueDetails}`
-          : job.error_message;
-        error = { message, recoverable, canMkv: Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)), sameCount };
+        const baseMsg = job.error_message || "FFmpeg encode failed";
+        const message = issueDetails && !baseMsg.includes(issueDetails)
+          ? `${baseMsg} — ${issueDetails}`
+          : baseMsg;
+        error = {
+          message,
+          isFailed: job.status === "failed",
+          recoverable,
+          canMkv: Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)),
+          sameCount,
+          diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
+          command: job.plan?.printable_command || null,
+        };
       }
 
       let details: EncodeQueueRow['details'] = null;
@@ -5786,15 +5795,19 @@ export function startApp() {
         jobStatus: job.status,
         progress: active ? buildProgressSummary(active, true) : null,
         compression: buildQueueCompressionView(job, active), actions, overflowActions,
-        error: ["failed", "needs_attention"].includes(job.status) && job.error_message ? {
+        error: ["failed", "needs_attention"].includes(job.status) && (job.error_message || job.diagnostics) ? {
           message: (() => {
             const issueDetails = job.plan?.issues?.[0]?.details;
-            return issueDetails && !job.error_message.includes(issueDetails)
-              ? `${job.error_message} — ${issueDetails}`
-              : job.error_message;
+            const baseMsg = job.error_message || "FFmpeg encode failed";
+            return issueDetails && !baseMsg.includes(issueDetails)
+              ? `${baseMsg} — ${issueDetails}`
+              : baseMsg;
           })(),
+          isFailed: job.status === "failed",
           recoverable,
           sameCount,
+          diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
+          command: job.plan?.printable_command || null,
         } : null,
       };
     });

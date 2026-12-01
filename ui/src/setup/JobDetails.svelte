@@ -181,11 +181,26 @@
 
     {#if job.error_message || job.diagnostics}
       <div class="setup-card">
-        <span class="setup-kicker">Error &amp; FFmpeg Log</span>
-        {#if job.error_message}<div style="font-size:11.5px;color:var(--err);word-break:break-word;margin-bottom:6px;">{job.error_message}</div>{/if}
+        <div class="setup-card-head">
+          <span class="setup-kicker">Error &amp; FFmpeg Log</span>
+          {#if job.diagnostics}
+            <button
+              type="button"
+              class="btn-link"
+              onclick={() => {
+                const text = [job.error_message, job.plan?.printable_command ? `Command:\n${job.plan.printable_command}` : '', job.diagnostics ? `FFmpeg Log:\n${job.diagnostics}` : ''].filter(Boolean).join('\n\n');
+                navigator.clipboard?.writeText(text).then(
+                  () => showToast('Copied FFmpeg log to clipboard', 'ok'),
+                  () => showToast('Failed to copy log', 'warn'),
+                );
+              }}
+            >Copy Log</button>
+          {/if}
+        </div>
+        {#if job.error_message}<div style="font-size:11.5px;color:var(--danger, var(--err));word-break:break-word;margin-bottom:6px;">{job.error_message}</div>{/if}
         {#if job.diagnostics}
           {#key job.id}
-            <details>
+            <details open={job.status === 'failed'}>
               <summary class="btn-link" style="font-size:11px;cursor:pointer;">Show full FFmpeg output</summary>
               <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:6px 0 0;max-height:220px;overflow:auto;">{job.diagnostics.split('\n').slice(-80).join('\n')}</pre>
             </details>

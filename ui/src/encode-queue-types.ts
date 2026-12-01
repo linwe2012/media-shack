@@ -23,7 +23,15 @@ export type EncodeQueueRow = {
   selectionBadge: boolean;
   actions: { id: string; label: string; title: string; className: string }[];
   overflowActions: { id: string; label: string; title: string; className: string }[];
-  error: { message: string; recoverable: boolean; canMkv: boolean; sameCount: number } | null;
+  error: {
+    message: string;
+    isFailed: boolean;
+    recoverable: boolean;
+    canMkv: boolean;
+    sameCount: number;
+    diagnostics: string | null;
+    command: string | null;
+  } | null;
   details: { summary: string; tracks: { index: string; type: string; codec: string; language: string; specs: string }[] } | null;
   placeholder?: boolean;
   slotIndex?: number;

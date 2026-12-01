@@ -1,6 +1,7 @@
 <script lang="ts">
   import { flushSync, untrack } from 'svelte';
-  import { SvelteMap } from 'svelte/reactivity';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+  import { showToast } from './chrome/chrome.svelte';
   import type { QueuePageRow, QueuePageViewState } from './queue-page-types';
 
   type Props = QueuePageViewState & {
@@ -14,7 +15,23 @@
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
   let openMenuRowId = $state<string | null>(null);
+  const openLogRowIds = new SvelteSet<string>();
   let master: HTMLInputElement;
+
+  function toggleLogRow(id: string) {
+    if (openLogRowIds.has(id)) openLogRowIds.delete(id);
+    else openLogRowIds.add(id);
+  }
+
+  function copyFfmpegLog(err: NonNullable<QueuePageRow['error']>) {
+    const parts = [err.message];
+    if (err.command) parts.push(`Command:\n${err.command}`);
+    if (err.diagnostics) parts.push(`FFmpeg Log:\n${err.diagnostics}`);
+    navigator.clipboard?.writeText(parts.join('\n\n')).then(
+      () => showToast('Copied FFmpeg log to clipboard', 'ok'),
+      () => showToast('Failed to copy log', 'warn'),
+    );
+  }
   let table: HTMLTableElement;
   const progressById = new SvelteMap<string, NonNullable<QueuePageRow['progress']>>();
   const compressionById = new SvelteMap<string, QueuePageRow['compression']>();
@@ -123,9 +140,21 @@
           {/if}
         </div></td>
       </tr>
-      {#if row.error}<tr class="tc-subrow" hidden={!row.visible}><td colspan="8"><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style="font-size:11.5px;color:var(--warn);"><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
+      {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan="8"><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
+        {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
         {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" onclick={() => props.onAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
-      </div></div></td></tr>{/if}
+      </div></div>
+      {#if logOpen && (row.error.diagnostics || row.error.command)}
+        <div class="tc-error-log-wrap">
+          <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <span class="muted" style="font-size:10.5px;font-weight:600;">FFmpeg Output (last 80 lines)</span>
+            <button type="button" class="btn-link" style="font-size:11px;" onclick={() => row.error && copyFfmpegLog(row.error)}>Copy Log</button>
+          </div>
+          {#if row.error.command}<pre class="mono muted tc-error-log-cmd">{row.error.command}</pre>{/if}
+          {#if row.error.diagnostics}<pre class="mono tc-error-log-pre">{row.error.diagnostics}</pre>{/if}
+        </div>
+      {/if}
+      </td></tr>{/if}
     </tbody>
   {/each}
 </table>

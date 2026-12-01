@@ -23,7 +23,14 @@ export type QueuePageRow = {
   compression: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'starting' | 'empty'; warn?: boolean };
   actions: QueuePageAction[];
   overflowActions?: QueuePageAction[];
-  error: { message: string; recoverable: boolean; sameCount: number } | null;
+  error: {
+    message: string;
+    isFailed: boolean;
+    recoverable: boolean;
+    sameCount: number;
+    diagnostics: string | null;
+    command: string | null;
+  } | null;
 };
 
 export type QueuePageViewState = {
