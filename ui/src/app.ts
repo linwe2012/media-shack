@@ -31,7 +31,7 @@ export function startApp() {
     "org-move-copy": HTMLInputElement; "org-move-subfolders": HTMLInputElement; "org-move-collision": HTMLSelectElement;
     "rp-deep": HTMLInputElement; "rp-vonly": HTMLInputElement; "rp-timeout": HTMLInputElement;
     "org-ins-tag-inp": HTMLInputElement; "org-ins-preview": HTMLButtonElement;
-    "cfg-ded-sha": HTMLInputElement; "cfg-ded-perc": HTMLInputElement; "cfg-ded-run": HTMLButtonElement; "cfg-clear-cache": HTMLButtonElement;
+    "cfg-ded-sha": HTMLInputElement; "cfg-ded-perc": HTMLInputElement; "cfg-ded-perc-pct": HTMLInputElement; "cfg-ded-run": HTMLButtonElement; "cfg-clear-cache": HTMLButtonElement;
     "rp-add-ref": HTMLButtonElement;
     "sel-family": HTMLSelectElement; "sel-variant": HTMLSelectElement; "sel-codec": HTMLSelectElement; "sel-container": HTMLSelectElement;
     "inp-crf": HTMLInputElement; "rng-crf": HTMLInputElement; "sel-tune": HTMLSelectElement; "sel-aq-mode": HTMLSelectElement;
@@ -123,7 +123,7 @@ export function startApp() {
   let encodeRowsCache: { snapshotJobs: JobRecord[] | null; queueId: string; compact: boolean; sortKey: string; rows: EncodeQueueRow[] } | null = null;
   let selectedJobId: string | null = null;
   let sidebarOpen = true;
-  let sidebarMode: "setup" | "job" | "settings" = "setup";
+  let sidebarMode: "setup" | "job" = "setup";
   let exploreFilterMode: "all" | "unreviewed" | "compress" | "protected" | "repair" = "all";
   let sortMode: "manual" | "largest" | "bitrate" = "manual";
   let encodeSort: { col: EncodeColumn | null; dir: "asc" | "desc" } = { col: null, dir: "desc" };
@@ -190,6 +190,11 @@ export function startApp() {
   let activeColPopover: HTMLElement | null = null;
   let dedupeAlsoSha256 = true;
   let dedupePerceptual = true;
+  const DEFAULT_DEDUPE_PERCEPTUAL_PCT = 88;
+  let dedupePerceptualPct = (() => {
+    const raw = Number(localStorage.getItem("ms_dedupe_perceptual_pct") ?? DEFAULT_DEDUPE_PERCEPTUAL_PCT);
+    return Number.isFinite(raw) ? Math.max(60, Math.min(99, Math.round(raw))) : DEFAULT_DEDUPE_PERCEPTUAL_PCT;
+  })();
   const dedupeScanningQueues = new Set<string>();
   const importScanByQueue = new Map<string, { queueId: string; queueName: string; progress: ImportProgress | null }>();
   let activeImportScanQueueId: string | null = null;
@@ -7593,27 +7598,17 @@ export function startApp() {
       repair: ["Repair Policy", "Diagnosis"],
     }[mode] || ["Setup", "Preview"];
 
-    const showSettingsTab = mode === "organize";
-    if (!showSettingsTab && sidebarMode === "settings") {
-      sidebarMode = "setup";
-    }
     $("sidebar-tab-setup").textContent = labels[0];
     $("sidebar-tab-job").textContent = labels[1];
-    $("sidebar-tab-settings").classList.toggle("hidden", !showSettingsTab);
     $("sidebar-tab-setup").classList.toggle("active", sidebarMode === "setup");
     $("sidebar-tab-job").classList.toggle("active", sidebarMode === "job");
-    $("sidebar-tab-settings").classList.toggle("active", sidebarMode === "settings");
 
     $("panel-queue-setup").classList.add("hidden");
     $("side-panel-content").classList.add("hidden");
     $("panel-mode-config").classList.add("hidden");
     $("panel-mode-inspect").classList.add("hidden");
-    $("panel-mode-settings").classList.add("hidden");
 
-    if (sidebarMode === "settings" && showSettingsTab) {
-      $("panel-mode-settings").classList.remove("hidden");
-      renderModeSettingsPanel(q, organizeSideTab);
-    } else if (sidebarMode === "setup") {
+    if (sidebarMode === "setup") {
       if (mode === "encode") {
         $("panel-queue-setup").classList.remove("hidden");
         renderQueueSetupPanel(q, jobs);
@@ -7630,224 +7625,6 @@ export function startApp() {
         renderModeInspectPanel(q, mode, jobs);
       }
     }
-  }
-
-  function renderModeSettingsPanel(q: QueueTab, sideTab: OrganizeSideTab) {
-    const el = $("panel-mode-settings");
-    const ocrEng = settingsView.ocrEngine;
-    const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
-    const visionEng = settingsView.visionEngine;
-    const visionAiActive = visionEng && visionEng.active_engine === "rust_ai";
-    const tabNames: Record<OrganizeSideTab, string> = {
-      largest: "Largest Files",
-      duplicates: "Duplicates",
-      watermarks: "Watermarks & Tags",
-      faces: "People & Faces",
-      folder: "Move by Tag",
-      library: "Catalog Library",
-      catalog_dups: "Catalog Duplicates",
-      batch: "Batch Rename & Move",
-      catalog_people: "Catalog People",
-      integrity: "Integrity & PAR2",
-      tasks: "Background Tasks",
-    };
-    const sectionTitle = tabNames[sideTab] || "Organize";
-    let bodyHtml = "";
-
-    if (sideTab === "watermarks") {
-      const ocrIsAi = !ocrEng || ocrEng.mode !== "heuristic_only";
-      const visionIsAi = !visionEng || visionEng.mode !== "fast_rust";
-      bodyHtml = `
-        <div class="setup-card">
-          <div class="setup-row-between">
-            <span class="setup-kicker" style="margin:0;">OCR Engine (Global)</span>
-            ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
-          </div>
-          <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics.</div>
-          <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="OCR Engine Method">
-            <button type="button" class="tab-mode-btn ${ocrIsAi ? "active" : ""}" data-side-ocr-mode="rust_ai">AI (PP-OCRv6)</button>
-            <button type="button" class="tab-mode-btn ${!ocrIsAi ? "active" : ""}" data-side-ocr-mode="heuristic_only">Classical</button>
-          </div>
-          ${ocrIsAi ? `
-            <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
-              ${ocrEng && !ocrEng.rust_models_ready
-                ? `<button type="button" id="side-set-ocr-dl" class="btn btn-sm btn-primary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading PP-OCRv6…" : "Download AI OCR Models"}</button>`
-                : ocrEng?.rust_models_ready
-                  ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
-                  : ""}
-            </div>
-          ` : ""}
-          ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
-        </div>
-        <div class="setup-card">
-          <div class="setup-row-between">
-            <span class="setup-kicker" style="margin:0;">Visual Tagging Engine (Global)</span>
-            ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
-          </div>
-          <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust SigLIP 2 ONNX embeddings or fast zero-download classical vectors.</div>
-          <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Vision Engine Method">
-            <button type="button" class="tab-mode-btn ${visionIsAi ? "active" : ""}" data-side-vision-mode="rust_ai">AI (SigLIP 2)</button>
-            <button type="button" class="tab-mode-btn ${!visionIsAi ? "active" : ""}" data-side-vision-mode="fast_rust">Classical</button>
-          </div>
-          ${visionIsAi ? `
-            <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
-              ${visionEng && !visionEng.rust_model_ready
-                ? `<button type="button" id="side-set-vision-dl" class="btn btn-sm btn-primary" ${settingsView.visionDownloading ? "disabled" : ""}>${settingsView.visionDownloading ? "Downloading SigLIP 2…" : "Download Vision Model"}</button>`
-                : visionEng?.rust_model_ready
-                  ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
-                  : ""}
-            </div>
-          ` : ""}
-          ${settingsView.visionDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.visionDownloadError)}</div>` : ""}
-        </div>
-      `;
-    } else if (sideTab === "faces" || sideTab === "catalog_people") {
-      const faceEng = settingsView.faceEngine;
-      const faceIsAi = !faceEng || faceEng.mode !== "classical";
-      const faceIsQuality = faceEng?.mode === "ai_quality";
-      const faceSelectedReady = faceIsQuality ? Boolean(faceEng?.quality_models_ready) : Boolean(faceEng?.fast_models_ready);
-      const faceSelectedBytes = faceIsQuality ? (faceEng?.quality_models_bytes ?? 0) : (faceEng?.fast_models_bytes ?? 0);
-      const faceAiActive = faceEng?.active_engine === "ai_fast" || faceEng?.active_engine === "ai_quality";
-      bodyHtml = `
-        <div class="setup-card">
-          <div class="setup-row-between">
-            <span class="setup-kicker" style="margin:0;">People &amp; Face Grouping (Global)</span>
-            ${faceEng ? `<span class="badge ${faceAiActive ? "badge-ok" : ""}">${escapeHtml(faceEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
-          </div>
-          <label class="check-row-card" style="cursor:pointer;margin-top:6px;">
-            <div class="min-w-0">
-              <div class="check-title" style="font-size:12px;">Anonymous Face Grouping</div>
-              <div class="check-sub" style="font-size:11px;">Enable opt-in local face clustering across all tabs</div>
-            </div>
-            <input type="checkbox" id="side-set-faces-enabled" class="switch-chk" ${settingsView.facesEnabled ? "checked" : ""} />
-          </label>
-          <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Face Grouping Method">
-            <button type="button" class="tab-mode-btn ${faceIsAi ? "active" : ""}" data-side-face-mode="${faceIsQuality ? "ai_quality" : "ai_fast"}">AI</button>
-            <button type="button" class="tab-mode-btn ${!faceIsAi ? "active" : ""}" data-side-face-mode="classical">Classical</button>
-          </div>
-          ${faceIsAi ? `
-            <div class="mode-switcher settings-seg" style="margin-top:6px;" role="group" aria-label="Face AI Model Tier">
-              <button type="button" class="tab-mode-btn ${!faceIsQuality ? "active" : ""}" data-side-face-mode="ai_fast">Fast (MobileFaceNet)</button>
-              <button type="button" class="tab-mode-btn ${faceIsQuality ? "active" : ""}" data-side-face-mode="ai_quality">Best (ArcFace)</button>
-            </div>
-            <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
-              ${faceEng && !faceSelectedReady
-                ? `<button type="button" id="side-set-face-dl" class="btn btn-sm btn-primary" ${settingsView.faceDownloading ? "disabled" : ""}>${settingsView.faceDownloading ? "Downloading…" : faceIsQuality ? "Download ArcFace Models" : "Download Fast Face Models"}</button>`
-                : faceEng && faceSelectedReady
-                  ? `<span class="muted mono" style="font-size:11px;">${faceIsQuality ? "YuNet + ArcFace" : "YuNet + MobileFaceNet"} ready (${fmtBytes(faceSelectedBytes)})</span>`
-                  : ""}
-            </div>
-          ` : ""}
-          ${settingsView.faceDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.faceDownloadError)}</div>` : ""}
-          <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Catalog People.</div>
-        </div>
-      `;
-    } else if (sideTab === "duplicates" || sideTab === "catalog_dups" || sideTab === "largest") {
-      bodyHtml = `
-        <div class="setup-card">
-          <span class="setup-kicker">Metadata &amp; Hash Tools (Global)</span>
-          <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-            <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Not installed"}</span></div>
-            <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Not installed"}</span></div>
-          </div>
-          <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-            <button type="button" id="side-set-clear-hash" class="btn btn-sm btn-secondary">Clear Hash Cache</button>
-            <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-ghost">Configure FFmpeg…</button>
-          </div>
-        </div>
-      `;
-    } else if (sideTab === "folder" || sideTab === "batch" || sideTab === "library") {
-      bodyHtml = `
-        <div class="setup-card">
-          <span class="setup-kicker">Metadata &amp; Local AI (Global)</span>
-          <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-            <div class="setup-row-between"><span>ExifTool Metadata</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
-            <div class="setup-row-between"><span>Local LLM Assistant</span><span class="badge ${settingsView.llm.enabled ? "badge-ok" : ""}">${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Disabled"}</span></div>
-            <div class="setup-row-between"><span>AI OCR Engine</span><span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng?.active_engine_label || "Checking…")}</span></div>
-            <div class="setup-row-between"><span>Visual Tagging</span><span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng?.active_engine_label || "Checking…")}</span></div>
-          </div>
-        </div>
-      `;
-    } else {
-      bodyHtml = `
-        <div class="setup-card">
-          <span class="setup-kicker">Archival Tools (Global)</span>
-          <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-            <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
-            <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Optional"}</span></div>
-          </div>
-          <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-            <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
-            <button type="button" id="side-set-backup" class="btn btn-sm btn-ghost">Backup Catalog…</button>
-          </div>
-        </div>
-      `;
-    }
-
-    el.innerHTML = `
-      <div class="setup-card">
-        <div class="setup-row-between">
-          <strong style="font-size:12.5px;">${escapeHtml(sectionTitle)} Settings</strong>
-          <span class="badge">Global</span>
-        </div>
-        <div class="muted" style="font-size:11px;margin-top:3px;">Changes here update global app settings across all tabs.</div>
-      </div>
-      ${bodyHtml}
-      <div class="setup-card">
-        <button type="button" id="side-set-open-all" class="btn btn-sm btn-secondary" style="width:100%;">Open All Global Settings…</button>
-      </div>
-    `;
-
-    void q;
-    queryHtmlAll(el, "[data-side-ocr-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const mode = btn.getAttribute("data-side-ocr-mode");
-        if (mode) window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode } }));
-      });
-    });
-    queryHtml(el, "#side-set-ocr-dl")?.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
-    });
-    queryHtmlAll(el, "[data-side-vision-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const mode = btn.getAttribute("data-side-vision-mode");
-        if (mode) window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode } }));
-      });
-    });
-    queryHtml(el, "#side-set-vision-dl")?.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-settings-vision-download"));
-    });
-    queryHtmlAll(el, "[data-side-face-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const mode = btn.getAttribute("data-side-face-mode");
-        if (mode) window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode } }));
-      });
-    });
-    queryHtml(el, "#side-set-face-dl")?.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-settings-face-download", { detail: { profile: settingsView.faceEngine?.mode } }));
-    });
-    queryHtml(el, "#side-set-faces-enabled")?.addEventListener("change", (ev) => {
-      const enabled = (ev.currentTarget as HTMLInputElement).checked;
-      window.dispatchEvent(new CustomEvent("ms-settings-faces-enabled", { detail: { enabled } }));
-    });
-    queryHtml(el, "#side-set-clear-hash")?.addEventListener("click", async () => {
-      try {
-        const cleared = await invoke<number>("clear_hash_cache", { queueId: q.id });
-        showToast(`Cleared cached hashes on ${cleared} item${cleared === 1 ? "" : "s"}.`, "info");
-      } catch (err) {
-        showToast(String(err), "warn");
-      }
-    });
-    queryHtml(el, "#side-set-ffmpeg")?.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-open-tools-modal"));
-    });
-    queryHtml(el, "#side-set-backup")?.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-settings-backup-catalog"));
-    });
-    queryHtml(el, "#side-set-open-all")?.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-open-settings-tab"));
-      window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "settings" } }));
-    });
   }
 
   function renderQueueSetupPanel(q: QueueTab, jobs: JobRecord[]) {
@@ -7980,36 +7757,294 @@ export function startApp() {
         </div>
       `;
     } else if (mode === "organize") {
+      const sideTab = organizeSideTab;
       const ov = organizeOverview && organizeOverviewQueueId === q.id ? organizeOverview : null;
       const cacheStats = ov?.hash_cache || snapshot.hash_cache_stats || { entry_count: 0, total_hashed_bytes: 0, cache_bytes_estimate: 0 };
       const tags = ov?.available_tags || [];
+      const ocrEng = settingsView.ocrEngine;
+      const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
+      const visionEng = settingsView.visionEngine;
+      const visionAiActive = visionEng && visionEng.active_engine === "rust_ai";
+      const tabNames: Record<OrganizeSideTab, string> = {
+        largest: "Largest Files",
+        duplicates: "Duplicates",
+        watermarks: "Watermarks & Tags",
+        faces: "People & Faces",
+        folder: "Move by Tag",
+        library: "Catalog Library",
+        catalog_dups: "Catalog Duplicates",
+        batch: "Batch Rename & Move",
+        catalog_people: "Catalog People",
+        integrity: "Integrity & PAR2",
+        tasks: "Background Tasks",
+      };
+      const sectionTitle = tabNames[sideTab] || "Organize";
+      let bodyHtml = "";
+
+      if (sideTab === "duplicates" || sideTab === "catalog_dups") {
+        const pctRange = Math.max(0, Math.min(100, Math.round(((dedupePerceptualPct - 60) / (99 - 60)) * 100)));
+        bodyHtml = `
+          <div class="setup-card">
+            <span class="setup-kicker">Duplicate &amp; Similar Scan Rules</span>
+            <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Exact BLAKE3 + SHA-256 hash</span><input type="checkbox" id="cfg-ded-sha" class="switch-chk" ${dedupeAlsoSha256 ? "checked" : ""} /></label>
+            <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Perceptual match</span><input type="checkbox" id="cfg-ded-perc" class="switch-chk" ${dedupePerceptual ? "checked" : ""} /></label>
+            <div class="field-block" style="margin-top:6px;${dedupePerceptual ? "" : "opacity:0.5;pointer-events:none;"}">
+              <div class="setup-row-between">
+                <span class="field-label">Perceptual Match Threshold</span>
+                <div class="inline-row" style="gap:6px;">
+                  <span id="cfg-ded-perc-val" class="mono" style="font-size:11.5px;font-weight:600;">≥${dedupePerceptualPct}%</span>
+                  ${dedupePerceptualPct !== DEFAULT_DEDUPE_PERCEPTUAL_PCT ? `<button type="button" id="cfg-ded-perc-reset" class="btn-link" style="font-size:10.5px;">Reset ${DEFAULT_DEDUPE_PERCEPTUAL_PCT}%</button>` : ""}
+                </div>
+              </div>
+              <input type="range" id="cfg-ded-perc-pct" min="60" max="99" step="1" value="${dedupePerceptualPct}" class="crf-range-full" style="--range-pct:${pctRange}%" aria-label="Perceptual match similarity percentage" ${dedupePerceptual ? "" : "disabled"} />
+              <div class="setup-row-between muted" style="font-size:10px;"><span>60% (Broader)</span><span>Default ${DEFAULT_DEDUPE_PERCEPTUAL_PCT}%</span><span>99% (Strict)</span></div>
+            </div>
+            ${sideTab === "duplicates" ? `<button type="button" id="cfg-ded-run" class="btn btn-sm btn-primary" style="margin-top:8px;" ${dedupeScanningQueues.has(q.id) || jobs.length < 2 ? "disabled" : ""}>Run Duplicate Scan</button>` : ""}
+          </div>
+          <div class="setup-card">
+            <span class="setup-kicker">SQLite Hash Cache</span>
+            <div class="muted tabular-nums" style="font-size:11.5px;">${cacheStats.entry_count || 0} cached files · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed (${fmtBytes(cacheStats.cache_bytes_estimate || 0)})</div>
+            <button type="button" id="cfg-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""}>Delete Hash Cache</button>
+          </div>
+        `;
+      } else if (sideTab === "largest") {
+        const summary = snapshot?.tab_job_summaries?.[q.id];
+        const totalCnt = summary ? summary.total_count : jobs.length;
+        const totalB = summary ? summary.total_bytes : jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
+        const orgSel = getOrgSelectedSet(q.id);
+        bodyHtml = `
+          <div class="setup-card">
+            <span class="setup-kicker">Storage Summary</span>
+            <div class="muted tabular-nums" style="font-size:11.5px;">${totalCnt.toLocaleString()} item${totalCnt === 1 ? "" : "s"} · ${fmtBytes(totalB)} total${orgSel.size > 0 ? ` · ${orgSel.size} selected` : ""}</div>
+          </div>
+          <div class="setup-card">
+            <span class="setup-kicker">Media Tools (Global)</span>
+            <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
+              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Not installed"}</span></div>
+              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Not installed"}</span></div>
+            </div>
+            <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
+              <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
+            </div>
+          </div>
+        `;
+      } else if (sideTab === "watermarks") {
+        const ocrIsAi = !ocrEng || ocrEng.mode !== "heuristic_only";
+        const visionIsAi = !visionEng || visionEng.mode !== "fast_rust";
+        bodyHtml = `
+          <div class="setup-card">
+            <div class="setup-row-between">
+              <span class="setup-kicker" style="margin:0;">OCR Engine (Global)</span>
+              ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+            </div>
+            <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics.</div>
+            <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="OCR Engine Method">
+              <button type="button" class="tab-mode-btn ${ocrIsAi ? "active" : ""}" data-side-ocr-mode="rust_ai">AI (PP-OCRv6)</button>
+              <button type="button" class="tab-mode-btn ${!ocrIsAi ? "active" : ""}" data-side-ocr-mode="heuristic_only">Classical</button>
+            </div>
+            ${ocrIsAi ? `
+              <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+                ${ocrEng && !ocrEng.rust_models_ready
+                  ? `<button type="button" id="side-set-ocr-dl" class="btn btn-sm btn-primary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading PP-OCRv6…" : "Download AI OCR Models"}</button>`
+                  : ocrEng?.rust_models_ready
+                    ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
+                    : ""}
+              </div>
+            ` : ""}
+            ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
+          </div>
+          <div class="setup-card">
+            <div class="setup-row-between">
+              <span class="setup-kicker" style="margin:0;">Visual Tagging Engine (Global)</span>
+              ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+            </div>
+            <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust SigLIP 2 ONNX embeddings or fast zero-download classical vectors.</div>
+            <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Vision Engine Method">
+              <button type="button" class="tab-mode-btn ${visionIsAi ? "active" : ""}" data-side-vision-mode="rust_ai">AI (SigLIP 2)</button>
+              <button type="button" class="tab-mode-btn ${!visionIsAi ? "active" : ""}" data-side-vision-mode="fast_rust">Classical</button>
+            </div>
+            ${visionIsAi ? `
+              <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+                ${visionEng && !visionEng.rust_model_ready
+                  ? `<button type="button" id="side-set-vision-dl" class="btn btn-sm btn-primary" ${settingsView.visionDownloading ? "disabled" : ""}>${settingsView.visionDownloading ? "Downloading SigLIP 2…" : "Download Vision Model"}</button>`
+                  : visionEng?.rust_model_ready
+                    ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
+                    : ""}
+              </div>
+            ` : ""}
+            ${settingsView.visionDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.visionDownloadError)}</div>` : ""}
+          </div>
+          <div class="setup-card">
+            <span class="setup-kicker">Tags in This Tab (${tags.length})</span>
+            <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
+              ${tags.length > 0 ? tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:11px;">No tags yet — extract watermarks, group faces, or add tags manually.</span>`}
+            </div>
+          </div>
+        `;
+      } else if (sideTab === "faces" || sideTab === "catalog_people") {
+        const faceEng = settingsView.faceEngine;
+        const faceIsAi = !faceEng || faceEng.mode !== "classical";
+        const faceIsQuality = faceEng?.mode === "ai_quality";
+        const faceSelectedReady = faceIsQuality ? Boolean(faceEng?.quality_models_ready) : Boolean(faceEng?.fast_models_ready);
+        const faceSelectedBytes = faceIsQuality ? (faceEng?.quality_models_bytes ?? 0) : (faceEng?.fast_models_bytes ?? 0);
+        const faceAiActive = faceEng?.active_engine === "ai_fast" || faceEng?.active_engine === "ai_quality";
+        bodyHtml = `
+          <div class="setup-card">
+            <div class="setup-row-between">
+              <span class="setup-kicker" style="margin:0;">People &amp; Face Grouping (Global)</span>
+              ${faceEng ? `<span class="badge ${faceAiActive ? "badge-ok" : ""}">${escapeHtml(faceEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+            </div>
+            <label class="check-row-card" style="cursor:pointer;margin-top:6px;">
+              <div class="min-w-0">
+                <div class="check-title" style="font-size:12px;">Anonymous Face Grouping</div>
+                <div class="check-sub" style="font-size:11px;">Enable opt-in local face clustering across all tabs</div>
+              </div>
+              <input type="checkbox" id="side-set-faces-enabled" class="switch-chk" ${settingsView.facesEnabled ? "checked" : ""} />
+            </label>
+            <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Face Grouping Method">
+              <button type="button" class="tab-mode-btn ${faceIsAi ? "active" : ""}" data-side-face-mode="${faceIsQuality ? "ai_quality" : "ai_fast"}">AI</button>
+              <button type="button" class="tab-mode-btn ${!faceIsAi ? "active" : ""}" data-side-face-mode="classical">Classical</button>
+            </div>
+            ${faceIsAi ? `
+              <div class="mode-switcher settings-seg" style="margin-top:6px;" role="group" aria-label="Face AI Model Tier">
+                <button type="button" class="tab-mode-btn ${!faceIsQuality ? "active" : ""}" data-side-face-mode="ai_fast">Fast (MobileFaceNet)</button>
+                <button type="button" class="tab-mode-btn ${faceIsQuality ? "active" : ""}" data-side-face-mode="ai_quality">Best (ArcFace)</button>
+              </div>
+              <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+                ${faceEng && !faceSelectedReady
+                  ? `<button type="button" id="side-set-face-dl" class="btn btn-sm btn-primary" ${settingsView.faceDownloading ? "disabled" : ""}>${settingsView.faceDownloading ? "Downloading…" : faceIsQuality ? "Download ArcFace Models" : "Download Fast Face Models"}</button>`
+                  : faceEng && faceSelectedReady
+                    ? `<span class="muted mono" style="font-size:11px;">${faceIsQuality ? "YuNet + ArcFace" : "YuNet + MobileFaceNet"} ready (${fmtBytes(faceSelectedBytes)})</span>`
+                    : ""}
+              </div>
+            ` : ""}
+            ${settingsView.faceDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.faceDownloadError)}</div>` : ""}
+            <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Catalog People.</div>
+          </div>
+        `;
+      } else if (sideTab === "folder" || sideTab === "batch" || sideTab === "library") {
+        bodyHtml = `
+          <div class="setup-card">
+            <span class="setup-kicker">Metadata &amp; Local AI (Global)</span>
+            <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
+              <div class="setup-row-between"><span>ExifTool Metadata</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
+              <div class="setup-row-between"><span>Local LLM Assistant</span><span class="badge ${settingsView.llm.enabled ? "badge-ok" : ""}">${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Disabled"}</span></div>
+              <div class="setup-row-between"><span>AI OCR Engine</span><span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng?.active_engine_label || "Checking…")}</span></div>
+              <div class="setup-row-between"><span>Visual Tagging</span><span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng?.active_engine_label || "Checking…")}</span></div>
+            </div>
+          </div>
+          ${sideTab === "folder" ? `
+            <div class="setup-card">
+              <span class="setup-kicker">Tags in This Tab (${tags.length})</span>
+              <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
+                ${tags.length > 0 ? tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:11px;">No tags yet.</span>`}
+              </div>
+            </div>
+          ` : ""}
+        `;
+      } else {
+        bodyHtml = `
+          <div class="setup-card">
+            <span class="setup-kicker">Archival Tools (Global)</span>
+            <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
+              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
+              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Optional"}</span></div>
+            </div>
+            <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
+              <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
+              <button type="button" id="side-set-backup" class="btn btn-sm btn-ghost">Backup Catalog…</button>
+            </div>
+          </div>
+        `;
+      }
+
       el.innerHTML = `
         <div class="setup-card">
-          <span class="setup-kicker">Duplicate &amp; Similar Scan Rules</span>
-          <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Exact BLAKE3 + SHA-256 hash</span><input type="checkbox" id="cfg-ded-sha" class="switch-chk" ${dedupeAlsoSha256 ? "checked" : ""} /></label>
-          <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Perceptual match (≥88%)</span><input type="checkbox" id="cfg-ded-perc" class="switch-chk" ${dedupePerceptual ? "checked" : ""} /></label>
-          <button type="button" id="cfg-ded-run" class="btn btn-sm btn-primary" ${dedupeScanningQueues.has(q.id) || jobs.length < 2 ? "disabled" : ""}>Run Duplicate Scan</button>
-        </div>
-        <div class="setup-card">
-          <span class="setup-kicker">SQLite Hash Cache</span>
-          <div class="muted tabular-nums" style="font-size:11.5px;">${cacheStats.entry_count || 0} cached files · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed (${fmtBytes(cacheStats.cache_bytes_estimate || 0)})</div>
-          <button type="button" id="cfg-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""}>Delete Hash Cache</button>
-        </div>
-        <div class="setup-card">
-          <span class="setup-kicker">Tags in This Tab (${tags.length})</span>
-          <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
-            ${tags.length > 0 ? tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:11px;">No tags yet — extract watermarks, group faces, or add tags manually.</span>`}
+          <div class="setup-row-between">
+            <strong style="font-size:12.5px;">${escapeHtml(sectionTitle)} Rules</strong>
           </div>
+          <div class="muted" style="font-size:11px;margin-top:3px;">Rules &amp; settings for ${escapeHtml(sectionTitle)}. Global engine choices apply across all tabs.</div>
+        </div>
+        ${bodyHtml}
+        <div class="setup-card">
+          <button type="button" id="side-set-open-all" class="btn btn-sm btn-secondary" style="width:100%;">Open All Global Settings…</button>
         </div>
       `;
-      queryHtml(el, "#cfg-ded-sha").onchange = (e) => { dedupeAlsoSha256 = controlChecked(e); };
-      queryHtml(el, "#cfg-ded-perc").onchange = (e) => { dedupePerceptual = controlChecked(e); };
-      queryHtml(el, "#cfg-ded-run").onclick = () => triggerTabDedupeScan(q);
-      queryHtml(el, "#cfg-clear-cache").onclick = async () => {
+
+      const dedSha = queryHtml(el, "#cfg-ded-sha");
+      if (dedSha) dedSha.onchange = (e) => { dedupeAlsoSha256 = controlChecked(e); };
+      const dedPerc = queryHtml(el, "#cfg-ded-perc");
+      if (dedPerc) dedPerc.onchange = (e) => {
+        dedupePerceptual = controlChecked(e);
+        renderSidebar();
+      };
+      const dedPercRange = queryHtml(el, "#cfg-ded-perc-pct");
+      if (dedPercRange) {
+        dedPercRange.oninput = (e) => {
+          const val = Math.max(60, Math.min(99, Math.round(Number(controlValue(e)) || DEFAULT_DEDUPE_PERCEPTUAL_PCT)));
+          dedupePerceptualPct = val;
+          localStorage.setItem("ms_dedupe_perceptual_pct", String(val));
+          const lbl = queryHtml(el, "#cfg-ded-perc-val");
+          if (lbl) lbl.textContent = `≥${val}%`;
+          const pct = Math.max(0, Math.min(100, Math.round(((val - 60) / (99 - 60)) * 100)));
+          dedPercRange.style.setProperty("--range-pct", `${pct}%`);
+        };
+        dedPercRange.onchange = () => { renderSidebar(); };
+      }
+      queryHtml(el, "#cfg-ded-perc-reset")?.addEventListener("click", () => {
+        dedupePerceptualPct = DEFAULT_DEDUPE_PERCEPTUAL_PCT;
+        localStorage.setItem("ms_dedupe_perceptual_pct", String(DEFAULT_DEDUPE_PERCEPTUAL_PCT));
+        renderSidebar();
+      });
+      const dedRun = queryHtml(el, "#cfg-ded-run");
+      if (dedRun) dedRun.onclick = () => triggerTabDedupeScan(q);
+      const clearCache = queryHtml(el, "#cfg-clear-cache");
+      if (clearCache) clearCache.onclick = async () => {
         const removed = await invoke("clear_hash_cache");
         showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
         await loadOrganizeOverview(q.id, true);
       };
+      queryHtmlAll(el, "[data-side-ocr-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const m = btn.getAttribute("data-side-ocr-mode");
+          if (m) window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode: m } }));
+        });
+      });
+      queryHtml(el, "#side-set-ocr-dl")?.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
+      });
+      queryHtmlAll(el, "[data-side-vision-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const m = btn.getAttribute("data-side-vision-mode");
+          if (m) window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode: m } }));
+        });
+      });
+      queryHtml(el, "#side-set-vision-dl")?.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("ms-settings-vision-download"));
+      });
+      queryHtmlAll(el, "[data-side-face-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const m = btn.getAttribute("data-side-face-mode");
+          if (m) window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode: m } }));
+        });
+      });
+      queryHtml(el, "#side-set-face-dl")?.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("ms-settings-face-download", { detail: { profile: settingsView.faceEngine?.mode } }));
+      });
+      queryHtml(el, "#side-set-faces-enabled")?.addEventListener("change", (ev) => {
+        const enabled = (ev.currentTarget as HTMLInputElement).checked;
+        window.dispatchEvent(new CustomEvent("ms-settings-faces-enabled", { detail: { enabled } }));
+      });
+      queryHtml(el, "#side-set-ffmpeg")?.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("ms-open-tools-modal"));
+      });
+      queryHtml(el, "#side-set-backup")?.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("ms-settings-backup-catalog"));
+      });
+      queryHtml(el, "#side-set-open-all")?.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("ms-open-settings-tab"));
+        window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "settings" } }));
+      });
     } else {
       el.innerHTML = `
         <div class="setup-card">
@@ -9756,6 +9791,7 @@ export function startApp() {
         queueId: q.id,
         alsoSha256: dedupeAlsoSha256,
         includePerceptual: dedupePerceptual,
+        minSimilarityPct: dedupePerceptualPct,
       });
       tabDedupeCompletedQueues.add(q.id);
       showToast(
@@ -9957,7 +9993,6 @@ export function startApp() {
   };
   $<HTMLButtonElement>("sidebar-tab-setup").onclick = () => { sidebarMode = "setup"; renderSidebar(); };
   $<HTMLButtonElement>("sidebar-tab-job").onclick = () => { sidebarMode = "job"; renderSidebar(); };
-  $<HTMLButtonElement>("sidebar-tab-settings").onclick = () => { sidebarMode = "settings"; renderSidebar(); };
 
   queryHtmlAll(document, "#tab-mode-switcher .tab-mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => {

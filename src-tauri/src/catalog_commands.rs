@@ -396,7 +396,11 @@ pub fn duplicates_run_scan(
     app: tauri::AppHandle,
     also_sha256: Option<bool>,
     include_perceptual: Option<bool>,
+    min_similarity_pct: Option<f64>,
 ) -> Result<TaskRecord, String> {
+    if let Some(pct) = min_similarity_pct {
+        let _ = crate::duplicates::set_perceptual_match_threshold(&state.scheduler.db, pct);
+    }
     let task = state.task_manager.enqueue_task(
         "duplicate_similarity_scan",
         "duplicates",
@@ -405,7 +409,8 @@ pub fn duplicates_run_scan(
         "cpu",
         serde_json::json!({
             "also_sha256": also_sha256.unwrap_or(false),
-            "include_perceptual": include_perceptual.unwrap_or(true)
+            "include_perceptual": include_perceptual.unwrap_or(true),
+            "min_similarity_pct": min_similarity_pct.unwrap_or(crate::duplicates::DEFAULT_PERCEPTUAL_MATCH_PCT)
         }),
     )?;
     let (cancel, _) = state.task_manager.register_control_flags(&task.id);

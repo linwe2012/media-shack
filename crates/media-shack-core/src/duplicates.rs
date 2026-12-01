@@ -713,6 +713,21 @@ pub fn align_perceptual_sequences(
     None
 }
 
+pub const DEFAULT_PERCEPTUAL_MATCH_PCT: f64 = 88.0;
+
+pub fn get_perceptual_match_threshold(db: &Database) -> Result<f64, String> {
+    let raw = db
+        .get_setting::<f64>("perceptual_match_threshold_pct")?
+        .unwrap_or(DEFAULT_PERCEPTUAL_MATCH_PCT);
+    Ok(raw.clamp(50.0, 99.0))
+}
+
+pub fn set_perceptual_match_threshold(db: &Database, pct: f64) -> Result<f64, String> {
+    let clamped = pct.clamp(50.0, 99.0);
+    db.set_setting("perceptual_match_threshold_pct", &clamped)?;
+    Ok(clamped)
+}
+
 /// Scalable perceptual + partial overlap detector using 4-band LSH candidate indexing (avoids O(N^2)).
 pub fn detect_perceptual_similarities(
     db: &Database,
@@ -728,6 +743,7 @@ pub fn detect_perceptual_similarities_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, usize), String> {
+    let min_conf = (get_perceptual_match_threshold(db).unwrap_or(DEFAULT_PERCEPTUAL_MATCH_PCT) / 100.0).clamp(0.50, 0.99);
     let entries = query_catalog(
         db,
         &CatalogFilter {
@@ -807,6 +823,9 @@ pub fn detect_perceptual_similarities_with_progress(
         let dur_a = ea.duration_secs.unwrap_or(1.0);
         let dur_b = eb.duration_secs.unwrap_or(1.0);
         if let Some(align) = align_perceptual_sequences(seq_a, dur_a, seq_b, dur_b) {
+            if align.confidence < min_conf {
+                continue;
+            }
             let (k1, k2, sa, ea_t, sb, eb_t, pa, pb) = if ea.file_key <= eb.file_key {
                 (
                     &ea.file_key,

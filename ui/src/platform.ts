@@ -1238,9 +1238,12 @@ export function startPlatform() {
         btn.textContent = "Scanning…";
       }
       renderDupScanProgress({ state: "running", pct: 2, phase: "Starting", done: 0, total: 0, label: "Starting duplicate scan…" });
+      const savedPct = Number(localStorage.getItem("ms_dedupe_perceptual_pct") ?? 88);
+      const minSimilarityPct = Number.isFinite(savedPct) ? Math.max(60, Math.min(99, Math.round(savedPct))) : 88;
       await invoke("duplicates_run_scan", {
         alsoSha256: input("chk-dup-sha256").checked,
         includePerceptual: input("chk-dup-perceptual").checked,
+        minSimilarityPct,
       });
     } catch (err) {
       renderDupScanProgress({ state: "failed", pct: 0, label: String(err) });

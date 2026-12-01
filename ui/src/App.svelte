@@ -223,8 +223,8 @@
               <div id="queue-controls-bar" class="queue-controls-bar enc-unified-bar">
                 <div class="enc-unified-left">
                   <div class="enc-search-wrap">
-                    <svg class="enc-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                    <input id="enc-search-input" class="enc-search-input" type="search" placeholder="Search file name…" autocomplete="off" />
+                    <svg class="enc-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                    <input id="enc-search-input" class="enc-search-input" type="search" aria-label="Search transcode files" placeholder="Search file name…" autocomplete="off" />
                     <div id="enc-search-mode-seg" class="enc-search-mode-seg" role="group" aria-label="Search target">
                       <button type="button" class="enc-mode-btn active" data-search-mode="name" title="Match file name only">Name</button>
                       <button type="button" class="enc-mode-btn" data-search-mode="path" title="Match full file path">Path</button>
@@ -269,7 +269,7 @@
                 </div>
               </div>
               <div id="encode-more-filter-drawer" class="enc-rules-panel hidden"></div>
-            <div id="queue-rows" class="transcode-table-wrap"></div>
+              <div id="queue-rows" class="transcode-table-wrap" role="region" aria-label="Transcode file list"></div>
             </div>
             <div id="tab-encode-stats-view" class="tab-encode-subview hidden"></div>
             <div id="tab-encode-queue-view" class="tab-encode-subview hidden"></div>
@@ -540,7 +540,6 @@
             <div class="sidebar-switcher">
               <button id="sidebar-tab-setup" class="sidebar-tab-btn active" type="button">Queue Setup</button>
               <button id="sidebar-tab-job" class="sidebar-tab-btn" type="button">Job Details</button>
-              <button id="sidebar-tab-settings" class="sidebar-tab-btn hidden" type="button">Settings</button>
             </div>
           </div>
 
@@ -556,9 +555,6 @@
 
             <!-- Panel D: Mode Inspector (Storyboard / Copy Compare / Diagnosis) -->
             <div id="panel-mode-inspect" class="sidebar-panel-stack hidden"></div>
-
-            <!-- Panel E: Contextual Global Settings (Organize side-tab settings) -->
-            <div id="panel-mode-settings" class="sidebar-panel-stack hidden"></div>
           </div>
         </aside>
       </div>

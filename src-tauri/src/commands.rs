@@ -3209,7 +3209,13 @@ pub async fn run_tab_dedupe_scan(
     queue_id: String,
     also_sha256: bool,
     include_perceptual: bool,
+    min_similarity_pct: Option<f64>,
 ) -> Result<Vec<TabDedupeGroup>, String> {
+    let threshold_pct = match min_similarity_pct {
+        Some(pct) => crate::duplicates::set_perceptual_match_threshold(&state.scheduler.db, pct)?,
+        None => crate::duplicates::get_perceptual_match_threshold(&state.scheduler.db)
+            .unwrap_or(crate::duplicates::DEFAULT_PERCEPTUAL_MATCH_PCT),
+    };
     let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
     let sched = state.scheduler.clone();
     let ffmpeg_opt = sched
@@ -3481,7 +3487,7 @@ pub async fn run_tab_dedupe_scan(
                     }
                     let avg_dist = total_dist as f64 / pairs as f64;
                     let sim = ((64.0 - avg_dist) / 64.0) * 100.0;
-                    if sim >= 88.0 {
+                    if sim >= threshold_pct {
                         used[k] = true;
                         cluster.push(sigs[k].0.clone());
                         best_sim = best_sim.max(sim);
