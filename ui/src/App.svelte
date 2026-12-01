@@ -588,7 +588,7 @@
 
     <!-- Footer Status -->
     <footer class="status-bar" class:hidden={!settingsView.showStatusBar}>
-      <div class="status-bar-left">
+      <div class="status-bar-left" role="status" aria-live="polite">
         <span class="status-bar-status">
           <span
             class="status-bar-dot"
@@ -603,7 +603,10 @@
           <span class="status-bar-sep" aria-hidden="true"></span>
           <span id="lbl-workspace-tabs" class="status-bar-secondary">{chromeState.footer.workspaceSummary}</span>
         {/if}
-        <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">☀ Keep Awake</span>
+        <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <span>Keep Awake</span>
+        </span>
         {#if chromeState.probeProgress}
           <span id="footer-probe-progress" class="footer-progress-pill tabular-nums" title={`${chromeState.probeProgress.label} ${chromeState.probeProgress.file}`.trim()}>
             <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">

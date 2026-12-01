@@ -54,7 +54,7 @@
 {#if libraryView.mode === 'table'}
   <div class="lib-table-wrap">
     <table class="dense-table" id="lib-table">
-      <thead><tr><th style="width:26px"><input type="checkbox" aria-label="Select all items on this page" onchange={toggleAll} /></th>{#each libraryView.columns as column (column)}<th data-sort={column} onclick={() => sort(column)}>{labels[column] ?? column}</th>{/each}</tr></thead>
+      <thead><tr><th style="width:26px"><input type="checkbox" aria-label="Select all items on this page" onchange={toggleAll} /></th>{#each libraryView.columns as column (column)}<th data-sort={column}><button type="button" class="th-sort-btn" onclick={() => sort(column)}>{labels[column] ?? column}</button></th>{/each}</tr></thead>
       <tbody>
         {#each libraryView.items as item, index (item.file_key)}
           {@const tags = item.tags.map((tag) => tag.name).join(', ')}
@@ -70,7 +70,7 @@
   <div class="lib-grid-wrap">
     {#each libraryView.items as item, index (item.file_key)}
       {@const src = thumbnail(item.thumbnail_path)}
-      <div class="thumb-card" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} role="button" tabindex="0" onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') select(item, index, event); }} oncontextmenu={(event) => context(event, item)}>
+      <div class="thumb-card" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} role="button" tabindex="0" onclick={(event) => select(item, index, event)} onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
         {#if src}<img src={src} alt={item.filename} loading="lazy" />{:else}<div class="thumb-placeholder">{item.video_codec || item.media_type}</div>{/if}
         <div class="thumb-meta"><div class="thumb-title" title={item.filename}>{item.filename}</div><div class="muted">{item.width ? `${item.width}×${item.height}` : ''} · {duration(item.duration_secs)}</div></div>
       </div>

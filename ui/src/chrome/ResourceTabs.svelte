@@ -46,7 +46,7 @@
       {/if}
 
       {#if tab.close}
-        <button type="button" class="tab-close" title="Close tab" onmousedown={(e) => e.stopPropagation()} onclick={tab.close}>
+        <button type="button" class="tab-close" title="Close tab" aria-label={`Close ${tab.name} tab`} onmousedown={(e) => e.stopPropagation()} onclick={tab.close}>
           {@render closeIcon()}
         </button>
       {/if}
@@ -70,7 +70,7 @@
         <SettingsIcon size={13} />
         <span class="tab-label">Settings</span>
       </button>
-      <button type="button" class="tab-close" title="Close Settings tab" onmousedown={(e) => e.stopPropagation()} onclick={settings.close}>
+      <button type="button" class="tab-close" title="Close Settings tab" aria-label="Close Settings tab" onmousedown={(e) => e.stopPropagation()} onclick={settings.close}>
         {@render closeIcon()}
       </button>
     </div>

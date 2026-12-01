@@ -8,6 +8,80 @@
   import { chromeState, dismissToast } from './chrome.svelte';
 
   const modal = $derived(chromeState.modal);
+  let modalBoxEl: HTMLDivElement | null = $state(null);
+  let previousFocus: HTMLElement | null = null;
+
+  const FOCUSABLE_SELECTOR = [
+    'a[href]',
+    'button:not([disabled])',
+    'input:not([disabled]):not([type="hidden"])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(', ');
+
+  function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+    if (!container) return [];
+    return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+      (el) => !el.classList.contains('hidden') && el.offsetParent !== null,
+    );
+  }
+
+  $effect(() => {
+    const activeModal = modal;
+    if (activeModal) {
+      const current = document.activeElement;
+      if (current instanceof HTMLElement && (!modalBoxEl || !modalBoxEl.contains(current))) {
+        previousFocus = current;
+      }
+      queueMicrotask(() => {
+        if (!modalBoxEl) return;
+        const alreadyInside = document.activeElement instanceof HTMLElement && modalBoxEl.contains(document.activeElement);
+        if (!alreadyInside) {
+          const autoEl = modalBoxEl.querySelector<HTMLElement>('[autofocus]');
+          const focusables = getFocusableElements(modalBoxEl);
+          (autoEl ?? focusables[0] ?? modalBoxEl).focus();
+        }
+      });
+    } else if (previousFocus) {
+      const target = previousFocus;
+      previousFocus = null;
+      if (target.isConnected) {
+        queueMicrotask(() => target.focus());
+      }
+    }
+  });
+
+  function handleModalKeydown(event: KeyboardEvent): void {
+    const activeModal = modal;
+    if (!activeModal) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      activeModal.close();
+      return;
+    }
+    if (event.key === 'Tab' && modalBoxEl) {
+      const focusables = getFocusableElements(modalBoxEl);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        modalBoxEl.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || active === modalBoxEl || !(active instanceof Node) || !modalBoxEl.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !(active instanceof Node) || !modalBoxEl.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  }
 
   function focusPrompt(input: HTMLInputElement) {
     input.focus();
@@ -25,17 +99,15 @@
   }
 </script>
 
-<div id="toast-container" class="toast-container" aria-live="polite">
+<div id="toast-container" class="toast-container" aria-live="polite" aria-relevant="additions text">
   {#each chromeState.toasts as toast (toast.id)}
     {@const action = toast.action}
-    <div class={`toast-item ${toast.tone}`}>
+    <div class={`toast-item ${toast.tone}`} role="status" aria-atomic="true">
       <span>{toast.message}</span>
       {#if action}
         <button
           type="button"
-          class="btn btn-sm"
-          style:background="rgba(255,255,255,0.18)"
-          style:color="#fff"
+          class="btn btn-sm toast-action-btn"
           onclick={() => {
             action.onClick();
             dismissToast(toast.id);
@@ -46,8 +118,23 @@
   {/each}
 </div>
 
-<div id="modal-root" class="modal-backdrop" class:hidden={!chromeState.modal} role="dialog" aria-modal="true" aria-labelledby="modal-title">
-  <div id="modal-box" class="modal-box" class:modal-preview={modal?.wide} class:modal-expanded={chromeState.modalExpanded}>
+<div
+  id="modal-root"
+  class="modal-backdrop"
+  class:hidden={!chromeState.modal}
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="modal-title"
+  onkeydown={handleModalKeydown}
+>
+  <div
+    id="modal-box"
+    bind:this={modalBoxEl}
+    tabindex="-1"
+    class="modal-box"
+    class:modal-preview={modal?.wide}
+    class:modal-expanded={chromeState.modalExpanded}
+  >
     {#if modal}
       <div class="modal-head">
         <h2 id="modal-title">{modal.title}</h2>

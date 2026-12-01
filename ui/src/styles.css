@@ -1089,7 +1089,7 @@ select, input[type="number"], input[type="text"] {
   --border: rgba(24, 24, 27, 0.09);
   --border-strong: rgba(24, 24, 27, 0.16);
   --text: #18181B;
-  --muted: #71717A;
+  --muted: #52525B;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.05);
   --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.14);
   --radius: 12px;
@@ -2808,7 +2808,7 @@ body {
   --surface: #FFFFFF;
   --surface-2: #F4F4F2;
   --surface-3: #F8F8F7;
-  --text-muted: #71717A;
+  --text-muted: #52525B;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -7116,7 +7116,9 @@ input[type="range"]:not(.lp-scrub-input) {
 }
 
 input[type="range"]:not(.lp-scrub-input):focus-visible {
-  outline: none;
+  outline: 2px solid var(--accent-solid, var(--focus));
+  outline-offset: 3px;
+  border-radius: 999px;
 }
 
 input[type="range"]:not(.lp-scrub-input):disabled {
@@ -7551,6 +7553,85 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   color: var(--accent-text);
   background: var(--accent-soft);
 }
+
+/* ============================================================================
+ * UI/UX Pro Max Accessibility, Focus, Contrast & Motion Polish
+ * ============================================================================ */
+
+/* Keyboard focus visibility (WCAG 2.2 AA/AAA: >= 2px perimeter, >= 3:1 contrast) */
+:where(button, a, input, select, textarea, [tabindex], [role="button"], [role="tab"]):focus-visible {
+  outline: 2px solid var(--accent-solid, var(--focus));
+  outline-offset: 2px;
+}
+
+.modal-box:focus {
+  outline: none;
+}
+
+.enc-search-input:focus-visible,
+.fr-compound-input:focus-within {
+  border-color: var(--accent-solid, var(--focus));
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* Keep keyboard-focused elements unobscured by sticky headers and footers */
+.ws-main,
+#queue-rows,
+.settings-workspace,
+.sidebar-body,
+.lib-table-wrap {
+  scroll-padding-top: 56px;
+  scroll-padding-bottom: 48px;
+}
+
+/* Align SVG icons cleanly with text in segmented buttons */
+.tab-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* Semantic keyboard-accessible table sort headers */
+.th-sort-btn {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  border-radius: 4px;
+}
+
+.th-sort-btn:hover {
+  color: var(--text);
+}
+
+/* Token-backed toast action button */
+.toast-action-btn {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.toast-action-btn:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Respect OS reduced-motion preference (UI/UX Pro Max Priority 7) */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 
 
 
