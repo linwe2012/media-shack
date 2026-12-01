@@ -198,22 +198,25 @@ pub fn spawn_supervised_ffmpeg(
 
     let mut exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
     let mut use_supervisor = true;
-    // When running inside `cargo test`, `current_exe()` is `target/<profile>/deps/<test_bin>`.
-    // Resolve the sibling `media-shack` binary built by Cargo in `target/<profile>/media-shack`.
-    // If unavailable (e.g., running `cargo test` standalone), spawn `ffmpeg` directly rather than
-    // passing `--supervise-ffmpeg` to the test harness binary.
-    if exe
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        == Some("deps")
-    {
-        if let Some(candidate) = exe.parent().and_then(|p| p.parent()).map(|p| p.join("media-shack")) {
-            if candidate.is_file() {
-                exe = candidate;
-            } else {
-                use_supervisor = false;
-            }
+    // When running inside `cargo test`, `current_exe()` may live in `target/<profile>/deps/<test_bin>`
+    // or `target/<profile>/build/<pkg>/<hash>/out/<test_bin>`.
+    // Resolve the sibling `media-shack` binary in `target/<profile>/media-shack`, or fall back to
+    // spawning `ffmpeg` directly rather than passing `--supervise-ffmpeg` to a test harness binary.
+    let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent_name = exe.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let is_cargo_test_bin = parent_name == Some("deps")
+        || (parent_name == Some("out") && exe.to_string_lossy().contains("/target/"))
+        || (exe.to_string_lossy().contains("/target/")
+            && !matches!(exe_name, "media-shack" | "media-shack-gpui" | "video-recover"));
+    if is_cargo_test_bin {
+        if let Some(candidate) = exe
+            .ancestors()
+            .skip(1)
+            .take(5)
+            .map(|p| p.join("media-shack"))
+            .find(|c| c.is_file())
+        {
+            exe = candidate;
         } else {
             use_supervisor = false;
         }
