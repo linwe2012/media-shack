@@ -3757,6 +3757,13 @@ input[type="radio"] {
   vertical-align: middle;
 }
 
+.transcode-table.tc-fixed tbody tr.tc-row > td[data-col="codec"],
+.transcode-table.tc-fixed tbody tr.tc-row > td[data-col="codec"] .badge {
+  overflow: visible;
+  text-overflow: clip;
+  max-width: none;
+}
+
 .transcode-table thead {
   position: relative;
   z-index: 10;
@@ -3829,7 +3836,7 @@ input[type="radio"] {
 .tc-compact-table thead tr,
 .tc-compact-table tbody tr.tc-row {
   display: grid;
-  grid-template-columns: 38px minmax(250px, 1.8fr) minmax(76px, .55fr) minmax(90px, .65fr) minmax(78px, .5fr) minmax(96px, .65fr) minmax(90px, .6fr) minmax(150px, 1fr) minmax(130px, .85fr) minmax(122px, .8fr);
+  grid-template-columns: 38px minmax(240px, 1.8fr) 88px 102px 84px 90px 96px minmax(140px, 1fr) minmax(130px, .85fr) 128px;
   align-items: center;
 }
 .tc-compact-table .tc-compact-group {

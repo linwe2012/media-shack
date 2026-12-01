@@ -917,7 +917,7 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, file: 260, codec: 82, res: 96, duration: 82, size: 90, bitrate: 96, status: 260, actions: 132 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, file: 240, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 220, actions: 132 };
   const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
@@ -939,7 +939,7 @@ export function startApp() {
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
-  let encodeColWidths = loadColWidths("ms_encode_col_widths_v3", ENCODE_COL_DEFAULTS);
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v4", ENCODE_COL_DEFAULTS);
   let queueColWidths = loadColWidths("ms_queue_col_widths_v3", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
@@ -3556,19 +3556,19 @@ export function startApp() {
 
     const MIN_COL_WIDTHS: Record<string, number> = {
       chk: 36,
-      rank: 48,
-      file: 150,
-      video: 150,
-      recipe: 120,
-      codec: 64,
-      res: 74,
-      duration: 66,
-      size: 70,
-      source: 68,
-      bitrate: 74,
-      compression: 120,
-      status: 100,
-      actions: 112,
+      rank: 54,
+      file: 160,
+      video: 160,
+      recipe: 130,
+      codec: 88,
+      res: 102,
+      duration: 84,
+      size: 90,
+      source: 84,
+      bitrate: 96,
+      compression: 140,
+      status: 116,
+      actions: 124,
     };
 
     function applyFittedWidths(lockedKey?: string) {
@@ -3577,7 +3577,7 @@ export function startApp() {
       const raw: Record<string, number> = {};
       let totalRaw = 0;
       for (const k of colKeys) {
-        raw[k] = k === "chk" ? 36 : Math.max(48, Number(widthsMap[k] || defaultsMap[k] || 110));
+        raw[k] = k === "chk" ? 36 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
         totalRaw += raw[k];
       }
       if (avail <= 240) {
@@ -3589,7 +3589,9 @@ export function startApp() {
         return;
       }
 
-      const fixedKeys = new Set<string>(["chk", "actions"]);
+      // Keep compact metadata columns at their full default widths so Codec, Resolution,
+      // Duration, Size, and Bitrate never truncate with ellipses; let File and Status flex.
+      const fixedKeys = new Set<string>(["chk", "codec", "res", "duration", "size", "bitrate", "actions"]);
       if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
       let fixedSum = 0;
       for (const k of fixedKeys) {
@@ -4858,7 +4860,7 @@ export function startApp() {
       encodeRowsCompact = compact;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v3", (next) => { encodeColWidths = next; });
+      if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v4", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
