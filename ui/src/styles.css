@@ -7898,15 +7898,23 @@ input[type="password"].full-input,
   border-left: 1px solid var(--border);
 }
 
+.btn.icon-only-btn,
+.btn.btn-sm.icon-only-btn {
+  width: var(--ms-ctrl-h);
+  height: var(--ms-ctrl-h);
+  min-height: var(--ms-ctrl-h);
+  padding: 0;
+  border-radius: var(--ms-ctrl-radius);
+}
+
 /* Compact inline table-row / titlebar utility buttons */
 .btn.btn-tab-add,
-.btn.icon-only-btn,
-.btn.btn-sm.icon-only-btn,
 .chrome-right .panel-toggle-btn,
 .chrome-right .update-pill-btn,
 .chrome-right .btn.btn-sm,
 .btn.btn-sm.lp-follow-btn,
 .btn.btn-sm.qp-row-menu-trigger,
+.tc-compact-actions .btn,
 .tc-compact-actions .btn.btn-sm,
 .btn.btn-sm.row-remove-x,
 .btn.btn-sm.row-finder-btn {
@@ -7916,8 +7924,6 @@ input[type="password"].full-input,
 }
 
 .btn.btn-tab-add,
-.btn.icon-only-btn,
-.btn.btn-sm.icon-only-btn,
 .chrome-right .panel-toggle-btn.icon-only-btn {
   width: var(--ms-ctrl-h-sm);
   padding: 0;
