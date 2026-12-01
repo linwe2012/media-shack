@@ -6108,9 +6108,10 @@ body.os-windows .window-controls-slot:empty {
 .action-bar .mode-switcher {
   height: var(--action-ctrl-h);
   min-height: var(--action-ctrl-h);
-  padding: 2px;
-  gap: 2px;
+  padding: 0;
+  gap: 0;
   border-radius: 7px;
+  overflow: hidden;
   box-sizing: border-box;
   align-items: stretch;
 }
@@ -6158,10 +6159,14 @@ body.os-windows .window-controls-slot:empty {
   min-height: 0;
   padding: 0 9px;
   gap: 5px;
-  border-radius: 5px;
+  border-radius: 0;
   font-size: 12px;
   line-height: 1;
   box-sizing: border-box;
+}
+
+.action-bar .mode-switcher .tab-mode-btn + .tab-mode-btn {
+  border-left: 1px solid var(--border);
 }
 
 .action-bar .btn-segmented-group .btn,
