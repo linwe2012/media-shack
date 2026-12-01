@@ -6,8 +6,10 @@
   const detail = $derived(chromeState.jobDetails);
   const job = $derived(detail?.job);
   const showPreview = $derived(settingsView.showInlinePreview);
+  const previewMuted = $derived(settingsView.previewMuted);
   const editable = ['queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
 
+  let videoEl = $state<HTMLVideoElement | null>(null);
   let mediaError = $state(false);
   let videoReady = $state(false);
   let posterUrl = $state<string | null>(null);
@@ -18,6 +20,16 @@
   function togglePreviewVisibility() {
     window.dispatchEvent(new CustomEvent('ms-settings-show-inline-preview', { detail: { enabled: !showPreview } }));
   }
+
+  function togglePreviewMute() {
+    window.dispatchEvent(new CustomEvent('ms-settings-preview-muted', { detail: { enabled: !previewMuted } }));
+  }
+
+  $effect(() => {
+    if (videoEl) {
+      videoEl.muted = previewMuted;
+    }
+  });
 
   $effect(() => {
     const jid = job?.id ?? null;
@@ -57,12 +69,23 @@
     <div class="setup-card">
       <div class="setup-card-head">
         <span class="setup-kicker">Preview</span>
-        <button
-          type="button"
-          class="btn-link"
-          onclick={togglePreviewVisibility}
-          title={showPreview ? 'Hide inline media preview' : 'Show inline media preview'}
-        >{showPreview ? 'Hide Preview' : 'Show Preview'}</button>
+        <div class="inline-row" style:gap="8px">
+          {#if showPreview && !detail.isImage && !detail.isMock}
+            <button
+              type="button"
+              class="btn-link"
+              aria-pressed={previewMuted}
+              onclick={togglePreviewMute}
+              title={previewMuted ? 'Unmute all preview videos' : 'Mute all preview videos'}
+            >{previewMuted ? 'Muted (All)' : 'Mute All'}</button>
+          {/if}
+          <button
+            type="button"
+            class="btn-link"
+            onclick={togglePreviewVisibility}
+            title={showPreview ? 'Hide inline media preview' : 'Show inline media preview'}
+          >{showPreview ? 'Hide Preview' : 'Show Preview'}</button>
+        </div>
       </div>
 
       {#if showPreview}
@@ -93,13 +116,15 @@
             {#key job.id}
               <!-- svelte-ignore a11y_media_has_caption -->
               <video
+                bind:this={videoEl}
                 controls
                 playsinline
+                muted={previewMuted}
                 preload="metadata"
                 poster={posterUrl ?? undefined}
                 src={detail.mediaUrl}
-                onloadedmetadata={() => { videoReady = true; }}
-                onloadeddata={() => { videoReady = true; }}
+                onloadedmetadata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
+                onloadeddata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
                 onerror={() => { mediaError = true; }}
               ></video>
               {#if !videoReady && !posterUrl && posterLoading}

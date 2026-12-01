@@ -8109,11 +8109,15 @@ export function startApp() {
       const mediaUrl = jobMediaStreamUrl(j.id);
       const info = jobVideoInfo(j);
       const showPreview = settingsView.showInlinePreview;
+      const previewMuted = settingsView.previewMuted;
       el.innerHTML = `
         <div class="setup-card">
           <div class="setup-card-head">
             <span class="setup-kicker">Preview</span>
-            <button type="button" id="org-ins-toggle-preview" class="btn-link" title="${showPreview ? "Hide inline media preview" : "Show inline media preview"}">${showPreview ? "Hide Preview" : "Show Preview"}</button>
+            <div class="inline-row" style="gap:8px;">
+              ${showPreview && !isImg && !isMock ? `<button type="button" id="org-ins-toggle-mute" class="btn-link" aria-pressed="${previewMuted ? "true" : "false"}" title="${previewMuted ? "Unmute all preview videos" : "Mute all preview videos"}">${previewMuted ? "Muted (All)" : "Mute All"}</button>` : ""}
+              <button type="button" id="org-ins-toggle-preview" class="btn-link" title="${showPreview ? "Hide inline media preview" : "Show inline media preview"}">${showPreview ? "Hide Preview" : "Show Preview"}</button>
+            </div>
           </div>
           ${showPreview ? `
           <div id="org-inline-stage" class="inline-player-stage">
@@ -8121,7 +8125,7 @@ export function startApp() {
               ? `<div class="inline-player-fallback"><span>Synthetic mock video (virtual filesystem — no disk media to play).</span></div>`
               : isImg
                 ? `<img id="org-inline-img" src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(jobFileName(j))}" />`
-                : `<video id="org-inline-video" controls playsinline preload="metadata" src="${escapeHtml(mediaUrl)}"></video><div id="org-inline-loading" class="inline-player-loading-overlay"><div class="inline-player-spinner" aria-hidden="true"></div><span>Loading preview…</span></div>`
+                : `<video id="org-inline-video" controls playsinline ${previewMuted ? "muted" : ""} preload="metadata" src="${escapeHtml(mediaUrl)}"></video><div id="org-inline-loading" class="inline-player-loading-overlay"><div class="inline-player-spinner" aria-hidden="true"></div><span>Loading preview…</span></div>`
             }
           </div>
           <div id="org-inline-notice" class="inline-player-notice hidden" role="status"></div>` : ""}
@@ -8144,6 +8148,20 @@ export function startApp() {
         window.dispatchEvent(new CustomEvent("ms-settings-show-inline-preview", { detail: { enabled: !settingsView.showInlinePreview } }));
       });
       const vid = showPreview ? (queryHtml(el, "#org-inline-video") as HTMLVideoElement | null) : null;
+      if (vid) {
+        vid.muted = settingsView.previewMuted;
+      }
+      queryHtml(el, "#org-ins-toggle-mute")?.addEventListener("click", (ev) => {
+        const nextMuted = !settingsView.previewMuted;
+        window.dispatchEvent(new CustomEvent("ms-settings-preview-muted", { detail: { enabled: nextMuted } }));
+        if (vid) vid.muted = nextMuted;
+        const btn = ev.currentTarget as HTMLButtonElement | null;
+        if (btn) {
+          btn.textContent = nextMuted ? "Muted (All)" : "Mute All";
+          btn.setAttribute("aria-pressed", nextMuted ? "true" : "false");
+          btn.title = nextMuted ? "Unmute all preview videos" : "Mute all preview videos";
+        }
+      });
       if (vid) {
         const reqJobId = j.id;
         const openExternalBtn = () => {

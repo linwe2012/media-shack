@@ -334,6 +334,13 @@ impl MediaShackApp {
         })
         .detach();
 
+        let initial_preview_muted = ui_settings.preview_muted;
+        if initial_preview_muted {
+            if let Some(ref mpv) = mpv_player {
+                mpv.set_muted(true);
+            }
+        }
+
         let mut app = Self {
             backend,
             meta: initial_meta,
@@ -409,7 +416,7 @@ impl MediaShackApp {
             mpv_player,
             preview_job_id: None,
             preview_playing: false,
-            preview_muted: false,
+            preview_muted: initial_preview_muted,
             preview_time_secs: 0.0,
             preview_duration_secs: 0.0,
             preview_render_image: None,
@@ -5783,9 +5790,11 @@ impl MediaShackApp {
                 cx.spawn(async move |this, cx| {
                     let mpv_bg = mpv.clone();
                     let sp_bg = sp.clone();
+                    let muted_bg = this.update(cx, |app, _| app.preview_muted).unwrap_or(false);
                     cx.background_executor()
                         .spawn(async move {
                             mpv_bg.load_file(&sp_bg, false);
+                            mpv_bg.set_muted(muted_bg);
                         })
                         .await;
                     // Poll briefly for the initial poster frame from libmpv
@@ -5808,7 +5817,6 @@ impl MediaShackApp {
                                     app.preview_duration_secs = u.duration;
                                 }
                                 app.preview_time_secs = u.time_pos;
-                                app.preview_muted = u.muted;
                                 if let Some(img) = u.frame {
                                     app.preview_render_image = Some(img);
                                     app.preview_frame_loading = false;
@@ -5964,6 +5972,7 @@ impl MediaShackApp {
             cx.spawn(async move |this, cx| {
                 let mpv_start = mpv.clone();
                 let sp_start = sp.clone();
+                let muted_start = this.update(cx, |app, _| app.preview_muted).unwrap_or(false);
                 cx.background_executor()
                     .spawn(async move {
                         if need_load {
@@ -5971,6 +5980,7 @@ impl MediaShackApp {
                         } else {
                             mpv_start.set_paused(false);
                         }
+                        mpv_start.set_muted(muted_start);
                     })
                     .await;
 
@@ -5993,7 +6003,6 @@ impl MediaShackApp {
                             if u.duration > 0.0 {
                                 app.preview_duration_secs = u.duration;
                             }
-                            app.preview_muted = u.muted;
                             if let Some(img) = u.frame {
                                 app.preview_render_image = Some(img);
                             }
@@ -6463,37 +6472,41 @@ impl MediaShackApp {
                                                     .child("+5s"),
                                             )
                                         })
-                                        .when(use_mpv && mpv_ready, |el| {
+                                        .child({
                                             let muted = self.preview_muted;
-                                            el.child(
-                                                div()
-                                                    .id("btn-inline-mute")
-                                                    .px(px(6.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .bg(if muted {
-                                                        Palette::warn_soft()
-                                                    } else {
-                                                        Palette::surface()
-                                                    })
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .hover(|s| s.bg(Palette::hover_bg()))
-                                                    .text_color(if muted {
-                                                        Palette::warn()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.preview_muted = !this.preview_muted;
-                                                        if let Some(ref mpv) = this.mpv_player {
-                                                            mpv.set_muted(this.preview_muted);
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                                    .child(if muted { "Muted" } else { "Audio" }),
-                                            )
+                                            div()
+                                                .id("btn-inline-mute")
+                                                .px(px(7.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .bg(if muted {
+                                                    Palette::warn_soft()
+                                                } else {
+                                                    Palette::surface()
+                                                })
+                                                .border_1()
+                                                .border_color(if muted {
+                                                    Palette::warn()
+                                                } else {
+                                                    Palette::border()
+                                                })
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .text_color(if muted {
+                                                    Palette::warn()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.preview_muted = !this.preview_muted;
+                                                    this.ui_settings.preview_muted = this.preview_muted;
+                                                    let _ = this.backend.save_ui_settings(&this.ui_settings);
+                                                    if let Some(ref mpv) = this.mpv_player {
+                                                        mpv.set_muted(this.preview_muted);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if muted { "Muted (All)" } else { "Mute All" })
                                         }),
                                 )
                                 .child(

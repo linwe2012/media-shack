@@ -52,6 +52,7 @@ pub struct AppUiSettings {
     pub bg_alpha: u8,
     pub show_status_bar: bool,
     pub show_inline_preview: bool,
+    pub preview_muted: bool,
     /// GPUI-specific preview player mode: "internal_mpv" | "external"
     pub preview_player: String,
     /// Configurable table font size in pixels (default 11px)
@@ -77,6 +78,7 @@ impl Default for AppUiSettings {
             bg_alpha: 25,
             show_status_bar: true,
             show_inline_preview: true,
+            preview_muted: false,
             preview_player: "internal_mpv".to_string(),
             table_font_size: 11,
             auto_update_check: true,

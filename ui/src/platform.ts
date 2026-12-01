@@ -241,6 +241,7 @@ export function startPlatform() {
     autoUpdateCheck: localStorage.getItem("ms_auto_update_check") !== "false",
     showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
     showInlinePreview: localStorage.getItem("ms_show_inline_preview") !== "false",
+    previewMuted: localStorage.getItem("ms_preview_muted") === "true",
     tableFontSize: Math.min(16, Math.max(9, Number(localStorage.getItem("ms_table_font_size")) || 11)),
   };
 
@@ -398,7 +399,7 @@ export function startPlatform() {
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview, tableFontSize: state.tableFontSize });
+    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview, previewMuted: state.previewMuted, tableFontSize: state.tableFontSize });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
     syncAppIconTheme();
   }
@@ -1936,6 +1937,7 @@ export function startPlatform() {
       autoUpdateCheck: state.autoUpdateCheck,
       showStatusBar: state.showStatusBar,
       showInlinePreview: state.showInlinePreview,
+      previewMuted: state.previewMuted,
       tableFontSize: state.tableFontSize,
       theme: state.theme as ThemeMode,
       accent: currentAccent,
@@ -2015,6 +2017,11 @@ export function startPlatform() {
     state.showInlinePreview = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
     localStorage.setItem("ms_show_inline_preview", state.showInlinePreview ? "true" : "false");
     updateSettingsView({ showInlinePreview: state.showInlinePreview });
+  });
+  window.addEventListener("ms-settings-preview-muted", (event) => {
+    state.previewMuted = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+    localStorage.setItem("ms_preview_muted", state.previewMuted ? "true" : "false");
+    updateSettingsView({ previewMuted: state.previewMuted });
   });
   window.addEventListener("ms-settings-table-font-size", (event) => {
     const raw = (event as CustomEvent<{ size: number }>).detail?.size;
