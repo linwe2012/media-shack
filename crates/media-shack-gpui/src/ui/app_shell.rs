@@ -1227,12 +1227,13 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .h(px(ACTION_CTRL_H))
-                            .rounded(px(7.0))
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(px(8.0))
                             .bg(Palette::seg_track())
                             .border_1()
                             .border_color(Palette::border())
-                            .overflow_hidden()
-                            .children(modes.into_iter().enumerate().map(|(i, (mode, label, icon))| {
+                            .children(modes.into_iter().map(|(mode, label, icon)| {
                                 let is_current = mode == active_mode;
                                 let qid = active_tab.as_ref().map(|t| t.id.clone());
                                 div()
@@ -1242,7 +1243,7 @@ impl MediaShackApp {
                                     .h_full()
                                     .gap(px(5.0))
                                     .px(px(9.0))
-                                    .when(i > 0, |el| el.border_l_1().border_color(Palette::border()))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(if is_current {
