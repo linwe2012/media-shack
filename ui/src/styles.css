@@ -6083,16 +6083,22 @@ body.os-windows .window-controls-slot:empty {
   margin-bottom: 4px;
 }
 
-/* Center action bar vertically & lock all controls to uniform 30px height */
+/* Center action bar vertically & lock ALL controls to one exact compact height (30px) */
 .action-bar {
-  min-height: 44px;
-  padding: 7px 14px;
+  --action-ctrl-h: 30px;
+  min-height: 38px;
+  padding: 4px 12px;
   align-items: center;
 }
 
 .action-bar-left,
 .action-bar-right {
   align-items: center;
+  gap: 6px;
+}
+
+.action-bar .divider-v {
+  height: 18px;
 }
 
 #filter-pills-container:empty {
@@ -6100,19 +6106,21 @@ body.os-windows .window-controls-slot:empty {
 }
 
 .action-bar .mode-switcher {
-  height: 34px;
-  padding: 3px;
-  gap: 3px;
-  border-radius: 9px;
+  height: var(--action-ctrl-h);
+  min-height: var(--action-ctrl-h);
+  padding: 2px;
+  gap: 2px;
+  border-radius: 7px;
   box-sizing: border-box;
   align-items: stretch;
 }
 
 .action-bar .btn-segmented-group {
-  height: 34px;
+  height: var(--action-ctrl-h);
+  min-height: var(--action-ctrl-h);
   padding: 0;
   gap: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   background: var(--surface-3);
   border: 1px solid var(--border);
   overflow: hidden;
@@ -6125,10 +6133,11 @@ body.os-windows .window-controls-slot:empty {
 .action-bar .primary-cta-btn,
 .action-bar .pill-filter-btn,
 .action-bar .counts-pill {
-  height: 32px;
-  padding: 0 11px;
-  border-radius: 8px;
-  font-size: 12.5px;
+  height: var(--action-ctrl-h);
+  min-height: var(--action-ctrl-h);
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
   line-height: 1;
   box-sizing: border-box;
   display: inline-flex;
@@ -6141,29 +6150,33 @@ body.os-windows .window-controls-slot:empty {
 }
 
 .action-bar .btn.primary-cta-btn {
-  padding: 0 14px;
+  padding: 0 11px;
 }
 
 .action-bar .mode-switcher .tab-mode-btn {
   height: 100%;
-  padding: 0 11px;
-  gap: 6px;
-  border-radius: 6px;
-  font-size: 12.5px;
+  min-height: 0;
+  padding: 0 9px;
+  gap: 5px;
+  border-radius: 5px;
+  font-size: 12px;
   line-height: 1;
+  box-sizing: border-box;
 }
 
 .action-bar .btn-segmented-group .btn,
 .action-bar .btn-segmented-group .btn.btn-sm {
   height: 100%;
-  padding: 0 11px;
+  min-height: 0;
+  padding: 0 9px;
   gap: 5px;
   border-radius: 0;
   border: none;
   background: transparent;
   box-shadow: none;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1;
+  box-sizing: border-box;
 }
 
 .action-bar .btn-segmented-group .btn + .btn {
@@ -6176,8 +6189,9 @@ body.os-windows .window-controls-slot:empty {
 }
 
 .action-bar .btn.action-icon-btn {
-  width: 32px;
-  height: 32px;
+  width: var(--action-ctrl-h);
+  height: var(--action-ctrl-h);
+  min-height: var(--action-ctrl-h);
   padding: 0;
   border-color: transparent;
   background: transparent;
