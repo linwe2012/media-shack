@@ -117,8 +117,27 @@ jobs:
           cargo build -p media-shack --bin media-shack --bin video-recover
           cargo test -p media-shack-core -p media-shack
 
-      - name: Build native Tauri bundle
+      - name: Build native Tauri bundle (macOS)
+        if: runner.os == 'macOS'
         run: cargo tauri build --target ${{ matrix.rust_target }} --config src-tauri/tauri.bundle.json --ci
+
+      - name: Build native Tauri bundle (Windows, with bundler download retry)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $maxAttempts = 3
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            cargo tauri build --target ${{ matrix.rust_target }} --config src-tauri/tauri.bundle.json --ci
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq $maxAttempts) {
+              throw "cargo tauri build failed after $maxAttempts attempts"
+            }
+            Write-Warning "Attempt $attempt failed (exit $LASTEXITCODE); clearing Tauri bundler tool cache and retrying in 5s..."
+            $tauriCache = Join-Path $env:LOCALAPPDATA "tauri"
+            if (Test-Path $tauriCache) { Remove-Item $tauriCache -Recurse -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 5
+          }
 
       - name: Package Windows portable zip
         if: runner.os == 'Windows'
