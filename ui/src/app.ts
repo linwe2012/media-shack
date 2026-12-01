@@ -6001,9 +6001,26 @@ export function startApp() {
     return URL.createObjectURL(new Blob([toByteArray(bytes)], { type: imageMimeFromPath(mediaPath) }));
   }
 
+  function previewProtoBase(): string {
+    return navigator.userAgent.includes("Windows") ? "http://preview.localhost" : "preview://localhost";
+  }
+
   function jobMediaStreamUrl(jobId: string): string {
-    const protoBase = navigator.userAgent.includes("Windows") ? "http://preview.localhost" : "preview://localhost";
-    return `${protoBase}/job/${encodeURIComponent(jobId)}`;
+    return `${previewProtoBase()}/job/${encodeURIComponent(jobId)}`;
+  }
+
+  function previewCacheStreamUrl(relPath: string): string {
+    const encoded = relPath.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+    return `${previewProtoBase()}/${encoded}`;
+  }
+
+  async function prepareInlinePreviewForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {
+    const res = await invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("prepare_inline_video_preview", { jobId });
+    return {
+      url: previewCacheStreamUrl(res.rel_path),
+      sizeBytes: res.size_bytes,
+      cached: res.cached,
+    };
   }
 
   async function reloadFfprobeData(opts: { queueId?: string | null; jobIds?: string[]; label?: string }) {
@@ -7463,6 +7480,7 @@ export function startApp() {
       isImage: isImagePath(job.source_path),
       isMock: String(job.source_path || "").startsWith("mock://"),
       mediaUrl: jobMediaStreamUrl(job.id),
+      preparePreview: () => prepareInlinePreviewForJob(job.id),
       openExternal: () => { void invoke("open_output_player", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); },
       reloadProbe: () => { void reloadFfprobeData({ jobIds: [job.id], label: jobFileName(job) }); },
       forward: () => openForwardModal([job.id], job.status === "needs_attention" ? "repair" : "explore", "selected file", job.status === "completed"),
@@ -7622,6 +7640,7 @@ export function startApp() {
                 : `<video id="org-inline-video" controls playsinline preload="metadata" src="${escapeHtml(mediaUrl)}"></video>`
             }
           </div>
+          <div id="org-inline-notice" class="inline-player-notice hidden" role="status"></div>
           <div style="font-size:13px;font-weight:700;word-break:break-all;">${escapeHtml(jobFileName(j))}</div>
           <div class="mono muted" style="font-size:11px;word-break:break-all;">${escapeHtml(j.source_path)}</div>
           <div class="muted tabular-nums" style="font-size:11.5px;">${fmtBytes(j.input_bytes)} · ${isImg ? "Image" : `${escapeHtml(info.res)} · ${fmtDuration(info.dur)}`}</div>
@@ -7639,13 +7658,44 @@ export function startApp() {
       `;
       const vid = queryHtml(el, "#org-inline-video");
       if (vid) {
+        const openExternalBtn = () => {
+          void invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
+        };
+        let triedTranscode = false;
         vid.onerror = () => {
           const stage = queryHtml(el, "#org-inline-stage");
+          const notice = queryHtml(el, "#org-inline-notice");
           if (!stage) return;
-          stage.innerHTML = `<div class="inline-player-fallback"><span>This container/codec isn't natively playable in the embedded player.</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
-          queryHtml(stage, "#org-inline-ext")?.addEventListener("click", () => {
-            void invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
-          });
+          if (triedTranscode) {
+            stage.innerHTML = `<div class="inline-player-fallback"><span>This container/codec isn't natively playable in the embedded player.</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
+            queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
+            return;
+          }
+          triedTranscode = true;
+          const reqJobId = j.id;
+          stage.innerHTML = `<div class="inline-player-fallback"><div class="inline-player-spinner" aria-hidden="true"></div><span>Transcoding compact ≤480p preview…</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
+          queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
+          void prepareInlinePreviewForJob(reqJobId)
+            .then((res) => {
+              if (selectedJobId !== reqJobId || !stage.isConnected) return;
+              stage.innerHTML = `<video id="org-inline-video" controls playsinline preload="metadata" src="${escapeHtml(res.url)}"></video>`;
+              const v2 = queryHtml(stage, "#org-inline-video");
+              if (v2) {
+                v2.onerror = () => {
+                  stage.innerHTML = `<div class="inline-player-fallback"><span>This container/codec isn't natively playable in the embedded player.</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
+                  queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
+                };
+              }
+              if (notice && notice.isConnected) {
+                notice.classList.remove("hidden");
+                notice.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg><span>Transcoded preview (≤480p H.264${res.sizeBytes > 0 ? ` · ${fmtBytes(res.sizeBytes)}` : ""}) — original format isn't natively supported by the embedded player.</span>`;
+              }
+            })
+            .catch((err) => {
+              if (selectedJobId !== reqJobId || !stage.isConnected) return;
+              stage.innerHTML = `<div class="inline-player-fallback"><span>Preview unavailable: ${escapeHtml(String(err))}</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
+              queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
+            });
         };
       }
       queryHtml(el, "#org-ins-reprobe")?.addEventListener("click", () => {

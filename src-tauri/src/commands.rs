@@ -5990,3 +5990,263 @@ pub async fn get_tab_dedupe_recommended_ids(
     .map_err(|e| format!("get_tab_dedupe_recommended_ids task failed: {e}"))?
 }
 
+#[derive(serde::Serialize)]
+pub struct InlinePreviewResult {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub cached: bool,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn prune_inline_preview_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if name.ends_with(".tmp.mp4") {
+            if now.duration_since(modified).map(|d| d.as_secs() > 600).unwrap_or(false) {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name.ends_with(".mp4") {
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        files.push((path, len, modified));
+    }
+
+    if total <= max_total_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, m)| *m);
+    for (path, len, _) in files {
+        if total <= max_total_bytes {
+            break;
+        }
+        if path == keep_file {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn run_inline_preview_ffmpeg(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    out_path: &Path,
+    use_videotoolbox: bool,
+) -> Result<(), String> {
+    let vf = "scale='min(640,iw)':'min(480,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-i".into(),
+        source_path.to_string_lossy().to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+        "-vf".into(),
+        vf.into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+    ];
+    if use_videotoolbox {
+        args.extend([
+            "-c:v".into(),
+            "h264_videotoolbox".into(),
+            "-b:v".into(),
+            "700k".into(),
+            "-maxrate".into(),
+            "1000k".into(),
+            "-bufsize".into(),
+            "1400k".into(),
+            "-profile:v".into(),
+            "main".into(),
+        ]);
+    } else {
+        args.extend([
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "ultrafast".into(),
+            "-crf".into(),
+            "28".into(),
+            "-maxrate".into(),
+            "900k".into(),
+            "-bufsize".into(),
+            "1800k".into(),
+            "-profile:v".into(),
+            "main".into(),
+            "-level".into(),
+            "3.1".into(),
+        ]);
+    }
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-ac".into(),
+        "2".into(),
+        "-b:a".into(),
+        "96k".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        "-f".into(),
+        "mp4".into(),
+        out_path.to_string_lossy().to_string(),
+    ]);
+
+    let mut cmd = std::process::Command::new(ffmpeg_path);
+    cmd.args(&args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed launching FFmpeg: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail = stderr
+            .lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(if tail.is_empty() {
+            "FFmpeg preview transcode failed.".to_string()
+        } else {
+            tail
+        });
+    }
+    Ok(())
+}
+
+/// Transcode a compact, web-playable 480p H.264/AAC MP4 preview into `preview_dir/inline_cache`
+/// for containers/codecs that the embedded WebView player cannot decode natively (e.g., WMV3,
+/// MKV, AVI, HEVC with `hev1` tag, AC-3/DTS audio). Cached by source path + size + mtime.
+#[tauri::command]
+pub async fn prepare_inline_video_preview(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<InlinePreviewResult, String> {
+    let job = state
+        .scheduler
+        .db
+        .get_job(&job_id)?
+        .ok_or_else(|| "Video job not found.".to_string())?;
+    let source_path = PathBuf::from(&job.source_path);
+    if !source_path.is_file() {
+        return Err("Source media file does not exist on disk.".to_string());
+    }
+    let ffmpeg_path = {
+        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
+        ts.capabilities
+            .as_ref()
+            .map(|c| PathBuf::from(&c.ffmpeg_path))
+            .ok_or_else(|| "FFmpeg is not configured.".to_string())?
+    };
+    let preview_dir = state.scheduler.previews.preview_dir.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<InlinePreviewResult, String> {
+        let meta = std::fs::metadata(&source_path)
+            .map_err(|e| format!("Cannot read source metadata: {e}"))?;
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key_input = format!(
+            "{}|{}|{}|v1_480p",
+            source_path.to_string_lossy(),
+            meta.len(),
+            mtime_secs
+        );
+        let hash = fnv1a_64(key_input.as_bytes());
+        let cache_dir = preview_dir.join("inline_cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Cannot create inline preview cache dir: {e}"))?;
+
+        let fname = format!("preview_{hash:016x}_480p.mp4");
+        let final_path = cache_dir.join(&fname);
+        let rel_path = format!("inline_cache/{fname}");
+
+        if let Ok(existing) = std::fs::metadata(&final_path) {
+            if existing.is_file() && existing.len() > 1024 {
+                return Ok(InlinePreviewResult {
+                    rel_path,
+                    size_bytes: existing.len(),
+                    cached: true,
+                });
+            }
+        }
+
+        let tmp_path = cache_dir.join(format!("preview_{hash:016x}_{}.tmp.mp4", Uuid::new_v4()));
+        #[cfg(target_os = "macos")]
+        let encode_res = run_inline_preview_ffmpeg(&ffmpeg_path, &source_path, &tmp_path, true)
+            .or_else(|_| {
+                let _ = std::fs::remove_file(&tmp_path);
+                run_inline_preview_ffmpeg(&ffmpeg_path, &source_path, &tmp_path, false)
+            });
+        #[cfg(not(target_os = "macos"))]
+        let encode_res = run_inline_preview_ffmpeg(&ffmpeg_path, &source_path, &tmp_path, false);
+
+        if let Err(err) = encode_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let size_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+        if size_bytes < 1024 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("Generated preview file was empty.".to_string());
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed finalizing cached preview: {e}"));
+        }
+
+        // Keep inline preview cache compact (250 MiB LRU cap)
+        prune_inline_preview_cache(&cache_dir, &final_path, 250 * 1024 * 1024);
+
+        Ok(InlinePreviewResult {
+            rel_path,
+            size_bytes,
+            cached: false,
+        })
+    })
+    .await
+    .map_err(|e| format!("prepare_inline_video_preview task failed: {e}"))?
+}
+
+

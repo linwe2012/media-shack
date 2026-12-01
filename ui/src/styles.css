@@ -7322,6 +7322,37 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   color: var(--muted);
 }
 
+.inline-player-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(245, 158, 11, 0.10);
+  border: 1px solid rgba(245, 158, 11, 0.30);
+  color: var(--warn, #f59e0b);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.inline-player-notice svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.inline-player-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--accent, #10b981);
+  border-radius: 50%;
+  animation: ms-spin 0.8s linear infinite;
+}
+
+@keyframes ms-spin {
+  to { transform: rotate(360deg); }
+}
+
 :root[data-status-bar="hidden"] .toast-container {
   bottom: 14px;
 }

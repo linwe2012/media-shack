@@ -7,6 +7,10 @@
   const editable = ['queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
 
   let mediaError = $state(false);
+  let transcoding = $state(false);
+  let transcodedUrl = $state<string | null>(null);
+  let transcodedBytes = $state(0);
+  let transcodeError = $state<string | null>(null);
   let lastJobId = $state<string | null>(null);
 
   $effect(() => {
@@ -14,8 +18,40 @@
     if (jid !== lastJobId) {
       lastJobId = jid;
       mediaError = false;
+      transcoding = false;
+      transcodedUrl = null;
+      transcodedBytes = 0;
+      transcodeError = null;
     }
   });
+
+  function handleVideoError() {
+    if (!detail || !job) {
+      mediaError = true;
+      return;
+    }
+    if (transcodedUrl || transcoding) {
+      mediaError = true;
+      return;
+    }
+    const reqJobId = job.id;
+    transcoding = true;
+    transcodeError = null;
+    detail
+      .preparePreview()
+      .then((res) => {
+        if (job?.id !== reqJobId) return;
+        transcoding = false;
+        transcodedUrl = res.url;
+        transcodedBytes = res.sizeBytes;
+      })
+      .catch((err) => {
+        if (job?.id !== reqJobId) return;
+        transcoding = false;
+        transcodeError = String(err);
+        mediaError = true;
+      });
+  }
 </script>
 
 <div id="side-panel-content" class="sidebar-panel-stack hidden">
@@ -37,24 +73,37 @@
           {#key job.id}
             <img src={detail.mediaUrl} alt={detail.name} onerror={() => { mediaError = true; }} />
           {/key}
+        {:else if transcoding}
+          <div class="inline-player-fallback">
+            <div class="inline-player-spinner" aria-hidden="true"></div>
+            <span>Transcoding compact ≤480p preview…</span>
+            <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
+          </div>
         {:else if mediaError}
           <div class="inline-player-fallback">
-            <span>This container/codec isn't natively playable in the embedded player.</span>
+            <span>{transcodeError ? `Preview unavailable: ${transcodeError}` : "This container/codec isn't natively playable in the embedded player."}</span>
             <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
           </div>
         {:else}
-          {#key job.id}
+          {#key `${job.id}:${transcodedUrl ?? 'raw'}`}
             <!-- svelte-ignore a11y_media_has_caption -->
             <video
               controls
               playsinline
               preload="metadata"
-              src={detail.mediaUrl}
-              onerror={() => { mediaError = true; }}
+              src={transcodedUrl ?? detail.mediaUrl}
+              onerror={handleVideoError}
             ></video>
           {/key}
         {/if}
       </div>
+
+      {#if transcodedUrl}
+        <div class="inline-player-notice" role="status">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+          <span>Transcoded preview (≤480p H.264{transcodedBytes > 0 ? ` · ${formatBytes(transcodedBytes)}` : ''}) — original format isn't natively supported by the embedded player.</span>
+        </div>
+      {/if}
 
       <div style="font-size:12.5px;font-weight:600;word-break:break-all;">{detail.name}</div>
       <div class="muted tabular-nums" style:font-size="11px">

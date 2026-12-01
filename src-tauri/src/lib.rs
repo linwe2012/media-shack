@@ -355,6 +355,7 @@ pub fn run() {
             commands::preview_tab_trash,
             commands::execute_tab_trash_plan,
             commands::read_local_media_preview,
+            commands::prepare_inline_video_preview,
             commands::tab_get_organize_overview,
             commands::tab_extract_watermarks,
             commands::tab_tag_resources,
