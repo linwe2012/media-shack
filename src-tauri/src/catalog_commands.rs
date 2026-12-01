@@ -17,13 +17,14 @@ use crate::integrity::{
     list_integrity_history, verify_file_integrity, IntegrityCheckRecord,
 };
 use crate::intelligence::{
-    exclude_face_observation, generate_llm_organization_proposal, get_creator_aliases,
-    get_llm_config, index_semantic_embeddings, is_face_grouping_enabled, label_face_group,
-    list_face_groups, list_face_observations, list_ocr_detections, merge_face_groups,
-    purge_all_biometric_data, review_ocr_detections_batch, run_face_grouping_for_files,
-    run_ocr_and_watermark_analysis, save_creator_alias, save_llm_config, semantic_media_search,
-    set_face_grouping_enabled, split_face_observation, FaceGroupRecord, FaceObservationRecord,
-    LlmConfig, LlmOrganizationProposal, OcrDetectionRecord, SemanticSearchHit,
+    download_ppocrv6_models, exclude_face_observation, generate_llm_organization_proposal,
+    get_creator_aliases, get_llm_config, get_ocr_engine_status, index_semantic_embeddings,
+    is_face_grouping_enabled, label_face_group, list_face_groups, list_face_observations,
+    list_ocr_detections, merge_face_groups, purge_all_biometric_data, review_ocr_detections_batch,
+    run_face_grouping_for_files, run_ocr_and_watermark_analysis, save_creator_alias,
+    save_llm_config, semantic_media_search, set_face_grouping_enabled, set_ocr_engine_mode,
+    split_face_observation, FaceGroupRecord, FaceObservationRecord, LlmConfig,
+    LlmOrganizationProposal, OcrDetectionRecord, OcrEngineStatus, SemanticSearchHit,
 };
 use crate::metadata_interop::{
     discover_exiftool, export_sidecars_for_file, import_sidecar_for_file, sync_os_tags_for_file,
@@ -1068,6 +1069,33 @@ pub fn ocr_save_creator_alias(
     canonical: String,
 ) -> Result<(), String> {
     save_creator_alias(&state.scheduler.db, &alias, &canonical)
+}
+
+#[tauri::command]
+pub async fn ocr_get_engine_status(state: State<'_, AppState>) -> Result<OcrEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || get_ocr_engine_status(&db))
+        .await
+        .map_err(|e| format!("ocr_get_engine_status task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn ocr_set_engine_mode(
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<OcrEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || set_ocr_engine_mode(&db, &mode))
+        .await
+        .map_err(|e| format!("ocr_set_engine_mode task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn ocr_download_models(state: State<'_, AppState>) -> Result<OcrEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || download_ppocrv6_models(&db))
+        .await
+        .map_err(|e| format!("ocr_download_models task failed: {e}"))?
 }
 
 #[tauri::command]

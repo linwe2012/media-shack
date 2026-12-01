@@ -540,6 +540,7 @@
             <div class="sidebar-switcher">
               <button id="sidebar-tab-setup" class="sidebar-tab-btn active" type="button">Queue Setup</button>
               <button id="sidebar-tab-job" class="sidebar-tab-btn" type="button">Job Details</button>
+              <button id="sidebar-tab-settings" class="sidebar-tab-btn hidden" type="button">Settings</button>
             </div>
           </div>
 
@@ -555,6 +556,9 @@
 
             <!-- Panel D: Mode Inspector (Storyboard / Copy Compare / Diagnosis) -->
             <div id="panel-mode-inspect" class="sidebar-panel-stack hidden"></div>
+
+            <!-- Panel E: Contextual Global Settings (Organize side-tab settings) -->
+            <div id="panel-mode-settings" class="sidebar-panel-stack hidden"></div>
           </div>
         </aside>
       </div>
@@ -585,7 +589,20 @@
     <!-- Footer Status -->
     <footer class="status-bar" class:hidden={!settingsView.showStatusBar}>
       <div class="status-bar-left">
-        <span id="lbl-power-status">{chromeState.footer.powerStatus}</span>
+        <span class="status-bar-status">
+          <span
+            class="status-bar-dot"
+            class:is-idle={chromeState.footer.powerTone === "idle"}
+            class:is-active={chromeState.footer.powerTone === "active"}
+            class:is-awake={chromeState.footer.powerTone === "awake"}
+            aria-hidden="true"
+          ></span>
+          <span id="lbl-power-status" class="status-bar-primary truncate">{chromeState.footer.powerStatus}</span>
+        </span>
+        {#if chromeState.footer.workspaceSummary}
+          <span class="status-bar-sep" aria-hidden="true"></span>
+          <span id="lbl-workspace-tabs" class="status-bar-secondary">{chromeState.footer.workspaceSummary}</span>
+        {/if}
         <span id="footer-awake-badge" class="inline-row" class:hidden={!chromeState.footer.keepAwake} style="gap:4px;">☀ Keep Awake</span>
         {#if chromeState.probeProgress}
           <span id="footer-probe-progress" class="footer-progress-pill tabular-nums" title={`${chromeState.probeProgress.label} ${chromeState.probeProgress.file}`.trim()}>
@@ -607,22 +624,32 @@
         {/if}
       </div>
       <div class="status-bar-right">
-        <span id="lbl-scheduler-status" class="muted">{chromeState.footer.schedulerStatus}</span>
-        <button id="btn-tools-status" class="tool-pill" type="button" title="Inspect or locate FFmpeg and ffprobe">
-          <span class="dot" class:ok={chromeState.footer.toolsTone === "ok"} class:err={chromeState.footer.toolsTone === "err"} id="tool-dot"></span>
+        {#if chromeState.footer.schedulerStatus}
+          <span id="lbl-scheduler-status" class="status-bar-secondary">{chromeState.footer.schedulerStatus}</span>
+          <span class="status-bar-sep" aria-hidden="true"></span>
+        {/if}
+        <button id="btn-tools-status" class="status-bar-btn" type="button" title="Inspect or locate FFmpeg and ffprobe">
+          <span
+            class="status-bar-dot"
+            class:ok={chromeState.footer.toolsTone === "ok"}
+            class:err={chromeState.footer.toolsTone === "err"}
+            id="tool-dot"
+            aria-hidden="true"
+          ></span>
           <span id="tool-label">{chromeState.footer.toolsLabel}</span>
         </button>
         {#if settingsView.showStatusBar}
+          <span class="status-bar-sep" aria-hidden="true"></span>
           <button
             id="btn-open-settings-tab"
-            class="tool-pill status-bar-icon-btn"
+            class="status-bar-icon-btn"
             class:active={Boolean(chromeState.settings?.active)}
             type="button"
             title="Open Settings Tab (Theme, Accent, Updates, FFmpeg, Privacy)"
             aria-label="Settings"
             onclick={openSettingsTab}
           >
-            <SettingsIcon size={13} />
+            <SettingsIcon size={15} />
           </button>
         {/if}
       </div>

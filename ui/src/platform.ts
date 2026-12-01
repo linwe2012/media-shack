@@ -26,8 +26,10 @@ import type { AppSnapshot } from './app-domain';
 import {
   settingsView as settingsRune,
   updateSettingsView,
+  type OcrEngineMode,
   type SettingsLlmConfig,
   type SettingsOcrDetection,
+  type SettingsOcrEngineStatus,
   type SettingsUpdateCheck,
   type SettingsUpdateProgress,
   type ThemeMode,
@@ -1882,8 +1884,9 @@ export function startPlatform() {
   }
 
   async function refreshSettingsView() {
-    const [tools, faceEnabled, llm, ocr, aliases] = await Promise.all([
+    const [tools, ocrEngine, faceEnabled, llm, ocr, aliases] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
+      invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<boolean>("faces_get_enabled"),
       invoke<SettingsLlmConfig>("llm_get_config"),
       invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
@@ -1891,6 +1894,7 @@ export function startPlatform() {
     ]);
     updateSettingsView({
       tools,
+      ocrEngine,
       facesEnabled: faceEnabled,
       llm,
       ocr,
@@ -1989,6 +1993,29 @@ export function startPlatform() {
     await invoke("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
     refreshSettingsView();
   });
+  window.addEventListener("ms-settings-ocr-mode", async (event) => {
+    const { mode } = (event as CustomEvent<{ mode: OcrEngineMode }>).detail;
+    try {
+      const ocrEngine = await invoke<SettingsOcrEngineStatus>("ocr_set_engine_mode", { mode });
+      updateSettingsView({ ocrEngine, ocrDownloadError: null });
+      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine } }));
+    } catch (err) {
+      updateSettingsView({ ocrDownloadError: String(err) });
+    }
+  });
+  window.addEventListener("ms-settings-ocr-download", async () => {
+    if (settingsRune.ocrDownloading) return;
+    updateSettingsView({ ocrDownloading: true, ocrDownloadError: null });
+    window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { downloading: true } }));
+    try {
+      const ocrEngine = await invoke<SettingsOcrEngineStatus>("ocr_download_models");
+      updateSettingsView({ ocrEngine, ocrDownloading: false, ocrDownloadError: null });
+      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine, downloading: false } }));
+    } catch (err) {
+      updateSettingsView({ ocrDownloading: false, ocrDownloadError: String(err) });
+      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { downloading: false, error: String(err) } }));
+    }
+  });
 
   // Listen to backend catalog/tasks/duplicates events
   event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
@@ -2013,7 +2040,23 @@ export function startPlatform() {
     })
     .catch(() => { syncLibraryFilterDomFromState(); });
   invoke("faces_get_enabled")
-    .then((en) => window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled: Boolean(en) } })))
+    .then((en) => {
+      const enabled = Boolean(en);
+      updateSettingsView({ facesEnabled: enabled });
+      window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled } }));
+    })
+    .catch(() => {});
+  invoke<SettingsOcrEngineStatus>("ocr_get_engine_status")
+    .then((ocrEngine) => {
+      updateSettingsView({ ocrEngine });
+      window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine } }));
+    })
+    .catch(() => {});
+  invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools")
+    .then((tools) => updateSettingsView({ tools }))
+    .catch(() => {});
+  invoke<SettingsLlmConfig>("llm_get_config")
+    .then((llm) => updateSettingsView({ llm }))
     .catch(() => {});
   if (state.autoUpdateCheck) {
     setTimeout(() => runUpdateCheck({ silent: true }), 2500);

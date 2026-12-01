@@ -10,3 +10,4 @@ Thumbs.db
 .release-trigger
 .dev-executor/
 .agent-loop/
+.cargo/config.toml

@@ -351,17 +351,47 @@
       </div>
     </div>
 
-    <div class="settings-status-row">
+    <div class="settings-status-row" style="align-items:flex-start;">
       <div class="min-w-0">
-        <div class="check-title">ML Worker (OCR / ONNX)</div>
-        <div class="check-sub">Local watermark text &amp; face detection engine</div>
+        <div class="check-title">AI OCR &amp; Watermark Engine</div>
+        <div class="check-sub">Cross-platform native Rust AI OCR (PP-OCRv6, 50+ languages, no Python required)</div>
+        {#if settingsView.ocrEngine}
+          <div class="inline-row" style="gap:6px;margin-top:6px;flex-wrap:wrap;">
+            <select
+              class="compact-sel"
+              aria-label="OCR Engine Mode"
+              value={settingsView.ocrEngine.mode}
+              onchange={(event) => emit('ms-settings-ocr-mode', { mode: event.currentTarget.value })}
+            >
+              <option value="auto">Auto (Prefer Native Rust AI)</option>
+              <option value="rust_ai">Native Rust AI (PP-OCRv6)</option>
+              <option value="python_rapidocr">Python RapidOCR</option>
+              <option value="heuristic_only">Heuristic Only (Corner Overlay)</option>
+            </select>
+            {#if !settingsView.ocrEngine.rust_models_ready}
+              <button
+                class="btn btn-primary btn-sm"
+                type="button"
+                disabled={settingsView.ocrDownloading}
+                onclick={() => emit('ms-settings-ocr-download')}
+              >{settingsView.ocrDownloading ? 'Downloading PP-OCRv6…' : 'Download AI OCR Models'}</button>
+            {:else}
+              <span class="muted mono" style="font-size:11px;">PP-OCRv6 ready ({formatBytes(settingsView.ocrEngine.rust_models_bytes)})</span>
+            {/if}
+          </div>
+          {#if settingsView.ocrDownloadError}
+            <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.ocrDownloadError}</div>
+          {/if}
+        {/if}
       </div>
       <div class="settings-status-right">
-        {#if settingsView.tools.ml_worker_path}
-          <span class="mono muted truncate settings-tool-path" title={settingsView.tools.ml_worker_path}>{settingsView.tools.ml_worker_path}</span>
-          <span class="badge badge-ok">Custom</span>
+        {#if settingsView.ocrEngine}
+          <span
+            class="badge"
+            class:badge-ok={settingsView.ocrEngine.active_engine === 'rust_ai' || settingsView.ocrEngine.active_engine === 'python_rapidocr'}
+          >{settingsView.ocrEngine.active_engine_label}</span>
         {:else}
-          <span class="badge badge-ok">Built-in Rust engine</span>
+          <span class="badge">Checking…</span>
         {/if}
       </div>
     </div>

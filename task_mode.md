@@ -52,14 +52,27 @@ CMD=cargo build -p media-shack-gpui
 
 ---
 
-## 3. Multi-Agent Coordination Rules (IMPORTANT)
+## 3. Multi-Agent Coordination & Queued Releases (IMPORTANT)
 
-With `MULTI_AGENT_QUEUE=1` (after restarting `./scripts/dev-executor.sh -a`), multiple agents can safely enqueue commands in `.dev-executor/requests/<id>.req` and read back their own `.dev-executor/responses/<id>.{state,log}` in FIFO order without clobbering each other's requests or logs.
+With `MULTI_AGENT_QUEUE=1` (via `./scripts/dev-executor.sh -a`), multiple agents can safely enqueue commands in `.dev-executor/requests/<id>.req` and read back their own `.dev-executor/responses/<id>.{state,log}` in FIFO order without clobbering each other's requests or logs.
 
 Because agents still share the same working tree and `target/` directory, follow these rules:
 1. **Use unique agent-prefixed IDs**: e.g., `ID=agentA-test-01`, `ID=agentB-gpui-01`.
-2. **Never run `release` or `git add -A` while another agent has uncommitted edits**: `scripts/release.sh` runs `git add -A` and commits everything in the working tree. Coordinate a clean handoff or stage only your own files (`git add <file1> <file2>`) when committing.
-3. **Partition file ownership (or use `git worktree`)**: Avoid editing the same files simultaneously (e.g., one agent on `crates/media-shack-gpui/`, another on `ui/` + `src-tauri/`). For heavy parallel work, prefer a separate `git worktree`.
+2. **Use queued scoped releases (`--files`) instead of waiting on other agents**:
+   - Never run a bare `release` (`git add -A`) while another agent has uncommitted edits.
+   - Instead, omit the hardcoded version number (so `scripts/release.sh` auto-increments the patch version at execution time) and pass **`--files <file1> <file2> ...`** listing only the files *you* changed:
+     ```text
+     ID=agentA-release-01
+     CWD=.
+     CMD=release -m "Add background poster caching" --files src-tauri/src/commands.rs src-tauri/src/lib.rs ui/src/app.ts
+     ```
+   - `scripts/release.sh` acquires an atomic release lock (`.git/media-shack-release.lock`), spins up a temporary detached `git worktree` from `HEAD`, copies **only** your `--files` into it, bumps the version cleanly, runs `npm run check`, `npm run build`, and `cargo tauri build --bundles app` (reusing `node_modules` and `target/`), installs `/Applications/Media Shack.app`, commits, tags, pushes to `origin main`, and advances local `main` with `git reset --mixed HEAD` — leaving the other agent's uncommitted files completely untouched.
+   - Multiple agents can enqueue scoped `release -m "..." --files ...` requests back-to-back; `dev-executor.sh` executes them FIFO and each automatically gets the next patch version (`v0.3.61`, `v0.3.62`, …).
+3. **Partition file ownership**: Avoid editing the exact same files simultaneously. If two agents need to edit the same file, coordinate or use a dedicated `git worktree`.
+4. **Use a chained one-off scheduled task to verify release & CI success**:
+   - After enqueuing a `release` request, do not block indefinitely waiting for GitHub Actions. Instead, schedule a **one-off follow-up task** (e.g., 5–8 minutes later) that checks:
+     1. `.dev-executor/responses/<id>.state` and `.log` to confirm the local queued release exited with `0` and note the pushed tag (`v0.3.X`).
+     2. `gh run list --limit 5` (via `.dev-executor/requests/<check-id>.req`) to verify that the GitHub Actions `Build and Release` workflow for that tag passed on both macOS and Windows — and if a job failed, inspect `gh run view <run-id> --log-failed` and report or fix it.
 
 ---
 
@@ -67,9 +80,10 @@ Because agents still share the same working tree and `target/` directory, follow
 
 | Goal | How to Run |
 | --- | --- |
-| Frontend typecheck & build | `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" && npm run check && npm run build` |
-| Rust check (core + Tauri) | `.dev-executor/request`: `CWD=.` / `CMD=cargo check -p media-shack-core -p media-shack --all-targets` |
-| Rust tests (core + Tauri) | `.dev-executor/request`: `CWD=.` / `CMD=cargo test -p media-shack-core -p media-shack` |
-| GPUI local build | `.dev-executor/request`: `CWD=.` / `CMD=cargo build -p media-shack-gpui` |
-| Check GitHub Actions CI | `.dev-executor/request`: `CWD=.` / `CMD=gh run list --limit 5` |
-| Cut & install local release (`-a` only, clean coordination required) | `.dev-executor/request`: `CWD=.` / `CMD=release 0.3.X "Concise release summary"` |
+| Frontend typecheck & build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=npm run check` and `CMD=npm run build` |
+| Rust check (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo check -p media-shack-core -p media-shack --all-targets` |
+| Rust tests (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo test -p media-shack-core -p media-shack` |
+| GPUI local build | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo build -p media-shack-gpui` |
+| Check GitHub Actions CI | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=gh run list --limit 5` |
+| Queue scoped release (auto-bumps patch, safe with concurrent agents) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |
+| Cut full-tree release (only when `git status` has no other agent's edits) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary"` |

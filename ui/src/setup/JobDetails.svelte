@@ -7,10 +7,9 @@
   const editable = ['queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
 
   let mediaError = $state(false);
-  let transcoding = $state(false);
-  let transcodedUrl = $state<string | null>(null);
-  let transcodedBytes = $state(0);
-  let transcodeError = $state<string | null>(null);
+  let posterUrl = $state<string | null>(null);
+  let posterLoading = $state(false);
+  let posterError = $state<string | null>(null);
   let lastJobId = $state<string | null>(null);
 
   $effect(() => {
@@ -18,40 +17,27 @@
     if (jid !== lastJobId) {
       lastJobId = jid;
       mediaError = false;
-      transcoding = false;
-      transcodedUrl = null;
-      transcodedBytes = 0;
-      transcodeError = null;
+      posterUrl = null;
+      posterLoading = false;
+      posterError = null;
+      if (detail && job && !detail.isMock && !detail.isImage) {
+        const reqJobId = job.id;
+        posterLoading = true;
+        detail
+          .getPoster()
+          .then((res) => {
+            if (job?.id !== reqJobId) return;
+            posterLoading = false;
+            posterUrl = res.url;
+          })
+          .catch((err) => {
+            if (job?.id !== reqJobId) return;
+            posterLoading = false;
+            posterError = String(err);
+          });
+      }
     }
   });
-
-  function handleVideoError() {
-    if (!detail || !job) {
-      mediaError = true;
-      return;
-    }
-    if (transcodedUrl || transcoding) {
-      mediaError = true;
-      return;
-    }
-    const reqJobId = job.id;
-    transcoding = true;
-    transcodeError = null;
-    detail
-      .preparePreview()
-      .then((res) => {
-        if (job?.id !== reqJobId) return;
-        transcoding = false;
-        transcodedUrl = res.url;
-        transcodedBytes = res.sizeBytes;
-      })
-      .catch((err) => {
-        if (job?.id !== reqJobId) return;
-        transcoding = false;
-        transcodeError = String(err);
-        mediaError = true;
-      });
-  }
 </script>
 
 <div id="side-panel-content" class="sidebar-panel-stack hidden">
@@ -73,35 +59,42 @@
           {#key job.id}
             <img src={detail.mediaUrl} alt={detail.name} onerror={() => { mediaError = true; }} />
           {/key}
-        {:else if transcoding}
-          <div class="inline-player-fallback">
-            <div class="inline-player-spinner" aria-hidden="true"></div>
-            <span>Transcoding compact ≤480p preview…</span>
-            <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
-          </div>
         {:else if mediaError}
-          <div class="inline-player-fallback">
-            <span>{transcodeError ? `Preview unavailable: ${transcodeError}` : "This container/codec isn't natively playable in the embedded player."}</span>
-            <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
-          </div>
+          {#if posterUrl}
+            <img src={posterUrl} alt={detail.name} />
+          {:else if posterLoading}
+            <div class="inline-player-fallback">
+              <div class="inline-player-spinner" aria-hidden="true"></div>
+              <span>Loading preview image…</span>
+            </div>
+          {:else}
+            <div class="inline-player-fallback">
+              <span>{posterError ? `Preview unavailable: ${posterError}` : "This container/codec isn't natively playable in the embedded player."}</span>
+              <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
+            </div>
+          {/if}
         {:else}
-          {#key `${job.id}:${transcodedUrl ?? 'raw'}`}
+          {#key job.id}
             <!-- svelte-ignore a11y_media_has_caption -->
             <video
               controls
               playsinline
               preload="metadata"
-              src={transcodedUrl ?? detail.mediaUrl}
-              onerror={handleVideoError}
+              poster={posterUrl ?? undefined}
+              src={detail.mediaUrl}
+              onerror={() => { mediaError = true; }}
             ></video>
           {/key}
         {/if}
       </div>
 
-      {#if transcodedUrl}
-        <div class="inline-player-notice" role="status">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
-          <span>Transcoded preview (≤480p H.264{transcodedBytes > 0 ? ` · ${formatBytes(transcodedBytes)}` : ''}) — original format isn't natively supported by the embedded player.</span>
+      {#if mediaError && posterUrl}
+        <div class="inline-player-notice inline-player-notice-col" role="status">
+          <div class="inline-player-notice-head">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+            <span>Cached preview image — original format isn't natively playable in the embedded player.</span>
+          </div>
+          <button type="button" class="btn btn-sm btn-secondary" style:align-self="flex-start" onclick={detail.openExternal}>Open in Default Player</button>
         </div>
       {/if}
 

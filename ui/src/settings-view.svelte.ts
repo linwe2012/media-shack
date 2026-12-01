@@ -45,6 +45,18 @@ export interface SettingsOcrDetection {
 export type ThemeMode = 'auto' | 'dark' | 'light' | 'high-contrast';
 export type WindowMaterialMode = 'opaque' | 'blur' | 'liquid_glass';
 export type WindowGlassStyle = 'regular' | 'clear';
+export type OcrEngineMode = 'auto' | 'rust_ai' | 'python_rapidocr' | 'heuristic_only';
+
+export interface SettingsOcrEngineStatus {
+  mode: OcrEngineMode;
+  active_engine: string;
+  active_engine_label: string;
+  rust_models_ready: boolean;
+  rust_models_dir: string;
+  rust_models_bytes: number;
+  python_worker_path: string | null;
+  python_rapidocr_ready: boolean;
+}
 
 export interface SettingsViewState {
   theme: ThemeMode;
@@ -68,6 +80,9 @@ export interface SettingsViewState {
   autoUpdateCheck: boolean;
   showStatusBar: boolean;
   tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
+  ocrEngine: SettingsOcrEngineStatus | null;
+  ocrDownloading: boolean;
+  ocrDownloadError: string | null;
   facesEnabled: boolean;
   llm: SettingsLlmConfig;
   ocr: SettingsOcrDetection[];
@@ -96,6 +111,9 @@ export const settingsView = $state<SettingsViewState>({
   autoUpdateCheck: true,
   showStatusBar: true,
   tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
+  ocrEngine: null,
+  ocrDownloading: false,
+  ocrDownloadError: null,
   facesEnabled: false,
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
   ocr: [],

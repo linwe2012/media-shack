@@ -4,6 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+if [[ -z "${CARGO_TARGET_DIR:-}" && "$(uname -s)" == "Darwin" ]]; then
+  export CARGO_TARGET_DIR="$HOME/Library/Caches/media-shack/target"
+fi
+
 STATE_DIR="$ROOT_DIR/.dev-executor"
 REQUEST_FILE="$STATE_DIR/request"
 REQUESTS_DIR="$STATE_DIR/requests"
@@ -32,8 +36,10 @@ and legacy single-file requests:
 
 Allowed executables:
   - cargo    (default CWD: src-tauri)
+  - npm      (default CWD: repo root)
   - gh       (default CWD: repo root)
   - git      (safe subcommands only; default CWD: repo root)
+  - df, du, ls (read-only filesystem inspection; default CWD: repo root)
   - release  (runs ./scripts/release.sh; requires -a / --allow-release)
 
 Request file format (.dev-executor/requests/<id>.req or .dev-executor/request):
@@ -252,7 +258,7 @@ for p in parts:
 
   local bin="${argv[0]}"
   case "$bin" in
-    cargo|gh)
+    cargo|gh|npm|df|du|ls)
       if ! command -v "$bin" >/dev/null 2>&1; then
         write_error_response "$req_id" "$req_cmd" "Executable '$bin' not found in host PATH."
         return 0
@@ -312,8 +318,8 @@ for p in parts:
       req_cwd="."
       ;;
     *)
-      local allowed_list="cargo, gh, git"
-      [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="cargo, gh, git, release"
+      local allowed_list="cargo, npm, gh, git, df, du, ls"
+      [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="cargo, npm, gh, git, df, du, ls, release"
       write_error_response "$req_id" "$req_cmd" "Executable '$bin' is not on the allowlist (allowed: $allowed_list)."
       return 0
       ;;
@@ -411,8 +417,8 @@ printf 'idle\n' > "$STATE_FILE"
 } > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
 
-ALLOWED_DISPLAY="cargo, gh, git"
-[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, gh, git, release"
+ALLOWED_DISPLAY="cargo, npm, gh, git, df, du, ls"
+[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, df, du, ls, release"
 
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Allowed commands : $ALLOWED_DISPLAY"

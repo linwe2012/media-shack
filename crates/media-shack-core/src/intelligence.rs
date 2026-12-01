@@ -4,11 +4,13 @@ use crate::db::Database;
 use crate::organize::{assign_tags_bulk, preview_batch_move_or_copy, preview_batch_rename, FileOpPreviewResult, RenameOptions};
 use chrono::Utc;
 use image::GenericImageView;
+use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 pub const RUST_EMBEDDING_MODEL_VERSION: &str = "rust_visual_concept_v1";
@@ -140,13 +142,34 @@ fn try_run_ml_worker(action: &str, payload: serde_json::Value) -> Option<serde_j
 // 9. Local Chinese/English OCR & Watermark vs Subtitle Detection
 // ============================================================================
 
-pub fn normalize_ocr_text(raw: &str, creator_aliases: &HashMap<String, String>) -> String {
-    let cleaned: String = raw
-        .trim()
-        .replace('\u{3000}', " ")
+/// Strip HTML tags (`<font ...>`, `</font>`, `<i>`), ASS override tags (`{\an7}`, `{\pos(...)}`),
+/// and decode common HTML entities into clean plain text.
+pub fn strip_subtitle_markup(raw: &str) -> String {
+    static RE_ASS: OnceLock<Regex> = OnceLock::new();
+    static RE_HTML: OnceLock<Regex> = OnceLock::new();
+    let re_ass = RE_ASS.get_or_init(|| Regex::new(r"\{\\[^}]*\}").expect("valid ASS regex"));
+    let re_html = RE_HTML.get_or_init(|| Regex::new(r"<[^>]+>").expect("valid HTML regex"));
+
+    let no_ass = re_ass.replace_all(raw, " ");
+    let no_html = re_html.replace_all(&no_ass, " ");
+    let decoded = no_html
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace('\u{3000}', " ");
+
+    decoded
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+}
+
+pub fn normalize_ocr_text(raw: &str, creator_aliases: &HashMap<String, String>) -> String {
+    let cleaned = strip_subtitle_markup(raw);
     let lower = cleaned.to_ascii_lowercase();
     for (alias, canonical) in creator_aliases {
         if lower == alias.to_ascii_lowercase() || lower.contains(&alias.to_ascii_lowercase()) {
@@ -166,6 +189,260 @@ pub fn save_creator_alias(db: &Database, alias: &str, canonical: &str) -> Result
     let mut map = get_creator_aliases(db)?;
     map.insert(alias.trim().to_string(), canonical.trim().to_string());
     db.set_setting("creator_aliases", &map)
+}
+
+pub const OCR_MODE_AUTO: &str = "auto";
+pub const OCR_MODE_RUST_AI: &str = "rust_ai";
+pub const OCR_MODE_PYTHON_RAPIDOCR: &str = "python_rapidocr";
+pub const OCR_MODE_HEURISTIC_ONLY: &str = "heuristic_only";
+
+const PPOCRV6_DET_REPO: &str = "PaddlePaddle/PP-OCRv6_small_det_onnx";
+const PPOCRV6_REC_REPO: &str = "PaddlePaddle/PP-OCRv6_small_rec_onnx";
+const PPOCRV6_MODEL_SPECS: &[(&str, &str, &str)] = &[
+    ("small_det/inference.onnx", PPOCRV6_DET_REPO, "inference.onnx"),
+    ("small_det/inference.yml", PPOCRV6_DET_REPO, "inference.yml"),
+    ("small_rec/inference.onnx", PPOCRV6_REC_REPO, "inference.onnx"),
+    ("small_rec/inference.yml", PPOCRV6_REC_REPO, "inference.yml"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrEngineStatus {
+    pub mode: String,                // auto | rust_ai | python_rapidocr | heuristic_only
+    pub active_engine: String,       // rust_ai | python_rapidocr | heuristic_only
+    pub active_engine_label: String, // Human-readable label
+    pub rust_models_ready: bool,
+    pub rust_models_dir: String,
+    pub rust_models_bytes: u64,
+    pub python_worker_path: Option<String>,
+    pub python_rapidocr_ready: bool,
+}
+
+static RUST_OCR_ENGINE: OnceLock<Mutex<Option<(PathBuf, Arc<pure_onnx_ocr::OcrEngine>)>>> =
+    OnceLock::new();
+static PYTHON_RAPIDOCR_READY: OnceLock<bool> = OnceLock::new();
+
+pub fn ppocrv6_models_dir(db: &Database) -> PathBuf {
+    db.app_data_dir.join("models").join("ppocrv6")
+}
+
+pub fn are_ppocrv6_models_ready(models_dir: &Path) -> bool {
+    PPOCRV6_MODEL_SPECS.iter().all(|(rel, _, _)| {
+        let p = models_dir.join(rel);
+        std::fs::metadata(&p)
+            .map(|m| m.is_file() && m.len() > 100)
+            .unwrap_or(false)
+    })
+}
+
+pub fn ppocrv6_models_size_bytes(models_dir: &Path) -> u64 {
+    PPOCRV6_MODEL_SPECS
+        .iter()
+        .filter_map(|(rel, _, _)| std::fs::metadata(models_dir.join(rel)).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+pub fn is_python_rapidocr_ready() -> bool {
+    *PYTHON_RAPIDOCR_READY.get_or_init(|| {
+        try_run_ml_worker("ocr", serde_json::json!({ "frames": [] }))
+            .and_then(|v| v.get("engine").and_then(|e| e.as_str()).map(str::to_string))
+            .map(|eng| eng == "rapidocr_onnxruntime")
+            .unwrap_or(false)
+    })
+}
+
+pub fn get_ocr_engine_mode(db: &Database) -> Result<String, String> {
+    let raw = db
+        .get_setting::<String>("ocr_engine_mode")?
+        .unwrap_or_else(|| OCR_MODE_AUTO.to_string());
+    match raw.as_str() {
+        OCR_MODE_AUTO | OCR_MODE_RUST_AI | OCR_MODE_PYTHON_RAPIDOCR | OCR_MODE_HEURISTIC_ONLY => {
+            Ok(raw)
+        }
+        _ => Ok(OCR_MODE_AUTO.to_string()),
+    }
+}
+
+pub fn set_ocr_engine_mode(db: &Database, mode: &str) -> Result<OcrEngineStatus, String> {
+    let normalized = match mode.trim() {
+        OCR_MODE_AUTO => OCR_MODE_AUTO,
+        OCR_MODE_RUST_AI => OCR_MODE_RUST_AI,
+        OCR_MODE_PYTHON_RAPIDOCR => OCR_MODE_PYTHON_RAPIDOCR,
+        OCR_MODE_HEURISTIC_ONLY => OCR_MODE_HEURISTIC_ONLY,
+        other => return Err(format!("Unsupported OCR engine mode: {other}")),
+    };
+    db.set_setting("ocr_engine_mode", &normalized.to_string())?;
+    get_ocr_engine_status(db)
+}
+
+pub fn get_ocr_engine_status(db: &Database) -> Result<OcrEngineStatus, String> {
+    let mode = get_ocr_engine_mode(db)?;
+    let models_dir = ppocrv6_models_dir(db);
+    let rust_ready = are_ppocrv6_models_ready(&models_dir);
+    let rust_bytes = ppocrv6_models_size_bytes(&models_dir);
+    let python_worker_path = discover_ml_worker().map(|p| p.to_string_lossy().to_string());
+    let python_ready = is_python_rapidocr_ready();
+
+    let (active_engine, active_engine_label) = match mode.as_str() {
+        OCR_MODE_RUST_AI => {
+            if rust_ready {
+                (
+                    OCR_MODE_RUST_AI.to_string(),
+                    "Native Rust AI OCR (PP-OCRv6)".to_string(),
+                )
+            } else {
+                (
+                    OCR_MODE_HEURISTIC_ONLY.to_string(),
+                    "Rust AI OCR (models not downloaded)".to_string(),
+                )
+            }
+        }
+        OCR_MODE_PYTHON_RAPIDOCR => {
+            if python_ready {
+                (
+                    OCR_MODE_PYTHON_RAPIDOCR.to_string(),
+                    "Python RapidOCR".to_string(),
+                )
+            } else {
+                (
+                    OCR_MODE_HEURISTIC_ONLY.to_string(),
+                    "Python RapidOCR (not installed)".to_string(),
+                )
+            }
+        }
+        OCR_MODE_HEURISTIC_ONLY => (
+            OCR_MODE_HEURISTIC_ONLY.to_string(),
+            "Heuristic Only (Corner Overlay)".to_string(),
+        ),
+        _ => {
+            if rust_ready {
+                (
+                    OCR_MODE_RUST_AI.to_string(),
+                    "Native Rust AI OCR (PP-OCRv6)".to_string(),
+                )
+            } else if python_ready {
+                (
+                    OCR_MODE_PYTHON_RAPIDOCR.to_string(),
+                    "Python RapidOCR".to_string(),
+                )
+            } else {
+                (
+                    OCR_MODE_HEURISTIC_ONLY.to_string(),
+                    "Heuristic Only (Download AI OCR models)".to_string(),
+                )
+            }
+        }
+    };
+
+    Ok(OcrEngineStatus {
+        mode,
+        active_engine,
+        active_engine_label,
+        rust_models_ready: rust_ready,
+        rust_models_dir: models_dir.to_string_lossy().to_string(),
+        rust_models_bytes: rust_bytes,
+        python_worker_path,
+        python_rapidocr_ready: python_ready,
+    })
+}
+
+pub fn download_ppocrv6_models(db: &Database) -> Result<OcrEngineStatus, String> {
+    let models_dir = ppocrv6_models_dir(db);
+    for (rel, repo, filename) in PPOCRV6_MODEL_SPECS {
+        let dest = models_dir.join(rel);
+        if std::fs::metadata(&dest)
+            .map(|m| m.is_file() && m.len() > 100)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create OCR model directory: {e}"))?;
+        }
+        let url = format!("https://huggingface.co/{repo}/resolve/main/{filename}");
+        let part = dest.with_extension("part");
+        let resp = ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(120))
+            .call()
+            .map_err(|e| format!("Failed to download {rel}: {e}"))?;
+        let mut reader = resp.into_reader();
+        {
+            let mut file = std::fs::File::create(&part)
+                .map_err(|e| format!("Failed to create temp model file: {e}"))?;
+            let written = std::io::copy(&mut reader, &mut file)
+                .map_err(|e| format!("Failed to write {rel}: {e}"))?;
+            if written <= 100 {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("Downloaded {rel} was unexpectedly empty."));
+            }
+        }
+        std::fs::rename(&part, &dest)
+            .map_err(|e| format!("Failed to finalize model file {rel}: {e}"))?;
+    }
+
+    if let Some(lock) = RUST_OCR_ENGINE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+
+    get_ocr_engine_status(db)
+}
+
+fn get_or_init_rust_ocr_engine(models_dir: &Path) -> Result<Arc<pure_onnx_ocr::OcrEngine>, String> {
+    let lock = RUST_OCR_ENGINE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().map_err(|e| format!("OCR engine lock poisoned: {e}"))?;
+        if let Some((ref cached_dir, ref engine)) = *guard {
+            if cached_dir == models_dir {
+                return Ok(Arc::clone(engine));
+            }
+        }
+    }
+    let det_dir = models_dir.join("small_det");
+    let rec_dir = models_dir.join("small_rec");
+    let engine = pure_onnx_ocr::OcrEngineBuilder::new()
+        .det_model_dir(&det_dir)
+        .rec_model_dir(&rec_dir)
+        .build()
+        .map_err(|e| format!("Failed to initialize native Rust AI OCR engine: {e}"))?;
+    let arc = Arc::new(engine);
+    let mut guard = lock.lock().map_err(|e| format!("OCR engine lock poisoned: {e}"))?;
+    *guard = Some((models_dir.to_path_buf(), Arc::clone(&arc)));
+    Ok(arc)
+}
+
+fn run_rust_ai_ocr_on_frames(
+    models_dir: &Path,
+    frame_paths: &[String],
+) -> Result<Vec<(usize, String, f64, serde_json::Value)>, String> {
+    if frame_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let engine = get_or_init_rust_ocr_engine(models_dir)?;
+    let results = engine.run_many_from_paths(frame_paths);
+    let mut out = Vec::new();
+    for (frame_idx, res) in results.into_iter().enumerate() {
+        if let Ok(regions) = res {
+            for region in regions {
+                let text = strip_subtitle_markup(&region.text);
+                let conf = f64::from(region.confidence);
+                if !text.is_empty() && conf >= 0.45 {
+                    out.push((
+                        frame_idx,
+                        text,
+                        conf,
+                        serde_json::json!({
+                            "engine": "ppocrv6_rust",
+                            "box": format!("{:?}", region.bounding_box),
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn run_ocr_and_watermark_analysis(
@@ -195,24 +472,65 @@ pub fn run_ocr_and_watermark_analysis(
     let aliases = get_creator_aliases(db)?;
     let mut raw_hits: Vec<(String, f64, serde_json::Value, f64, String)> = Vec::new();
 
-    // 1. Optional PaddleOCR/RapidOCR worker over sampled frames (Chinese + English)
+    let mode = get_ocr_engine_mode(db)?;
+    let models_dir = ppocrv6_models_dir(db);
     let frame_paths: Vec<String> = frames.iter().map(|f| f.path.clone()).collect();
-    if let Some(res) = try_run_ml_worker("ocr", serde_json::json!({ "frames": frame_paths })) {
-        if let Some(arr) = res.get("detections").and_then(|v| v.as_array()) {
-            for det in arr {
-                let text = det.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let conf = det.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let frame_idx = det.get("frame_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let bbox = det.get("bbox").cloned().unwrap_or_else(|| serde_json::json!({}));
-                let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
-                if !text.is_empty() && conf >= 0.45 {
-                    raw_hits.push((text.to_string(), conf, bbox, ts, "ocr".to_string()));
+    let mut ai_ocr_ran = false;
+
+    // 1. Native cross-platform Rust AI OCR (PP-OCRv6 via pure-onnx-ocr)
+    if mode == OCR_MODE_RUST_AI || mode == OCR_MODE_AUTO {
+        let mut ready = are_ppocrv6_models_ready(&models_dir);
+        if !ready && (mode == OCR_MODE_RUST_AI || !is_python_rapidocr_ready()) {
+            match download_ppocrv6_models(db) {
+                Ok(status) => ready = status.rust_models_ready,
+                Err(err) => {
+                    if mode == OCR_MODE_RUST_AI {
+                        return Err(format!(
+                            "Rust AI OCR models could not be downloaded: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+        if ready {
+            match run_rust_ai_ocr_on_frames(&models_dir, &frame_paths) {
+                Ok(dets) => {
+                    ai_ocr_ran = true;
+                    for (frame_idx, text, conf, bbox) in dets {
+                        let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
+                        raw_hits.push((text, conf, bbox, ts, "ocr".to_string()));
+                    }
+                }
+                Err(err) => {
+                    if mode == OCR_MODE_RUST_AI {
+                        return Err(err);
+                    }
                 }
             }
         }
     }
 
-    // 2. Fallback: extract embedded text/subtitle lines via FFmpeg if present
+    // 1b. Optional Python RapidOCR worker fallback (or explicit python_rapidocr mode)
+    if !ai_ocr_ran && (mode == OCR_MODE_PYTHON_RAPIDOCR || mode == OCR_MODE_AUTO) {
+        if let Some(res) = try_run_ml_worker("ocr", serde_json::json!({ "frames": frame_paths })) {
+            if let Some(arr) = res.get("detections").and_then(|v| v.as_array()) {
+                for det in arr {
+                    let text = strip_subtitle_markup(
+                        det.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                    );
+                    let conf = det.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let frame_idx = det.get("frame_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let bbox = det.get("bbox").cloned().unwrap_or_else(|| serde_json::json!({}));
+                    let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
+                    if !text.is_empty() && conf >= 0.45 {
+                        raw_hits.push((text, conf, bbox, ts, "ocr".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Embedded text/subtitle lines via FFmpeg if present (stripped of HTML/ASS markup)
     if media_type == "video" {
         if let Some(subs) = extract_embedded_subtitle_samples(ffmpeg_path, Path::new(&file_path)) {
             for (ts, line) in subs {
@@ -268,11 +586,7 @@ pub fn run_ocr_and_watermark_analysis(
         let classification = if is_sub_hint || (freq == 1 && frames.len() > 3 && !raw.starts_with("[persistent_overlay")) {
             "subtitle"
         } else if raw.starts_with("[persistent_overlay") || (ratio >= 0.45 && freq >= 2) {
-            if norm.starts_with('@') || norm.contains("http") || norm.contains(".com") {
-                "watermark"
-            } else {
-                "watermark"
-            }
+            "watermark"
         } else if norm.chars().all(|c| c.is_ascii_digit() || c == '-' || c == ':' || c == '/') && norm.len() >= 6 {
             "date"
         } else {
@@ -347,9 +661,12 @@ fn extract_embedded_subtitle_samples(ffmpeg_path: &Path, path: &Path) -> Option<
                 cur_ts = parse_srt_ts(start.trim());
             }
         } else if !l.is_empty() && !l.chars().all(|c| c.is_ascii_digit()) {
-            samples.push((cur_ts, l.to_string()));
-            if samples.len() >= 15 {
-                break;
+            let cleaned = strip_subtitle_markup(l);
+            if !cleaned.is_empty() {
+                samples.push((cur_ts, cleaned));
+                if samples.len() >= 15 {
+                    break;
+                }
             }
         }
     }
@@ -444,11 +761,12 @@ pub fn list_ocr_detections(db: &Database, review_status: Option<&str>) -> Result
     };
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<OcrDetectionRecord> {
-        let norm: String = r.get(4)?;
+        let raw: String = r.get(3)?;
+        let norm_stored: String = r.get(4)?;
+        let norm = strip_subtitle_markup(&norm_stored);
         let cls: String = r.get(9)?;
         let conf: f64 = r.get(5)?;
-        let raw: String = r.get(3)?;
-        let suggested = if cls == "watermark" && !raw.starts_with("[persistent_overlay") && conf >= 0.65 {
+        let suggested = if cls == "watermark" && !raw.starts_with("[persistent_overlay") && conf >= 0.65 && !norm.is_empty() {
             Some(format!("creator:{}", norm.trim_start_matches('@')))
         } else {
             None
@@ -1424,4 +1742,32 @@ fn bytes_to_f32_slice(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_html_and_ass_subtitle_markup() {
+        let raw = r##"<font face="(null)" size="0" color="#001c00">{\an7}1 The New Kid.m4v</font>"##;
+        assert_eq!(strip_subtitle_markup(raw), "1 The New Kid.m4v");
+
+        let nested = r#"<i>{\pos(100,200)}Tom &amp; Jerry &lt;HD&gt;</i>"#;
+        assert_eq!(strip_subtitle_markup(nested), "Tom & Jerry <HD>");
+
+        let empty = r##"<font color="#fff">{\an8}</font>"##;
+        assert_eq!(strip_subtitle_markup(empty), "");
+    }
+
+    #[test]
+    fn ocr_engine_mode_persists_and_reports_status() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(tmp.path()).expect("open db");
+        assert_eq!(get_ocr_engine_mode(&db).unwrap(), OCR_MODE_AUTO);
+        let status = set_ocr_engine_mode(&db, OCR_MODE_HEURISTIC_ONLY).unwrap();
+        assert_eq!(status.mode, OCR_MODE_HEURISTIC_ONLY);
+        assert_eq!(status.active_engine, OCR_MODE_HEURISTIC_ONLY);
+        assert!(!status.rust_models_ready);
+    }
 }

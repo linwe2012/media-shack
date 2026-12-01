@@ -32,12 +32,15 @@ for p in ['src-tauri/tauri.conf.json', 'src-tauri/tauri.bundle.json', 'src-tauri
 fi
 
 if command -v cargo >/dev/null 2>&1; then
-  echo "[lint] Running cargo check & clippy..."
+  echo "[lint] Running cargo check & clippy (--release)..."
+  if [[ -z "${CARGO_TARGET_DIR:-}" && "$(uname -s)" == "Darwin" ]]; then
+    export CARGO_TARGET_DIR="$HOME/Library/Caches/media-shack/target"
+  fi
   (
     cd "$ROOT/src-tauri"
-    cargo check --all-targets
+    cargo check --release --all-targets
     if cargo clippy --version >/dev/null 2>&1; then
-      cargo clippy --all-targets -- -D unused-imports -D unreachable-code -D unused-mut
+      cargo clippy --release --all-targets -- -D unused-imports -D unreachable-code -D unused-mut
     fi
   )
 else

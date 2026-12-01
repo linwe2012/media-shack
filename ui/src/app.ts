@@ -7,6 +7,7 @@ import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domai
 import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrome/modes";
 import { flushSync, mount, unmount } from "svelte";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
+import { settingsView } from "./settings-view.svelte";
 import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import EncodeQueueRows from './EncodeQueueRows.svelte';
@@ -122,7 +123,7 @@ export function startApp() {
   let encodeRowsCache: { snapshotJobs: JobRecord[] | null; queueId: string; compact: boolean; sortKey: string; rows: EncodeQueueRow[] } | null = null;
   let selectedJobId: string | null = null;
   let sidebarOpen = true;
-  let sidebarMode: "setup" | "job" = "setup";
+  let sidebarMode: "setup" | "job" | "settings" = "setup";
   let exploreFilterMode: "all" | "unreviewed" | "compress" | "protected" | "repair" = "all";
   let sortMode: "manual" | "largest" | "bitrate" = "manual";
   let encodeSort: { col: EncodeColumn | null; dir: "asc" | "desc" } = { col: null, dir: "desc" };
@@ -1668,12 +1669,23 @@ export function startApp() {
     renderStatsProgressBanner(q, jobs);
   }
 
+  let lastWarmedPosterTabSig = "";
+
+  function triggerBackgroundPosterWarm(q: QueueTab | null, jobs: JobRecord[]) {
+    if (!q || jobs.length === 0) return;
+    const sig = `${q.id}:${jobs.length}`;
+    if (sig === lastWarmedPosterTabSig) return;
+    lastWarmedPosterTabSig = sig;
+    void invoke("warm_tab_posters", { queueId: q.id }).catch(() => {});
+  }
+
   function renderWorkspace() {
     const q = activeQueue();
     if (!q) return;
     applySavedTabFilters(q.id);
     const mode = activeMode(q);
     const jobs = activeQueueJobs();
+    triggerBackgroundPosterWarm(q, jobs);
 
     const views = {
       explore: $("mode-view-explore"),
@@ -6014,6 +6026,15 @@ export function startApp() {
     return `${previewProtoBase()}/${encoded}`;
   }
 
+  async function getJobPosterForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {
+    const res = await invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("get_job_poster_preview", { jobId });
+    return {
+      url: previewCacheStreamUrl(res.rel_path),
+      sizeBytes: res.size_bytes,
+      cached: res.cached,
+    };
+  }
+
   async function prepareInlinePreviewForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {
     const res = await invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("prepare_inline_video_preview", { jobId });
     return {
@@ -6797,13 +6818,19 @@ export function startApp() {
       const jobByPath = new Map();
       for (const j of wmSourceJobs) jobByPath.set(j.source_path, j);
 
+      const ocrEng = settingsView.ocrEngine;
+      const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
       mainHtml = `
         <div class="summary-hero-card">
           <div>
-            <strong style="font-size:14px;">Watermark Extraction &amp; Tagging</strong>
+            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:14px;">Watermark Extraction &amp; Tagging</strong>
+              ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : ""}
+            </div>
             <div class="muted" style="font-size:12px;margin-top:3px;">Scans corner &amp; frame regions on videos and images to extract channel handles, watermarks, and studio overlays into searchable SQLite tags.</div>
           </div>
-          <div class="inline-row" style="gap:8px;">
+          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+            ${ocrEng && !ocrEng.rust_models_ready ? `<button type="button" id="org-ocr-download" class="btn btn-sm btn-secondary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading AI OCR…" : "Download AI OCR Models"}</button>` : ""}
             <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${qOcrScanning || totalTabCount === 0 ? "disabled" : ""}>${qOcrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
           </div>
         </div>
@@ -7128,6 +7155,9 @@ export function startApp() {
     });
 
     queryHtml(el, "#org-ocr-scan")?.addEventListener("click", () => triggerTabWatermarkScan(q));
+    queryHtml(el, "#org-ocr-download")?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
+    });
 
     queryHtmlAll(el, "[data-apply-wm-tag]").forEach((btn) => {
       btn.onclick = async () => {
@@ -7368,17 +7398,27 @@ export function startApp() {
       repair: ["Repair Policy", "Diagnosis"],
     }[mode] || ["Setup", "Preview"];
 
+    const showSettingsTab = mode === "organize";
+    if (!showSettingsTab && sidebarMode === "settings") {
+      sidebarMode = "setup";
+    }
     $("sidebar-tab-setup").textContent = labels[0];
     $("sidebar-tab-job").textContent = labels[1];
+    $("sidebar-tab-settings").classList.toggle("hidden", !showSettingsTab);
     $("sidebar-tab-setup").classList.toggle("active", sidebarMode === "setup");
     $("sidebar-tab-job").classList.toggle("active", sidebarMode === "job");
+    $("sidebar-tab-settings").classList.toggle("active", sidebarMode === "settings");
 
     $("panel-queue-setup").classList.add("hidden");
     $("side-panel-content").classList.add("hidden");
     $("panel-mode-config").classList.add("hidden");
     $("panel-mode-inspect").classList.add("hidden");
+    $("panel-mode-settings").classList.add("hidden");
 
-    if (sidebarMode === "setup") {
+    if (sidebarMode === "settings" && showSettingsTab) {
+      $("panel-mode-settings").classList.remove("hidden");
+      renderModeSettingsPanel(q, organizeSideTab);
+    } else if (sidebarMode === "setup") {
       if (mode === "encode") {
         $("panel-queue-setup").classList.remove("hidden");
         renderQueueSetupPanel(q, jobs);
@@ -7395,6 +7435,154 @@ export function startApp() {
         renderModeInspectPanel(q, mode, jobs);
       }
     }
+  }
+
+  function renderModeSettingsPanel(q: QueueTab, sideTab: OrganizeSideTab) {
+    const el = $("panel-mode-settings");
+    const ocrEng = settingsView.ocrEngine;
+    const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
+    const tabNames: Record<OrganizeSideTab, string> = {
+      largest: "Largest Files",
+      duplicates: "Duplicates",
+      watermarks: "Watermarks & Tags",
+      faces: "People & Faces",
+      folder: "Move by Tag",
+      library: "Catalog Library",
+      catalog_dups: "Catalog Duplicates",
+      batch: "Batch Rename & Move",
+      catalog_people: "Catalog People",
+      integrity: "Integrity & PAR2",
+      tasks: "Background Tasks",
+    };
+    const sectionTitle = tabNames[sideTab] || "Organize";
+    let bodyHtml = "";
+
+    if (sideTab === "watermarks") {
+      bodyHtml = `
+        <div class="setup-card">
+          <div class="setup-row-between">
+            <span class="setup-kicker" style="margin:0;">AI OCR Engine (Global)</span>
+            ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+          </div>
+          <div class="muted" style="font-size:11.5px;margin-top:4px;">Native cross-platform Rust AI OCR (PP-OCRv6, 50+ languages) runs locally without Python. Embedded subtitle HTML/ASS markup is stripped automatically.</div>
+          <label class="field-block" style="margin-top:8px;">
+            <span class="field-label">Engine Mode</span>
+            <select id="side-set-ocr-mode" class="full-input">
+              <option value="auto" ${(!ocrEng || ocrEng.mode === "auto") ? "selected" : ""}>Auto (Prefer Native Rust AI)</option>
+              <option value="rust_ai" ${ocrEng?.mode === "rust_ai" ? "selected" : ""}>Native Rust AI (PP-OCRv6)</option>
+              <option value="python_rapidocr" ${ocrEng?.mode === "python_rapidocr" ? "selected" : ""}>Python RapidOCR</option>
+              <option value="heuristic_only" ${ocrEng?.mode === "heuristic_only" ? "selected" : ""}>Heuristic Only (Corner Overlay)</option>
+            </select>
+          </label>
+          <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+            ${ocrEng && !ocrEng.rust_models_ready
+              ? `<button type="button" id="side-set-ocr-dl" class="btn btn-sm btn-primary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading PP-OCRv6…" : "Download AI OCR Models"}</button>`
+              : ocrEng?.rust_models_ready
+                ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
+                : ""}
+          </div>
+          ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
+        </div>
+      `;
+    } else if (sideTab === "faces" || sideTab === "catalog_people") {
+      bodyHtml = `
+        <div class="setup-card">
+          <span class="setup-kicker">People &amp; Face Grouping (Global)</span>
+          <label class="check-row-card" style="cursor:pointer;margin-top:6px;">
+            <div class="min-w-0">
+              <div class="check-title" style="font-size:12px;">Anonymous Face Grouping</div>
+              <div class="check-sub" style="font-size:11px;">Enable opt-in local face clustering across all tabs</div>
+            </div>
+            <input type="checkbox" id="side-set-faces-enabled" class="switch-chk" ${settingsView.facesEnabled ? "checked" : ""} />
+          </label>
+          <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Catalog People.</div>
+        </div>
+      `;
+    } else if (sideTab === "duplicates" || sideTab === "catalog_dups" || sideTab === "largest") {
+      bodyHtml = `
+        <div class="setup-card">
+          <span class="setup-kicker">Metadata &amp; Hash Tools (Global)</span>
+          <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
+            <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Not installed"}</span></div>
+            <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Not installed"}</span></div>
+          </div>
+          <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
+            <button type="button" id="side-set-clear-hash" class="btn btn-sm btn-secondary">Clear Hash Cache</button>
+            <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-ghost">Configure FFmpeg…</button>
+          </div>
+        </div>
+      `;
+    } else if (sideTab === "folder" || sideTab === "batch" || sideTab === "library") {
+      bodyHtml = `
+        <div class="setup-card">
+          <span class="setup-kicker">Metadata &amp; Local LLM (Global)</span>
+          <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
+            <div class="setup-row-between"><span>ExifTool Metadata</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
+            <div class="setup-row-between"><span>Local LLM Assistant</span><span class="badge ${settingsView.llm.enabled ? "badge-ok" : ""}">${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Disabled"}</span></div>
+            <div class="setup-row-between"><span>AI OCR Engine</span><span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng?.active_engine_label || "Checking…")}</span></div>
+          </div>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="setup-card">
+          <span class="setup-kicker">Archival Tools (Global)</span>
+          <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
+            <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
+            <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Optional"}</span></div>
+          </div>
+          <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
+            <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
+            <button type="button" id="side-set-backup" class="btn btn-sm btn-ghost">Backup Catalog…</button>
+          </div>
+        </div>
+      `;
+    }
+
+    el.innerHTML = `
+      <div class="setup-card">
+        <div class="setup-row-between">
+          <strong style="font-size:12.5px;">${escapeHtml(sectionTitle)} Settings</strong>
+          <span class="badge">Global</span>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:3px;">Changes here update global app settings across all tabs.</div>
+      </div>
+      ${bodyHtml}
+      <div class="setup-card">
+        <button type="button" id="side-set-open-all" class="btn btn-sm btn-secondary" style="width:100%;">Open All Global Settings…</button>
+      </div>
+    `;
+
+    void q;
+    queryHtml(el, "#side-set-ocr-mode")?.addEventListener("change", (ev) => {
+      const mode = (ev.currentTarget as HTMLSelectElement).value;
+      window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode } }));
+    });
+    queryHtml(el, "#side-set-ocr-dl")?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
+    });
+    queryHtml(el, "#side-set-faces-enabled")?.addEventListener("change", (ev) => {
+      const enabled = (ev.currentTarget as HTMLInputElement).checked;
+      window.dispatchEvent(new CustomEvent("ms-settings-faces-enabled", { detail: { enabled } }));
+    });
+    queryHtml(el, "#side-set-clear-hash")?.addEventListener("click", async () => {
+      try {
+        const cleared = await invoke<number>("clear_hash_cache", { queueId: q.id });
+        showToast(`Cleared cached hashes on ${cleared} item${cleared === 1 ? "" : "s"}.`, "info");
+      } catch (err) {
+        showToast(String(err), "warn");
+      }
+    });
+    queryHtml(el, "#side-set-ffmpeg")?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("ms-open-tools-modal"));
+    });
+    queryHtml(el, "#side-set-backup")?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("ms-settings-backup-catalog"));
+    });
+    queryHtml(el, "#side-set-open-all")?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("ms-open-settings-tab"));
+      window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "settings" } }));
+    });
   }
 
   function renderQueueSetupPanel(q: QueueTab, jobs: JobRecord[]) {
@@ -7480,6 +7668,7 @@ export function startApp() {
       isImage: isImagePath(job.source_path),
       isMock: String(job.source_path || "").startsWith("mock://"),
       mediaUrl: jobMediaStreamUrl(job.id),
+      getPoster: () => getJobPosterForJob(job.id),
       preparePreview: () => prepareInlinePreviewForJob(job.id),
       openExternal: () => { void invoke("open_output_player", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); },
       reloadProbe: () => { void reloadFfprobeData({ jobIds: [job.id], label: jobFileName(job) }); },
@@ -7656,46 +7845,51 @@ export function startApp() {
           </div>
         </div>
       `;
-      const vid = queryHtml(el, "#org-inline-video");
+      const vid = queryHtml(el, "#org-inline-video") as HTMLVideoElement | null;
       if (vid) {
+        const reqJobId = j.id;
         const openExternalBtn = () => {
           void invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
         };
-        let triedTranscode = false;
-        vid.onerror = () => {
+        let cachedPosterUrl: string | null = null;
+        let videoFailed = false;
+        const showPosterFallback = (url: string) => {
           const stage = queryHtml(el, "#org-inline-stage");
           const notice = queryHtml(el, "#org-inline-notice");
-          if (!stage) return;
-          if (triedTranscode) {
-            stage.innerHTML = `<div class="inline-player-fallback"><span>This container/codec isn't natively playable in the embedded player.</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
+          if (!stage || !stage.isConnected || selectedJobId !== reqJobId) return;
+          stage.innerHTML = `<img id="org-inline-img" src="${escapeHtml(url)}" alt="${escapeHtml(jobFileName(j))}" />`;
+          if (notice && notice.isConnected) {
+            notice.className = "inline-player-notice inline-player-notice-col";
+            notice.innerHTML = `<div class="inline-player-notice-head"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg><span>Cached preview image — original format isn't natively playable in the embedded player.</span></div><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary" style="align-self:flex-start;">Open in Default Player</button>`;
+            queryHtml(notice, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
+          }
+        };
+        void getJobPosterForJob(reqJobId)
+          .then((res) => {
+            if (selectedJobId !== reqJobId) return;
+            cachedPosterUrl = res.url;
+            if (videoFailed) {
+              showPosterFallback(res.url);
+            } else if (vid.isConnected) {
+              vid.poster = res.url;
+            }
+          })
+          .catch((err) => {
+            if (selectedJobId !== reqJobId || !videoFailed) return;
+            const stage = queryHtml(el, "#org-inline-stage");
+            if (!stage || !stage.isConnected) return;
+            stage.innerHTML = `<div class="inline-player-fallback"><span>Preview unavailable: ${escapeHtml(String(err))}</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
             queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
+          });
+        vid.onerror = () => {
+          videoFailed = true;
+          if (cachedPosterUrl) {
+            showPosterFallback(cachedPosterUrl);
             return;
           }
-          triedTranscode = true;
-          const reqJobId = j.id;
-          stage.innerHTML = `<div class="inline-player-fallback"><div class="inline-player-spinner" aria-hidden="true"></div><span>Transcoding compact ≤480p preview…</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
-          queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
-          void prepareInlinePreviewForJob(reqJobId)
-            .then((res) => {
-              if (selectedJobId !== reqJobId || !stage.isConnected) return;
-              stage.innerHTML = `<video id="org-inline-video" controls playsinline preload="metadata" src="${escapeHtml(res.url)}"></video>`;
-              const v2 = queryHtml(stage, "#org-inline-video");
-              if (v2) {
-                v2.onerror = () => {
-                  stage.innerHTML = `<div class="inline-player-fallback"><span>This container/codec isn't natively playable in the embedded player.</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
-                  queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
-                };
-              }
-              if (notice && notice.isConnected) {
-                notice.classList.remove("hidden");
-                notice.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg><span>Transcoded preview (≤480p H.264${res.sizeBytes > 0 ? ` · ${fmtBytes(res.sizeBytes)}` : ""}) — original format isn't natively supported by the embedded player.</span>`;
-              }
-            })
-            .catch((err) => {
-              if (selectedJobId !== reqJobId || !stage.isConnected) return;
-              stage.innerHTML = `<div class="inline-player-fallback"><span>Preview unavailable: ${escapeHtml(String(err))}</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
-              queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
-            });
+          const stage = queryHtml(el, "#org-inline-stage");
+          if (!stage) return;
+          stage.innerHTML = `<div class="inline-player-fallback"><div class="inline-player-spinner" aria-hidden="true"></div><span>Loading preview image…</span></div>`;
         };
       }
       queryHtml(el, "#org-ins-reprobe")?.addEventListener("click", () => {
@@ -7880,9 +8074,11 @@ export function startApp() {
     const capabilities = tools.discovered ? tools.capabilities : null;
     const keepAwake = Boolean(snapshot.power_assertion_active || activeJob);
     const tabCount = snapshot.queues.length;
+    const powerTone = activeJob ? "active" : keepAwake ? "awake" : "idle";
     const powerStatus = activeJob
       ? `Encoding ${jobFileName(activeJob)}`
-      : keepAwake ? "Awake assertion active" : `Idle · ${tabCount} workspace tab${tabCount === 1 ? "" : "s"}`;
+      : keepAwake ? "Awake assertion active" : "Idle";
+    const workspaceSummary = `${tabCount} workspace tab${tabCount === 1 ? "" : "s"}`;
 
     const verMatch = capabilities?.ffmpeg_version?.match(/\b(\d+\.\d+(?:\.\d+)?)\b/);
     chromeState.footer = {
@@ -7891,7 +8087,9 @@ export function startApp() {
         ? (verMatch ? `FFmpeg v${verMatch[1]}` : "FFmpeg ready")
         : "Locate FFmpeg",
       keepAwake,
+      powerTone,
       powerStatus,
+      workspaceSummary,
       schedulerStatus: snapshot.scheduler_busy_reason || "",
       bgLoadingText: currentBgLoadingText(),
     };
@@ -9304,10 +9502,21 @@ export function startApp() {
   });
   window.addEventListener("ms-faces-enabled-changed", (e) => {
     const nextEnabled = Boolean(e.detail?.enabled);
-    if (catalogFacesEnabled === nextEnabled) return;
-    catalogFacesEnabled = nextEnabled;
+    if (catalogFacesEnabled !== nextEnabled) {
+      catalogFacesEnabled = nextEnabled;
+    }
     const q = activeQueue();
-    if (q && activeMode(q) === "organize") renderOrganizeView(q, activeQueueJobs());
+    if (q && activeMode(q) === "organize") {
+      renderOrganizeView(q, activeQueueJobs());
+      renderSidebar();
+    }
+  });
+  window.addEventListener("ms-ocr-engine-changed", () => {
+    const q = activeQueue();
+    if (q && activeMode(q) === "organize") {
+      if (organizeSideTab === "watermarks") renderOrganizeView(q, activeQueueJobs());
+      renderSidebar();
+    }
   });
   window.addEventListener("ms-open-organize-subtab", async (e) => {
     const subtab = e.detail?.subtab || "library";
@@ -9354,6 +9563,7 @@ export function startApp() {
   };
   $<HTMLButtonElement>("sidebar-tab-setup").onclick = () => { sidebarMode = "setup"; renderSidebar(); };
   $<HTMLButtonElement>("sidebar-tab-job").onclick = () => { sidebarMode = "job"; renderSidebar(); };
+  $<HTMLButtonElement>("sidebar-tab-settings").onclick = () => { sidebarMode = "settings"; renderSidebar(); };
 
   queryHtmlAll(document, "#tab-mode-switcher .tab-mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => {

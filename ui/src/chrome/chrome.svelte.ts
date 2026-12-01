@@ -31,7 +31,9 @@ export interface SettingsTabView {
 interface FooterView {
   toolsTone: "ok" | "err" | null;
   toolsLabel: string;
+  powerTone: "idle" | "active" | "awake";
   powerStatus: string;
+  workspaceSummary: string;
   keepAwake: boolean;
   schedulerStatus: string;
   bgLoadingText: string;
@@ -160,7 +162,9 @@ export const chromeState: ChromeState = $state({
   footer: {
     toolsTone: null,
     toolsLabel: "Checking FFmpeg…",
+    powerTone: "idle",
     powerStatus: "Idle",
+    workspaceSummary: "",
     keepAwake: false,
     schedulerStatus: "",
     bgLoadingText: "",

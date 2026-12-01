@@ -43,6 +43,7 @@ export interface JobDetailsView {
   isImage: boolean;
   isMock: boolean;
   mediaUrl: string;
+  getPoster: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   preparePreview: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   openExternal: () => void;
   reloadProbe: () => void;
