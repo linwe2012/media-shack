@@ -597,8 +597,28 @@ pub fn summarize_ffmpeg_error(diagnostics: &str, exit_code: Option<i32>) -> Stri
         .collect();
 
     if !specific.is_empty() {
+        let is_teardown_line = |line: &str| {
+            let l = line.to_ascii_lowercase();
+            l.contains("error closing file")
+                || l.contains("error writing trailer")
+                || l.contains("terminating thread with return code")
+        };
         let len = specific.len();
-        return specific[len.saturating_sub(4)..].join(" | ");
+        let tail = &specific[len.saturating_sub(4)..];
+        // If the trailing 4 lines are mostly teardown cascade (e.g. -22 / Error writing trailer /
+        // Error closing file), surface the last root-cause error line that preceded them.
+        if tail.iter().all(|l| is_teardown_line(l)) {
+            if let Some(root_cause) = specific[..len.saturating_sub(4)]
+                .iter()
+                .rev()
+                .find(|l| !is_teardown_line(l))
+            {
+                let mut combined = vec![*root_cause];
+                combined.extend_from_slice(&specific[len.saturating_sub(3)..]);
+                return combined.join(" | ");
+            }
+        }
+        return tail.join(" | ");
     }
 
     let non_empty: Vec<&str> = diagnostics

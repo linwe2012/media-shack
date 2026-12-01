@@ -6226,6 +6226,10 @@ body.os-windows .window-controls-slot:empty {
   background: var(--ok);
 }
 
+.dual-prog-fill.is-err {
+  background: var(--err);
+}
+
 .dual-prog-fill.is-warn {
   background: var(--warn);
 }
@@ -6251,6 +6255,10 @@ body.os-windows .window-controls-slot:empty {
 
 .dual-prog-seg.is-active {
   background: var(--prog-active);
+}
+
+.dual-prog-seg.is-err {
+  background: var(--err);
 }
 
 .dual-prog-seg.is-warn {

@@ -899,6 +899,8 @@ fn assemble_ffmpeg_argv(
         "pipe:1".to_string(),
         "-protocol_whitelist".to_string(),
         "file,pipe".to_string(),
+        "-fflags".to_string(),
+        "+genpts".to_string(),
     ];
 
     if preserve_rotation && recipe.family == PresetFamily::Archive {
@@ -1026,6 +1028,9 @@ fn assemble_ffmpeg_argv(
             }
         }
     }
+
+    args.push("-avoid_negative_ts".to_string());
+    args.push("make_zero".to_string());
 
     if recipe.container == ContainerFormat::Mp4 {
         args.push("-movflags".to_string());

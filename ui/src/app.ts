@@ -2012,8 +2012,9 @@ export function startApp() {
     const doneJobs = batchJobs.filter((j) => ["completed", "below_savings_target"].includes(j.status));
     const completedJobs = batchJobs.filter((j) => j.status === "completed");
     const waitingJobs = batchJobs.filter((j) => ["queued", "ready", "probing"].includes(j.status));
-    const warnJobs = batchJobs.filter((j) => ["failed", "interrupted", "needs_attention", "canceled"].includes(j.status));
-    const failedCount = warnJobs.length;
+    const failedJobs = batchJobs.filter((j) => j.status === "failed");
+    const warnJobs = batchJobs.filter((j) => ["interrupted", "needs_attention", "canceled"].includes(j.status));
+    const issueCount = failedJobs.length + warnJobs.length;
     const activeJob = (prog && batchJobs.find((j) => j.id === prog.job_id))
       || batchJobs.find((j) => ["encoding", "verifying", "publishing"].includes(j.status))
       || null;
@@ -2043,12 +2044,23 @@ export function startApp() {
       curStat = "Waiting";
     } else {
       curPct = 100;
-      curTitle = failedCount > 0 ? `Finished (${failedCount} need review)` : "All queued videos finished";
-      curStat = "100%";
+      if (failedJobs.length > 0) {
+        curTitle = warnJobs.length > 0
+          ? `Finished (${failedJobs.length} failed, ${warnJobs.length} need review)`
+          : `Finished (${failedJobs.length} failed)`;
+        curStat = "Failed";
+      } else if (warnJobs.length > 0) {
+        curTitle = `Finished (${warnJobs.length} need review)`;
+        curStat = "Review";
+      } else {
+        curTitle = "All queued videos finished";
+        curStat = "100%";
+      }
     }
 
     const totalBytes = batchJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const doneBytes = doneJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
+    const errBytes = failedJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const warnBytes = warnJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const activeFracBytes = activeJob ? (activeJob.input_bytes || 0) * (curPct / 100) : 0;
     const totOkPct = totalBytes > 0
@@ -2057,9 +2069,12 @@ export function startApp() {
     const totActivePct = totalBytes > 0
       ? Math.min(Math.max(0, 100 - totOkPct), (activeFracBytes / totalBytes) * 100)
       : 0;
+    const totErrPct = totalBytes > 0
+      ? Math.min(Math.max(0, 100 - totOkPct - totActivePct), (errBytes / totalBytes) * 100)
+      : (batchJobs.length > 0 ? Math.min(Math.max(0, 100 - totOkPct), (failedJobs.length / batchJobs.length) * 100) : 0);
     const totWarnPct = totalBytes > 0
-      ? Math.min(Math.max(0, 100 - totOkPct - totActivePct), (warnBytes / totalBytes) * 100)
-      : (batchJobs.length > 0 ? Math.min(Math.max(0, 100 - totOkPct), (warnJobs.length / batchJobs.length) * 100) : 0);
+      ? Math.min(Math.max(0, 100 - totOkPct - totActivePct - totErrPct), (warnBytes / totalBytes) * 100)
+      : (batchJobs.length > 0 ? Math.min(Math.max(0, 100 - totOkPct - totErrPct), (warnJobs.length / batchJobs.length) * 100) : 0);
     const totPct = Math.min(100, totOkPct + totActivePct);
     const totTitle = `${doneJobs.length} / ${batchJobs.length} videos · ${fmtBytes(doneBytes + activeFracBytes)} / ${fmtBytes(totalBytes)}`;
     const totStat = `${totPct.toFixed(1)}%`;
@@ -2079,8 +2094,10 @@ export function startApp() {
       }
     }
 
-    const allCleanDone = !activeJob && waitingJobs.length === 0 && failedCount === 0 && completedJobs.length > 0;
-    const curTone = allCleanDone ? "is-ok" : "";
+    const allCleanDone = !activeJob && waitingJobs.length === 0 && issueCount === 0 && completedJobs.length > 0;
+    const curTone = !activeJob && waitingJobs.length === 0
+      ? (failedJobs.length > 0 ? "is-err" : warnJobs.length > 0 ? "is-warn" : allCleanDone ? "is-ok" : "")
+      : "";
 
     return {
       activeJob,
@@ -2092,6 +2109,7 @@ export function startApp() {
       totPct,
       totOkPct,
       totActivePct,
+      totErrPct,
       totWarnPct,
       totTitle,
       totStat,
@@ -2130,7 +2148,7 @@ export function startApp() {
               <span class="truncate" style="min-width:0;"><strong>Total Progress:</strong> <span data-dual-tot-title>${escapeHtml(m.totTitle)}</span></span>
               <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-tot-stat>${escapeHtml(m.totStat)}</span>
             </div>
-            <div class="dual-prog-track is-segmented"><div class="dual-prog-seg is-ok" data-dual-tot-ok style="width:${m.totOkPct.toFixed(2)}%"></div><div class="dual-prog-seg is-active" data-dual-tot-active style="width:${m.totActivePct.toFixed(2)}%"></div><div class="dual-prog-seg is-warn" data-dual-tot-warn style="width:${m.totWarnPct.toFixed(2)}%"></div></div>
+            <div class="dual-prog-track is-segmented"><div class="dual-prog-seg is-ok" data-dual-tot-ok style="width:${m.totOkPct.toFixed(2)}%"></div><div class="dual-prog-seg is-active" data-dual-tot-active style="width:${m.totActivePct.toFixed(2)}%"></div><div class="dual-prog-seg is-err" data-dual-tot-err style="width:${m.totErrPct.toFixed(2)}%"></div><div class="dual-prog-seg is-warn" data-dual-tot-warn style="width:${m.totWarnPct.toFixed(2)}%"></div></div>
           </div>
         </div>
       </div>
@@ -2180,6 +2198,7 @@ export function startApp() {
       const tStat = queryHtml(card, "[data-dual-tot-stat]");
       const tOk = queryHtml(card, "[data-dual-tot-ok]");
       const tAct = queryHtml(card, "[data-dual-tot-active]");
+      const tErr = queryHtml(card, "[data-dual-tot-err]");
       const tWarn = queryHtml(card, "[data-dual-tot-warn]");
       if (cTitle) cTitle.textContent = m.curTitle;
       if (cStat) cStat.textContent = m.curStat;
@@ -2191,6 +2210,7 @@ export function startApp() {
       if (tStat) tStat.textContent = m.totStat;
       if (tOk) tOk.style.width = `${m.totOkPct.toFixed(2)}%`;
       if (tAct) tAct.style.width = `${m.totActivePct.toFixed(2)}%`;
+      if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
       if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
     });
   }
