@@ -110,6 +110,14 @@ interface ProbeProgressView {
   percent: number;
 }
 
+export interface FooterTaskItem {
+  id: string;
+  label: string;
+  detail?: string;
+  percent: number | null;
+  tone?: "accent" | "neutral";
+}
+
 interface ChromeState {
   tabs: ResourceTabView[];
   settings: SettingsTabView | null;
@@ -120,6 +128,7 @@ interface ChromeState {
   forwardReady: ForwardReadyView | null;
   lineage: LineageView | null;
   probeProgress: ProbeProgressView | null;
+  footerTasks: FooterTaskItem[];
   importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
@@ -154,6 +163,7 @@ export const chromeState: ChromeState = $state({
   emptyWorkspace: null,
   lineage: null,
   probeProgress: null,
+  footerTasks: [],
   importScan: null,
   queueSetup: null,
   jobDetails: null,

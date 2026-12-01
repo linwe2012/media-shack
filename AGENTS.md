@@ -7,6 +7,7 @@
 - **Supported Targets:** macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`).
 - **Window Chrome:** Cross-platform Chrome-style overlay titlebar via `tauri-plugin-decorum` (`titleBarStyle: Overlay` + `hiddenTitle: true` on macOS; frameless Snap Layout controls in `#window-controls-slot` on Windows).
 - **In-App Updates:** `crates/media-shack-core/src/updater.rs` (`check_latest_release_for_version`) queries GitHub Releases (`linwe2012/media-shack`), compares semver strictly against `src-tauri`'s `CARGO_PKG_VERSION`, skips drafts and prereleases, and downloads the matching `.dmg` / `-setup.exe` installer into `app_data_dir/updates/`.
+- **External Cargo Target Directory (macOS Local):** Local Rust build artifacts are stored outside the repo at `~/Library/Caches/media-shack/target` (via `CARGO_TARGET_DIR` in `scripts/release.sh`, `scripts/dev-executor.sh`, `.githooks/pre-commit`, and the gitignored local `.cargo/config.toml`) so the repository stays code-only and avoids bloating folder backups/snapshots. GitHub Actions CI does not use the gitignored `.cargo/config.toml` and continues building into `./target/`.
 
 ## Cross-Platform Rust & Compiler Warning Rules
 - Keep builds warning-free on **both** macOS and Windows:
@@ -22,7 +23,7 @@
   - `npm run check` and `npm run build` for the frontend
   - `node --check` on `stress/mock-tauri.js`
   - JSON syntax validation on `src-tauri/tauri.conf.json`, `src-tauri/tauri.bundle.json`, and `src-tauri/capabilities/default.json`
-  - `cargo check --all-targets` and `cargo clippy --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` (when `cargo` is installed locally; otherwise enforced in GitHub Actions)
+  - `cargo check --release --all-targets` and `cargo clippy --release --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` (uses `--release` to avoid creating a duplicate `debug/` build tree; enforced in GitHub Actions when `cargo` is unavailable locally)
 
 ## Versioning, Tagging & GitHub Releases
 - **Use SemVer conservatively:**

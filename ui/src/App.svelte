@@ -614,6 +614,21 @@
             <span class="muted">{chromeState.probeProgress.percent}%</span>
           </span>
         {/if}
+        {#each chromeState.footerTasks as task (task.id)}
+          <span
+            class={task.tone === "accent" ? "footer-loading-pill tabular-nums" : "footer-progress-pill tabular-nums"}
+            title={task.detail ? `${task.label} · ${task.detail}` : task.label}
+          >
+            <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
+            </svg>
+            <span class="truncate" style="max-width:220px;">{task.label}</span>
+            {#if task.percent !== null}
+              <span class="footer-progress-track"><span class="footer-progress-fill" style:width={`${Math.max(3, Math.min(100, task.percent))}%`}></span></span>
+              <span class="muted">{Math.round(task.percent)}%</span>
+            {/if}
+          </span>
+        {/each}
         {#if chromeState.footer.bgLoadingText}
           <span id="footer-bg-loading" class="footer-loading-pill tabular-nums" title="Loading remaining items from SQLite cache in background">
             <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
@@ -649,7 +664,7 @@
             aria-label="Settings"
             onclick={openSettingsTab}
           >
-            <SettingsIcon size={15} />
+            <SettingsIcon size={14} />
           </button>
         {/if}
       </div>

@@ -7394,7 +7394,7 @@ export function startApp() {
     const labels = {
       encode: ["Queue Setup", "Preview"],
       explore: ["Tab Resources", "Inspect & Decide"],
-      organize: ["Organize Rules", "Preview & Tags"],
+      organize: ["Rules", "Preview"],
       repair: ["Repair Policy", "Diagnosis"],
     }[mode] || ["Setup", "Preview"];
 
