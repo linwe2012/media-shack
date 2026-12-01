@@ -69,6 +69,20 @@ export interface SettingsVisionEngineStatus {
   rust_model_bytes: number;
 }
 
+export type FaceEngineMode = 'ai_fast' | 'ai_quality' | 'classical';
+
+export interface SettingsFaceEngineStatus {
+  mode: FaceEngineMode;
+  active_engine: string;
+  active_engine_label: string;
+  detector_ready: boolean;
+  fast_models_ready: boolean;
+  fast_models_bytes: number;
+  quality_models_ready: boolean;
+  quality_models_bytes: number;
+  models_dir: string;
+}
+
 export interface TagSuggestionRecord {
   file_key: string;
   asset_id: string;
@@ -111,6 +125,9 @@ export interface SettingsViewState {
   visionEngine: SettingsVisionEngineStatus | null;
   visionDownloading: boolean;
   visionDownloadError: string | null;
+  faceEngine: SettingsFaceEngineStatus | null;
+  faceDownloading: boolean;
+  faceDownloadError: string | null;
   facesEnabled: boolean;
   llm: SettingsLlmConfig;
   ocr: SettingsOcrDetection[];
@@ -147,6 +164,9 @@ export const settingsView = $state<SettingsViewState>({
   visionEngine: null,
   visionDownloading: false,
   visionDownloadError: null,
+  faceEngine: null,
+  faceDownloading: false,
+  faceDownloadError: null,
   facesEnabled: false,
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
   ocr: [],

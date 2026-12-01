@@ -380,30 +380,38 @@
 
     <div class="settings-status-row" style="align-items:flex-start;">
       <div class="min-w-0">
-        <div class="check-title">AI OCR &amp; Watermark Engine</div>
-        <div class="check-sub">Cross-platform native Rust AI OCR (PP-OCRv6, 50+ languages, no Python required)</div>
+        <div class="check-title">OCR &amp; Watermark Engine</div>
+        <div class="check-sub">Choose native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics</div>
         {#if settingsView.ocrEngine}
-          <div class="inline-row" style="gap:6px;margin-top:6px;flex-wrap:wrap;">
-            <select
-              class="compact-sel"
-              aria-label="OCR Engine Mode"
-              value={settingsView.ocrEngine.mode}
-              onchange={(event) => emit('ms-settings-ocr-mode', { mode: event.currentTarget.value })}
-            >
-              <option value="auto">Auto (Prefer Native Rust AI)</option>
-              <option value="rust_ai">Native Rust AI (PP-OCRv6)</option>
-              <option value="python_rapidocr">Python RapidOCR</option>
-              <option value="heuristic_only">Heuristic Only (Corner Overlay)</option>
-            </select>
-            {#if !settingsView.ocrEngine.rust_models_ready}
+          {@const ocrIsAi = settingsView.ocrEngine.mode !== 'heuristic_only'}
+          <div class="inline-row" style="gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
+            <div class="mode-switcher settings-seg" role="group" aria-label="OCR Engine Method">
               <button
-                class="btn btn-primary btn-sm"
                 type="button"
-                disabled={settingsView.ocrDownloading}
-                onclick={() => emit('ms-settings-ocr-download')}
-              >{settingsView.ocrDownloading ? 'Downloading PP-OCRv6…' : 'Download AI OCR Models'}</button>
-            {:else}
-              <span class="muted mono" style="font-size:11px;">PP-OCRv6 ready ({formatBytes(settingsView.ocrEngine.rust_models_bytes)})</span>
+                class="tab-mode-btn"
+                class:active={ocrIsAi}
+                aria-pressed={ocrIsAi}
+                onclick={() => emit('ms-settings-ocr-mode', { mode: 'rust_ai' })}
+              >AI (PP-OCRv6)</button>
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={!ocrIsAi}
+                aria-pressed={!ocrIsAi}
+                onclick={() => emit('ms-settings-ocr-mode', { mode: 'heuristic_only' })}
+              >Classical</button>
+            </div>
+            {#if ocrIsAi}
+              {#if !settingsView.ocrEngine.rust_models_ready}
+                <button
+                  class="btn btn-primary btn-sm"
+                  type="button"
+                  disabled={settingsView.ocrDownloading}
+                  onclick={() => emit('ms-settings-ocr-download')}
+                >{settingsView.ocrDownloading ? 'Downloading PP-OCRv6…' : 'Download AI OCR Models'}</button>
+              {:else}
+                <span class="muted mono" style="font-size:11px;">PP-OCRv6 ready ({formatBytes(settingsView.ocrEngine.rust_models_bytes)})</span>
+              {/if}
             {/if}
           </div>
           {#if settingsView.ocrDownloadError}
@@ -426,28 +434,37 @@
     <div class="settings-status-row" style="align-items:flex-start;">
       <div class="min-w-0">
         <div class="check-title">Visual Tagging &amp; Similarity Engine</div>
-        <div class="check-sub">Learn-from-Your-Tags visual matching via native Rust SigLIP 2 ONNX (no Python required)</div>
+        <div class="check-sub">Choose native Rust neural embeddings (SigLIP 2 ONNX) or fast zero-download classical color/edge vectors</div>
         {#if settingsView.visionEngine}
-          <div class="inline-row" style="gap:6px;margin-top:6px;flex-wrap:wrap;">
-            <select
-              class="compact-sel"
-              aria-label="Visual Tagging Engine Mode"
-              value={settingsView.visionEngine.mode}
-              onchange={(event) => emit('ms-settings-vision-mode', { mode: event.currentTarget.value })}
-            >
-              <option value="auto">Auto (Use SigLIP 2 if Downloaded)</option>
-              <option value="rust_ai">Native Rust Neural (SigLIP 2 ONNX)</option>
-              <option value="fast_rust">Fast Built-in Vector (No Download)</option>
-            </select>
-            {#if !settingsView.visionEngine.rust_model_ready}
+          {@const visionIsAi = settingsView.visionEngine.mode !== 'fast_rust'}
+          <div class="inline-row" style="gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
+            <div class="mode-switcher settings-seg" role="group" aria-label="Visual Tagging Method">
               <button
-                class="btn btn-primary btn-sm"
                 type="button"
-                disabled={settingsView.visionDownloading}
-                onclick={() => emit('ms-settings-vision-download')}
-              >{settingsView.visionDownloading ? 'Downloading SigLIP 2…' : 'Download Vision Model'}</button>
-            {:else}
-              <span class="muted mono" style="font-size:11px;">SigLIP 2 ready ({formatBytes(settingsView.visionEngine.rust_model_bytes)})</span>
+                class="tab-mode-btn"
+                class:active={visionIsAi}
+                aria-pressed={visionIsAi}
+                onclick={() => emit('ms-settings-vision-mode', { mode: 'rust_ai' })}
+              >AI (SigLIP 2)</button>
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={!visionIsAi}
+                aria-pressed={!visionIsAi}
+                onclick={() => emit('ms-settings-vision-mode', { mode: 'fast_rust' })}
+              >Classical</button>
+            </div>
+            {#if visionIsAi}
+              {#if !settingsView.visionEngine.rust_model_ready}
+                <button
+                  class="btn btn-primary btn-sm"
+                  type="button"
+                  disabled={settingsView.visionDownloading}
+                  onclick={() => emit('ms-settings-vision-download')}
+                >{settingsView.visionDownloading ? 'Downloading SigLIP 2…' : 'Download Vision Model'}</button>
+              {:else}
+                <span class="muted mono" style="font-size:11px;">SigLIP 2 ready ({formatBytes(settingsView.visionEngine.rust_model_bytes)})</span>
+              {/if}
             {/if}
           </div>
           {#if settingsView.visionDownloadError}
@@ -461,6 +478,82 @@
             class="badge"
             class:badge-ok={settingsView.visionEngine.active_engine === 'rust_ai'}
           >{settingsView.visionEngine.active_engine_label}</span>
+        {:else}
+          <span class="badge">Checking…</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="settings-status-row" style="align-items:flex-start;">
+      <div class="min-w-0">
+        <div class="check-title">Face Grouping Engine</div>
+        <div class="check-sub">Choose native Rust neural face networks (YuNet 5-point alignment + MobileFaceNet or ArcFace) or classical heuristics</div>
+        {#if settingsView.faceEngine}
+          {@const faceIsAi = settingsView.faceEngine.mode !== 'classical'}
+          {@const faceIsQuality = settingsView.faceEngine.mode === 'ai_quality'}
+          {@const selectedReady = faceIsQuality ? settingsView.faceEngine.quality_models_ready : settingsView.faceEngine.fast_models_ready}
+          {@const selectedBytes = faceIsQuality ? settingsView.faceEngine.quality_models_bytes : settingsView.faceEngine.fast_models_bytes}
+          <div class="inline-row" style="gap:8px;margin-top:6px;flex-wrap:wrap;align-items:center;">
+            <div class="mode-switcher settings-seg" role="group" aria-label="Face Grouping Method">
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={faceIsAi}
+                aria-pressed={faceIsAi}
+                onclick={() => emit('ms-settings-face-mode', { mode: faceIsQuality ? 'ai_quality' : 'ai_fast' })}
+              >AI</button>
+              <button
+                type="button"
+                class="tab-mode-btn"
+                class:active={!faceIsAi}
+                aria-pressed={!faceIsAi}
+                onclick={() => emit('ms-settings-face-mode', { mode: 'classical' })}
+              >Classical</button>
+            </div>
+            {#if faceIsAi}
+              <div class="mode-switcher settings-seg" role="group" aria-label="Face AI Model Tier">
+                <button
+                  type="button"
+                  class="tab-mode-btn"
+                  class:active={!faceIsQuality}
+                  aria-pressed={!faceIsQuality}
+                  title="YuNet detector + MobileFaceNet 512-dim recognizer (~14 MB)"
+                  onclick={() => emit('ms-settings-face-mode', { mode: 'ai_fast' })}
+                >Fast (YuNet + MobileFaceNet)</button>
+                <button
+                  type="button"
+                  class="tab-mode-btn"
+                  class:active={faceIsQuality}
+                  aria-pressed={faceIsQuality}
+                  title="YuNet detector + ArcFace ResNet-50 512-dim recognizer (~175 MB)"
+                  onclick={() => emit('ms-settings-face-mode', { mode: 'ai_quality' })}
+                >Best Quality (YuNet + ArcFace)</button>
+              </div>
+              {#if !selectedReady}
+                <button
+                  class="btn btn-primary btn-sm"
+                  type="button"
+                  disabled={settingsView.faceDownloading}
+                  onclick={() => emit('ms-settings-face-download', { profile: settingsView.faceEngine?.mode })}
+                >{settingsView.faceDownloading
+                  ? (faceIsQuality ? 'Downloading ArcFace…' : 'Downloading MobileFaceNet…')
+                  : (faceIsQuality ? 'Download ArcFace Models' : 'Download Fast Face Models')}</button>
+              {:else}
+                <span class="muted mono" style="font-size:11px;">{faceIsQuality ? 'YuNet + ArcFace' : 'YuNet + MobileFaceNet'} ready ({formatBytes(selectedBytes)})</span>
+              {/if}
+            {/if}
+          </div>
+          {#if settingsView.faceDownloadError}
+            <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.faceDownloadError}</div>
+          {/if}
+        {/if}
+      </div>
+      <div class="settings-status-right">
+        {#if settingsView.faceEngine}
+          <span
+            class="badge"
+            class:badge-ok={settingsView.faceEngine.active_engine === 'ai_fast' || settingsView.faceEngine.active_engine === 'ai_quality'}
+          >{settingsView.faceEngine.active_engine_label}</span>
         {:else}
           <span class="badge">Checking…</span>
         {/if}

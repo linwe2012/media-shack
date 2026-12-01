@@ -17,15 +17,16 @@ use crate::integrity::{
     list_integrity_history, verify_file_integrity, IntegrityCheckRecord,
 };
 use crate::intelligence::{
-    dismiss_tag_suggestion, download_ppocrv6_models, download_vision_model,
+    dismiss_tag_suggestion, download_face_models, download_ppocrv6_models, download_vision_model,
     exclude_face_observation, generate_llm_organization_proposal, get_creator_aliases,
-    get_llm_config, get_ocr_engine_status, get_vision_engine_status, index_semantic_embeddings,
-    is_face_grouping_enabled, label_face_group, list_face_groups, list_face_observations,
-    list_ocr_detections, merge_face_groups, purge_all_biometric_data, review_ocr_detections_batch,
-    run_face_grouping_for_files, run_ocr_and_watermark_analysis, save_creator_alias,
-    save_llm_config, semantic_media_search, set_face_grouping_enabled, set_ocr_engine_mode,
-    set_vision_engine_mode, split_face_observation, suggest_tags_from_user_history,
-    FaceGroupRecord, FaceObservationRecord, LlmConfig, LlmOrganizationProposal, OcrDetectionRecord,
+    get_face_engine_status, get_llm_config, get_ocr_engine_status, get_vision_engine_status,
+    index_semantic_embeddings, is_face_grouping_enabled, label_face_group, list_face_groups,
+    list_face_observations, list_ocr_detections, merge_face_groups, purge_all_biometric_data,
+    review_ocr_detections_batch, run_face_grouping_for_files, run_ocr_and_watermark_analysis,
+    save_creator_alias, save_llm_config, semantic_media_search, set_face_engine_mode,
+    set_face_grouping_enabled, set_ocr_engine_mode, set_vision_engine_mode,
+    split_face_observation, suggest_tags_from_user_history, FaceEngineStatus, FaceGroupRecord,
+    FaceObservationRecord, LlmConfig, LlmOrganizationProposal, OcrDetectionRecord,
     OcrEngineStatus, SemanticSearchHit, TagSuggestionRecord, VisionEngineStatus,
 };
 use crate::metadata_interop::{
@@ -1221,6 +1222,38 @@ pub fn faces_get_enabled(state: State<'_, AppState>) -> Result<bool, String> {
 #[tauri::command]
 pub fn faces_set_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     set_face_grouping_enabled(&state.scheduler.db, enabled)
+}
+
+#[tauri::command]
+pub async fn faces_get_engine_status(
+    state: State<'_, AppState>,
+) -> Result<FaceEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || get_face_engine_status(&db))
+        .await
+        .map_err(|e| format!("faces_get_engine_status task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn faces_set_engine_mode(
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<FaceEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || set_face_engine_mode(&db, &mode))
+        .await
+        .map_err(|e| format!("faces_set_engine_mode task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn faces_download_models(
+    state: State<'_, AppState>,
+    profile: Option<String>,
+) -> Result<FaceEngineStatus, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || download_face_models(&db, profile.as_deref()))
+        .await
+        .map_err(|e| format!("faces_download_models task failed: {e}"))?
 }
 
 #[tauri::command]

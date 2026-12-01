@@ -26,7 +26,9 @@ import type { AppSnapshot } from './app-domain';
 import {
   settingsView as settingsRune,
   updateSettingsView,
+  type FaceEngineMode,
   type OcrEngineMode,
+  type SettingsFaceEngineStatus,
   type SettingsLlmConfig,
   type SettingsOcrDetection,
   type SettingsOcrEngineStatus,
@@ -1928,10 +1930,11 @@ export function startPlatform() {
   }
 
   async function refreshSettingsView() {
-    const [tools, ocrEngine, visionEngine, faceEnabled, llm, ocr, aliases] = await Promise.all([
+    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
+      invoke<SettingsFaceEngineStatus>("faces_get_engine_status").catch(() => null),
       invoke<boolean>("faces_get_enabled"),
       invoke<SettingsLlmConfig>("llm_get_config"),
       invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
@@ -1941,6 +1944,7 @@ export function startPlatform() {
       tools,
       ocrEngine,
       visionEngine,
+      faceEngine,
       facesEnabled: faceEnabled,
       llm,
       ocr,
@@ -2091,6 +2095,30 @@ export function startPlatform() {
       window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { downloading: false, error: String(err) } }));
     }
   });
+  window.addEventListener("ms-settings-face-mode", async (event) => {
+    const { mode } = (event as CustomEvent<{ mode: FaceEngineMode }>).detail;
+    try {
+      const faceEngine = await invoke<SettingsFaceEngineStatus>("faces_set_engine_mode", { mode });
+      updateSettingsView({ faceEngine, faceDownloadError: null });
+      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine } }));
+    } catch (err) {
+      updateSettingsView({ faceDownloadError: String(err) });
+    }
+  });
+  window.addEventListener("ms-settings-face-download", async (event) => {
+    if (settingsRune.faceDownloading) return;
+    const profile = (event as CustomEvent<{ profile?: string }>).detail?.profile ?? settingsRune.faceEngine?.mode ?? null;
+    updateSettingsView({ faceDownloading: true, faceDownloadError: null });
+    window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { downloading: true } }));
+    try {
+      const faceEngine = await invoke<SettingsFaceEngineStatus>("faces_download_models", { profile });
+      updateSettingsView({ faceEngine, faceDownloading: false, faceDownloadError: null });
+      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine, downloading: false } }));
+    } catch (err) {
+      updateSettingsView({ faceDownloading: false, faceDownloadError: String(err) });
+      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { downloading: false, error: String(err) } }));
+    }
+  });
 
   // Listen to backend catalog/tasks/duplicates events
   event.listen("catalog_changed", () => { if (state.currentView === "transcode" && state.activeOrgTool === "library") refreshLibrary(); });
@@ -2131,6 +2159,12 @@ export function startPlatform() {
     .then((visionEngine) => {
       updateSettingsView({ visionEngine });
       window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine } }));
+    })
+    .catch(() => {});
+  invoke<SettingsFaceEngineStatus>("faces_get_engine_status")
+    .then((faceEngine) => {
+      updateSettingsView({ faceEngine });
+      window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine } }));
     })
     .catch(() => {});
   invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools")

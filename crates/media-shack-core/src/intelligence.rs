@@ -2124,6 +2124,560 @@ pub fn semantic_media_search(
 // 10. Optional Local Anonymous Face Grouping (Opt-in + Biometric Purge)
 // ============================================================================
 
+pub const FACE_MODE_AI_FAST: &str = "ai_fast";
+pub const FACE_MODE_AI_QUALITY: &str = "ai_quality";
+pub const FACE_MODE_CLASSICAL: &str = "classical";
+
+const YUNET_MODEL_REPO: &str = "opencv/face_detection_yunet";
+const YUNET_MODEL_FILE: &str = "face_detection_yunet_2023mar.onnx";
+const YUNET_LOCAL_FILE: &str = "yunet_2023mar.onnx";
+
+const FACE_FAST_REC_REPO: &str = "WePrompt/buffalo_sc";
+const FACE_FAST_REC_FILE: &str = "w600k_mbf.onnx";
+const FACE_FAST_REC_LOCAL: &str = "w600k_mbf.onnx";
+
+const FACE_QUALITY_REC_REPO: &str = "maze/faceX";
+const FACE_QUALITY_REC_FILE: &str = "w600k_r50.onnx";
+const FACE_QUALITY_REC_LOCAL: &str = "w600k_r50.onnx";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceEngineStatus {
+    pub mode: String,                // ai_fast | ai_quality | classical
+    pub active_engine: String,       // ai_fast | ai_quality | classical
+    pub active_engine_label: String, // Human-readable label
+    pub detector_ready: bool,
+    pub fast_models_ready: bool,
+    pub fast_models_bytes: u64,
+    pub quality_models_ready: bool,
+    pub quality_models_bytes: u64,
+    pub models_dir: String,
+}
+
+static RUST_YUNET_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> = OnceLock::new();
+static RUST_FACE_REC_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> =
+    OnceLock::new();
+
+pub fn face_models_dir(db: &Database) -> PathBuf {
+    db.app_data_dir.join("models").join("faces")
+}
+
+fn is_file_ready_with_min_bytes(path: &Path, min_bytes: u64) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() >= min_bytes)
+        .unwrap_or(false)
+}
+
+fn file_size_or_zero(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+pub fn get_face_engine_mode(db: &Database) -> Result<String, String> {
+    let raw = db
+        .get_setting::<String>("face_engine_mode")?
+        .unwrap_or_else(|| FACE_MODE_AI_FAST.to_string());
+    match raw.as_str() {
+        FACE_MODE_AI_FAST | FACE_MODE_AI_QUALITY | FACE_MODE_CLASSICAL => Ok(raw),
+        _ => Ok(FACE_MODE_AI_FAST.to_string()),
+    }
+}
+
+pub fn set_face_engine_mode(db: &Database, mode: &str) -> Result<FaceEngineStatus, String> {
+    let normalized = match mode.trim() {
+        FACE_MODE_AI_FAST => FACE_MODE_AI_FAST,
+        FACE_MODE_AI_QUALITY => FACE_MODE_AI_QUALITY,
+        FACE_MODE_CLASSICAL => FACE_MODE_CLASSICAL,
+        other => return Err(format!("Unsupported face engine mode: {other}")),
+    };
+    db.set_setting("face_engine_mode", &normalized.to_string())?;
+    get_face_engine_status(db)
+}
+
+pub fn get_face_engine_status(db: &Database) -> Result<FaceEngineStatus, String> {
+    let mode = get_face_engine_mode(db)?;
+    let dir = face_models_dir(db);
+    let det_path = dir.join(YUNET_LOCAL_FILE);
+    let fast_path = dir.join(FACE_FAST_REC_LOCAL);
+    let quality_path = dir.join(FACE_QUALITY_REC_LOCAL);
+
+    let det_ready = is_file_ready_with_min_bytes(&det_path, 50_000);
+    let fast_rec_ready = is_file_ready_with_min_bytes(&fast_path, 1_000_000);
+    let quality_rec_ready = is_file_ready_with_min_bytes(&quality_path, 10_000_000);
+
+    let fast_models_ready = det_ready && fast_rec_ready;
+    let quality_models_ready = det_ready && quality_rec_ready;
+    let det_bytes = file_size_or_zero(&det_path);
+    let fast_models_bytes = det_bytes + file_size_or_zero(&fast_path);
+    let quality_models_bytes = det_bytes + file_size_or_zero(&quality_path);
+
+    let (active_engine, active_engine_label) = match mode.as_str() {
+        FACE_MODE_AI_QUALITY => {
+            if quality_models_ready {
+                (
+                    FACE_MODE_AI_QUALITY.to_string(),
+                    "AI Best Quality (YuNet + ArcFace)".to_string(),
+                )
+            } else {
+                (
+                    FACE_MODE_CLASSICAL.to_string(),
+                    "YuNet + ArcFace (models not downloaded)".to_string(),
+                )
+            }
+        }
+        FACE_MODE_AI_FAST => {
+            if fast_models_ready {
+                (
+                    FACE_MODE_AI_FAST.to_string(),
+                    "AI Fast (YuNet + MobileFaceNet)".to_string(),
+                )
+            } else {
+                (
+                    FACE_MODE_CLASSICAL.to_string(),
+                    "YuNet + MobileFaceNet (models not downloaded)".to_string(),
+                )
+            }
+        }
+        _ => (
+            FACE_MODE_CLASSICAL.to_string(),
+            "Classical (Heuristic / Haar)".to_string(),
+        ),
+    };
+
+    Ok(FaceEngineStatus {
+        mode,
+        active_engine,
+        active_engine_label,
+        detector_ready: det_ready,
+        fast_models_ready,
+        fast_models_bytes,
+        quality_models_ready,
+        quality_models_bytes,
+        models_dir: dir.to_string_lossy().to_string(),
+    })
+}
+
+fn download_hf_onnx_file(
+    repo: &str,
+    remote_path: &str,
+    dest: &Path,
+    min_bytes: u64,
+    label: &str,
+) -> Result<(), String> {
+    if is_file_ready_with_min_bytes(dest, min_bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create face model directory: {e}"))?;
+    }
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{remote_path}");
+    let part = dest.with_extension("part");
+    let resp = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(300))
+        .call()
+        .map_err(|e| format!("Failed to download {label}: {e}"))?;
+    let mut reader = resp.into_reader();
+    {
+        let mut file = std::fs::File::create(&part)
+            .map_err(|e| format!("Failed to create temp model file for {label}: {e}"))?;
+        let written = std::io::copy(&mut reader, &mut file)
+            .map_err(|e| format!("Failed to write {label}: {e}"))?;
+        if written < min_bytes {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("Downloaded {label} was unexpectedly small ({written} bytes)."));
+        }
+    }
+    std::fs::rename(&part, dest)
+        .map_err(|e| format!("Failed to finalize model file for {label}: {e}"))?;
+    Ok(())
+}
+
+pub fn download_face_models(
+    db: &Database,
+    profile: Option<&str>,
+) -> Result<FaceEngineStatus, String> {
+    let dir = face_models_dir(db);
+    let target_profile = match profile.map(str::trim) {
+        Some(FACE_MODE_AI_QUALITY) => FACE_MODE_AI_QUALITY,
+        Some(FACE_MODE_AI_FAST) => FACE_MODE_AI_FAST,
+        _ => match get_face_engine_mode(db)?.as_str() {
+            FACE_MODE_AI_QUALITY => FACE_MODE_AI_QUALITY,
+            _ => FACE_MODE_AI_FAST,
+        },
+    };
+
+    download_hf_onnx_file(
+        YUNET_MODEL_REPO,
+        YUNET_MODEL_FILE,
+        &dir.join(YUNET_LOCAL_FILE),
+        50_000,
+        "YuNet face detector",
+    )?;
+
+    if target_profile == FACE_MODE_AI_QUALITY {
+        download_hf_onnx_file(
+            FACE_QUALITY_REC_REPO,
+            FACE_QUALITY_REC_FILE,
+            &dir.join(FACE_QUALITY_REC_LOCAL),
+            10_000_000,
+            "ArcFace ResNet-50 recognizer",
+        )?;
+    } else {
+        download_hf_onnx_file(
+            FACE_FAST_REC_REPO,
+            FACE_FAST_REC_FILE,
+            &dir.join(FACE_FAST_REC_LOCAL),
+            1_000_000,
+            "MobileFaceNet recognizer",
+        )?;
+    }
+
+    if let Some(lock) = RUST_YUNET_MODEL.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+    if let Some(lock) = RUST_FACE_REC_MODEL.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+
+    get_face_engine_status(db)
+}
+
+fn get_or_init_yunet_model(model_path: &Path) -> Result<VisionTractRunnable, String> {
+    use tract_onnx::prelude::*;
+
+    let lock = RUST_YUNET_MODEL.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock
+            .lock()
+            .map_err(|e| format!("YuNet model lock poisoned: {e}"))?;
+        if let Some((ref cached_path, ref plan)) = *guard {
+            if cached_path == model_path {
+                return Ok(Arc::clone(plan));
+            }
+        }
+    }
+
+    let plan = tract_onnx::onnx()
+        .model_for_path(model_path)
+        .map_err(|e| format!("Failed to parse YuNet ONNX model: {e}"))?
+        .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 640, 640]))
+        .map_err(|e| format!("Failed to bind YuNet input shape: {e}"))?
+        .into_optimized()
+        .map_err(|e| format!("Failed to optimize YuNet model: {e}"))?
+        .into_runnable()
+        .map_err(|e| format!("Failed to build runnable YuNet plan: {e}"))?;
+
+    let mut guard = lock
+        .lock()
+        .map_err(|e| format!("YuNet model lock poisoned: {e}"))?;
+    *guard = Some((model_path.to_path_buf(), Arc::clone(&plan)));
+    Ok(plan)
+}
+
+fn get_or_init_face_rec_model(model_path: &Path) -> Result<VisionTractRunnable, String> {
+    use tract_onnx::prelude::*;
+
+    let lock = RUST_FACE_REC_MODEL.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock
+            .lock()
+            .map_err(|e| format!("Face recognizer lock poisoned: {e}"))?;
+        if let Some((ref cached_path, ref plan)) = *guard {
+            if cached_path == model_path {
+                return Ok(Arc::clone(plan));
+            }
+        }
+    }
+
+    let plan = tract_onnx::onnx()
+        .model_for_path(model_path)
+        .map_err(|e| format!("Failed to parse face recognition ONNX model: {e}"))?
+        .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 112, 112]))
+        .map_err(|e| format!("Failed to bind face recognition input shape: {e}"))?
+        .into_optimized()
+        .map_err(|e| format!("Failed to optimize face recognition model: {e}"))?
+        .into_runnable()
+        .map_err(|e| format!("Failed to build runnable face recognition plan: {e}"))?;
+
+    let mut guard = lock
+        .lock()
+        .map_err(|e| format!("Face recognizer lock poisoned: {e}"))?;
+    *guard = Some((model_path.to_path_buf(), Arc::clone(&plan)));
+    Ok(plan)
+}
+
+#[derive(Debug, Clone)]
+struct DetectedFaceBox {
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    score: f32,
+    landmarks: [(f32, f32); 5],
+}
+
+fn box_iou(a: &DetectedFaceBox, b: &DetectedFaceBox) -> f32 {
+    let ix1 = a.x1.max(b.x1);
+    let iy1 = a.y1.max(b.y1);
+    let ix2 = a.x2.min(b.x2);
+    let iy2 = a.y2.min(b.y2);
+    let iw = (ix2 - ix1).max(0.0);
+    let ih = (iy2 - iy1).max(0.0);
+    let inter = iw * ih;
+    let area_a = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
+    let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
+    let union = area_a + area_b - inter;
+    if union > 1e-6 { inter / union } else { 0.0 }
+}
+
+fn nms_face_boxes(mut boxes: Vec<DetectedFaceBox>, iou_thresh: f32, max_keep: usize) -> Vec<DetectedFaceBox> {
+    boxes.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept = Vec::new();
+    for cand in boxes {
+        if kept.iter().all(|k| box_iou(k, &cand) < iou_thresh) {
+            kept.push(cand);
+            if kept.len() >= max_keep {
+                break;
+            }
+        }
+    }
+    kept
+}
+
+fn detect_faces_with_yunet(
+    plan: &VisionTractRunnable,
+    img: &image::DynamicImage,
+) -> Result<Vec<DetectedFaceBox>, String> {
+    use tract_onnx::prelude::*;
+
+    let (orig_w, orig_h) = img.dimensions();
+    if orig_w < 24 || orig_h < 24 {
+        return Ok(Vec::new());
+    }
+
+    const INPUT_SIZE: usize = 640;
+    let scale = (INPUT_SIZE as f32 / orig_w as f32).min(INPUT_SIZE as f32 / orig_h as f32);
+    let resized_w = ((orig_w as f32 * scale).round() as u32).clamp(1, INPUT_SIZE as u32);
+    let resized_h = ((orig_h as f32 * scale).round() as u32).clamp(1, INPUT_SIZE as u32);
+    let rgb = img
+        .resize_exact(resized_w, resized_h, image::imageops::FilterType::Triangle)
+        .to_rgb8();
+
+    // YuNet expects NCHW [1, 3, 640, 640] BGR float32 in [0, 255] with zero-padding on right/bottom.
+    let plane = INPUT_SIZE * INPUT_SIZE;
+    let mut data = vec![0.0f32; 3 * plane];
+    for y in 0..resized_h as usize {
+        for x in 0..resized_w as usize {
+            let p = rgb.get_pixel(x as u32, y as u32).0;
+            let idx = y * INPUT_SIZE + x;
+            data[idx] = p[2] as f32;             // B
+            data[plane + idx] = p[1] as f32;     // G
+            data[2 * plane + idx] = p[0] as f32; // R
+        }
+    }
+
+    let tensor = Tensor::from_shape(&[1, 3, INPUT_SIZE, INPUT_SIZE], &data)
+        .map_err(|e| format!("Failed to create YuNet input tensor: {e}"))?;
+    let outputs = plan
+        .run(tvec!(tensor.into()))
+        .map_err(|e| format!("YuNet inference failed: {e}"))?;
+    if outputs.len() < 12 {
+        return Err(format!("Unexpected YuNet output count: {}", outputs.len()));
+    }
+
+    let strides: [usize; 3] = [8, 16, 32];
+    let mut candidates = Vec::new();
+
+    for (s_idx, &stride) in strides.iter().enumerate() {
+        let cols = INPUT_SIZE / stride;
+        let rows = INPUT_SIZE / stride;
+        let cls_v = outputs[s_idx]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| format!("YuNet cls output error: {e}"))?;
+        let obj_v = outputs[s_idx + 3]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| format!("YuNet obj output error: {e}"))?;
+        let bbox_v = outputs[s_idx + 6]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| format!("YuNet bbox output error: {e}"))?;
+        let kps_v = outputs[s_idx + 9]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| format!("YuNet kps output error: {e}"))?;
+
+        let cls_s = cls_v.as_slice().unwrap_or(&[]);
+        let obj_s = obj_v.as_slice().unwrap_or(&[]);
+        let bbox_s = bbox_v.as_slice().unwrap_or(&[]);
+        let kps_s = kps_v.as_slice().unwrap_or(&[]);
+        let stride_f = stride as f32;
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if idx >= cls_s.len()
+                    || idx >= obj_s.len()
+                    || idx * 4 + 3 >= bbox_s.len()
+                    || idx * 10 + 9 >= kps_s.len()
+                {
+                    continue;
+                }
+                let cls = cls_s[idx].clamp(0.0, 1.0);
+                let obj = obj_s[idx].clamp(0.0, 1.0);
+                let score = (cls * obj).sqrt();
+                if score < 0.60 {
+                    continue;
+                }
+
+                let cx = (c as f32 + bbox_s[idx * 4]) * stride_f;
+                let cy = (r as f32 + bbox_s[idx * 4 + 1]) * stride_f;
+                let bw = bbox_s[idx * 4 + 2].exp() * stride_f;
+                let bh = bbox_s[idx * 4 + 3].exp() * stride_f;
+
+                let x1 = ((cx - bw * 0.5) / scale).clamp(0.0, orig_w as f32);
+                let y1 = ((cy - bh * 0.5) / scale).clamp(0.0, orig_h as f32);
+                let x2 = ((cx + bw * 0.5) / scale).clamp(0.0, orig_w as f32);
+                let y2 = ((cy + bh * 0.5) / scale).clamp(0.0, orig_h as f32);
+                if (x2 - x1) < 20.0 || (y2 - y1) < 20.0 {
+                    continue;
+                }
+
+                let mut landmarks = [(0.0f32, 0.0f32); 5];
+                for k in 0..5 {
+                    let lx = (c as f32 + kps_s[idx * 10 + 2 * k]) * stride_f / scale;
+                    let ly = (r as f32 + kps_s[idx * 10 + 2 * k + 1]) * stride_f / scale;
+                    landmarks[k] = (lx.clamp(0.0, orig_w as f32), ly.clamp(0.0, orig_h as f32));
+                }
+
+                candidates.push(DetectedFaceBox {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    score,
+                    landmarks,
+                });
+            }
+        }
+    }
+
+    Ok(nms_face_boxes(candidates, 0.30, 12))
+}
+
+/// Align a detected face to the standard 112x112 ArcFace template via a 5-point 2D similarity transform.
+fn align_face_112x112(img: &image::RgbImage, src_landmarks: &[(f32, f32); 5]) -> image::RgbImage {
+    const ARCFACE_DST: [(f32, f32); 5] = [
+        (38.2946, 51.6963),
+        (73.5318, 51.5014),
+        (56.0252, 71.7366),
+        (41.5493, 92.3655),
+        (70.7299, 92.2041),
+    ];
+
+    let (mut dx_m, mut dy_m, mut sx_m, mut sy_m) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for i in 0..5 {
+        dx_m += ARCFACE_DST[i].0;
+        dy_m += ARCFACE_DST[i].1;
+        sx_m += src_landmarks[i].0;
+        sy_m += src_landmarks[i].1;
+    }
+    dx_m /= 5.0;
+    dy_m /= 5.0;
+    sx_m /= 5.0;
+    sy_m /= 5.0;
+
+    let (mut denom, mut num_a, mut num_b) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..5 {
+        let ux = ARCFACE_DST[i].0 - dx_m;
+        let uy = ARCFACE_DST[i].1 - dy_m;
+        let vx = src_landmarks[i].0 - sx_m;
+        let vy = src_landmarks[i].1 - sy_m;
+        denom += ux * ux + uy * uy;
+        num_a += ux * vx + uy * vy;
+        num_b += ux * vy - uy * vx;
+    }
+    let (a, b, tx, ty) = if denom > 1e-6 {
+        let a = num_a / denom;
+        let b = num_b / denom;
+        (a, b, sx_m - (a * dx_m - b * dy_m), sy_m - (b * dx_m + a * dy_m))
+    } else {
+        (1.0, 0.0, 0.0, 0.0)
+    };
+
+    let (w, h) = img.dimensions();
+    let max_x = w.saturating_sub(1) as i32;
+    let max_y = h.saturating_sub(1) as i32;
+    let mut out = image::RgbImage::new(112, 112);
+
+    for dy in 0..112u32 {
+        for dx in 0..112u32 {
+            let sx = a * (dx as f32) - b * (dy as f32) + tx;
+            let sy = b * (dx as f32) + a * (dy as f32) + ty;
+            let x0 = sx.floor() as i32;
+            let y0 = sy.floor() as i32;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+
+            let sample = |xx: i32, yy: i32| -> [f32; 3] {
+                let cx = xx.clamp(0, max_x) as u32;
+                let cy = yy.clamp(0, max_y) as u32;
+                let p = img.get_pixel(cx, cy).0;
+                [p[0] as f32, p[1] as f32, p[2] as f32]
+            };
+
+            let p00 = sample(x0, y0);
+            let p10 = sample(x0 + 1, y0);
+            let p01 = sample(x0, y0 + 1);
+            let p11 = sample(x0 + 1, y0 + 1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let mut px = [0u8; 3];
+            for c in 0..3 {
+                let val = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+                px[c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+            out.put_pixel(dx, dy, image::Rgb(px));
+        }
+    }
+    out
+}
+
+fn encode_aligned_face_512(
+    plan: &VisionTractRunnable,
+    aligned_rgb: &image::RgbImage,
+) -> Result<Vec<f32>, String> {
+    use tract_onnx::prelude::*;
+
+    let plane = 112 * 112;
+    let mut data = vec![0.0f32; 3 * plane];
+    for y in 0..112usize {
+        for x in 0..112usize {
+            let p = aligned_rgb.get_pixel(x as u32, y as u32).0;
+            let idx = y * 112 + x;
+            // InsightFace ArcFace / MobileFaceNet RGB normalization: (x - 127.5) / 127.5
+            data[idx] = (p[0] as f32 - 127.5) / 127.5;
+            data[plane + idx] = (p[1] as f32 - 127.5) / 127.5;
+            data[2 * plane + idx] = (p[2] as f32 - 127.5) / 127.5;
+        }
+    }
+    let tensor = Tensor::from_shape(&[1, 3, 112, 112], &data)
+        .map_err(|e| format!("Failed to create face tensor: {e}"))?;
+    let outputs = plan
+        .run(tvec!(tensor.into()))
+        .map_err(|e| format!("Face recognition inference failed: {e}"))?;
+    let chosen = outputs
+        .first()
+        .ok_or_else(|| "Face recognition model produced no output tensors.".to_string())?;
+    let view = chosen
+        .to_plain_array_view::<f32>()
+        .map_err(|e| format!("Unexpected face recognition output dtype: {e}"))?;
+    Ok(l2_normalize(view.iter().copied().collect()))
+}
+
 pub fn is_face_grouping_enabled(db: &Database) -> Result<bool, String> {
     Ok(db.get_setting::<bool>("face_grouping_enabled")?.unwrap_or(false))
 }
@@ -2141,6 +2695,35 @@ pub fn run_face_grouping_for_files(
         return Err("Face grouping is opt-in and currently disabled in Settings.".to_string());
     }
 
+    let mode = get_face_engine_mode(db)?;
+    let use_ai = mode == FACE_MODE_AI_FAST || mode == FACE_MODE_AI_QUALITY;
+    let (yunet_plan, rec_plan): (Option<VisionTractRunnable>, Option<VisionTractRunnable>) =
+        if use_ai {
+            let dir = face_models_dir(db);
+            let det_path = dir.join(YUNET_LOCAL_FILE);
+            let rec_path = if mode == FACE_MODE_AI_QUALITY {
+                dir.join(FACE_QUALITY_REC_LOCAL)
+            } else {
+                dir.join(FACE_FAST_REC_LOCAL)
+            };
+            let min_rec = if mode == FACE_MODE_AI_QUALITY {
+                10_000_000
+            } else {
+                1_000_000
+            };
+            if !is_file_ready_with_min_bytes(&det_path, 50_000)
+                || !is_file_ready_with_min_bytes(&rec_path, min_rec)
+            {
+                download_face_models(db, Some(&mode))?;
+            }
+            (
+                Some(get_or_init_yunet_model(&det_path)?),
+                Some(get_or_init_face_rec_model(&rec_path)?),
+            )
+        } else {
+            (None, None)
+        };
+
     let crops_dir = db.app_data_dir.join("analysis_cache").join("face_crops");
     let _ = std::fs::create_dir_all(&crops_dir);
     let mut new_observations = 0usize;
@@ -2155,40 +2738,91 @@ pub fn run_face_grouping_for_files(
         )?;
         let frame_paths: Vec<String> = frames.iter().map(|f| f.path.clone()).collect();
 
-        // Optional ML worker face detector; fallback to local center-region portrait/skin-cluster detector
         let mut detections: Vec<(f64, serde_json::Value, Vec<f32>, f64, Option<String>)> = Vec::new();
-        if let Some(res) = try_run_ml_worker("detect_faces", serde_json::json!({ "frames": frame_paths, "crops_dir": crops_dir })) {
-            if let Some(arr) = res.get("faces").and_then(|v| v.as_array()) {
-                for face in arr {
-                    let frame_idx = face.get("frame_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
-                    let bbox = face.get("bbox").cloned().unwrap_or_else(|| serde_json::json!({}));
-                    let conf = face.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.8);
-                    let crop = face.get("crop_path").and_then(|v| v.as_str()).map(str::to_string);
-                    let emb: Vec<f32> = face
-                        .get("embedding")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
-                        .unwrap_or_default();
-                    if !emb.is_empty() && conf >= 0.60 {
-                        detections.push((ts, bbox, l2_normalize(emb), conf, crop));
+        if let (Some(ref det_p), Some(ref rec_p)) = (&yunet_plan, &rec_plan) {
+            for f in &frames {
+                if let Ok(img) = image::open(&f.path) {
+                    if let Ok(faces) = detect_faces_with_yunet(det_p, &img) {
+                        let rgb = img.to_rgb8();
+                        let (iw, ih) = rgb.dimensions();
+                        for face in faces {
+                            let aligned = align_face_112x112(&rgb, &face.landmarks);
+                            let Ok(emb) = encode_aligned_face_512(rec_p, &aligned) else {
+                                continue;
+                            };
+                            if emb.is_empty() {
+                                continue;
+                            }
+                            let x0 = (face.x1.floor() as u32).min(iw.saturating_sub(1));
+                            let y0 = (face.y1.floor() as u32).min(ih.saturating_sub(1));
+                            let bw = ((face.x2 - face.x1).ceil() as u32)
+                                .max(1)
+                                .min(iw.saturating_sub(x0));
+                            let bh = ((face.y2 - face.y1).ceil() as u32)
+                                .max(1)
+                                .min(ih.saturating_sub(y0));
+                            let crop_path = crops_dir.join(format!("face_{}_{}.jpg", fkey, Uuid::new_v4()));
+                            let _ = img.crop_imm(x0, y0, bw, bh).save(&crop_path);
+                            detections.push((
+                                f.timestamp_secs,
+                                serde_json::json!({
+                                    "x": x0,
+                                    "y": y0,
+                                    "w": bw,
+                                    "h": bh,
+                                    "engine": mode,
+                                }),
+                                emb,
+                                f64::from(face.score),
+                                Some(crop_path.to_string_lossy().to_string()),
+                            ));
+                        }
                     }
                 }
             }
         } else {
-            // Conservative pure-Rust skin-tone + upper-center face candidate detector
-            for f in &frames {
-                if let Ok(img) = image::open(&f.path) {
-                    if let Some((bbox, emb, conf, crop_img)) = detect_rust_face_candidate(&img) {
-                        let crop_path = crops_dir.join(format!("face_{}_{}.jpg", fkey, Uuid::new_v4()));
-                        let _ = crop_img.save(&crop_path);
-                        detections.push((
-                            f.timestamp_secs,
-                            bbox,
-                            emb,
-                            conf,
-                            Some(crop_path.to_string_lossy().to_string()),
-                        ));
+            // Classical mode: optional OpenCV Haar worker, falling back to pure-Rust skin-tone detector
+            let mut used_worker = false;
+            if let Some(res) = try_run_ml_worker(
+                "detect_faces",
+                serde_json::json!({ "frames": frame_paths, "crops_dir": crops_dir }),
+            ) {
+                let engine_name = res.get("engine").and_then(|v| v.as_str()).unwrap_or("");
+                if engine_name != "unavailable" {
+                    used_worker = true;
+                    if let Some(arr) = res.get("faces").and_then(|v| v.as_array()) {
+                        for face in arr {
+                            let frame_idx = face.get("frame_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
+                            let bbox = face.get("bbox").cloned().unwrap_or_else(|| serde_json::json!({}));
+                            let conf = face.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.8);
+                            let crop = face.get("crop_path").and_then(|v| v.as_str()).map(str::to_string);
+                            let emb: Vec<f32> = face
+                                .get("embedding")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                                .unwrap_or_default();
+                            if !emb.is_empty() && conf >= 0.60 {
+                                detections.push((ts, bbox, l2_normalize(emb), conf, crop));
+                            }
+                        }
+                    }
+                }
+            }
+            if !used_worker {
+                for f in &frames {
+                    if let Ok(img) = image::open(&f.path) {
+                        if let Some((bbox, emb, conf, crop_img)) = detect_rust_face_candidate(&img) {
+                            let crop_path = crops_dir.join(format!("face_{}_{}.jpg", fkey, Uuid::new_v4()));
+                            let _ = crop_img.save(&crop_path);
+                            detections.push((
+                                f.timestamp_secs,
+                                bbox,
+                                emb,
+                                conf,
+                                Some(crop_path.to_string_lossy().to_string()),
+                            ));
+                        }
                     }
                 }
             }
@@ -2296,6 +2930,7 @@ fn assign_face_to_group(
     drop(stmt);
 
     let mut best_gid: Option<String> = None;
+    let mut best_centroid: Option<Vec<f32>> = None;
     let mut best_sim = 0.0f32;
     for (gid, blob) in groups {
         let centroid = bytes_to_f32_slice(&blob);
@@ -2304,12 +2939,26 @@ fn assign_face_to_group(
             if sim > best_sim {
                 best_sim = sim;
                 best_gid = Some(gid);
+                best_centroid = Some(centroid);
             }
         }
     }
 
-    if best_sim >= 0.86 {
-        if let Some(gid) = best_gid {
+    // 512-dim ArcFace/MobileFaceNet embeddings separate identities well around 0.45 cosine similarity;
+    // 64-dim classical grayscale vectors require a much tighter 0.86 threshold.
+    let match_threshold = if emb.len() >= 256 { 0.45f32 } else { 0.86f32 };
+    if best_sim >= match_threshold {
+        if let (Some(gid), Some(old_c)) = (best_gid, best_centroid) {
+            let blended: Vec<f32> = old_c
+                .iter()
+                .zip(emb.iter())
+                .map(|(a, b)| a * 0.85 + b * 0.15)
+                .collect();
+            let norm_c = l2_normalize(blended);
+            let _ = conn.execute(
+                "UPDATE face_groups SET centroid_blob = ?1, updated_at = ?2 WHERE id = ?3",
+                params![f32_slice_to_bytes(&norm_c), now, gid],
+            );
             return Ok(gid);
         }
     }
@@ -2791,5 +3440,69 @@ mod tests {
             !after.iter().any(|s| s.tag_name == "mood:Neon"),
             "Dismissed tag should stay suppressed"
         );
+    }
+
+    #[test]
+    fn face_engine_mode_persists_and_reports_status() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(tmp.path()).expect("open db");
+        assert_eq!(get_face_engine_mode(&db).unwrap(), FACE_MODE_AI_FAST);
+
+        let q = set_face_engine_mode(&db, FACE_MODE_AI_QUALITY).unwrap();
+        assert_eq!(q.mode, FACE_MODE_AI_QUALITY);
+        assert!(!q.quality_models_ready);
+
+        let c = set_face_engine_mode(&db, FACE_MODE_CLASSICAL).unwrap();
+        assert_eq!(c.mode, FACE_MODE_CLASSICAL);
+        assert_eq!(c.active_engine, FACE_MODE_CLASSICAL);
+    }
+
+    #[test]
+    fn face_alignment_and_nms_preserve_geometry() {
+        let mut src = image::RgbImage::new(112, 112);
+        for y in 0..112u32 {
+            for x in 0..112u32 {
+                src.put_pixel(x, y, image::Rgb([(x * 2) as u8, (y * 2) as u8, 128]));
+            }
+        }
+        let identity_lm = [
+            (38.2946, 51.6963),
+            (73.5318, 51.5014),
+            (56.0252, 71.7366),
+            (41.5493, 92.3655),
+            (70.7299, 92.2041),
+        ];
+        let aligned = align_face_112x112(&src, &identity_lm);
+        assert_eq!(aligned.dimensions(), (112, 112));
+        assert_eq!(aligned.get_pixel(56, 71).0, src.get_pixel(56, 71).0);
+
+        let b1 = DetectedFaceBox {
+            x1: 10.0,
+            y1: 10.0,
+            x2: 60.0,
+            y2: 60.0,
+            score: 0.92,
+            landmarks: identity_lm,
+        };
+        let b2 = DetectedFaceBox {
+            x1: 12.0,
+            y1: 12.0,
+            x2: 62.0,
+            y2: 62.0,
+            score: 0.80,
+            landmarks: identity_lm,
+        };
+        let b3 = DetectedFaceBox {
+            x1: 200.0,
+            y1: 200.0,
+            x2: 260.0,
+            y2: 260.0,
+            score: 0.85,
+            landmarks: identity_lm,
+        };
+        let kept = nms_face_boxes(vec![b2, b1, b3], 0.30, 10);
+        assert_eq!(kept.len(), 2);
+        assert!((kept[0].score - 0.92).abs() < 1e-5);
+        assert!((kept[1].score - 0.85).abs() < 1e-5);
     }
 }

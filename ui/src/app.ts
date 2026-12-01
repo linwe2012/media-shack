@@ -7642,29 +7642,28 @@ export function startApp() {
     let bodyHtml = "";
 
     if (sideTab === "watermarks") {
+      const ocrIsAi = !ocrEng || ocrEng.mode !== "heuristic_only";
+      const visionIsAi = !visionEng || visionEng.mode !== "fast_rust";
       bodyHtml = `
         <div class="setup-card">
           <div class="setup-row-between">
-            <span class="setup-kicker" style="margin:0;">AI OCR Engine (Global)</span>
+            <span class="setup-kicker" style="margin:0;">OCR Engine (Global)</span>
             ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
           </div>
-          <div class="muted" style="font-size:11.5px;margin-top:4px;">Native cross-platform Rust AI OCR (PP-OCRv6, 50+ languages) runs locally without Python. Embedded subtitle HTML/ASS markup is stripped automatically.</div>
-          <label class="field-block" style="margin-top:8px;">
-            <span class="field-label">Engine Mode</span>
-            <select id="side-set-ocr-mode" class="full-input">
-              <option value="auto" ${(!ocrEng || ocrEng.mode === "auto") ? "selected" : ""}>Auto (Prefer Native Rust AI)</option>
-              <option value="rust_ai" ${ocrEng?.mode === "rust_ai" ? "selected" : ""}>Native Rust AI (PP-OCRv6)</option>
-              <option value="python_rapidocr" ${ocrEng?.mode === "python_rapidocr" ? "selected" : ""}>Python RapidOCR</option>
-              <option value="heuristic_only" ${ocrEng?.mode === "heuristic_only" ? "selected" : ""}>Heuristic Only (Corner Overlay)</option>
-            </select>
-          </label>
-          <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
-            ${ocrEng && !ocrEng.rust_models_ready
-              ? `<button type="button" id="side-set-ocr-dl" class="btn btn-sm btn-primary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading PP-OCRv6…" : "Download AI OCR Models"}</button>`
-              : ocrEng?.rust_models_ready
-                ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
-                : ""}
+          <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics.</div>
+          <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="OCR Engine Method">
+            <button type="button" class="tab-mode-btn ${ocrIsAi ? "active" : ""}" data-side-ocr-mode="rust_ai">AI (PP-OCRv6)</button>
+            <button type="button" class="tab-mode-btn ${!ocrIsAi ? "active" : ""}" data-side-ocr-mode="heuristic_only">Classical</button>
           </div>
+          ${ocrIsAi ? `
+            <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+              ${ocrEng && !ocrEng.rust_models_ready
+                ? `<button type="button" id="side-set-ocr-dl" class="btn btn-sm btn-primary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading PP-OCRv6…" : "Download AI OCR Models"}</button>`
+                : ocrEng?.rust_models_ready
+                  ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
+                  : ""}
+            </div>
+          ` : ""}
           ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
         </div>
         <div class="setup-card">
@@ -7672,29 +7671,36 @@ export function startApp() {
             <span class="setup-kicker" style="margin:0;">Visual Tagging Engine (Global)</span>
             ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
           </div>
-          <div class="muted" style="font-size:11.5px;margin-top:4px;">Learns from tags you assign and matches similar videos via native Rust SigLIP 2 ONNX embeddings.</div>
-          <label class="field-block" style="margin-top:8px;">
-            <span class="field-label">Vision Mode</span>
-            <select id="side-set-vision-mode" class="full-input">
-              <option value="auto" ${(!visionEng || visionEng.mode === "auto") ? "selected" : ""}>Auto (Use SigLIP 2 if Downloaded)</option>
-              <option value="rust_ai" ${visionEng?.mode === "rust_ai" ? "selected" : ""}>Native Rust Neural (SigLIP 2 ONNX)</option>
-              <option value="fast_rust" ${visionEng?.mode === "fast_rust" ? "selected" : ""}>Fast Built-in Vector (No Download)</option>
-            </select>
-          </label>
-          <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
-            ${visionEng && !visionEng.rust_model_ready
-              ? `<button type="button" id="side-set-vision-dl" class="btn btn-sm btn-primary" ${settingsView.visionDownloading ? "disabled" : ""}>${settingsView.visionDownloading ? "Downloading SigLIP 2…" : "Download Vision Model"}</button>`
-              : visionEng?.rust_model_ready
-                ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
-                : ""}
+          <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust SigLIP 2 ONNX embeddings or fast zero-download classical vectors.</div>
+          <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Vision Engine Method">
+            <button type="button" class="tab-mode-btn ${visionIsAi ? "active" : ""}" data-side-vision-mode="rust_ai">AI (SigLIP 2)</button>
+            <button type="button" class="tab-mode-btn ${!visionIsAi ? "active" : ""}" data-side-vision-mode="fast_rust">Classical</button>
           </div>
+          ${visionIsAi ? `
+            <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+              ${visionEng && !visionEng.rust_model_ready
+                ? `<button type="button" id="side-set-vision-dl" class="btn btn-sm btn-primary" ${settingsView.visionDownloading ? "disabled" : ""}>${settingsView.visionDownloading ? "Downloading SigLIP 2…" : "Download Vision Model"}</button>`
+                : visionEng?.rust_model_ready
+                  ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
+                  : ""}
+            </div>
+          ` : ""}
           ${settingsView.visionDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.visionDownloadError)}</div>` : ""}
         </div>
       `;
     } else if (sideTab === "faces" || sideTab === "catalog_people") {
+      const faceEng = settingsView.faceEngine;
+      const faceIsAi = !faceEng || faceEng.mode !== "classical";
+      const faceIsQuality = faceEng?.mode === "ai_quality";
+      const faceSelectedReady = faceIsQuality ? Boolean(faceEng?.quality_models_ready) : Boolean(faceEng?.fast_models_ready);
+      const faceSelectedBytes = faceIsQuality ? (faceEng?.quality_models_bytes ?? 0) : (faceEng?.fast_models_bytes ?? 0);
+      const faceAiActive = faceEng?.active_engine === "ai_fast" || faceEng?.active_engine === "ai_quality";
       bodyHtml = `
         <div class="setup-card">
-          <span class="setup-kicker">People &amp; Face Grouping (Global)</span>
+          <div class="setup-row-between">
+            <span class="setup-kicker" style="margin:0;">People &amp; Face Grouping (Global)</span>
+            ${faceEng ? `<span class="badge ${faceAiActive ? "badge-ok" : ""}">${escapeHtml(faceEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+          </div>
           <label class="check-row-card" style="cursor:pointer;margin-top:6px;">
             <div class="min-w-0">
               <div class="check-title" style="font-size:12px;">Anonymous Face Grouping</div>
@@ -7702,6 +7708,24 @@ export function startApp() {
             </div>
             <input type="checkbox" id="side-set-faces-enabled" class="switch-chk" ${settingsView.facesEnabled ? "checked" : ""} />
           </label>
+          <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Face Grouping Method">
+            <button type="button" class="tab-mode-btn ${faceIsAi ? "active" : ""}" data-side-face-mode="${faceIsQuality ? "ai_quality" : "ai_fast"}">AI</button>
+            <button type="button" class="tab-mode-btn ${!faceIsAi ? "active" : ""}" data-side-face-mode="classical">Classical</button>
+          </div>
+          ${faceIsAi ? `
+            <div class="mode-switcher settings-seg" style="margin-top:6px;" role="group" aria-label="Face AI Model Tier">
+              <button type="button" class="tab-mode-btn ${!faceIsQuality ? "active" : ""}" data-side-face-mode="ai_fast">Fast (MobileFaceNet)</button>
+              <button type="button" class="tab-mode-btn ${faceIsQuality ? "active" : ""}" data-side-face-mode="ai_quality">Best (ArcFace)</button>
+            </div>
+            <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+              ${faceEng && !faceSelectedReady
+                ? `<button type="button" id="side-set-face-dl" class="btn btn-sm btn-primary" ${settingsView.faceDownloading ? "disabled" : ""}>${settingsView.faceDownloading ? "Downloading…" : faceIsQuality ? "Download ArcFace Models" : "Download Fast Face Models"}</button>`
+                : faceEng && faceSelectedReady
+                  ? `<span class="muted mono" style="font-size:11px;">${faceIsQuality ? "YuNet + ArcFace" : "YuNet + MobileFaceNet"} ready (${fmtBytes(faceSelectedBytes)})</span>`
+                  : ""}
+            </div>
+          ` : ""}
+          ${settingsView.faceDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.faceDownloadError)}</div>` : ""}
           <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Catalog People.</div>
         </div>
       `;
@@ -7762,19 +7786,32 @@ export function startApp() {
     `;
 
     void q;
-    queryHtml(el, "#side-set-ocr-mode")?.addEventListener("change", (ev) => {
-      const mode = (ev.currentTarget as HTMLSelectElement).value;
-      window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode } }));
+    queryHtmlAll(el, "[data-side-ocr-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-side-ocr-mode");
+        if (mode) window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode } }));
+      });
     });
     queryHtml(el, "#side-set-ocr-dl")?.addEventListener("click", () => {
       window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
     });
-    queryHtml(el, "#side-set-vision-mode")?.addEventListener("change", (ev) => {
-      const mode = (ev.currentTarget as HTMLSelectElement).value;
-      window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode } }));
+    queryHtmlAll(el, "[data-side-vision-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-side-vision-mode");
+        if (mode) window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode } }));
+      });
     });
     queryHtml(el, "#side-set-vision-dl")?.addEventListener("click", () => {
       window.dispatchEvent(new CustomEvent("ms-settings-vision-download"));
+    });
+    queryHtmlAll(el, "[data-side-face-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-side-face-mode");
+        if (mode) window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode } }));
+      });
+    });
+    queryHtml(el, "#side-set-face-dl")?.addEventListener("click", () => {
+      window.dispatchEvent(new CustomEvent("ms-settings-face-download", { detail: { profile: settingsView.faceEngine?.mode } }));
     });
     queryHtml(el, "#side-set-faces-enabled")?.addEventListener("change", (ev) => {
       const enabled = (ev.currentTarget as HTMLInputElement).checked;
@@ -9852,6 +9889,13 @@ export function startApp() {
     const q = activeQueue();
     if (q && activeMode(q) === "organize") {
       if (organizeSideTab === "watermarks") renderOrganizeView(q, activeQueueJobs());
+      renderSidebar();
+    }
+  });
+  window.addEventListener("ms-face-engine-changed", () => {
+    const q = activeQueue();
+    if (q && activeMode(q) === "organize") {
+      if (organizeSideTab === "faces") renderOrganizeView(q, activeQueueJobs());
       renderSidebar();
     }
   });
