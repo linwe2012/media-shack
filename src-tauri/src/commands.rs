@@ -6308,12 +6308,83 @@ fn prune_poster_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u64) 
     }
 }
 
+static PRIORITY_POSTER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRIORITY_POSTER_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const POSTER_PREEMPTED_ERR: &str = "__POSTER_PREEMPTED__";
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PreviewTaskStatus {
+    pub active: bool,
+    pub job_id: String,
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PosterWarmProgress {
+    pub queue_id: String,
+    pub done: usize,
+    pub total: usize,
+    pub current_file: String,
+    pub active: bool,
+}
+
+fn poster_cache_target(
+    preview_dir: &Path,
+    source_path: &Path,
+) -> Result<(PathBuf, PathBuf, String, u64), String> {
+    let meta = std::fs::metadata(source_path)
+        .map_err(|e| format!("Cannot read source metadata: {e}"))?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key_input = format!(
+        "{}|{}|{}|poster_480w_v1",
+        source_path.to_string_lossy(),
+        meta.len(),
+        mtime_secs
+    );
+    let hash = fnv1a_64(key_input.as_bytes());
+    let cache_dir = preview_dir.join("posters");
+    let fname = format!("poster_{hash:016x}.jpg");
+    let final_path = cache_dir.join(&fname);
+    let rel_path = format!("posters/{fname}");
+    Ok((cache_dir, final_path, rel_path, hash))
+}
+
+fn try_get_cached_poster(preview_dir: &Path, job: &JobRecord) -> Option<InlinePreviewResult> {
+    if job.source_path.starts_with("mock://") {
+        return None;
+    }
+    let source_path = PathBuf::from(&job.source_path);
+    if !source_path.is_file() || is_image_source_path(&source_path) {
+        return None;
+    }
+    let (_, final_path, rel_path, _) = poster_cache_target(preview_dir, &source_path).ok()?;
+    let existing = std::fs::metadata(&final_path).ok()?;
+    if existing.is_file() && existing.len() >= 256 {
+        return Some(InlinePreviewResult {
+            rel_path,
+            size_bytes: existing.len(),
+            cached: true,
+        });
+    }
+    None
+}
+
 fn extract_poster_jpeg_ffmpeg(
     ffmpeg_path: &Path,
     source_path: &Path,
     out_path: &Path,
     seek_secs: f64,
+    should_cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    if should_cancel() {
+        return Err(POSTER_PREEMPTED_ERR.to_string());
+    }
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-v".into(),
@@ -6337,18 +6408,45 @@ fn extract_poster_jpeg_ffmpeg(
     ]);
 
     let mut cmd = std::process::Command::new(ffmpeg_path);
-    cmd.args(&args);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed launching FFmpeg for poster: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let tail = stderr
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if should_cancel() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(POSTER_PREEMPTED_ERR.to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for FFmpeg poster: {e}"));
+            }
+        }
+    };
+
+    if !status.success() {
+        let mut stderr_buf = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            use std::io::Read;
+            let _ = se.read_to_string(&mut stderr_buf);
+        }
+        let tail = stderr_buf
             .lines()
             .rev()
             .take(2)
@@ -6375,6 +6473,7 @@ fn ensure_job_poster_cached(
     preview_dir: &Path,
     job: &JobRecord,
     prune_cache: bool,
+    should_cancel: &dyn Fn() -> bool,
 ) -> Result<InlinePreviewResult, String> {
     if job.source_path.starts_with("mock://") {
         return Err("Mock media has no poster image.".to_string());
@@ -6387,28 +6486,9 @@ fn ensure_job_poster_cached(
         return Err("Source file is already an image.".to_string());
     }
 
-    let meta = std::fs::metadata(&source_path)
-        .map_err(|e| format!("Cannot read source metadata: {e}"))?;
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let key_input = format!(
-        "{}|{}|{}|poster_480w_v1",
-        source_path.to_string_lossy(),
-        meta.len(),
-        mtime_secs
-    );
-    let hash = fnv1a_64(key_input.as_bytes());
-    let cache_dir = preview_dir.join("posters");
+    let (cache_dir, final_path, rel_path, hash) = poster_cache_target(preview_dir, &source_path)?;
     std::fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("Cannot create poster cache dir: {e}"))?;
-
-    let fname = format!("poster_{hash:016x}.jpg");
-    let final_path = cache_dir.join(&fname);
-    let rel_path = format!("posters/{fname}");
 
     if let Ok(existing) = std::fs::metadata(&final_path) {
         if existing.is_file() && existing.len() >= 256 {
@@ -6418,6 +6498,10 @@ fn ensure_job_poster_cached(
                 cached: true,
             });
         }
+    }
+
+    if should_cancel() {
+        return Err(POSTER_PREEMPTED_ERR.to_string());
     }
 
     let duration = job
@@ -6434,11 +6518,14 @@ fn ensure_job_poster_cached(
     };
 
     let tmp_path = cache_dir.join(format!("poster_{hash:016x}_{}.tmp.jpg", Uuid::new_v4()));
-    let res = extract_poster_jpeg_ffmpeg(ffmpeg_path, &source_path, &tmp_path, seek_secs)
+    let res = extract_poster_jpeg_ffmpeg(ffmpeg_path, &source_path, &tmp_path, seek_secs, should_cancel)
         .or_else(|err| {
+            if err == POSTER_PREEMPTED_ERR {
+                return Err(err);
+            }
             if seek_secs > 0.05 {
                 let _ = std::fs::remove_file(&tmp_path);
-                extract_poster_jpeg_ffmpeg(ffmpeg_path, &source_path, &tmp_path, 0.0)
+                extract_poster_jpeg_ffmpeg(ffmpeg_path, &source_path, &tmp_path, 0.0, should_cancel)
             } else {
                 Err(err)
             }
@@ -6465,18 +6552,26 @@ fn ensure_job_poster_cached(
     })
 }
 
-/// Return a compact cached JPEG poster frame (`<=480px` wide) for a video job, extracting it
-/// on-demand in ~150 ms if the background poster warmer hasn't cached it yet.
+/// Return a compact cached JPEG poster frame (`<=480px` wide) for a video job, preempting any
+/// background tab poster warming and superseding stale selections when the user clicks rapidly.
 #[tauri::command]
 pub async fn get_job_poster_preview(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<InlinePreviewResult, String> {
+    let my_gen = PRIORITY_POSTER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let job = state
         .scheduler
         .db
         .get_job(&job_id)?
         .ok_or_else(|| "Video job not found.".to_string())?;
+    let preview_dir = state.scheduler.previews.preview_dir.clone();
+
+    if let Some(cached) = try_get_cached_poster(&preview_dir, &job) {
+        return Ok(cached);
+    }
+
     let ffmpeg_path = {
         let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
         ts.capabilities
@@ -6484,18 +6579,67 @@ pub async fn get_job_poster_preview(
             .map(|c| PathBuf::from(&c.ffmpeg_path))
             .ok_or_else(|| "FFmpeg is not configured.".to_string())?
     };
-    let preview_dir = state.scheduler.previews.preview_dir.clone();
 
-    tokio::task::spawn_blocking(move || ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, true))
-        .await
-        .map_err(|e| format!("get_job_poster_preview task failed: {e}"))?
+    let file_name = Path::new(&job.source_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| job.source_rel_path.clone());
+
+    tokio::task::spawn_blocking(move || {
+        struct PriorityPosterGuard {
+            app: tauri::AppHandle,
+            job_id: String,
+        }
+        impl Drop for PriorityPosterGuard {
+            fn drop(&mut self) {
+                let prev = PRIORITY_POSTER_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+                if prev <= 1 {
+                    let _ = self.app.emit(
+                        "preview_task_status",
+                        PreviewTaskStatus {
+                            active: false,
+                            job_id: self.job_id.clone(),
+                            file_name: String::new(),
+                        },
+                    );
+                }
+            }
+        }
+
+        PRIORITY_POSTER_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        let _guard = PriorityPosterGuard {
+            app: app.clone(),
+            job_id: job.id.clone(),
+        };
+        let _ = app.emit(
+            "preview_task_status",
+            PreviewTaskStatus {
+                active: true,
+                job_id: job.id.clone(),
+                file_name,
+            },
+        );
+
+        let should_cancel = || PRIORITY_POSTER_GEN.load(Ordering::Relaxed) != my_gen;
+        ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, true, &should_cancel)
+    })
+    .await
+    .map_err(|e| format!("get_job_poster_preview task failed: {e}"))?
+}
+
+/// Immediately cancel any active background tab poster warming thread.
+#[tauri::command]
+pub fn stop_tab_poster_warm() -> Result<(), String> {
+    ACTIVE_POSTER_WARM_GEN.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Quietly warm compact `<=480px` JPEG poster previews for videos in the active tab on a single
-/// low-priority background thread. Yields whenever an encode is active and stops automatically
-/// if the user switches to a different tab.
+/// low-priority background thread. Preemptively yields whenever the user clicks a video or an
+/// encode is active, and stops automatically if the user switches tabs or hides previews.
 #[tauri::command]
 pub fn warm_tab_posters(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<usize, String> {
@@ -6530,34 +6674,118 @@ pub fn warm_tab_posters(
     let preview_dir = sched.previews.preview_dir.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        // Brief initial delay so tab switching and probing stay snappy
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        let mut extracted_count: usize = 0;
-
-        for job in candidates {
-            if ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen {
-                break;
+        struct WarmGuard {
+            app: tauri::AppHandle,
+            queue_id: String,
+            total: usize,
+            emitted: bool,
+        }
+        impl Drop for WarmGuard {
+            fn drop(&mut self) {
+                if self.emitted {
+                    let _ = self.app.emit(
+                        "poster_warm_progress",
+                        PosterWarmProgress {
+                            queue_id: self.queue_id.clone(),
+                            done: self.total,
+                            total: self.total,
+                            current_file: String::new(),
+                            active: false,
+                        },
+                    );
+                }
             }
-            // Yield while an encode is actively running so poster caching never competes with encoding
-            while sched
+        }
+
+        // Brief initial delay so tab switching and probing stay snappy
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        if ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen {
+            return;
+        }
+
+        let mut guard = WarmGuard {
+            app: app.clone(),
+            queue_id: queue_id.clone(),
+            total: count,
+            emitted: false,
+        };
+        let mut pending: std::collections::VecDeque<JobRecord> = candidates.into_iter().collect();
+        let mut done_count: usize = 0;
+        let mut extracted_count: usize = 0;
+        let mut last_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+
+        let is_encode_active = || {
+            sched
                 .active_progress
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().map(|_| ()))
                 .is_some()
-            {
+        };
+
+        while let Some(job) = pending.pop_front() {
+            if ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen {
+                break;
+            }
+            // Yield whenever a clicked preview or an active encode needs disk/CPU
+            while PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) > 0 || is_encode_active() {
                 if ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(600));
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+
+            if try_get_cached_poster(&preview_dir, &job).is_some() {
+                done_count += 1;
+                continue;
+            }
+
+            let fname = Path::new(&job.source_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| job.source_rel_path.clone());
+
+            if !guard.emitted || last_emit.elapsed() >= std::time::Duration::from_millis(180) {
+                guard.emitted = true;
+                let _ = app.emit(
+                    "poster_warm_progress",
+                    PosterWarmProgress {
+                        queue_id: queue_id.clone(),
+                        done: done_count,
+                        total: count,
+                        current_file: fname,
+                        active: true,
+                    },
+                );
+                last_emit = std::time::Instant::now();
             }
 
             let should_prune = extracted_count > 0 && extracted_count % 40 == 0;
-            if let Ok(res) = ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, should_prune) {
-                if !res.cached {
-                    extracted_count += 1;
-                    // Gentle pacing to keep local and SMB/NAS disks responsive
-                    std::thread::sleep(std::time::Duration::from_millis(45));
+            let should_cancel = || {
+                ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen
+                    || PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) > 0
+                    || is_encode_active()
+            };
+            match ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, should_prune, &should_cancel) {
+                Ok(res) => {
+                    done_count += 1;
+                    if !res.cached {
+                        extracted_count += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                    }
+                }
+                Err(err) if err == POSTER_PREEMPTED_ERR => {
+                    if ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen {
+                        break;
+                    }
+                    // Put back at front and retry after priority preview or encode completes
+                    pending.push_front(job);
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                Err(_) => {
+                    done_count += 1;
                 }
             }
         }

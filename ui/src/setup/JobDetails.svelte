@@ -1,39 +1,51 @@
 <script lang="ts">
   import { chromeState, showToast } from '../chrome/chrome.svelte';
+  import { settingsView } from '../settings-view.svelte';
   import { formatBytes, formatDuration } from '../format-media';
 
   const detail = $derived(chromeState.jobDetails);
   const job = $derived(detail?.job);
+  const showPreview = $derived(settingsView.showInlinePreview);
   const editable = ['queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
 
   let mediaError = $state(false);
+  let videoReady = $state(false);
   let posterUrl = $state<string | null>(null);
   let posterLoading = $state(false);
   let posterError = $state<string | null>(null);
-  let lastJobId = $state<string | null>(null);
+  let lastPreviewKey = $state<string | null>(null);
+
+  function togglePreviewVisibility() {
+    window.dispatchEvent(new CustomEvent('ms-settings-show-inline-preview', { detail: { enabled: !showPreview } }));
+  }
 
   $effect(() => {
     const jid = job?.id ?? null;
-    if (jid !== lastJobId) {
-      lastJobId = jid;
+    const key = jid ? `${jid}:${showPreview ? '1' : '0'}` : null;
+    if (key !== lastPreviewKey) {
+      lastPreviewKey = key;
       mediaError = false;
+      videoReady = false;
       posterUrl = null;
       posterLoading = false;
       posterError = null;
-      if (detail && job && !detail.isMock && !detail.isImage) {
+      if (showPreview && detail && job && !detail.isMock && !detail.isImage) {
         const reqJobId = job.id;
         posterLoading = true;
         detail
           .getPoster()
           .then((res) => {
-            if (job?.id !== reqJobId) return;
+            if (job?.id !== reqJobId || !settingsView.showInlinePreview) return;
             posterLoading = false;
             posterUrl = res.url;
           })
           .catch((err) => {
             if (job?.id !== reqJobId) return;
+            const msg = String(err);
             posterLoading = false;
-            posterError = String(err);
+            if (!msg.includes('__POSTER_PREEMPTED__')) {
+              posterError = msg;
+            }
           });
       }
     }
@@ -45,57 +57,70 @@
     <div class="setup-card">
       <div class="setup-card-head">
         <span class="setup-kicker">Preview</span>
-        {#if !detail.isMock}
-          <button type="button" class="btn-link" onclick={detail.reloadProbe} title="Re-run ffprobe for this file">Reload ffprobe</button>
-        {/if}
+        <button
+          type="button"
+          class="btn-link"
+          onclick={togglePreviewVisibility}
+          title={showPreview ? 'Hide inline media preview' : 'Show inline media preview'}
+        >{showPreview ? 'Hide Preview' : 'Show Preview'}</button>
       </div>
 
-      <div class="inline-player-stage">
-        {#if detail.isMock}
-          <div class="inline-player-fallback">
-            <span>Synthetic mock video (virtual filesystem — no disk media to play).</span>
-          </div>
-        {:else if detail.isImage}
-          {#key job.id}
-            <img src={detail.mediaUrl} alt={detail.name} onerror={() => { mediaError = true; }} />
-          {/key}
-        {:else if mediaError}
-          {#if posterUrl}
-            <img src={posterUrl} alt={detail.name} />
-          {:else if posterLoading}
+      {#if showPreview}
+        <div class="inline-player-stage">
+          {#if detail.isMock}
             <div class="inline-player-fallback">
-              <div class="inline-player-spinner" aria-hidden="true"></div>
-              <span>Loading preview image…</span>
+              <span>Synthetic mock video (virtual filesystem — no disk media to play).</span>
             </div>
+          {:else if detail.isImage}
+            {#key job.id}
+              <img src={detail.mediaUrl} alt={detail.name} onerror={() => { mediaError = true; }} />
+            {/key}
+          {:else if mediaError}
+            {#if posterUrl}
+              <img src={posterUrl} alt={detail.name} />
+            {:else if posterLoading}
+              <div class="inline-player-fallback">
+                <div class="inline-player-spinner" aria-hidden="true"></div>
+                <span>Loading preview image…</span>
+              </div>
+            {:else}
+              <div class="inline-player-fallback">
+                <span>{posterError ? `Preview unavailable: ${posterError}` : "This container/codec isn't natively playable in the embedded player."}</span>
+                <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
+              </div>
+            {/if}
           {:else}
-            <div class="inline-player-fallback">
-              <span>{posterError ? `Preview unavailable: ${posterError}` : "This container/codec isn't natively playable in the embedded player."}</span>
-              <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
-            </div>
+            {#key job.id}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video
+                controls
+                playsinline
+                preload="metadata"
+                poster={posterUrl ?? undefined}
+                src={detail.mediaUrl}
+                onloadedmetadata={() => { videoReady = true; }}
+                onloadeddata={() => { videoReady = true; }}
+                onerror={() => { mediaError = true; }}
+              ></video>
+              {#if !videoReady && !posterUrl && posterLoading}
+                <div class="inline-player-loading-overlay">
+                  <div class="inline-player-spinner" aria-hidden="true"></div>
+                  <span>Loading preview…</span>
+                </div>
+              {/if}
+            {/key}
           {/if}
-        {:else}
-          {#key job.id}
-            <!-- svelte-ignore a11y_media_has_caption -->
-            <video
-              controls
-              playsinline
-              preload="metadata"
-              poster={posterUrl ?? undefined}
-              src={detail.mediaUrl}
-              onerror={() => { mediaError = true; }}
-            ></video>
-          {/key}
-        {/if}
-      </div>
-
-      {#if mediaError && posterUrl}
-        <div class="inline-player-notice inline-player-notice-col" role="status">
-          <div class="inline-player-notice-head">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
-            <span>Cached preview image — original format isn't natively playable in the embedded player.</span>
-          </div>
-          <button type="button" class="btn btn-sm btn-secondary" style:align-self="flex-start" onclick={detail.openExternal}>Open in Default Player</button>
         </div>
+
+        {#if mediaError && posterUrl}
+          <div class="inline-player-notice inline-player-notice-col" role="status">
+            <div class="inline-player-notice-head">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+              <span>Cached preview image — original format isn't natively playable in the embedded player.</span>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" style:align-self="flex-start" onclick={detail.openExternal}>Open in Default Player</button>
+          </div>
+        {/if}
       {/if}
 
       <div style="font-size:12.5px;font-weight:600;word-break:break-all;">{detail.name}</div>

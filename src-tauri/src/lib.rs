@@ -361,6 +361,7 @@ pub fn run() {
             commands::prepare_inline_video_preview,
             commands::get_job_poster_preview,
             commands::warm_tab_posters,
+            commands::stop_tab_poster_warm,
             commands::tab_get_organize_overview,
             commands::tab_extract_watermarks,
             commands::tab_tag_resources,

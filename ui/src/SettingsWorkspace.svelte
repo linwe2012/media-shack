@@ -192,6 +192,13 @@
     </div>
     <input type="checkbox" class="switch-chk" checked={settingsView.showStatusBar} onchange={(event) => emit('ms-settings-show-status-bar', { enabled: event.currentTarget.checked })} />
   </label>
+  <label class="check-row-card" style="cursor:pointer;margin-top:8px;">
+    <div class="min-w-0">
+      <div class="check-title">Show inline preview</div>
+      <div class="check-sub">Display the embedded video and image preview in the side panel and warm preview thumbnails in the background</div>
+    </div>
+    <input type="checkbox" class="switch-chk" checked={settingsView.showInlinePreview} onchange={(event) => emit('ms-settings-show-inline-preview', { enabled: event.currentTarget.checked })} />
+  </label>
 </div>
 
 <div class="card-panel">

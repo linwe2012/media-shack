@@ -79,6 +79,7 @@ export interface SettingsViewState {
   updateDownloadedPath: string | null;
   autoUpdateCheck: boolean;
   showStatusBar: boolean;
+  showInlinePreview: boolean;
   tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
   ocrEngine: SettingsOcrEngineStatus | null;
   ocrDownloading: boolean;
@@ -110,6 +111,7 @@ export const settingsView = $state<SettingsViewState>({
   updateDownloadedPath: null,
   autoUpdateCheck: true,
   showStatusBar: true,
+  showInlinePreview: true,
   tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
   ocrEngine: null,
   ocrDownloading: false,

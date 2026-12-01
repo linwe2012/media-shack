@@ -234,6 +234,7 @@ export function startPlatform() {
     dupScanProgress: null as { state?: string; phase?: string; done?: number; total?: number; pct?: number; current_file?: string; label?: string } | null,
     autoUpdateCheck: localStorage.getItem("ms_auto_update_check") !== "false",
     showStatusBar: localStorage.getItem("ms_show_status_bar") !== "false",
+    showInlinePreview: localStorage.getItem("ms_show_inline_preview") !== "false",
   };
 
   function esc(s) {
@@ -382,7 +383,7 @@ export function startPlatform() {
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar });
+    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
     syncAppIconTheme();
   }
@@ -1877,6 +1878,7 @@ export function startPlatform() {
       updateDownloadedPath: state.updateDownloadedPath,
       autoUpdateCheck: state.autoUpdateCheck,
       showStatusBar: state.showStatusBar,
+      showInlinePreview: state.showInlinePreview,
       theme: state.theme as ThemeMode,
       accent: currentAccent,
       customHex: currentCustomHex,
@@ -1945,6 +1947,11 @@ export function startPlatform() {
     state.showStatusBar = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
     localStorage.setItem("ms_show_status_bar", state.showStatusBar ? "true" : "false");
     applyStatusBarVisibility();
+  });
+  window.addEventListener("ms-settings-show-inline-preview", (event) => {
+    state.showInlinePreview = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
+    localStorage.setItem("ms_show_inline_preview", state.showInlinePreview ? "true" : "false");
+    updateSettingsView({ showInlinePreview: state.showInlinePreview });
   });
   window.addEventListener("ms-settings-check-updates", () => runUpdateCheck({ silent: false }));
   window.addEventListener("ms-settings-download-update", (event) => {

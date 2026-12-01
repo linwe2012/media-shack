@@ -69,10 +69,9 @@ Because agents still share the same working tree and `target/` directory, follow
    - `scripts/release.sh` acquires an atomic release lock (`.git/media-shack-release.lock`), spins up a temporary detached `git worktree` from `HEAD`, copies **only** your `--files` into it, bumps the version cleanly, runs `npm run check`, `npm run build`, and `cargo tauri build --bundles app` (reusing `node_modules` and `target/`), installs `/Applications/Media Shack.app`, commits, tags, pushes to `origin main`, and advances local `main` with `git reset --mixed HEAD` — leaving the other agent's uncommitted files completely untouched.
    - Multiple agents can enqueue scoped `release -m "..." --files ...` requests back-to-back; `dev-executor.sh` executes them FIFO and each automatically gets the next patch version (`v0.3.61`, `v0.3.62`, …).
 3. **Partition file ownership**: Avoid editing the exact same files simultaneously. If two agents need to edit the same file, coordinate or use a dedicated `git worktree`.
-4. **Use a chained one-off scheduled task to verify release & CI success**:
-   - After enqueuing a `release` request, do not block indefinitely waiting for GitHub Actions. Instead, schedule a **one-off follow-up task** (e.g., 5–8 minutes later) that checks:
-     1. `.dev-executor/responses/<id>.state` and `.log` to confirm the local queued release exited with `0` and note the pushed tag (`v0.3.X`).
-     2. `gh run list --limit 5` (via `.dev-executor/requests/<check-id>.req`) to verify that the GitHub Actions `Build and Release` workflow for that tag passed on both macOS and Windows — and if a job failed, inspect `gh run view <run-id> --log-failed` and report or fix it.
+4. **Fire-and-forget queued releases (no need to check release script results or GitHub Actions)**:
+   - Once your local verification checks (`npm run check`, `cargo check`, etc.) pass and you enqueue your `release` request in `.dev-executor/requests/<id>.req`, your task is **finished**.
+   - You do **not** need to poll or wait for the `release` script results (`.dev-executor/responses/<id>.{state,log}`), schedule a follow-up check, or check GitHub Actions CI status (`gh run list`) to complete a task unless the user explicitly asks you to check a release or CI run.
 
 ---
 

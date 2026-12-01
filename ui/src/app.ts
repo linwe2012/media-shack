@@ -1239,7 +1239,8 @@ export function startApp() {
       }
       rebuildSourceLookups();
       const jobs = activeQueueJobs();
-      if (!selectedJobId || !jobs.some((j) => j.id === selectedJobId)) {
+      const activeQForSel = activeQueue();
+      if (!selectedJobId || !findJobById(selectedJobId, activeQForSel)) {
         selectedJobId = jobs[0]?.id || null;
       }
       if (!didStartupProbeResume && (snapshot.jobs || []).some((j) => !j.probe && !j.error_message)) {
@@ -1670,8 +1671,35 @@ export function startApp() {
   }
 
   let lastWarmedPosterTabSig = "";
+  let activePreviewTask: { active: boolean; job_id: string; file_name: string } | null = null;
+  let activePosterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean } | null = null;
+
+  function findJobById(jobId: string | null, q: QueueTab | null = activeQueue(), fallbackJobs?: JobRecord[]): JobRecord | null {
+    if (jobId) {
+      const fromEncode = encodeJobsById.get(jobId);
+      if (fromEncode && (!q || fromEncode.queue_id === q.id)) return fromEncode;
+      if (q) {
+        const fromBuf = bgBuffersByQueue.get(q.id)?.jobsById.get(jobId);
+        if (fromBuf) return fromBuf;
+      }
+      const fromFallback = fallbackJobs?.find((x) => x.id === jobId);
+      if (fromFallback) return fromFallback;
+      const fromSnap = snapshot?.jobs.find((x) => x.id === jobId && (!q || x.queue_id === q.id));
+      if (fromSnap) return fromSnap;
+      for (const cache of pagedJobsByKey.values()) {
+        if (q && cache.queueId !== q.id) continue;
+        const found = cache.items.find((x) => x.id === jobId);
+        if (found) return found;
+      }
+    }
+    return fallbackJobs?.[0] ?? null;
+  }
 
   function triggerBackgroundPosterWarm(q: QueueTab | null, jobs: JobRecord[]) {
+    if (!settingsView.showInlinePreview) {
+      lastWarmedPosterTabSig = "";
+      return;
+    }
     if (!q || jobs.length === 0) return;
     const sig = `${q.id}:${jobs.length}`;
     if (sig === lastWarmedPosterTabSig) return;
@@ -6200,9 +6228,11 @@ export function startApp() {
     queryHtmlAll(vitems, "[data-org-job-card]").forEach((card) => {
       card.onclick = (ev) => {
         if (asElement(ev.target)?.closest("button, input")) return;
-        selectedJobId = card.getAttribute("data-org-job-card");
+        const jid = card.getAttribute("data-org-job-card");
+        selectedJobId = jid;
         renderOrgLargestVirtualWindow(q, buf, true);
         renderSidebar();
+        if (jid) void ensureFullJobDetailLoaded(jid);
       };
     });
     queryHtmlAll(vitems, "[data-untag]").forEach((btn) => {
@@ -7086,9 +7116,11 @@ export function startApp() {
     queryHtmlAll(el, "[data-org-job-card]").forEach((card) => {
       card.onclick = (ev) => {
         if (asElement(ev.target)?.closest("button, input")) return;
-        selectedJobId = card.getAttribute("data-org-job-card");
+        const jid = card.getAttribute("data-org-job-card");
+        selectedJobId = jid;
         renderOrganizeView(q, jobs);
         renderSidebar();
+        if (jid) void ensureFullJobDetailLoaded(jid);
       };
     });
 
@@ -7649,7 +7681,7 @@ export function startApp() {
   }
 
   function renderEncodeJobDetailsPanel(jobs: JobRecord[]) {
-    const job = jobs.find((entry) => entry.id === selectedJobId) || jobs[0];
+    const job = findJobById(selectedJobId, activeQueue(), jobs);
     if (!job) {
       chromeState.jobDetails = null;
       return;
@@ -7803,7 +7835,7 @@ export function startApp() {
 
   function renderModeInspectPanel(q, mode, jobs) {
     const el = $("panel-mode-inspect");
-    const j = jobs.find((x) => x.id === selectedJobId) || jobs[0];
+    const j = findJobById(selectedJobId, q, jobs);
 
     if (mode === "organize") {
       if (!j) {
@@ -7815,21 +7847,23 @@ export function startApp() {
       const isMock = String(j.source_path || "").startsWith("mock://");
       const mediaUrl = jobMediaStreamUrl(j.id);
       const info = jobVideoInfo(j);
+      const showPreview = settingsView.showInlinePreview;
       el.innerHTML = `
         <div class="setup-card">
           <div class="setup-card-head">
             <span class="setup-kicker">Preview</span>
-            ${!isMock ? `<button type="button" id="org-ins-reprobe" class="btn-link" title="Re-run ffprobe for this file">Reload ffprobe</button>` : ""}
+            <button type="button" id="org-ins-toggle-preview" class="btn-link" title="${showPreview ? "Hide inline media preview" : "Show inline media preview"}">${showPreview ? "Hide Preview" : "Show Preview"}</button>
           </div>
+          ${showPreview ? `
           <div id="org-inline-stage" class="inline-player-stage">
             ${isMock
               ? `<div class="inline-player-fallback"><span>Synthetic mock video (virtual filesystem — no disk media to play).</span></div>`
               : isImg
                 ? `<img id="org-inline-img" src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(jobFileName(j))}" />`
-                : `<video id="org-inline-video" controls playsinline preload="metadata" src="${escapeHtml(mediaUrl)}"></video>`
+                : `<video id="org-inline-video" controls playsinline preload="metadata" src="${escapeHtml(mediaUrl)}"></video><div id="org-inline-loading" class="inline-player-loading-overlay"><div class="inline-player-spinner" aria-hidden="true"></div><span>Loading preview…</span></div>`
             }
           </div>
-          <div id="org-inline-notice" class="inline-player-notice hidden" role="status"></div>
+          <div id="org-inline-notice" class="inline-player-notice hidden" role="status"></div>` : ""}
           <div style="font-size:13px;font-weight:700;word-break:break-all;">${escapeHtml(jobFileName(j))}</div>
           <div class="mono muted" style="font-size:11px;word-break:break-all;">${escapeHtml(j.source_path)}</div>
           <div class="muted tabular-nums" style="font-size:11.5px;">${fmtBytes(j.input_bytes)} · ${isImg ? "Image" : `${escapeHtml(info.res)} · ${fmtDuration(info.dur)}`}</div>
@@ -7845,7 +7879,10 @@ export function startApp() {
           </div>
         </div>
       `;
-      const vid = queryHtml(el, "#org-inline-video") as HTMLVideoElement | null;
+      queryHtml(el, "#org-ins-toggle-preview")?.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("ms-settings-show-inline-preview", { detail: { enabled: !settingsView.showInlinePreview } }));
+      });
+      const vid = showPreview ? (queryHtml(el, "#org-inline-video") as HTMLVideoElement | null) : null;
       if (vid) {
         const reqJobId = j.id;
         const openExternalBtn = () => {
@@ -7853,6 +7890,9 @@ export function startApp() {
         };
         let cachedPosterUrl: string | null = null;
         let videoFailed = false;
+        const hideLoadingOverlay = () => {
+          queryHtml(el, "#org-inline-loading")?.remove();
+        };
         const showPosterFallback = (url: string) => {
           const stage = queryHtml(el, "#org-inline-stage");
           const notice = queryHtml(el, "#org-inline-notice");
@@ -7864,10 +7904,13 @@ export function startApp() {
             queryHtml(notice, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
           }
         };
+        vid.onloadedmetadata = hideLoadingOverlay;
+        vid.onloadeddata = hideLoadingOverlay;
         void getJobPosterForJob(reqJobId)
           .then((res) => {
-            if (selectedJobId !== reqJobId) return;
+            if (selectedJobId !== reqJobId || !settingsView.showInlinePreview) return;
             cachedPosterUrl = res.url;
+            hideLoadingOverlay();
             if (videoFailed) {
               showPosterFallback(res.url);
             } else if (vid.isConnected) {
@@ -7875,10 +7918,14 @@ export function startApp() {
             }
           })
           .catch((err) => {
-            if (selectedJobId !== reqJobId || !videoFailed) return;
+            if (selectedJobId !== reqJobId) return;
+            const msg = String(err);
+            if (msg.includes("__POSTER_PREEMPTED__")) return;
+            hideLoadingOverlay();
+            if (!videoFailed) return;
             const stage = queryHtml(el, "#org-inline-stage");
             if (!stage || !stage.isConnected) return;
-            stage.innerHTML = `<div class="inline-player-fallback"><span>Preview unavailable: ${escapeHtml(String(err))}</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
+            stage.innerHTML = `<div class="inline-player-fallback"><span>Preview unavailable: ${escapeHtml(msg)}</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
             queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
           });
         vid.onerror = () => {
@@ -7892,9 +7939,6 @@ export function startApp() {
           stage.innerHTML = `<div class="inline-player-fallback"><div class="inline-player-spinner" aria-hidden="true"></div><span>Loading preview image…</span></div>`;
         };
       }
-      queryHtml(el, "#org-ins-reprobe")?.addEventListener("click", () => {
-        void reloadFfprobeData({ jobIds: [j.id], label: jobFileName(j) });
-      });
       queryHtmlAll(el, "[data-ins-untag]").forEach((b) => {
         b.onclick = async () => {
           await invoke("tab_untag_resource", { jobId: j.id, tagName: b.getAttribute("data-ins-untag") });
@@ -8067,6 +8111,80 @@ export function startApp() {
     }
   }
 
+  function syncFooterTasks() {
+    const tasks: typeof chromeState.footerTasks = [];
+    if (activePreviewTask?.active) {
+      tasks.push({
+        id: "preview-selected",
+        label: activePreviewTask.file_name ? `Loading preview · ${activePreviewTask.file_name}` : "Loading preview…",
+        detail: activePreviewTask.file_name,
+        percent: null,
+        tone: "accent",
+      });
+    }
+    if (activePosterWarm?.active && activePosterWarm.total > 0) {
+      const pct = Math.min(99, Math.round((activePosterWarm.done / activePosterWarm.total) * 100));
+      tasks.push({
+        id: "poster-warm",
+        label: `Caching previews ${activePosterWarm.done.toLocaleString()}/${activePosterWarm.total.toLocaleString()}`,
+        detail: activePosterWarm.current_file,
+        percent: pct,
+        tone: "neutral",
+      });
+    }
+    for (const [qid, st] of importScanByQueue.entries()) {
+      const p = st.progress;
+      const done = p ? (p.probed || p.discovered || 0) : 0;
+      const total = p?.total ?? 0;
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : null;
+      tasks.push({
+        id: `import-${qid}`,
+        label: total > 0 ? `Importing ${done.toLocaleString()}/${total.toLocaleString()}` : `Scanning ${st.queueName}…`,
+        detail: p?.current_file || st.queueName,
+        percent: pct,
+        tone: "accent",
+      });
+    }
+    for (const qid of dedupeScanningQueues) {
+      const dp = tabDedupeProgressByQueue.get(qid);
+      const pct = dp && typeof dp.pct === "number" ? Math.round(dp.pct) : null;
+      tasks.push({
+        id: `dedupe-${qid}`,
+        label: dp?.phase ? `Duplicates: ${dp.phase}` : "Scanning duplicates…",
+        detail: dp?.current_file,
+        percent: pct,
+        tone: "neutral",
+      });
+    }
+    if (ocrScanningQueues.size > 0) {
+      tasks.push({ id: "ocr-scan", label: "Extracting watermarks…", percent: null, tone: "neutral" });
+    }
+    if (faceScanningQueues.size > 0) {
+      tasks.push({ id: "face-scan", label: "Detecting people…", percent: null, tone: "neutral" });
+    }
+    if (rescanningQueues.size > 0) {
+      tasks.push({ id: "folder-rescan", label: "Rescanning folders…", percent: null, tone: "neutral" });
+    }
+    const repairItems = snapshot?.tab_repair_items ? Object.values(snapshot.tab_repair_items) : [];
+    const repairingCount = repairItems.filter((r) => r.status === "diagnosing" || r.status === "recovering").length;
+    if (repairingCount > 0) {
+      tasks.push({
+        id: "tab-repair",
+        label: `Repairing ${repairingCount} clip${repairingCount === 1 ? "" : "s"}…`,
+        percent: null,
+        tone: "accent",
+      });
+    }
+    if (settingsView.ocrDownloading) {
+      tasks.push({ id: "ocr-dl", label: "Downloading OCR models…", percent: null, tone: "neutral" });
+    }
+    if (settingsView.updateDownloading) {
+      const pct = settingsView.updateProgress?.percent ?? null;
+      tasks.push({ id: "update-dl", label: "Downloading update…", percent: pct, tone: "accent" });
+    }
+    chromeState.footerTasks = tasks;
+  }
+
   function renderFooter() {
     if (!snapshot) return;
     const tools = snapshot.tools;
@@ -8093,6 +8211,7 @@ export function startApp() {
       schedulerStatus: snapshot.scheduler_busy_reason || "",
       bgLoadingText: currentBgLoadingText(),
     };
+    syncFooterTasks();
   }
 
   // =========================================================================
@@ -9474,12 +9593,14 @@ export function startApp() {
             ? `${catalogDupStatus.count ?? 0} grp`
             : "Not started";
     }
+    syncFooterTasks();
   });
   event.listen<DedupeProgress>("tab_dedupe_progress", (e) => {
     const p = e.payload;
     if (!p) return;
     if (!p.queue_id) return;
     tabDedupeProgressByQueue.set(p.queue_id, p);
+    syncFooterTasks();
     const q = activeQueue();
     if (!q || q.id !== p.queue_id || activeMode(q) !== "organize") return;
     const qDedupeBusy = dedupeScanningQueues.has(q.id);
@@ -9793,8 +9914,34 @@ export function startApp() {
       if (st) {
         st.progress = e.payload;
         if (activeQueue()?.id === qid) renderImportScanBanner(activeQueue());
+        syncFooterTasks();
       }
     }
+  });
+  event.listen<{ active: boolean; job_id: string; file_name: string }>("preview_task_status", (e) => {
+    const p = e.payload;
+    if (!p) return;
+    activePreviewTask = p.active ? p : null;
+    syncFooterTasks();
+  });
+  event.listen<{ queue_id: string; done: number; total: number; current_file: string; active: boolean }>("poster_warm_progress", (e) => {
+    const p = e.payload;
+    if (!p) return;
+    activePosterWarm = p.active && p.done < p.total ? p : null;
+    syncFooterTasks();
+  });
+  window.addEventListener("ms-settings-show-inline-preview", (ev) => {
+    const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail?.enabled !== false;
+    if (!enabled) {
+      lastWarmedPosterTabSig = "";
+      activePosterWarm = null;
+      activePreviewTask = null;
+      void invoke("stop_tab_poster_warm").catch(() => {});
+    } else {
+      triggerBackgroundPosterWarm(activeQueue(), activeQueueJobs());
+    }
+    renderSidebar();
+    syncFooterTasks();
   });
   event.listen<StatsProgress>("probe_stats_progress", (e) => {
     const p = e.payload;
