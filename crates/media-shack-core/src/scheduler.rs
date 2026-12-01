@@ -1529,7 +1529,7 @@ impl Scheduler {
         let jobs_paged = active_total_jobs > SNAPSHOT_JOB_PAGE_THRESHOLD;
         let t_jobs = std::time::Instant::now();
         let mut jobs = if jobs_paged {
-            let (page_items, _, _) = self.db.list_jobs_for_queue_page(
+            let (mut page_items, _, _) = self.db.list_jobs_for_queue_page(
                 &active_queue_id,
                 "position",
                 false,
@@ -1537,6 +1537,13 @@ impl Scheduler {
                 0,
                 SNAPSHOT_JOB_INITIAL_PAGE,
             )?;
+            let mut seen_ids: std::collections::HashSet<String> =
+                page_items.iter().map(|j| j.id.clone()).collect();
+            for qj in self.db.list_queued_jobs_for_queue(&active_queue_id)? {
+                if seen_ids.insert(qj.id.clone()) {
+                    page_items.push(qj);
+                }
+            }
             page_items
         } else {
             self.db.list_jobs_for_queue(&active_queue_id)?

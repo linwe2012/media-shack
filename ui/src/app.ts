@@ -908,7 +908,62 @@ export function startApp() {
 
   const expandedJobIds = new Set<string>();
   const checkedJobIds = new Set<string>();
+  let checkedJobsLoadedQueueId: string | null = null;
   const queueCheckedIds = new Set<string>();
+
+  function checkedJobsStorageKey(queueId: string): string {
+    return `ms_checked_jobs:${queueId}`;
+  }
+
+  function persistCheckedJobsForQueue(queueId: string) {
+    try {
+      localStorage.setItem(checkedJobsStorageKey(queueId), JSON.stringify(Array.from(checkedJobIds)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function syncCheckedJobsForQueue(queueId: string, loadedJobs: JobRecord[]) {
+    if (checkedJobsLoadedQueueId !== queueId) {
+      checkedJobIds.clear();
+      checkedJobsLoadedQueueId = queueId;
+      try {
+        const raw = localStorage.getItem(checkedJobsStorageKey(queueId));
+        if (raw) {
+          const parsed: unknown = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) {
+              if (typeof item === "string" && item) checkedJobIds.add(item);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed storage
+      }
+    }
+    if (loadedJobs.length > 0) {
+      const byId = new Map(loadedJobs.map((j) => [j.id, j]));
+      for (const id of Array.from(checkedJobIds)) {
+        const j = byId.get(id);
+        if (j && !isEncodeSelectableJob(j)) {
+          checkedJobIds.delete(id);
+        }
+      }
+    }
+  }
+
+  function hasPausedWaitingJobs(q: QueueTab | null | undefined, jobs: JobRecord[]): boolean {
+    return Boolean(q?.is_paused) && jobs.some((j) => ["ready", "queued", "interrupted"].includes(j.status));
+  }
+
+  async function resumeQueueWithConsent(q: QueueTab) {
+    try {
+      const resp = await invoke<StartQueueResponse>("start_queue", { queueId: q.id, consentConfirmed: null });
+      if (resp && resp.requires_cleanup_consent) openResumeQueueConsentModal(resp);
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  }
   const encodeSubViewByTab = new Map<string, "list" | "stats" | "queue">();
   let exploreViewMode: "list" | "stats" = "list";
   let queuePageFilter: "all" | "active" | "completed" | "failed" = "all";
@@ -1254,7 +1309,10 @@ export function startApp() {
         }
       }
       const qBeforeRender = activeQueue();
-      if (qBeforeRender) applySavedTabFilters(qBeforeRender.id);
+      if (qBeforeRender) {
+        applySavedTabFilters(qBeforeRender.id);
+        syncCheckedJobsForQueue(qBeforeRender.id, jobs);
+      }
       if (isUiInteractionBusy()) {
         deferredFullRender = true;
         renderTabs();
@@ -1498,10 +1556,16 @@ export function startApp() {
     );
   }
 
-  function updateEncodeStartControl(jobs: JobRecord[]) {
+  function updateEncodeStartControl(q: QueueTab | null, jobs: JobRecord[]) {
     const selected = jobs.filter((job) => checkedJobIds.has(job.id) && isEncodeSelectableJob(job));
     const ready = selected.filter((job) => job.plan?.is_ready || ["completed", "below_savings_target"].includes(job.status)).length;
     const probing = selected.filter((job) => !job.plan && !["completed", "below_savings_target"].includes(job.status)).length;
+    if (ready === 0 && probing === 0 && hasPausedWaitingJobs(q, jobs)) {
+      return {
+        startDisabled: false,
+        startLabel: "Resume Queue",
+      };
+    }
     return {
       startDisabled: ready === 0,
       startLabel: ready > 0
@@ -1540,7 +1604,8 @@ export function startApp() {
       };
       actions.pauseLabel = !actions.queueActive && activeJob ? (q.pause_after_current ? "Pause scheduled" : "Pause after file") : "";
       actions.startHidden = actions.queueActive || actions.statsActive;
-      Object.assign(actions, updateEncodeStartControl(jobs));
+      persistCheckedJobsForQueue(q.id);
+      Object.assign(actions, updateEncodeStartControl(q, jobs));
     } else if (mode === "explore") {
       const compCount = jobs.filter((job) => ["compress_balanced", "compress_compact"].includes(jobDecision(job))).length;
       actions.startDisabled = compCount === 0;
@@ -2147,10 +2212,17 @@ export function startApp() {
       const w = document.createElement("div");
       w.className = "banner-card warn";
       const txt = q.waiting_reason || `Waiting: "${otherRunning.name}" is using the single-encoder engine.`;
+      const showResumeBtn = !otherRunning && hasPausedWaitingJobs(q, jobs);
       w.innerHTML = `
         <span style="font-size:12px;">${escapeHtml(txt)}</span>
-        ${otherRunning ? `<button type="button" id="bn-jump-active" class="btn-link">View ${escapeHtml(otherRunning.name)} →</button>` : ""}
+        <span class="inline-row" style="gap:8px;">
+          ${showResumeBtn ? `<button type="button" id="bn-resume-queue" class="btn btn-sm btn-primary">Resume Queue</button>` : ""}
+          ${otherRunning ? `<button type="button" id="bn-jump-active" class="btn-link">View ${escapeHtml(otherRunning.name)} →</button>` : ""}
+        </span>
       `;
+      queryHtml(w, "#bn-resume-queue")?.addEventListener("click", () => {
+        void resumeQueueWithConsent(q);
+      });
       queryHtml(w, "#bn-jump-active")?.addEventListener("click", () => invoke("select_queue_tab", { queueId: otherRunning.id }));
       area.appendChild(w);
     }
@@ -3846,7 +3918,7 @@ export function startApp() {
       if (alreadyHevc.length > 0) skipBtn.textContent = `Remove ${alreadyHevc.length} HEVC/AV1`;
     }
     if (activeMode(q) === "encode" && activeEncodeSubView(q) === "list") {
-      Object.assign(chromeState.actions, updateEncodeStartControl(qJobs));
+      Object.assign(chromeState.actions, updateEncodeStartControl(q, qJobs));
     }
   }
 
@@ -5895,13 +5967,8 @@ export function startApp() {
       const labels = { background: "Background (Low)", below_normal: "Quiet / Below Normal", normal: "Normal (Full Speed)" };
       showToast(`Queue CPU priority set to ${labels[nextPrio] || nextPrio}.`, "info");
     });
-    queryHtml(el, "#qp-resume")?.addEventListener("click", async () => {
-      try {
-        const resp = await invoke<StartQueueResponse>("start_queue", { queueId: q.id, consentConfirmed: null });
-        if (resp && resp.requires_cleanup_consent) openResumeQueueConsentModal(resp);
-      } catch (err) {
-        showToast(String(err), "warn");
-      }
+    queryHtml(el, "#qp-resume")?.addEventListener("click", () => {
+      void resumeQueueWithConsent(q);
     });
     queryHtml(el, "#qp-pause")?.addEventListener("click", () => {
       if (isEncodingNow) invoke("pause_after_current", { queueId: isEncodingNow.queue_id });
@@ -9736,6 +9803,10 @@ export function startApp() {
 
     const selectedIds = jobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j) && (j.plan?.is_ready || ["completed", "below_savings_target"].includes(j.status))).map((j) => j.id);
     if (selectedIds.length === 0) {
+      if (hasPausedWaitingJobs(q, jobs)) {
+        await resumeQueueWithConsent(q);
+        return;
+      }
       return showToast("Check at least one video in the list before adding to the Queue.", "warn");
     }
     await requeueJobsWithCurrentSetup(q, selectedIds);

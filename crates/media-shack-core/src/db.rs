@@ -1203,6 +1203,46 @@ impl Database {
         Self::collect_jobs(&mut stmt, params![queue_id])
     }
 
+    /// Return all non-listed (queued, active, completed, failed, interrupted) jobs for a queue,
+    /// used so paged snapshots never omit queued items beyond the initial page.
+    pub fn list_queued_jobs_for_queue(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        COALESCE(
+                            (SELECT pi.staged_path FROM publish_intents pi
+                             WHERE pi.job_id = jobs.id
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                             ORDER BY pi.updated_at DESC LIMIT 1),
+                            (SELECT ja.partial_path FROM job_attempts ja
+                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             ORDER BY ja.started_at DESC LIMIT 1)
+                        ) AS active_staged_path,
+                        (SELECT pi.staged_size FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE queue_id = ?1
+                   AND status != 'listed'
+                   AND NOT (status = 'canceled' AND status_reason = 'Not selected')
+                 ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        Self::collect_jobs(&mut stmt, params![queue_id])
+    }
+
     pub fn list_all_jobs(&self) -> Result<Vec<JobRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
