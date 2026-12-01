@@ -1,8 +1,11 @@
 use crate::backend::{AppUiSettings, Backend, BackendEvent, OptionalToolsInfo, UiMetaSnapshot};
 use crate::db::JobRowSummary;
 use crate::models::{
-    CleanupPolicy, ContainerFormat, JobProgressEvent, JobStatus, QueueTab, TabType, VideoCodec,
+    CleanupPolicy, ContainerFormat, EncodeRecipe, ErrorPolicy, JobProgressEvent, JobStatus,
+    OutputMode, PresetFamily, PresetVariant, ProcessPriority, QueueTab, ReplaceBehavior, TabType,
+    VideoCodec,
 };
+use crate::mpv_player::{probe_libmpv_status, MpvPlayer, MpvStatus};
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -66,6 +69,14 @@ enum SortBy {
     NameAsc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomFilterField {
+    Size,
+    Bitrate,
+    Resolution,
+    Duration,
+}
+
 
 
 pub struct MediaShackApp {
@@ -98,6 +109,17 @@ pub struct MediaShackApp {
     search_mode: SearchMode,
     filters_drawer_open: bool,
     stats_view_active: bool,
+    queue_view_active: bool,
+    queue_page_filter: &'static str,
+    queue_scroll_handle: UniformListScrollHandle,
+    filter_focus_handle: FocusHandle,
+    active_filter_input: Option<CustomFilterField>,
+    size_input_text: String,
+    size_unit_gb: bool,
+    bitrate_input_text: String,
+    res_input_text: String,
+    dur_input_text: String,
+    dur_unit: &'static str,
     stats_top_by_bitrate: bool,
     settings_open: bool,
     ui_settings: AppUiSettings,
@@ -112,9 +134,9 @@ pub struct MediaShackApp {
     codec_filter: CodecFilter,
     selected_codecs: HashSet<&'static str>,
     status_filter: &'static str,
-    size_min_mb: u64,
+    size_min_mb: f64,
     size_lt: bool,
-    bitrate_mbps: u32,
+    bitrate_mbps: f64,
     bitrate_lt: bool,
     res_height: u32,
     res_lt: bool,
@@ -131,13 +153,20 @@ pub struct MediaShackApp {
     ocr_downloading: bool,
     ocr_download_error: Option<String>,
     reloading_ffprobe_tab: bool,
+    mpv_status: MpvStatus,
+    mpv_player: Option<MpvPlayer>,
     preview_job_id: Option<String>,
     preview_playing: bool,
+    preview_muted: bool,
     preview_time_secs: f64,
+    preview_duration_secs: f64,
+    preview_render_image: Option<Arc<RenderImage>>,
     preview_frame_path: Option<std::path::PathBuf>,
     preview_frame_loading: bool,
     preview_frame_error: Option<String>,
     preview_playback_gen: u64,
+    setup_advanced_open: bool,
+    setup_help_open: HashSet<&'static str>,
     status_message: Option<String>,
 }
 
@@ -151,7 +180,7 @@ impl MediaShackApp {
             ui_settings.titlebar_alpha,
             ui_settings.bg_alpha,
         );
-        Palette::apply_window_appearance(window);
+        Palette::apply_window_appearance(window, cx);
         let optional_tools = backend.detect_optional_tools();
         let ocr_engine = backend.get_ocr_engine_status().ok();
         let initial_meta = backend.ui_meta_snapshot().ok();
@@ -163,10 +192,19 @@ impl MediaShackApp {
                     .find(|q| q.id == m.active_queue_id)
                     .or_else(|| m.queues.first())
             })
-            .map(|q| q.recipe.crf)
-            .unwrap_or(20);
+            .map(|q| (q.recipe.crf, q.recipe.codec.crf_range().1))
+            .unwrap_or((20, 51));
+        let (initial_crf, initial_crf_max) = initial_crf;
 
-        let crf_slider = cx.new(|_| MediaSlider::new(0.0, 51.0, 1.0, initial_crf as f32));
+        let mpv_status = probe_libmpv_status();
+        let mpv_player = if mpv_status.available {
+            MpvPlayer::new().ok()
+        } else {
+            None
+        };
+
+        let crf_slider =
+            cx.new(|_| MediaSlider::new(0.0, initial_crf_max as f32, 1.0, initial_crf as f32));
         let titlebar_alpha_slider =
             cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.titlebar_alpha as f32));
         let bg_alpha_slider =
@@ -174,18 +212,12 @@ impl MediaShackApp {
 
         let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
             let MediaSliderEvent::Change(val) = *event;
-            let new_crf = val.round().clamp(0.0, 51.0) as u32;
-            if let Some(tab) = this.active_tab().cloned() {
+            if let Some(mut tab) = this.active_tab().cloned() {
+                let (min_c, max_c) = tab.recipe.codec.crf_range();
+                let new_crf = (val.round() as u32).clamp(min_c, max_c);
                 if tab.recipe.crf != new_crf {
-                    let _ = this.backend.update_queue_recipe(
-                        &tab.id,
-                        tab.recipe.codec,
-                        tab.recipe.container,
-                        new_crf,
-                        tab.recipe.effort.clone(),
-                        tab.recipe.ten_bit,
-                        tab.cleanup_policy,
-                    );
+                    tab.recipe.crf = new_crf;
+                    let _ = this.backend.update_queue_tab(&tab);
                     this.reload_meta_only(cx);
                 }
             }
@@ -329,6 +361,17 @@ impl MediaShackApp {
             search_mode: SearchMode::Name,
             filters_drawer_open: false,
             stats_view_active: false,
+            queue_view_active: false,
+            queue_page_filter: "all",
+            queue_scroll_handle: UniformListScrollHandle::new(),
+            filter_focus_handle: cx.focus_handle(),
+            active_filter_input: None,
+            size_input_text: String::new(),
+            size_unit_gb: true,
+            bitrate_input_text: String::new(),
+            res_input_text: String::new(),
+            dur_input_text: String::new(),
+            dur_unit: "m",
             stats_top_by_bitrate: false,
             settings_open: false,
             ui_settings,
@@ -343,9 +386,9 @@ impl MediaShackApp {
             codec_filter: CodecFilter::All,
             selected_codecs: HashSet::new(),
             status_filter: "all",
-            size_min_mb: 0,
+            size_min_mb: 0.0,
             size_lt: false,
-            bitrate_mbps: 0,
+            bitrate_mbps: 0.0,
             bitrate_lt: false,
             res_height: 0,
             res_lt: false,
@@ -362,13 +405,20 @@ impl MediaShackApp {
             ocr_downloading: false,
             ocr_download_error: None,
             reloading_ffprobe_tab: false,
+            mpv_status,
+            mpv_player,
             preview_job_id: None,
             preview_playing: false,
+            preview_muted: false,
             preview_time_secs: 0.0,
+            preview_duration_secs: 0.0,
+            preview_render_image: None,
             preview_frame_path: None,
             preview_frame_loading: false,
             preview_frame_error: None,
             preview_playback_gen: 0,
+            setup_advanced_open: false,
+            setup_help_open: HashSet::new(),
             status_message: None,
         };
         let init_qid = app.active_queue_id();
@@ -638,8 +688,8 @@ impl MediaShackApp {
                     continue;
                 }
 
-                if self.size_min_mb > 0 {
-                    let thresh_bytes = self.size_min_mb * 1_048_576;
+                if self.size_min_mb > 0.0 {
+                    let thresh_bytes = (self.size_min_mb * 1_048_576.0).round() as u64;
                     let ok = if self.size_lt {
                         j.input_bytes < thresh_bytes
                     } else {
@@ -650,9 +700,9 @@ impl MediaShackApp {
                     }
                 }
 
-                if self.bitrate_mbps > 0 {
+                if self.bitrate_mbps > 0.0 {
                     let mbps = j.bitrate_mbps().unwrap_or(0.0);
-                    let t = self.bitrate_mbps as f64;
+                    let t = self.bitrate_mbps;
                     let ok = if self.bitrate_lt {
                         mbps > 0.0 && mbps < t
                     } else {
@@ -730,19 +780,129 @@ impl MediaShackApp {
         self.last_filter_ms = started.elapsed().as_secs_f64() * 1000.0;
     }
 
+    fn apply_custom_filter_input(&mut self, field: CustomFilterField) {
+        match field {
+            CustomFilterField::Size => {
+                let val = self.size_input_text.trim().parse::<f64>().unwrap_or(0.0);
+                self.size_min_mb = if val > 0.0 {
+                    if self.size_unit_gb { val * 1024.0 } else { val }
+                } else {
+                    0.0
+                };
+            }
+            CustomFilterField::Bitrate => {
+                let val = self.bitrate_input_text.trim().parse::<f64>().unwrap_or(0.0);
+                self.bitrate_mbps = if val > 0.0 { val } else { 0.0 };
+            }
+            CustomFilterField::Resolution => {
+                let val = self.res_input_text.trim().parse::<u32>().unwrap_or(0);
+                self.res_height = val;
+            }
+            CustomFilterField::Duration => {
+                let val = self.dur_input_text.trim().parse::<f64>().unwrap_or(0.0);
+                let mult = match self.dur_unit {
+                    "h" => 3600.0,
+                    "s" => 1.0,
+                    _ => 60.0,
+                };
+                self.dur_secs = if val > 0.0 {
+                    (val * mult).round() as u32
+                } else {
+                    0
+                };
+            }
+        }
+    }
+
+    fn handle_filter_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(field) = self.active_filter_input else {
+            return;
+        };
+        let key = ev.keystroke.key.as_str();
+        match key {
+            "escape" | "enter" => {
+                self.active_filter_input = None;
+                cx.notify();
+            }
+            "tab" => {
+                let next = if ev.keystroke.modifiers.shift {
+                    match field {
+                        CustomFilterField::Size => CustomFilterField::Duration,
+                        CustomFilterField::Bitrate => CustomFilterField::Size,
+                        CustomFilterField::Resolution => CustomFilterField::Bitrate,
+                        CustomFilterField::Duration => CustomFilterField::Resolution,
+                    }
+                } else {
+                    match field {
+                        CustomFilterField::Size => CustomFilterField::Bitrate,
+                        CustomFilterField::Bitrate => CustomFilterField::Resolution,
+                        CustomFilterField::Resolution => CustomFilterField::Duration,
+                        CustomFilterField::Duration => CustomFilterField::Size,
+                    }
+                };
+                self.active_filter_input = Some(next);
+                cx.notify();
+            }
+            "backspace" => {
+                let buf = match field {
+                    CustomFilterField::Size => &mut self.size_input_text,
+                    CustomFilterField::Bitrate => &mut self.bitrate_input_text,
+                    CustomFilterField::Resolution => &mut self.res_input_text,
+                    CustomFilterField::Duration => &mut self.dur_input_text,
+                };
+                buf.pop();
+                self.apply_custom_filter_input(field);
+                self.rebuild_filtered_cache();
+                cx.notify();
+            }
+            _ => {
+                let ch = ev
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .or(Some(key))
+                    .and_then(|s| {
+                        let mut chars = s.chars();
+                        let c = chars.next()?;
+                        if chars.next().is_none() { Some(c) } else { None }
+                    });
+                if let Some(c) = ch {
+                    let allow_dot = field != CustomFilterField::Resolution;
+                    let buf = match field {
+                        CustomFilterField::Size => &mut self.size_input_text,
+                        CustomFilterField::Bitrate => &mut self.bitrate_input_text,
+                        CustomFilterField::Resolution => &mut self.res_input_text,
+                        CustomFilterField::Duration => &mut self.dur_input_text,
+                    };
+                    if buf.len() < 8 && (c.is_ascii_digit() || (allow_dot && c == '.' && !buf.contains('.'))) {
+                        buf.push(c);
+                        self.apply_custom_filter_input(field);
+                        self.rebuild_filtered_cache();
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
     fn reset_all_filters(&mut self) {
         self.codec_filter = CodecFilter::All;
         self.selected_codecs.clear();
         self.status_filter = "all";
-        self.size_min_mb = 0;
+        self.size_min_mb = 0.0;
         self.size_lt = false;
-        self.bitrate_mbps = 0;
+        self.size_input_text.clear();
+        self.bitrate_mbps = 0.0;
         self.bitrate_lt = false;
+        self.bitrate_input_text.clear();
         self.bitrate_filter = BitrateFilter::Any;
         self.res_height = 0;
         self.res_lt = false;
+        self.res_input_text.clear();
         self.dur_secs = 0;
         self.dur_lt = false;
+        self.dur_input_text.clear();
+        self.active_filter_input = None;
     }
 
     fn active_filter_count(&self) -> usize {
@@ -753,10 +913,10 @@ impl MediaShackApp {
         if self.status_filter != "all" {
             n += 1;
         }
-        if self.size_min_mb > 0 {
+        if self.size_min_mb > 0.0 {
             n += 1;
         }
-        if self.bitrate_mbps > 0 {
+        if self.bitrate_mbps > 0.0 {
             n += 1;
         }
         if self.res_height > 0 {
@@ -783,6 +943,7 @@ impl MediaShackApp {
         let tab_count = queues.len();
 
         div()
+            .id("titlebar-tab-strip")
             .flex()
             .items_end()
             .justify_between()
@@ -791,11 +952,17 @@ impl MediaShackApp {
             .pr(px(12.0))
             .pt(px(4.0))
             .bg(Palette::tab_strip())
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
+                if ev.click_count >= 2 {
+                    window.zoom_window();
+                }
+            })
             .child(
                 div()
                     .flex()
                     .items_end()
-                    .gap(px(4.0))
+                    .gap(px(0.0))
                     .flex_1()
                     .overflow_hidden()
                     .child(
@@ -849,12 +1016,16 @@ impl MediaShackApp {
                             } else {
                                 Palette::muted()
                             })
+                            .when(!is_active, |el| {
+                                el.hover(|s| s.bg(Palette::tab_hover()).text_color(Palette::text()))
+                            })
                             .text_xs()
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 // Instant in-memory switch: update active_queue_id locally, persist in DB,
                                 // and hit `tab_rows_cache` directly (zero SQLite query on cache hit!).
@@ -965,46 +1136,49 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(6.0))
                     .pb(px(5.0))
-                    .child(
-                        div()
-                            .id("badge-dev-mode")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(if self.ui_settings.allow_external_files {
-                                Palette::warn_soft()
-                            } else {
-                                Palette::accent_soft()
-                            })
-                            .text_xs()
-                            .text_color(if self.ui_settings.allow_external_files {
-                                Palette::warn()
-                            } else {
-                                Palette::accent_text()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = true;
-                                cx.notify();
-                            }))
-                            .child(lucide_icon(
-                                IconName::Database,
-                                11.5,
-                                if self.ui_settings.allow_external_files {
-                                    Palette::warn()
+                    .when(cfg!(debug_assertions), |el| {
+                        let sandbox_on = !self.ui_settings.allow_external_files;
+                        el.child(
+                            div()
+                                .id("badge-dev-mode")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if sandbox_on {
+                                    Palette::accent_soft()
                                 } else {
+                                    Palette::warn_soft()
+                                })
+                                .text_xs()
+                                .text_color(if sandbox_on {
                                     Palette::accent_text()
-                                },
-                            ))
-                            .child(if self.ui_settings.allow_external_files {
-                                "Dev · Real Files"
-                            } else {
-                                "Mock DB"
-                            }),
-                    )
+                                } else {
+                                    Palette::warn()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_open = true;
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(
+                                    IconName::Database,
+                                    11.5,
+                                    if sandbox_on {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::warn()
+                                    },
+                                ))
+                                .child(if sandbox_on {
+                                    "Sandbox"
+                                } else {
+                                    "Sandbox: Off"
+                                }),
+                        )
+                    })
                     .when(!self.ui_settings.show_status_bar, |el| {
                         el.child(
                             div()
@@ -1110,6 +1284,9 @@ impl MediaShackApp {
                                     } else {
                                         Palette::muted()
                                     })
+                                    .when(!is_current, |el| {
+                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(ref id) = qid {
                                             let _ = this.backend.set_queue_tab_type(id, mode);
@@ -1158,9 +1335,9 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .hover(|s| s.bg(Palette::seg_active()))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.ui_settings.allow_external_files {
+                                        if cfg!(debug_assertions) && !this.ui_settings.allow_external_files {
                                             this.status_message = Some(
-                                                "External file access is disabled in Dev Mode — enable it in Settings → Media Tools & Catalog Database."
+                                                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
                                                     .to_string(),
                                             );
                                             cx.notify();
@@ -1240,9 +1417,9 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .hover(|s| s.bg(Palette::seg_active()))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.ui_settings.allow_external_files {
+                                        if cfg!(debug_assertions) && !this.ui_settings.allow_external_files {
                                             this.status_message = Some(
-                                                "External file access is disabled in Dev Mode — enable it in Settings → Media Tools & Catalog Database."
+                                                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
                                                     .to_string(),
                                             );
                                             cx.notify();
@@ -1455,6 +1632,9 @@ impl MediaShackApp {
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stats_view_active = !this.stats_view_active;
+                                if this.stats_view_active {
+                                    this.queue_view_active = false;
+                                }
                                 cx.notify();
                             }))
                             .child(lucide_icon(
@@ -1518,8 +1698,13 @@ impl MediaShackApp {
                                 .child("Cancel file"),
                         )
                     })
-                    .when(!is_running && active_mode == TabType::Encode, |el| {
+                    .when(active_mode == TabType::Encode, |el| {
                         let qid_start = active_tab.as_ref().map(|t| t.id.clone());
+                        let queued_total = self
+                            .active_rows()
+                            .map(|rows| rows.iter().filter(|j| !matches!(j.status, JobStatus::Listed)).count())
+                            .unwrap_or(ready_count);
+                        let queue_badge_count = if ready_count > 0 { ready_count } else { queued_total };
                         el.child(
                             div()
                                 .id("btn-view-encode-queue")
@@ -1527,47 +1712,72 @@ impl MediaShackApp {
                                 .py(px(5.0))
                                 .rounded(px(8.0))
                                 .cursor_pointer()
-                                .bg(Palette::surface_elevated())
+                                .bg(if self.queue_view_active {
+                                    Palette::accent_soft()
+                                } else {
+                                    Palette::surface_elevated()
+                                })
                                 .border_1()
-                                .border_color(Palette::border())
+                                .border_color(if self.queue_view_active {
+                                    Palette::accent_border()
+                                } else {
+                                    Palette::border()
+                                })
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(Palette::text())
+                                .text_color(if self.queue_view_active {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::text()
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.stats_view_active = false;
+                                    this.queue_view_active = !this.queue_view_active;
+                                    if this.queue_view_active {
+                                        this.stats_view_active = false;
+                                    }
                                     cx.notify();
                                 }))
-                                .child(format!("Queue ({ready_count})")),
-                        )
-                        .child(
-                            div()
-                                .id("btn-start-queue")
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .px(px(12.0))
-                                .py(px(5.0))
-                                .rounded(px(8.0))
-                                .cursor_pointer()
-                                .bg(Palette::accent())
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::accent_fg())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ref id) = qid_start {
-                                        if let Err(err) = this.backend.start_queue(id) {
-                                            this.status_message = Some(err);
-                                        }
-                                        this.reload_meta_only(cx);
-                                    }
-                                }))
-                                .child(if sel_count > 0 {
-                                    format!("Start ({sel_count})")
-                                } else if self.has_paused_waiting_jobs() {
-                                    "Resume Queue".to_string()
+                                .child(if self.queue_view_active {
+                                    "← Video List".to_string()
                                 } else {
-                                    "Start".to_string()
+                                    format!("Queue ({queue_badge_count})")
                                 }),
+                        )
+                        .when(
+                            !is_running
+                                && !self.queue_view_active
+                                && !self.stats_view_active
+                                && (sel_count > 0 || !self.has_paused_waiting_jobs()),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-start-queue")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(8.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::accent())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::accent_fg())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ref id) = qid_start {
+                                                if let Err(err) = this.backend.start_queue(id) {
+                                                    this.status_message = Some(err);
+                                                }
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child(if sel_count > 0 {
+                                            format!("Start ({sel_count})")
+                                        } else {
+                                            "Start".to_string()
+                                        }),
+                                )
+                            },
                         )
                     })
                     .child(
@@ -1789,12 +1999,8 @@ impl MediaShackApp {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(10.0))
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
+                    .px(px(2.0))
+                    .py(px(0.0))
                     .child(
                         div()
                             .flex()
@@ -1933,10 +2139,16 @@ impl MediaShackApp {
                                         )),
                                 )
                             })
-                            .when(self.bitrate_filter != BitrateFilter::Any, |el| {
+                            .when(self.size_min_mb > 0.0, |el| {
+                                let op = if self.size_lt { "<" } else { "≥" };
+                                let lbl = if self.size_min_mb >= 1024.0 {
+                                    format!("Size: {op} {:.2} GB", self.size_min_mb / 1024.0)
+                                } else {
+                                    format!("Size: {op} {:.0} MB", self.size_min_mb)
+                                };
                                 el.child(
                                     div()
-                                        .id("chip-clr-br")
+                                        .id("chip-clr-size")
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
@@ -1948,16 +2160,95 @@ impl MediaShackApp {
                                         .text_xs()
                                         .text_color(Palette::accent_text())
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.bitrate_filter = BitrateFilter::Any;
+                                            this.size_min_mb = 0.0;
+                                            this.size_input_text.clear();
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
-                                        .child(format!("Bitrate: {:?}", self.bitrate_filter))
-                                        .child(lucide_icon(
-                                            IconName::X,
-                                            10.5,
-                                            Palette::accent_text(),
-                                        )),
+                                        .child(lbl)
+                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
+                                )
+                            })
+                            .when(self.bitrate_mbps > 0.0, |el| {
+                                let op = if self.bitrate_lt { "<" } else { "≥" };
+                                el.child(
+                                    div()
+                                        .id("chip-clr-br-num")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .text_xs()
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.bitrate_mbps = 0.0;
+                                            this.bitrate_input_text.clear();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(format!("Bitrate: {op} {:.1} Mbps", self.bitrate_mbps))
+                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
+                                )
+                            })
+                            .when(self.res_height > 0, |el| {
+                                let op = if self.res_lt { "<" } else { "≥" };
+                                el.child(
+                                    div()
+                                        .id("chip-clr-res")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .text_xs()
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.res_height = 0;
+                                            this.res_input_text.clear();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(format!("Res: {op} {}p", self.res_height))
+                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
+                                )
+                            })
+                            .when(self.dur_secs > 0, |el| {
+                                let op = if self.dur_lt { "<" } else { "≥" };
+                                let lbl = if self.dur_secs >= 3600 && self.dur_secs % 60 == 0 {
+                                    format!("Dur: {op} {:.1}h", self.dur_secs as f64 / 3600.0)
+                                } else if self.dur_secs >= 60 {
+                                    format!("Dur: {op} {:.1}m", self.dur_secs as f64 / 60.0)
+                                } else {
+                                    format!("Dur: {op} {}s", self.dur_secs)
+                                };
+                                el.child(
+                                    div()
+                                        .id("chip-clr-dur")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .text_xs()
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dur_secs = 0;
+                                            this.dur_input_text.clear();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
                                 )
                             }),
                     )
@@ -2229,10 +2520,10 @@ impl MediaShackApp {
         let best_savings_on = self.codec_filter == CodecFilter::NonModern
             && self.selected_codecs.is_empty()
             && !self.size_lt
-            && self.size_min_mb == 1024;
+            && (self.size_min_mb - 1024.0).abs() < 0.01;
         let excl_modern_on =
             self.codec_filter == CodecFilter::NonModern && self.selected_codecs.is_empty();
-        let br20_on = !self.bitrate_lt && self.bitrate_mbps == 20;
+        let br20_on = !self.bitrate_lt && (self.bitrate_mbps - 20.0).abs() < 0.01;
         let modern_only_on =
             self.codec_filter == CodecFilter::ModernOnly && self.selected_codecs.is_empty();
 
@@ -2251,14 +2542,19 @@ impl MediaShackApp {
             ("needs_attention", "Needs Attention", st_attn),
             ("failed", "Failed / Interrupted", st_fail),
         ];
-        let size_presets: [(u64, &str); 5] = [
-            (0, "Any"),
-            (500, "500 MB"),
-            (1024, "1 GB"),
-            (2560, "2.5 GB"),
-            (5120, "5 GB"),
+        let size_presets: [(f64, &str, bool, &str); 5] = [
+            (0.0, "Any", true, ""),
+            (500.0, "500 MB", false, "500"),
+            (1024.0, "1 GB", true, "1"),
+            (2560.0, "2.5 GB", true, "2.5"),
+            (5120.0, "5 GB", true, "5"),
         ];
-        let br_presets: [(u32, &str); 4] = [(0, "Any"), (10, "10M"), (20, "20M"), (40, "40M")];
+        let br_presets: [(f64, &str, &str); 4] = [
+            (0.0, "Any", ""),
+            (10.0, "10M", "10"),
+            (20.0, "20M", "20"),
+            (40.0, "40M", "40"),
+        ];
         let res_presets: [(u32, &str); 4] = [(0, "Any"), (720, "720p"), (1080, "1080p"), (2160, "4K")];
         let dur_presets: [(u32, &str); 5] = [
             (0, "Any"),
@@ -2358,7 +2654,9 @@ impl MediaShackApp {
                                     this.selected_codecs.clear();
                                     this.codec_filter = CodecFilter::NonModern;
                                     this.size_lt = false;
-                                    this.size_min_mb = 1024;
+                                    this.size_min_mb = 1024.0;
+                                    this.size_unit_gb = true;
+                                    this.size_input_text = "1".to_string();
                                 }
                                 this.rebuild_filtered_cache();
                                 cx.notify();
@@ -2427,7 +2725,12 @@ impl MediaShackApp {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.bitrate_lt = false;
-                                this.bitrate_mbps = if br20_on { 0 } else { 20 };
+                                this.bitrate_mbps = if br20_on { 0.0 } else { 20.0 };
+                                this.bitrate_input_text = if br20_on {
+                                    String::new()
+                                } else {
+                                    "20".to_string()
+                                };
                                 this.rebuild_filtered_cache();
                                 cx.notify();
                             }))
@@ -2656,12 +2959,21 @@ impl MediaShackApp {
                     ),
             )
             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
-            // 4-Column Threshold Grid: File Size | Bitrate | Resolution | Duration
+            // 4-Column Threshold Grid: File Size | Bitrate | Resolution | Duration (with custom numeric inputs)
             .child(
                 div()
                     .flex()
                     .gap(px(10.0))
-                    .child(
+                    // Column 1: File Size
+                    .child({
+                        let focused = self.active_filter_input == Some(CustomFilterField::Size);
+                        let val_disp = if self.size_input_text.is_empty() {
+                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                        } else if focused {
+                            format!("{}|", self.size_input_text)
+                        } else {
+                            self.size_input_text.clone()
+                        };
                         div()
                             .flex()
                             .flex_col()
@@ -2669,19 +2981,31 @@ impl MediaShackApp {
                             .gap(px(5.0))
                             .child(
                                 div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("File Size"),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("File Size"))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .id("fr-sz-op")
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
+                                            .px(px(7.0))
+                                            .py(px(3.0))
                                             .cursor_pointer()
                                             .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_text())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.size_lt = !this.size_lt;
@@ -2689,6 +3013,47 @@ impl MediaShackApp {
                                                 cx.notify();
                                             }))
                                             .child(if self.size_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-sz-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(if self.size_input_text.is_empty() && !focused {
+                                                Palette::muted()
+                                            } else {
+                                                Palette::text()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_filter_input = Some(CustomFilterField::Size);
+                                                window.focus(&this.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-sz-unit")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.size_unit_gb = !this.size_unit_gb;
+                                                this.apply_custom_filter_input(CustomFilterField::Size);
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.size_unit_gb { "GB" } else { "MB" }),
                                     ),
                             )
                             .child(
@@ -2696,10 +3061,10 @@ impl MediaShackApp {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(4.0))
-                                    .children(size_presets.into_iter().map(|(mb, lbl)| {
-                                        let on = self.size_min_mb == mb;
+                                    .children(size_presets.into_iter().enumerate().map(|(i, (mb, lbl, is_gb, txt))| {
+                                        let on = (self.size_min_mb - mb).abs() < 0.01;
                                         div()
-                                            .id(SharedString::from(format!("fr-sz-{mb}")))
+                                            .id(SharedString::from(format!("fr-sz-{i}")))
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(5.0))
@@ -2709,14 +3074,26 @@ impl MediaShackApp {
                                             .text_color(if on { Palette::accent_text() } else { Palette::muted() })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.size_min_mb = mb;
+                                                this.size_unit_gb = is_gb;
+                                                this.size_input_text = txt.to_string();
+                                                this.active_filter_input = None;
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
                                             .child(lbl)
                                     })),
-                            ),
-                    )
-                    .child(
+                            )
+                    })
+                    // Column 2: Bitrate
+                    .child({
+                        let focused = self.active_filter_input == Some(CustomFilterField::Bitrate);
+                        let val_disp = if self.bitrate_input_text.is_empty() {
+                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                        } else if focused {
+                            format!("{}|", self.bitrate_input_text)
+                        } else {
+                            self.bitrate_input_text.clone()
+                        };
                         div()
                             .flex()
                             .flex_col()
@@ -2724,19 +3101,31 @@ impl MediaShackApp {
                             .gap(px(5.0))
                             .child(
                                 div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Bitrate"),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("Bitrate"))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .id("fr-br-op")
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
+                                            .px(px(7.0))
+                                            .py(px(3.0))
                                             .cursor_pointer()
                                             .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_text())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.bitrate_lt = !this.bitrate_lt;
@@ -2744,6 +3133,38 @@ impl MediaShackApp {
                                                 cx.notify();
                                             }))
                                             .child(if self.bitrate_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-br-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(if self.bitrate_input_text.is_empty() && !focused {
+                                                Palette::muted()
+                                            } else {
+                                                Palette::text()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_filter_input = Some(CustomFilterField::Bitrate);
+                                                window.focus(&this.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Mbps"),
                                     ),
                             )
                             .child(
@@ -2751,10 +3172,10 @@ impl MediaShackApp {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(4.0))
-                                    .children(br_presets.into_iter().map(|(mbps, lbl)| {
-                                        let on = self.bitrate_mbps == mbps;
+                                    .children(br_presets.into_iter().enumerate().map(|(i, (mbps, lbl, txt))| {
+                                        let on = (self.bitrate_mbps - mbps).abs() < 0.01;
                                         div()
-                                            .id(SharedString::from(format!("fr-br-{mbps}")))
+                                            .id(SharedString::from(format!("fr-br-{i}")))
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(5.0))
@@ -2764,14 +3185,25 @@ impl MediaShackApp {
                                             .text_color(if on { Palette::accent_text() } else { Palette::muted() })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.bitrate_mbps = mbps;
+                                                this.bitrate_input_text = txt.to_string();
+                                                this.active_filter_input = None;
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
                                             .child(lbl)
                                     })),
-                            ),
-                    )
-                    .child(
+                            )
+                    })
+                    // Column 3: Resolution
+                    .child({
+                        let focused = self.active_filter_input == Some(CustomFilterField::Resolution);
+                        let val_disp = if self.res_input_text.is_empty() {
+                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                        } else if focused {
+                            format!("{}|", self.res_input_text)
+                        } else {
+                            self.res_input_text.clone()
+                        };
                         div()
                             .flex()
                             .flex_col()
@@ -2779,19 +3211,31 @@ impl MediaShackApp {
                             .gap(px(5.0))
                             .child(
                                 div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Resolution"),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("Resolution"))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .id("fr-res-op")
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
+                                            .px(px(7.0))
+                                            .py(px(3.0))
                                             .cursor_pointer()
                                             .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_text())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.res_lt = !this.res_lt;
@@ -2799,6 +3243,38 @@ impl MediaShackApp {
                                                 cx.notify();
                                             }))
                                             .child(if self.res_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-res-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(if self.res_input_text.is_empty() && !focused {
+                                                Palette::muted()
+                                            } else {
+                                                Palette::text()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_filter_input = Some(CustomFilterField::Resolution);
+                                                window.focus(&this.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("p"),
                                     ),
                             )
                             .child(
@@ -2819,14 +3295,30 @@ impl MediaShackApp {
                                             .text_color(if on { Palette::accent_text() } else { Palette::muted() })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.res_height = h;
+                                                this.res_input_text = if h > 0 { h.to_string() } else { String::new() };
+                                                this.active_filter_input = None;
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
                                             .child(lbl)
                                     })),
-                            ),
-                    )
-                    .child(
+                            )
+                    })
+                    // Column 4: Duration
+                    .child({
+                        let focused = self.active_filter_input == Some(CustomFilterField::Duration);
+                        let val_disp = if self.dur_input_text.is_empty() {
+                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                        } else if focused {
+                            format!("{}|", self.dur_input_text)
+                        } else {
+                            self.dur_input_text.clone()
+                        };
+                        let dur_unit_lbl = match self.dur_unit {
+                            "h" => "hr",
+                            "s" => "sec",
+                            _ => "min",
+                        };
                         div()
                             .flex()
                             .flex_col()
@@ -2834,19 +3326,31 @@ impl MediaShackApp {
                             .gap(px(5.0))
                             .child(
                                 div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("Duration"),
+                            )
+                            .child(
+                                div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::muted()).child("Duration"))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .id("fr-dur-op")
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
+                                            .px(px(7.0))
+                                            .py(px(3.0))
                                             .cursor_pointer()
                                             .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_text())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.dur_lt = !this.dur_lt;
@@ -2854,6 +3358,51 @@ impl MediaShackApp {
                                                 cx.notify();
                                             }))
                                             .child(if self.dur_lt { "<" } else { "≥" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-dur-input")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_text()
+                                            .text_xs()
+                                            .text_color(if self.dur_input_text.is_empty() && !focused {
+                                                Palette::muted()
+                                            } else {
+                                                Palette::text()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_filter_input = Some(CustomFilterField::Duration);
+                                                window.focus(&this.filter_focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-dur-unit")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::accent_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dur_unit = match this.dur_unit {
+                                                    "m" => "s",
+                                                    "s" => "h",
+                                                    _ => "m",
+                                                };
+                                                this.apply_custom_filter_input(CustomFilterField::Duration);
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(dur_unit_lbl),
                                     ),
                             )
                             .child(
@@ -2874,13 +3423,23 @@ impl MediaShackApp {
                                             .text_color(if on { Palette::accent_text() } else { Palette::muted() })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.dur_secs = secs;
+                                                if secs == 0 {
+                                                    this.dur_input_text.clear();
+                                                } else if secs >= 3600 {
+                                                    this.dur_unit = "h";
+                                                    this.dur_input_text = format!("{}", secs / 3600);
+                                                } else {
+                                                    this.dur_unit = "m";
+                                                    this.dur_input_text = format!("{}", secs / 60);
+                                                }
+                                                this.active_filter_input = None;
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
                                             .child(lbl)
                                     })),
-                            ),
-                    ),
+                            )
+                    }),
             )
             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
             // Footer: Live Match Count + Select / + Add / Deselect Actions
@@ -3256,6 +3815,8 @@ impl MediaShackApp {
             .active_tab()
             .map(|t| t.tab_type)
             .unwrap_or(TabType::Encode);
+        let tbl_fs_u8 = self.ui_settings.table_font_size.clamp(9, 16);
+        let sub_fs = px((tbl_fs_u8.saturating_sub(1)).max(9) as f32);
 
         div()
             .flex()
@@ -3274,13 +3835,13 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .w_full()
-                    .h(px(34.0))
+                    .h(px(26.0))
                     .px(px(12.0))
                     .gap(px(10.0))
                     .bg(Palette::surface_elevated())
                     .border_b_1()
                     .border_color(Palette::border())
-                    .text_xs()
+                    .text_size(sub_fs)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Palette::muted())
                     .child(
@@ -3399,6 +3960,10 @@ impl MediaShackApp {
                             return Vec::new();
                         };
                         let max_bytes = this.cached_max_bytes.max(1);
+                        let tbl_fs_u8 = this.ui_settings.table_font_size.clamp(9, 16);
+                        let cell_fs = px(tbl_fs_u8 as f32);
+                        let sub_fs = px((tbl_fs_u8.saturating_sub(1)).max(9) as f32);
+                        let row_h = px((tbl_fs_u8 as f32 * 2.6 + 6.0).clamp(30.0, 44.0));
                         let active_mode = this
                             .active_tab()
                             .map(|t| t.tab_type)
@@ -3459,7 +4024,7 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .w_full()
-                                    .h(px(48.0))
+                                    .h(row_h)
                                     .px(px(12.0))
                                     .gap(px(10.0))
                                     .border_b_1()
@@ -3469,6 +4034,9 @@ impl MediaShackApp {
                                         Palette::accent_soft()
                                     } else {
                                         rgba(0x00000000)
+                                    })
+                                    .when(!is_checked && !is_active_row, |el| {
+                                        el.hover(|s| s.bg(Palette::hover_bg()))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_job_id = Some(id_row.clone());
@@ -3565,7 +4133,7 @@ impl MediaShackApp {
                                                     .flex_col()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .gap(px(1.0))
+                                                    .gap(px(0.0))
                                                     .child(
                                                         div()
                                                             .flex()
@@ -3574,7 +4142,7 @@ impl MediaShackApp {
                                                             .min_w_0()
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
+                                                                    .text_size(cell_fs)
                                                                     .font_weight(FontWeight::SEMIBOLD)
                                                                     .text_color(Palette::text())
                                                                     .truncate()
@@ -3591,7 +4159,7 @@ impl MediaShackApp {
                                                                         .rounded_full()
                                                                         .bg(Palette::warn_soft())
                                                                         .text_color(Palette::warn())
-                                                                        .text_xs()
+                                                                        .text_size(cell_fs)
                                                                         .child(lucide_icon(
                                                                             IconName::Star,
                                                                             10.0,
@@ -3603,7 +4171,7 @@ impl MediaShackApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(sub_fs)
                                                             .text_color(Palette::muted())
                                                             .truncate()
                                                             .child(rel_path),
@@ -3624,7 +4192,7 @@ impl MediaShackApp {
                                                     .py(px(2.0))
                                                     .rounded_full()
                                                     .bg(codec_bg)
-                                                    .text_xs()
+                                                    .text_size(sub_fs)
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(codec_fg)
                                                     .whitespace_nowrap()
@@ -3636,7 +4204,7 @@ impl MediaShackApp {
                                             .w(px(88.0))
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_xs()
+                                            .text_size(cell_fs)
                                             .text_color(Palette::muted())
                                             .child(res),
                                     )
@@ -3645,7 +4213,7 @@ impl MediaShackApp {
                                             .w(px(64.0))
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_xs()
+                                            .text_size(cell_fs)
                                             .text_color(Palette::muted())
                                             .child(dur),
                                     )
@@ -3656,7 +4224,7 @@ impl MediaShackApp {
                                             .flex()
                                             .justify_end()
                                             .whitespace_nowrap()
-                                            .text_xs()
+                                            .text_size(cell_fs)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::text())
                                             .child(size_str),
@@ -3668,7 +4236,7 @@ impl MediaShackApp {
                                             .flex()
                                             .justify_end()
                                             .whitespace_nowrap()
-                                            .text_xs()
+                                            .text_size(cell_fs)
                                             .text_color(Palette::muted())
                                             .child(br),
                                     )
@@ -3695,7 +4263,7 @@ impl MediaShackApp {
                                                         .py(px(2.0))
                                                         .rounded(px(5.0))
                                                         .cursor_pointer()
-                                                        .text_xs()
+                                                        .text_size(cell_fs)
                                                         .bg(if is_dec_protected {
                                                             Palette::warn()
                                                         } else {
@@ -3725,7 +4293,7 @@ impl MediaShackApp {
                                                         .py(px(2.0))
                                                         .rounded(px(5.0))
                                                         .cursor_pointer()
-                                                        .text_xs()
+                                                        .text_size(cell_fs)
                                                         .bg(if is_dec_balanced {
                                                             Palette::accent()
                                                         } else {
@@ -3755,7 +4323,7 @@ impl MediaShackApp {
                                                         .py(px(2.0))
                                                         .rounded(px(5.0))
                                                         .cursor_pointer()
-                                                        .text_xs()
+                                                        .text_size(cell_fs)
                                                         .bg(if is_dec_compact {
                                                             Palette::accent()
                                                         } else {
@@ -3785,7 +4353,7 @@ impl MediaShackApp {
                                                         .py(px(2.0))
                                                         .rounded(px(5.0))
                                                         .cursor_pointer()
-                                                        .text_xs()
+                                                        .text_size(cell_fs)
                                                         .bg(if is_dec_repair {
                                                             Palette::danger()
                                                         } else {
@@ -3817,7 +4385,7 @@ impl MediaShackApp {
                                                         .rounded_full()
                                                         .bg(status_bg(status))
                                                         .text_color(status_fg(status))
-                                                        .text_xs()
+                                                        .text_size(cell_fs)
                                                         .child(status_label(status)),
                                                 )
                                             }),
@@ -4767,22 +5335,456 @@ impl MediaShackApp {
 
         if active_mode == TabType::Explore {
             container = container.child(self.render_explore_filter_bar(cx));
-        } else {
+        } else if !(active_mode == TabType::Encode && self.queue_view_active && !self.stats_view_active) {
             container = container.child(self.render_transcode_controls_bar(cx));
         }
 
         if self.stats_view_active {
             container.child(self.render_stats_view(cx))
+        } else if active_mode == TabType::Encode && self.queue_view_active {
+            container.child(self.render_queue_view(cx))
         } else {
             container.child(self.render_virtualized_table(cx))
         }
     }
 
+    fn render_queue_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.active_tab().cloned();
+        let tab_name = active_tab
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Queue".to_string());
+        let is_running = active_tab.as_ref().map(|t| t.is_running).unwrap_or(false);
+        let qid = active_tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        let has_paused_waiting = self.has_paused_waiting_jobs();
+
+        let all_queued_indices: Vec<usize> = self
+            .active_rows()
+            .map(|rows| {
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, j)| !matches!(j.status, JobStatus::Listed))
+                    .map(|(ix, _)| ix)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut active_cnt = 0usize;
+        let mut completed_cnt = 0usize;
+        let mut failed_cnt = 0usize;
+        let mut visible_indices: Vec<usize> = Vec::new();
+        if let Some(rows) = self.active_rows() {
+            for &ix in &all_queued_indices {
+                let Some(j) = rows.get(ix) else { continue };
+                let is_act = matches!(
+                    j.status,
+                    JobStatus::Ready
+                        | JobStatus::Queued
+                        | JobStatus::Probing
+                        | JobStatus::Encoding
+                        | JobStatus::Verifying
+                        | JobStatus::Publishing
+                );
+                let is_done = matches!(j.status, JobStatus::Completed | JobStatus::BelowSavingsTarget);
+                let is_fail = matches!(
+                    j.status,
+                    JobStatus::Failed | JobStatus::Interrupted | JobStatus::NeedsAttention | JobStatus::Canceled
+                );
+                if is_act {
+                    active_cnt += 1;
+                }
+                if is_done {
+                    completed_cnt += 1;
+                }
+                if is_fail {
+                    failed_cnt += 1;
+                }
+                let keep = match self.queue_page_filter {
+                    "active" => is_act,
+                    "completed" => is_done,
+                    "failed" => is_fail,
+                    _ => true,
+                };
+                if keep {
+                    visible_indices.push(ix);
+                }
+            }
+        }
+        let total_queued = all_queued_indices.len();
+        let visible_count = visible_indices.len();
+        let visible_arc = Arc::new(visible_indices);
+        let qid_pause = qid.clone();
+        let qid_resume = qid.clone();
+        let filter_pills: [(&'static str, String); 4] = [
+            ("all", format!("All ({total_queued})")),
+            ("active", format!("Queued & Active ({active_cnt})")),
+            ("completed", format!("Completed ({completed_cnt})")),
+            ("failed", format!("Failed / Interrupted ({failed_cnt})")),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("qp-back-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.queue_view_active = false;
+                                                cx.notify();
+                                            }))
+                                            .child("← Back"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(format!("{tab_name} · Queue")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(Palette::surface_elevated())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(format!(
+                                                "{active_cnt} active/waiting · {completed_cnt} completed{}",
+                                                if failed_cnt > 0 {
+                                                    format!(" · {failed_cnt} failed")
+                                                } else {
+                                                    String::new()
+                                                }
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Queued, active, completed, and failed jobs for this tab."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(is_running, |el| {
+                                el.child(
+                                    div()
+                                        .id("qp-pause-btn")
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::warn_soft())
+                                        .border_1()
+                                        .border_color(Palette::warn())
+                                        .text_xs()
+                                        .text_color(Palette::warn())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !qid_pause.is_empty() {
+                                                let _ = this.backend.pause_after_current(&qid_pause);
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child("Pause After File"),
+                                )
+                                .child(
+                                    div()
+                                        .id("qp-cancel-btn")
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::danger_soft())
+                                        .border_1()
+                                        .border_color(Palette::danger())
+                                        .text_xs()
+                                        .text_color(Palette::danger())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let _ = this.backend.cancel_current_file();
+                                            this.reload_meta_only(cx);
+                                        }))
+                                        .child("Cancel Current"),
+                                )
+                            })
+                            .when(!is_running && has_paused_waiting, |el| {
+                                el.child(
+                                    div()
+                                        .id("qp-resume-btn")
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::accent())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::accent_fg())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !qid_resume.is_empty() {
+                                                if let Err(err) = this.backend.start_queue(&qid_resume) {
+                                                    this.status_message = Some(err);
+                                                }
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child("Resume Queue"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(filter_pills.into_iter().map(|(key, lbl)| {
+                        let on = self.queue_page_filter == key;
+                        div()
+                            .id(SharedString::from(format!("qp-flt-{key}")))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if on {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if on {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_color(if on {
+                                Palette::accent_text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.queue_page_filter = key;
+                                cx.notify();
+                            }))
+                            .child(lbl)
+                    })),
+            )
+            .child(if visible_count == 0 {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::text())
+                            .child(if total_queued == 0 {
+                                "No videos in the encode queue yet"
+                            } else {
+                                "No queued videos match this filter"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child("Select files in Video List and click Start to queue them."),
+                    )
+                    .into_any_element()
+            } else {
+                let vis_for_list = visible_arc.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .gap(px(10.0))
+                            .bg(Palette::surface_elevated())
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child(div().w(px(38.0)).flex_shrink_0().child("#").into_any_element())
+                            .child(div().flex_1().min_w_0().child("Video").into_any_element())
+                            .child(div().w(px(82.0)).flex_shrink_0().flex().justify_end().child("Source").into_any_element())
+                            .child(div().w(px(140.0)).flex_shrink_0().flex().justify_end().child("Output / Ratio").into_any_element())
+                            .child(div().w(px(104.0)).flex_shrink_0().flex().justify_end().child("Status").into_any_element()),
+                    )
+                    .child(
+                        uniform_list(
+                            "virtual-queue-table",
+                            visible_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let Some(rows) = this.active_rows() else {
+                                    return Vec::new();
+                                };
+                                range
+                                    .filter_map(|row_i| {
+                                        let job_ix = *vis_for_list.get(row_i)?;
+                                        Some((row_i, job_ix, rows.get(job_ix)?))
+                                    })
+                                    .map(|(row_i, job_ix, job)| {
+                                        let id = job.id.clone();
+                                        let fname = job.filename_ref().to_string();
+                                        let rel = job.source_rel_path.clone();
+                                        let is_sel = this.selected_job_id.as_deref() == Some(job.id.as_str());
+                                        let (st_lbl, st_bg, st_fg) = match job.status {
+                                            JobStatus::Encoding => ("Encoding", Palette::accent_soft(), Palette::accent_text()),
+                                            JobStatus::Verifying => ("Verifying", Palette::accent_soft(), Palette::accent_text()),
+                                            JobStatus::Publishing => ("Publishing", Palette::accent_soft(), Palette::accent_text()),
+                                            JobStatus::Ready | JobStatus::Queued => ("Queued", Palette::surface_elevated(), Palette::text()),
+                                            JobStatus::Probing => ("Probing", Palette::surface_elevated(), Palette::muted()),
+                                            JobStatus::Completed => ("Completed", Palette::ok_soft(), Palette::ok()),
+                                            JobStatus::BelowSavingsTarget => ("Kept Orig", Palette::warn_soft(), Palette::warn()),
+                                            JobStatus::Failed => ("Failed", Palette::danger_soft(), Palette::danger()),
+                                            JobStatus::Interrupted => ("Interrupted", Palette::warn_soft(), Palette::warn()),
+                                            JobStatus::NeedsAttention => ("Attention", Palette::warn_soft(), Palette::warn()),
+                                            JobStatus::Canceled => ("Canceled", Palette::surface_elevated(), Palette::muted()),
+                                            JobStatus::Listed => ("Listed", Palette::surface_elevated(), Palette::muted()),
+                                        };
+                                        let out_lbl = match job.output_bytes {
+                                            Some(out) if out > 0 && job.input_bytes > 0 => {
+                                                let pct = ((1.0 - (out as f64 / job.input_bytes as f64)) * 100.0).round() as i64;
+                                                format!("{} ({}%)", format_bytes(out), if pct >= 0 { format!("-{pct}") } else { format!("+{}", -pct) })
+                                            }
+                                            Some(out) if out > 0 => format_bytes(out),
+                                            _ => "—".to_string(),
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("qp-row-{row_i}")))
+                                            .flex()
+                                            .items_center()
+                                            .w_full()
+                                            .h(px(42.0))
+                                            .px(px(12.0))
+                                            .gap(px(10.0))
+                                            .border_b_1()
+                                            .border_color(Palette::border())
+                                            .bg(if is_sel { Palette::accent_soft() } else { Palette::surface() })
+                                            .hover(|s| s.bg(Palette::surface_elevated()))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_job_id = Some(id.clone());
+                                                this.selected_job_index = Some(job_ix);
+                                                this.sidebar_tab = SidebarTab::JobDetails;
+                                                this.sidebar_open = true;
+                                                this.sync_inline_preview_for_selected(cx);
+                                                cx.notify();
+                                            }))
+                                            .child(div().w(px(38.0)).flex_shrink_0().text_xs().text_color(Palette::muted()).child(format!("#{}", row_i + 1)))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(Palette::text()).truncate().child(fname))
+                                                    .child(div().text_xs().text_color(Palette::muted()).truncate().child(rel)),
+                                            )
+                                            .child(div().w(px(82.0)).flex_shrink_0().flex().justify_end().text_xs().text_color(Palette::text()).child(format_bytes(job.input_bytes)))
+                                            .child(div().w(px(140.0)).flex_shrink_0().flex().justify_end().text_xs().text_color(Palette::muted()).child(out_lbl))
+                                            .child(
+                                                div()
+                                                    .w(px(104.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .justify_end()
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(st_bg)
+                                                            .text_xs()
+                                                            .text_color(st_fg)
+                                                            .child(st_lbl),
+                                                    ),
+                                            )
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .flex_1()
+                        .track_scroll(&self.queue_scroll_handle),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    fn stop_inline_preview(&mut self) {
+        self.preview_playing = false;
+        self.preview_frame_loading = false;
+        self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
+        if let Some(ref mpv) = self.mpv_player {
+            mpv.set_paused(true);
+        }
+    }
+
+    fn use_internal_mpv_player(&self) -> bool {
+        self.ui_settings.preview_player != "external"
+    }
+
     fn sync_inline_preview_for_selected(&mut self, cx: &mut Context<Self>) {
         if !self.ui_settings.show_inline_preview {
-            self.preview_playing = false;
-            self.preview_frame_loading = false;
-            self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
+            self.stop_inline_preview();
             return;
         }
         let job = self
@@ -4794,22 +5796,86 @@ impl MediaShackApp {
             })
             .cloned();
         let Some(job) = job else {
+            self.stop_inline_preview();
             self.preview_job_id = None;
-            self.preview_playing = false;
+            self.preview_render_image = None;
             self.preview_frame_path = None;
             self.preview_frame_error = None;
-            self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
             return;
         };
         if self.preview_job_id.as_deref() == Some(job.id.as_str()) {
             return;
         }
+        self.stop_inline_preview();
         self.preview_job_id = Some(job.id.clone());
-        self.preview_playing = false;
         self.preview_time_secs = 0.0;
+        self.preview_duration_secs = job.duration_secs.unwrap_or(0.0);
+        self.preview_render_image = None;
         self.preview_frame_path = None;
         self.preview_frame_error = None;
-        self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
+
+        if job.source_path.starts_with("mock://") {
+            return;
+        }
+
+        if self.use_internal_mpv_player() {
+            if let Some(mpv) = self.mpv_player.clone() {
+                let jid = job.id.clone();
+                let sp = job.source_path.clone();
+                self.preview_frame_loading = true;
+                cx.spawn(async move |this, cx| {
+                    let mpv_bg = mpv.clone();
+                    let sp_bg = sp.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            mpv_bg.load_file(&sp_bg, false);
+                        })
+                        .await;
+                    // Poll briefly for the initial poster frame from libmpv
+                    for _ in 0..12 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        let mpv_poll = mpv.clone();
+                        let upd = cx
+                            .background_executor()
+                            .spawn(async move { mpv_poll.poll_frame(640, 360, true) })
+                            .await;
+                        let mut got_frame = false;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.preview_job_id.as_deref() != Some(jid.as_str()) {
+                                return;
+                            }
+                            if let Some(u) = upd {
+                                if u.duration > 0.0 {
+                                    app.preview_duration_secs = u.duration;
+                                }
+                                app.preview_time_secs = u.time_pos;
+                                app.preview_muted = u.muted;
+                                if let Some(img) = u.frame {
+                                    app.preview_render_image = Some(img);
+                                    app.preview_frame_loading = false;
+                                    got_frame = true;
+                                }
+                            }
+                            cx.notify();
+                        });
+                        if got_frame {
+                            break;
+                        }
+                    }
+                    let _ = this.update(cx, |app, cx| {
+                        if app.preview_job_id.as_deref() == Some(jid.as_str()) {
+                            app.preview_frame_loading = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+
         self.load_inline_preview_frame(job.id, job.source_path, 0.0, cx);
     }
 
@@ -4859,6 +5925,41 @@ impl MediaShackApp {
     ) {
         let clamped = target_secs.clamp(0.0, duration_secs.max(1.0));
         self.preview_time_secs = clamped;
+        if self.use_internal_mpv_player() {
+            if let Some(mpv) = self.mpv_player.clone() {
+                let jid = job_id.clone();
+                cx.spawn(async move |this, cx| {
+                    let mpv_bg = mpv.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            mpv_bg.seek_absolute(clamped);
+                        })
+                        .await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(45))
+                        .await;
+                    let mpv_poll = mpv.clone();
+                    let upd = cx
+                        .background_executor()
+                        .spawn(async move { mpv_poll.poll_frame(640, 360, true) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.preview_job_id.as_deref() == Some(jid.as_str()) {
+                            if let Some(u) = upd {
+                                app.preview_time_secs = u.time_pos;
+                                if let Some(img) = u.frame {
+                                    app.preview_render_image = Some(img);
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+        }
         self.load_inline_preview_frame(job_id, source_path, clamped, cx);
         cx.notify();
     }
@@ -4870,18 +5971,98 @@ impl MediaShackApp {
         duration_secs: f64,
         cx: &mut Context<Self>,
     ) {
-        if self.preview_playing {
-            self.preview_playing = false;
-            self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
-            cx.notify();
-            return;
-        }
         if source_path.starts_with("mock://") {
             self.preview_frame_error =
                 Some("Synthetic mock video (virtual filesystem — no disk media to play).".to_string());
             cx.notify();
             return;
         }
+
+        // External player mode: launch the OS external player directly
+        if !self.use_internal_mpv_player() {
+            if let Err(err) = self.backend.open_in_default_player(&source_path) {
+                self.status_message = Some(err);
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.preview_playing {
+            self.stop_inline_preview();
+            cx.notify();
+            return;
+        }
+
+        // Native libmpv internal playback (~30 fps RenderImage + full audio)
+        if let Some(mpv) = self.mpv_player.clone() {
+            let need_load = self.preview_job_id.as_deref() != Some(job_id.as_str());
+            self.preview_job_id = Some(job_id.clone());
+            self.preview_playing = true;
+            self.preview_frame_error = None;
+            self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
+            let my_gen = self.preview_playback_gen;
+            let sp = source_path.clone();
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let mpv_start = mpv.clone();
+                let sp_start = sp.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if need_load {
+                            mpv_start.load_file(&sp_start, true);
+                        } else {
+                            mpv_start.set_paused(false);
+                        }
+                    })
+                    .await;
+
+                loop {
+                    let mpv_poll = mpv.clone();
+                    let upd = cx
+                        .background_executor()
+                        .spawn(async move { mpv_poll.poll_frame(640, 360, false) })
+                        .await;
+                    let mut keep_going = false;
+                    let update_res = this.update(cx, |app, cx| {
+                        if !app.preview_playing
+                            || app.preview_playback_gen != my_gen
+                            || app.preview_job_id.as_deref() != Some(job_id.as_str())
+                        {
+                            return;
+                        }
+                        if let Some(u) = upd {
+                            app.preview_time_secs = u.time_pos;
+                            if u.duration > 0.0 {
+                                app.preview_duration_secs = u.duration;
+                            }
+                            app.preview_muted = u.muted;
+                            if let Some(img) = u.frame {
+                                app.preview_render_image = Some(img);
+                            }
+                            if u.eof {
+                                app.preview_playing = false;
+                            } else {
+                                keep_going = true;
+                            }
+                        } else {
+                            keep_going = true;
+                        }
+                        cx.notify();
+                    });
+                    if update_res.is_err() || !keep_going {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                }
+            })
+            .detach();
+            return;
+        }
+
+        // Graceful fallback when libmpv is not installed: ffmpeg frame stepper
         self.preview_job_id = Some(job_id.clone());
         self.preview_playing = true;
         self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
@@ -4945,14 +6126,33 @@ impl MediaShackApp {
         job: &JobRowSummary,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let dur = job.duration_secs.unwrap_or(60.0).max(1.0);
         let is_same = self.preview_job_id.as_deref() == Some(job.id.as_str());
+        let dur = if is_same && self.preview_duration_secs > 0.0 {
+            self.preview_duration_secs
+        } else {
+            job.duration_secs.unwrap_or(60.0).max(1.0)
+        };
         let cur_t = if is_same { self.preview_time_secs } else { 0.0 };
         let playing = is_same && self.preview_playing;
-        let frame_path = if is_same { self.preview_frame_path.clone() } else { None };
-        let frame_err = if is_same { self.preview_frame_error.clone() } else { None };
+        let render_img = if is_same {
+            self.preview_render_image.clone()
+        } else {
+            None
+        };
+        let frame_path = if is_same {
+            self.preview_frame_path.clone()
+        } else {
+            None
+        };
+        let frame_err = if is_same {
+            self.preview_frame_error.clone()
+        } else {
+            None
+        };
         let is_mock = job.source_path.starts_with("mock://");
-        let ratio = ((cur_t / dur) as f32).clamp(0.0, 1.0);
+        let use_mpv = self.use_internal_mpv_player();
+        let mpv_ready = self.mpv_player.is_some();
+        let ratio = ((cur_t / dur.max(1.0)) as f32).clamp(0.0, 1.0);
 
         let jid_play = job.id.clone();
         let sp_play = job.source_path.clone();
@@ -4978,6 +6178,7 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .text_xs()
                     .child(
                         div()
@@ -4987,7 +6188,49 @@ impl MediaShackApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Palette::text())
                             .child(lucide_icon(IconName::Film, 12.5, Palette::accent_text()))
-                            .child("Preview"),
+                            .child("Preview")
+                            .child(
+                                div()
+                                    .id("btn-inline-player-mode")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if use_mpv && mpv_ready {
+                                        Palette::ok_soft()
+                                    } else if use_mpv {
+                                        Palette::warn_soft()
+                                    } else {
+                                        Palette::accent_soft()
+                                    })
+                                    .text_color(if use_mpv && mpv_ready {
+                                        Palette::ok()
+                                    } else if use_mpv {
+                                        Palette::warn()
+                                    } else {
+                                        Palette::accent_text()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.ui_settings.preview_player == "external" {
+                                            this.ui_settings.preview_player =
+                                                "internal_mpv".to_string();
+                                        } else {
+                                            this.ui_settings.preview_player =
+                                                "external".to_string();
+                                            this.stop_inline_preview();
+                                        }
+                                        this.persist_settings();
+                                        this.sync_inline_preview_for_selected(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(if !use_mpv {
+                                        "External"
+                                    } else if mpv_ready {
+                                        "MPV"
+                                    } else {
+                                        "MPV (fallback)"
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -5003,24 +6246,34 @@ impl MediaShackApp {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let backend = this.backend.clone();
                                             let jid = jid_reprobe.clone();
-                                            this.status_message = Some("Reloading ffprobe data…".to_string());
+                                            this.status_message =
+                                                Some("Reloading ffprobe data…".to_string());
                                             cx.notify();
                                             cx.spawn(async move |this, cx| {
                                                 let res = cx
                                                     .background_executor()
-                                                    .spawn(async move { backend.reload_ffprobe_for_job(&jid) })
+                                                    .spawn(async move {
+                                                        backend.reload_ffprobe_for_job(&jid)
+                                                    })
                                                     .await;
                                                 let _ = this.update(cx, |app, cx| {
                                                     match res {
                                                         Ok(()) => {
-                                                            app.status_message = Some("Reloaded ffprobe metadata.".to_string());
+                                                            app.status_message = Some(
+                                                                "Reloaded ffprobe metadata."
+                                                                    .to_string(),
+                                                            );
                                                             let qid = app.active_queue_id();
                                                             app.reload_meta_only(cx);
                                                             if !qid.is_empty() {
-                                                                app.ensure_tab_rows_loaded(&qid, true, cx);
+                                                                app.ensure_tab_rows_loaded(
+                                                                    &qid, true, cx,
+                                                                );
                                                             }
                                                         }
-                                                        Err(err) => app.status_message = Some(err),
+                                                        Err(err) => {
+                                                            app.status_message = Some(err)
+                                                        }
                                                     }
                                                     cx.notify();
                                                 });
@@ -5064,166 +6317,267 @@ impl MediaShackApp {
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-            // Inline 16:9 video stage
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(174.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(0x09090B))
-                    .border_1()
-                    .border_color(Palette::border())
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when_some(frame_path.clone(), |el, p| {
-                        el.child(img(p).w_full().h_full().object_fit(ObjectFit::Contain))
-                    })
-                    .when(frame_path.is_none(), |el| {
-                        let msg = if is_mock {
-                            "Synthetic mock video (virtual filesystem — no disk media to play).".to_string()
-                        } else if let Some(err) = frame_err {
-                            err
-                        } else if is_same && self.preview_frame_loading {
-                            "Loading video frame…".to_string()
-                        } else {
-                            "Click Play to play inline".to_string()
-                        };
-                        el.child(
-                            div()
-                                .px(px(12.0))
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child(msg),
-                        )
-                    }),
-            )
-            // Progress bar
-            .child(
-                div()
-                    .h(px(5.0))
-                    .w_full()
-                    .rounded_full()
-                    .bg(Palette::canvas())
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(ratio))
-                            .rounded_full()
-                            .bg(Palette::accent()),
-                    ),
-            )
-            // Playback controls: Play/Pause, -5s, +5s, Timestamp, External player
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .text_xs()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
+                        .when(use_mpv && !mpv_ready && !is_mock, |box_el| {
+                            box_el.child(
                                 div()
-                                    .id("btn-inline-play-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(9.0))
+                                    .px(px(8.0))
                                     .py(px(4.0))
                                     .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(Palette::accent())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::accent_fg())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_inline_preview_play(
-                                            jid_play.clone(),
-                                            sp_play.clone(),
-                                            dur,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(lucide_icon(
-                                        if playing { IconName::Pause } else { IconName::Play },
-                                        11.5,
-                                        Palette::accent_fg(),
-                                    ))
-                                    .child(if playing { "Pause" } else { "Play" }),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-inline-seek-back")
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(Palette::surface())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_color(Palette::text())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next = (this.preview_time_secs - 5.0).max(0.0);
-                                        this.seek_inline_preview(jid_back.clone(), sp_back.clone(), next, dur, cx);
-                                    }))
-                                    .child("-5s"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-inline-seek-fwd")
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(Palette::surface())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_color(Palette::text())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next = (this.preview_time_secs + 5.0).min(dur);
-                                        this.seek_inline_preview(jid_fwd.clone(), sp_fwd.clone(), next, dur, cx);
-                                    }))
-                                    .child("+5s"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_color(Palette::muted())
+                                    .bg(Palette::warn_soft())
+                                    .text_xs()
+                                    .text_color(Palette::warn())
                                     .child(format!(
-                                        "{} / {}",
-                                        format_duration(Some(cur_t)),
-                                        format_duration(Some(dur))
+                                        "libmpv not detected ({}) — using frame fallback. Click pill above to use External Player.",
+                                        self.mpv_status.install_hint
                                     )),
                             )
-                            .when(!is_mock, |el| {
-                                el.child(
+                        })
+                        // Inline 16:9 video stage (native RenderImage from libmpv or poster frame)
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(174.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(0x09090B))
+                                .border_1()
+                                .border_color(Palette::border())
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(render_img.clone(), |el, rimg| {
+                                    el.child(
+                                        img(rimg)
+                                            .w_full()
+                                            .h_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                })
+                                .when(render_img.is_none(), |el| {
+                                    el.when_some(frame_path.clone(), |el2, p| {
+                                        el2.child(
+                                            img(p)
+                                                .w_full()
+                                                .h_full()
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                    })
+                                })
+                                .when(render_img.is_none() && frame_path.is_none(), |el| {
+                                    let msg = if is_mock {
+                                        "Synthetic mock video (virtual filesystem — no disk media to play)."
+                                            .to_string()
+                                    } else if let Some(err) = frame_err {
+                                        err
+                                    } else if is_same && self.preview_frame_loading {
+                                        "Loading video frame…".to_string()
+                                    } else if !use_mpv {
+                                        "External Player mode — click Open in Player below."
+                                            .to_string()
+                                    } else {
+                                        "Click Play to play inline".to_string()
+                                    };
+                                    el.child(
+                                        div()
+                                            .px(px(12.0))
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(msg),
+                                    )
+                                }),
+                        )
+                        // Progress bar
+                        .child(
+                            div()
+                                .h(px(5.0))
+                                .w_full()
+                                .rounded_full()
+                                .bg(Palette::canvas())
+                                .overflow_hidden()
+                                .child(
                                     div()
-                                        .id("btn-inline-open-ext")
-                                        .p(px(4.0))
-                                        .rounded(px(5.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(Palette::surface()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) = this.backend.open_in_default_player(&sp_ext) {
-                                                this.status_message = Some(err);
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(lucide_icon(IconName::ExternalLink, 11.5, Palette::muted())),
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded_full()
+                                        .bg(Palette::accent()),
+                                ),
+                        )
+                        // Playback controls
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("btn-inline-play-toggle")
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::accent())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::accent_fg())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_inline_preview_play(
+                                                        jid_play.clone(),
+                                                        sp_play.clone(),
+                                                        dur,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(lucide_icon(
+                                                    if playing {
+                                                        IconName::Pause
+                                                    } else {
+                                                        IconName::Play
+                                                    },
+                                                    11.5,
+                                                    Palette::accent_fg(),
+                                                ))
+                                                .child(if !use_mpv {
+                                                    "Open in Player"
+                                                } else if playing {
+                                                    "Pause"
+                                                } else {
+                                                    "Play"
+                                                }),
+                                        )
+                                        .when(use_mpv, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-inline-seek-back")
+                                                    .px(px(6.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let next =
+                                                            (this.preview_time_secs - 5.0).max(0.0);
+                                                        this.seek_inline_preview(
+                                                            jid_back.clone(),
+                                                            sp_back.clone(),
+                                                            next,
+                                                            dur,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("-5s"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-inline-seek-fwd")
+                                                    .px(px(6.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let next = (this.preview_time_secs + 5.0)
+                                                            .min(dur);
+                                                        this.seek_inline_preview(
+                                                            jid_fwd.clone(),
+                                                            sp_fwd.clone(),
+                                                            next,
+                                                            dur,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("+5s"),
+                                            )
+                                        })
+                                        .when(use_mpv && mpv_ready, |el| {
+                                            let muted = self.preview_muted;
+                                            el.child(
+                                                div()
+                                                    .id("btn-inline-mute")
+                                                    .px(px(6.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(if muted {
+                                                        Palette::warn_soft()
+                                                    } else {
+                                                        Palette::surface()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .text_color(if muted {
+                                                        Palette::warn()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.preview_muted = !this.preview_muted;
+                                                        if let Some(ref mpv) = this.mpv_player {
+                                                            mpv.set_muted(this.preview_muted);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if muted { "Muted" } else { "Audio" }),
+                                            )
+                                        }),
                                 )
-                            }),
-                    ),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_color(Palette::muted())
+                                                .child(format!(
+                                                    "{} / {}",
+                                                    format_duration(Some(cur_t)),
+                                                    format_duration(Some(dur))
+                                                )),
+                                        )
+                                        .when(!is_mock, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-inline-open-ext")
+                                                    .p(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(Palette::surface()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Err(err) =
+                                                            this.backend.open_in_default_player(&sp_ext)
+                                                        {
+                                                            this.status_message = Some(err);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::ExternalLink,
+                                                        11.5,
+                                                        Palette::muted(),
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        ),
                 )
             })
     }
@@ -5293,6 +6647,9 @@ impl MediaShackApp {
                                     } else {
                                         Palette::muted()
                                     })
+                                    .when(self.sidebar_tab != SidebarTab::Setup, |el| {
+                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sidebar_tab = SidebarTab::Setup;
                                         cx.notify();
@@ -5319,6 +6676,9 @@ impl MediaShackApp {
                                         Palette::text()
                                     } else {
                                         Palette::muted()
+                                    })
+                                    .when(self.sidebar_tab != SidebarTab::JobDetails, |el| {
+                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sidebar_tab = SidebarTab::JobDetails;
@@ -5349,6 +6709,9 @@ impl MediaShackApp {
                                             Palette::text()
                                         } else {
                                             Palette::muted()
+                                        })
+                                        .when(self.sidebar_tab != SidebarTab::Settings, |el| {
+                                            el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.sidebar_tab = SidebarTab::Settings;
@@ -5651,51 +7014,153 @@ impl MediaShackApp {
                     .child("Loading workspace configuration…"),
             );
         };
-        let qid = tab.id.clone();
+
         let recipe = tab.recipe.clone();
-        let cleanup = tab.cleanup_policy;
-        let is_hevc = recipe.codec == VideoCodec::Hevc;
-        let is_best_tier = matches!(
-            recipe.effort.as_str(),
-            "slower" | "veryslow" | "4" | "5"
-        );
-        let efforts: [(&str, &str); 4] = if is_hevc {
+        let output = tab.output_config.clone();
+        let is_remux = recipe.family == PresetFamily::Remux;
+        let is_av1 = recipe.codec == VideoCodec::Av1;
+        let crf_max = if is_av1 { 63u32 } else { 51u32 };
+        let replacing = output.mode == OutputMode::ReplaceOriginal;
+
+        let efforts: [(&str, &str); 4] = if is_av1 {
+            [("6", "P6"), ("5", "P5"), ("4", "P4"), ("3", "P3")]
+        } else {
             [
                 ("medium", "Medium"),
                 ("slow", "Slow"),
                 ("slower", "Slower"),
                 ("veryslow", "Veryslow"),
             ]
-        } else {
-            [
-                ("8", "Fast (8)"),
-                ("6", "Balanced (6)"),
-                ("5", "Slow (5)"),
-                ("4", "Best (4)"),
-            ]
         };
 
-        let qid_hevc = qid.clone();
-        let r_hevc = recipe.clone();
-        let qid_av1 = qid.clone();
-        let r_av1 = recipe.clone();
-        let qid_mkv = qid.clone();
-        let r_mkv = recipe.clone();
-        let qid_mp4 = qid.clone();
-        let r_mp4 = recipe.clone();
-        let qid_bal = qid.clone();
-        let r_bal = recipe.clone();
-        let qid_best = qid.clone();
-        let r_best = recipe.clone();
-        let qid_10bit = qid.clone();
-        let r_10bit = recipe.clone();
-        let qid_keep = qid.clone();
-        let r_keep = recipe.clone();
-        let qid_rev = qid.clone();
-        let r_rev = recipe.clone();
+        let profiles = self
+            .meta
+            .as_ref()
+            .map(|m| m.profiles.clone())
+            .unwrap_or_default();
+        let named_presets = self
+            .meta
+            .as_ref()
+            .map(|m| m.named_presets.clone())
+            .unwrap_or_default();
+        let volume = self.meta.as_ref().and_then(|m| m.volumes.first().cloned());
+        let disk_ratio = volume
+            .as_ref()
+            .filter(|v| v.total_bytes > 0)
+            .map(|v| {
+                let used = v.total_bytes.saturating_sub(v.free_bytes) as f32;
+                (used / v.total_bytes as f32).clamp(0.04, 1.0)
+            })
+            .unwrap_or(0.0);
+        let waiting_count = self.cached_ready_count;
+
+        let cleanup_hint = match tab.cleanup_policy {
+            CleanupPolicy::TrashAfterEachFile => {
+                "Auto-moves verified originals to OS Trash after each encode"
+            }
+            CleanupPolicy::ReviewAfterCompletion => {
+                "Keeps source files and prompts you to compare & clean up later"
+            }
+            CleanupPolicy::KeepOriginals => "Keeps source files untouched on disk",
+        };
+        let prio_label = match tab.priority {
+            ProcessPriority::Background => "Background",
+            ProcessPriority::BelowNormal => "Below Normal",
+            ProcessPriority::Normal => "Normal",
+        };
+        let advanced_summary = format!(
+            "{} · {} · {}",
+            prio_label,
+            if tab.keep_awake {
+                "Keep awake"
+            } else {
+                "Allow sleep"
+            },
+            if tab.error_policy == ErrorPolicy::Continue {
+                "Continue on error"
+            } else {
+                "Pause on error"
+            }
+        );
+
+        let help_crf = self.setup_help_open.contains("crf");
+        let help_effort = self.setup_help_open.contains("effort");
+        let help_tune = self.setup_help_open.contains("tune");
+        let help_tenbit = self.setup_help_open.contains("tenbit");
+        let help_flags = self.setup_help_open.contains("flags");
+        let help_tmpl = self.setup_help_open.contains("tmpl");
+
+        let help_btn = |id: &'static str, key: &'static str, open: bool, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_xs()
+                .bg(if open {
+                    Palette::accent_soft()
+                } else {
+                    Palette::surface()
+                })
+                .border_1()
+                .border_color(if open {
+                    Palette::accent_border()
+                } else {
+                    Palette::border()
+                })
+                .text_color(if open {
+                    Palette::accent_text()
+                } else {
+                    Palette::muted()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.setup_help_open.remove(key) {
+                        this.setup_help_open.insert(key);
+                    }
+                    cx.notify();
+                }))
+                .child("?")
+        };
+
+        let tab_reset = tab.clone();
+        let tab_arch = tab.clone();
+        let tab_remux = tab.clone();
+        let tab_hevc = tab.clone();
+        let tab_av1 = tab.clone();
+        let tab_mkv = tab.clone();
+        let tab_mp4 = tab.clone();
+        let tab_bal = tab.clone();
+        let tab_best = tab.clone();
+        let tab_anime = tab.clone();
+        let tab_10bit = tab.clone();
+        let tab_clr_flags = tab.clone();
+        let tab_out_folder = tab.clone();
+        let tab_out_replace = tab.clone();
+        let tab_reset_dest = tab.clone();
+        let tab_choose_dest = tab.clone();
+        let tab_rep_cmp = tab.clone();
+        let tab_rep_auto = tab.clone();
+        let tab_min_sav_tog = tab.clone();
+        let tab_pct_dec = tab.clone();
+        let tab_pct_inc = tab.clone();
+        let tab_mb_dec = tab.clone();
+        let tab_mb_inc = tab.clone();
+        let tab_sav_50 = tab.clone();
+        let tab_sav_5 = tab.clone();
+        let tab_rec = tab.clone();
+        let tab_awake = tab.clone();
+        let tab_decode = tab.clone();
+        let qid_apply_waiting = tab.id.clone();
+        let qid_cycle_profile = tab.id.clone();
+        let current_pid = tab.profile_id.clone();
+        let profiles_cycle = profiles.clone();
 
         el
-            // 1. Workflow Profile Card (matching original screenshot)
+            // 1. Workflow Profile Card
             .child(
                 div()
                     .flex()
@@ -5718,54 +7183,108 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .child("Workflow Profile"),
                             )
-                            .child(
-                                div()
-                                    .id("btn-manage-profiles")
-                                    .cursor_pointer()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(Palette::accent_text())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.status_message = Some(
-                                            "Workflow Profiles saved per queue in SQLite."
-                                                .to_string(),
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child("Save / Manage"),
-                            ),
+                            .when(waiting_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("btn-apply-waiting")
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .border_1()
+                                        .border_color(Palette::accent_border())
+                                        .text_color(Palette::accent_text())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match this
+                                                .backend
+                                                .apply_recipe_to_waiting_jobs(&qid_apply_waiting)
+                                            {
+                                                Ok(n) => {
+                                                    this.status_message = Some(format!(
+                                                        "Applied queue settings to {n} waiting item(s)."
+                                                    ));
+                                                    this.reload_meta_only(cx);
+                                                }
+                                                Err(e) => {
+                                                    this.status_message = Some(e);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                        .child(format!("Apply to Waiting ({waiting_count})")),
+                                )
+                            }),
                     )
                     .child(
                         div()
+                            .id("sel-workflow-profile")
                             .flex()
                             .items_center()
                             .justify_between()
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(7.0))
+                            .cursor_pointer()
                             .bg(Palette::canvas())
                             .border_1()
                             .border_color(Palette::border())
+                            .hover(|s| s.border_color(Palette::accent_border()))
                             .text_xs()
                             .text_color(Palette::text())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if profiles_cycle.is_empty() {
+                                    this.status_message = Some(
+                                        "No saved Workflow Profiles yet — using Custom / Queue Settings."
+                                            .to_string(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
+                                let next_pid: Option<&str> = match current_pid.as_deref() {
+                                    None => profiles_cycle.first().map(|p| p.id.as_str()),
+                                    Some(cur) => {
+                                        let idx = profiles_cycle.iter().position(|p| p.id == cur);
+                                        idx.and_then(|i| profiles_cycle.get(i + 1))
+                                            .map(|p| p.id.as_str())
+                                    }
+                                };
+                                if let Ok(updated) = this
+                                    .backend
+                                    .apply_profile_to_queue(&qid_cycle_profile, next_pid)
+                                {
+                                    let max_c = updated.recipe.codec.crf_range().1 as f32;
+                                    this.crf_slider.update(cx, |st, cx| {
+                                        st.set_range_and_value(
+                                            0.0,
+                                            max_c,
+                                            updated.recipe.crf as f32,
+                                            cx,
+                                        );
+                                    });
+                                    this.reload_meta_only(cx);
+                                }
+                            }))
                             .child(
                                 tab.profile_name
                                     .clone()
                                     .unwrap_or_else(|| "Custom / Queue Settings".to_string()),
                             )
-                            .child(lucide_icon(
-                                IconName::ChevronDown,
-                                12.5,
-                                Palette::muted(),
-                            )),
+                            .child(lucide_icon(IconName::ChevronDown, 12.5, Palette::muted())),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(Palette::muted())
-                            .child("Used automatically when adding to Queue"),
+                            .child(if waiting_count > 0 {
+                                "Updates already-queued waiting items"
+                            } else {
+                                "Used automatically when adding to Queue"
+                            }),
                     ),
             )
-            // 2. Encoding Recipe Card (matching original screenshot)
+            // 2. Encoding Recipe Card
             .child(
                 div()
                     .flex()
@@ -5778,10 +7297,60 @@ impl MediaShackApp {
                     .border_color(Palette::border())
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::text())
-                            .child("Encoding Recipe"),
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Encoding Recipe"),
+                            )
+                            .when(recipe.is_custom, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(Palette::warn_soft())
+                                                .text_color(Palette::warn())
+                                                .child("Custom"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-reset-recipe")
+                                                .cursor_pointer()
+                                                .text_color(Palette::accent_text())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let mut next = tab_reset.clone();
+                                                    next.recipe = EncodeRecipe::default_for(
+                                                        next.recipe.family,
+                                                        next.recipe.variant,
+                                                        next.recipe.codec,
+                                                        next.recipe.container,
+                                                    );
+                                                    let max_c =
+                                                        next.recipe.codec.crf_range().1 as f32;
+                                                    let crf_v = next.recipe.crf as f32;
+                                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                                        this.crf_slider.update(cx, |st, cx| {
+                                                            st.set_range_and_value(
+                                                                0.0, max_c, crf_v, cx,
+                                                            );
+                                                        });
+                                                        this.reload_meta_only(cx);
+                                                    }
+                                                }))
+                                                .child("Reset"),
+                                        ),
+                                )
+                            }),
                     )
                     // Mode: Archive | Remux
                     .child(
@@ -5801,130 +7370,593 @@ impl MediaShackApp {
                                     .border_color(Palette::border())
                                     .child(
                                         div()
+                                            .id("seg-mode-archive")
                                             .flex_1()
                                             .py(px(4.0))
                                             .rounded(px(5.0))
                                             .flex()
                                             .justify_center()
+                                            .cursor_pointer()
                                             .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .bg(Palette::seg_active())
-                                            .text_color(Palette::text())
+                                            .font_weight(if !is_remux {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if !is_remux {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if !is_remux {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .when(is_remux, |d| {
+                                                d.hover(|s| {
+                                                    s.bg(Palette::hover_bg())
+                                                        .text_color(Palette::text())
+                                                })
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_arch.clone();
+                                                next.recipe = EncodeRecipe::default_for(
+                                                    PresetFamily::Archive,
+                                                    next.recipe.variant,
+                                                    next.recipe.codec,
+                                                    next.recipe.container,
+                                                );
+                                                let max_c =
+                                                    next.recipe.codec.crf_range().1 as f32;
+                                                let crf_v = next.recipe.crf as f32;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.crf_slider.update(cx, |st, cx| {
+                                                        st.set_range_and_value(
+                                                            0.0, max_c, crf_v, cx,
+                                                        );
+                                                    });
+                                                    this.reload_meta_only(cx);
+                                                }
+                                            }))
                                             .child("Archive"),
                                     )
                                     .child(
                                         div()
+                                            .id("seg-mode-remux")
                                             .flex_1()
                                             .py(px(4.0))
                                             .rounded(px(5.0))
                                             .flex()
                                             .justify_center()
+                                            .cursor_pointer()
                                             .text_xs()
-                                            .text_color(Palette::muted())
+                                            .font_weight(if is_remux {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if is_remux {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_color(if is_remux {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .when(!is_remux, |d| {
+                                                d.hover(|s| {
+                                                    s.bg(Palette::hover_bg())
+                                                        .text_color(Palette::text())
+                                                })
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_remux.clone();
+                                                next.recipe = EncodeRecipe::default_for(
+                                                    PresetFamily::Remux,
+                                                    next.recipe.variant,
+                                                    next.recipe.codec,
+                                                    next.recipe.container,
+                                                );
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
+                                            }))
                                             .child("Remux"),
                                     ),
                             ),
                     )
-                    // Codec + Container side-by-side
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
+                    // Encode-only controls (hidden when Mode == Remux, matching Tauri QueueSetup)
+                    .when(!is_remux, |card| {
+                        let tune_opts: [(Option<&str>, &str); 4] = [
+                            (None, "Default"),
+                            (Some("animation"), "Anime"),
+                            (Some("grain"), "Film / Grain"),
+                            (Some("fastdecode"), "Fast Decode"),
+                        ];
+                        let aq_opts: [(Option<u8>, &str); 3] = [
+                            (None, "Default"),
+                            (Some(3), "AQ 3: Dark/Flat"),
+                            (Some(1), "AQ 1: Uniform"),
+                        ];
+                        let flag_presets: [(&str, &str); 3] = [
+                            ("1080p", r#"-vf "scale=-2:1080""#),
+                            ("Deblock", r#"-x265-params "deblock=-1,-1""#),
+                            ("128k AAC", "-c:a aac -b:a 128k"),
+                        ];
+
+                        card
+                            // Codec + Container side-by-side
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .gap(px(4.0))
-                                    .child(div().text_xs().text_color(Palette::muted()).child("Codec"))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
                                             .flex()
-                                            .gap(px(2.0))
-                                            .p(px(2.0))
-                                            .rounded(px(7.0))
-                                            .bg(Palette::seg_track())
-                                            .border_1()
-                                            .border_color(Palette::border())
+                                            .flex_col()
+                                            .flex_1()
+                                            .gap(px(4.0))
                                             .child(
                                                 div()
-                                                    .id("rec-hevc")
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
                                                     .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(if is_hevc {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if is_hevc {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = this.backend.update_queue_recipe(
-                                                            &qid_hevc,
-                                                            VideoCodec::Hevc,
-                                                            r_hevc.container,
-                                                            20,
-                                                            "slow".to_string(),
-                                                            true,
-                                                            cleanup,
-                                                        );
-                                                        this.reload_meta_only(cx);
-                                                    }))
-                                                    .child("HEVC"),
+                                                    .text_color(Palette::muted())
+                                                    .child("Codec"),
                                             )
                                             .child(
                                                 div()
-                                                    .id("rec-av1")
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
                                                     .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
+                                                    .gap(px(2.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(Palette::seg_track())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .child(
+                                                        div()
+                                                            .id("seg-hevc")
+                                                            .flex_1()
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if !is_av1 {
+                                                                Palette::seg_active()
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .text_color(if !is_av1 {
+                                                                Palette::text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .when(is_av1, |d| {
+                                                                d.hover(|s| {
+                                                                    s.bg(Palette::hover_bg())
+                                                                        .text_color(Palette::text())
+                                                                })
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_hevc.clone();
+                                                                    next.recipe =
+                                                                        EncodeRecipe::default_for(
+                                                                            next.recipe.family,
+                                                                            next.recipe.variant,
+                                                                            VideoCodec::Hevc,
+                                                                            next.recipe.container,
+                                                                        );
+                                                                    let crf_v =
+                                                                        next.recipe.crf as f32;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.crf_slider.update(
+                                                                            cx,
+                                                                            |st, cx| {
+                                                                                st.set_range_and_value(
+                                                                                    0.0, 51.0,
+                                                                                    crf_v, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("HEVC"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("seg-av1")
+                                                            .flex_1()
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if is_av1 {
+                                                                Palette::seg_active()
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .text_color(if is_av1 {
+                                                                Palette::text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .when(!is_av1, |d| {
+                                                                d.hover(|s| {
+                                                                    s.bg(Palette::hover_bg())
+                                                                        .text_color(Palette::text())
+                                                                })
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_av1.clone();
+                                                                    next.recipe =
+                                                                        EncodeRecipe::default_for(
+                                                                            next.recipe.family,
+                                                                            next.recipe.variant,
+                                                                            VideoCodec::Av1,
+                                                                            next.recipe.container,
+                                                                        );
+                                                                    let crf_v =
+                                                                        next.recipe.crf as f32;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.crf_slider.update(
+                                                                            cx,
+                                                                            |st, cx| {
+                                                                                st.set_range_and_value(
+                                                                                    0.0, 63.0,
+                                                                                    crf_v, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("AV1"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
                                                     .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(if !is_hevc {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if !is_hevc {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = this.backend.update_queue_recipe(
-                                                            &qid_av1,
-                                                            VideoCodec::Av1,
-                                                            r_av1.container,
-                                                            28,
-                                                            "6".to_string(),
-                                                            true,
-                                                            cleanup,
-                                                        );
-                                                        this.reload_meta_only(cx);
-                                                    }))
-                                                    .child("AV1"),
+                                                    .text_color(Palette::muted())
+                                                    .child("Container"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(2.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(Palette::seg_track())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .child(
+                                                        div()
+                                                            .id("seg-mkv")
+                                                            .flex_1()
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(
+                                                                if recipe.container
+                                                                    == ContainerFormat::Mkv
+                                                                {
+                                                                    Palette::seg_active()
+                                                                } else {
+                                                                    rgba(0x00000000)
+                                                                },
+                                                            )
+                                                            .text_color(
+                                                                if recipe.container
+                                                                    == ContainerFormat::Mkv
+                                                                {
+                                                                    Palette::text()
+                                                                } else {
+                                                                    Palette::muted()
+                                                                },
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_mkv.clone();
+                                                                    next.recipe.container =
+                                                                        ContainerFormat::Mkv;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("MKV"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("seg-mp4")
+                                                            .flex_1()
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(
+                                                                if recipe.container
+                                                                    == ContainerFormat::Mp4
+                                                                {
+                                                                    Palette::seg_active()
+                                                                } else {
+                                                                    rgba(0x00000000)
+                                                                },
+                                                            )
+                                                            .text_color(
+                                                                if recipe.container
+                                                                    == ContainerFormat::Mp4
+                                                                {
+                                                                    Palette::text()
+                                                                } else {
+                                                                    Palette::muted()
+                                                                },
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_mp4.clone();
+                                                                    next.recipe.container =
+                                                                        ContainerFormat::Mp4;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("MP4"),
+                                                    ),
                                             ),
                                     ),
                             )
+                            // Preset Tier: Balanced | Best
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .flex_1()
                                     .gap(px(4.0))
-                                    .child(div().text_xs().text_color(Palette::muted()).child("Container"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Preset Tier"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(3.0))
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::seg_track())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .child(
+                                                div()
+                                                    .id("seg-tier-balanced")
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(
+                                                        if recipe.variant == PresetVariant::Balanced
+                                                        {
+                                                            Palette::seg_active()
+                                                        } else {
+                                                            rgba(0x00000000)
+                                                        },
+                                                    )
+                                                    .text_color(
+                                                        if recipe.variant == PresetVariant::Balanced
+                                                        {
+                                                            Palette::text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let mut next = tab_bal.clone();
+                                                        next.recipe = EncodeRecipe::default_for(
+                                                            next.recipe.family,
+                                                            PresetVariant::Balanced,
+                                                            next.recipe.codec,
+                                                            next.recipe.container,
+                                                        );
+                                                        let max_c =
+                                                            next.recipe.codec.crf_range().1 as f32;
+                                                        let crf_v = next.recipe.crf as f32;
+                                                        if this
+                                                            .backend
+                                                            .update_queue_tab(&next)
+                                                            .is_ok()
+                                                        {
+                                                            this.crf_slider.update(cx, |st, cx| {
+                                                                st.set_range_and_value(
+                                                                    0.0, max_c, crf_v, cx,
+                                                                );
+                                                            });
+                                                            this.reload_meta_only(cx);
+                                                        }
+                                                    }))
+                                                    .child("Balanced"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("seg-tier-best")
+                                                    .flex_1()
+                                                    .py(px(4.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if recipe.variant == PresetVariant::Best {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(
+                                                        if recipe.variant == PresetVariant::Best {
+                                                            Palette::text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let mut next = tab_best.clone();
+                                                        next.recipe = EncodeRecipe::default_for(
+                                                            next.recipe.family,
+                                                            PresetVariant::Best,
+                                                            next.recipe.codec,
+                                                            next.recipe.container,
+                                                        );
+                                                        let max_c =
+                                                            next.recipe.codec.crf_range().1 as f32;
+                                                        let crf_v = next.recipe.crf as f32;
+                                                        if this
+                                                            .backend
+                                                            .update_queue_tab(&next)
+                                                            .is_ok()
+                                                        {
+                                                            this.crf_slider.update(cx, |st, cx| {
+                                                                st.set_range_and_value(
+                                                                    0.0, max_c, crf_v, cx,
+                                                                );
+                                                            });
+                                                            this.reload_meta_only(cx);
+                                                        }
+                                                    }))
+                                                    .child("Best"),
+                                            ),
+                                    ),
+                            )
+                            // Constant Quality (CRF 0–51 / 0–63)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .text_color(Palette::muted())
+                                                    .child(format!(
+                                                        "Constant Quality (CRF 0–{crf_max})"
+                                                    ))
+                                                    .child(help_btn(
+                                                        "help-btn-crf",
+                                                        "crf",
+                                                        help_crf,
+                                                        cx,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(Palette::canvas())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .child(format!("{}", recipe.crf)),
+                                            ),
+                                    )
+                                    .child(self.crf_slider.clone())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Higher quality")
+                                            .child("Smaller file"),
+                                    )
+                                    .when(help_crf, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child(if is_av1 {
+                                                    "AV1 (SVT-AV1) CRF guide: 20–24 Archival · 25–29 Balanced · 30–34 Compact"
+                                                } else {
+                                                    "HEVC (x265) CRF guide: 16–18 Archival · 19–21 Balanced · 22–24 Compact"
+                                                }),
+                                        )
+                                    }),
+                            )
+                            // Encoding Effort 4-segment bar (exact Tauri HEVC & AV1 keys)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Encoding Effort")
+                                            .child(help_btn(
+                                                "help-btn-effort",
+                                                "effort",
+                                                help_effort,
+                                                cx,
+                                            )),
+                                    )
                                     .child(
                                         div()
                                             .flex()
@@ -5934,9 +7966,13 @@ impl MediaShackApp {
                                             .bg(Palette::seg_track())
                                             .border_1()
                                             .border_color(Palette::border())
-                                            .child(
+                                            .children(efforts.into_iter().map(|(val, lbl)| {
+                                                let active =
+                                                    recipe.effort.eq_ignore_ascii_case(val);
+                                                let tab_e = tab.clone();
+                                                let val_s = val.to_string();
                                                 div()
-                                                    .id("rec-mkv")
+                                                    .id(SharedString::from(format!("eff-{val}")))
                                                     .flex_1()
                                                     .py(px(4.0))
                                                     .rounded(px(5.0))
@@ -5944,76 +7980,609 @@ impl MediaShackApp {
                                                     .justify_center()
                                                     .cursor_pointer()
                                                     .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(if recipe.container == ContainerFormat::Mkv {
+                                                    .bg(if active {
                                                         Palette::seg_active()
                                                     } else {
                                                         rgba(0x00000000)
                                                     })
-                                                    .text_color(if recipe.container == ContainerFormat::Mkv {
+                                                    .text_color(if active {
                                                         Palette::text()
                                                     } else {
                                                         Palette::muted()
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = this.backend.update_queue_recipe(
-                                                            &qid_mkv,
-                                                            r_mkv.codec,
-                                                            ContainerFormat::Mkv,
-                                                            r_mkv.crf,
-                                                            r_mkv.effort.clone(),
-                                                            r_mkv.ten_bit,
-                                                            cleanup,
-                                                        );
-                                                        this.reload_meta_only(cx);
-                                                    }))
-                                                    .child("MKV"),
+                                                    .when(!active, |d| {
+                                                        d.hover(|s| {
+                                                            s.bg(Palette::hover_bg())
+                                                                .text_color(Palette::text())
+                                                        })
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            let mut next = tab_e.clone();
+                                                            next.recipe.effort = val_s.clone();
+                                                            if this
+                                                                .backend
+                                                                .update_queue_tab(&next)
+                                                                .is_ok()
+                                                            {
+                                                                this.reload_meta_only(cx);
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(lbl)
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Faster encode")
+                                            .child("Smaller file (more CPU time)"),
+                                    )
+                                    .when(help_effort, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child(if is_av1 {
+                                                    "At the same CRF, lower P-presets spend more CPU time for smaller files (P6 fastest → P3 maximum savings)."
+                                                } else {
+                                                    "At the same CRF, slower presets spend more CPU time for smaller files (Medium fastest → Veryslow maximum savings)."
+                                                }),
+                                        )
+                                    }),
+                            )
+                            // Fine-Tuning (HEVC only: Anime Preset + Content Tune + AQ Mode)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .text_color(Palette::muted())
+                                                    .child("Fine-Tuning")
+                                                    .child(help_btn(
+                                                        "help-btn-tune",
+                                                        "tune",
+                                                        help_tune,
+                                                        cx,
+                                                    )),
                                             )
+                                            .when(!is_av1, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("btn-anime-preset-quick")
+                                                        .px(px(8.0))
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(Palette::accent_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::accent_border())
+                                                        .text_color(Palette::accent_text())
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_anime.clone();
+                                                                next.recipe.codec =
+                                                                    VideoCodec::Hevc;
+                                                                next.recipe.tune =
+                                                                    Some("animation".to_string());
+                                                                next.recipe.ten_bit = true;
+                                                                next.recipe.aq_mode = Some(3);
+                                                                if next.recipe.crf > 21 {
+                                                                    next.recipe.crf = 19;
+                                                                }
+                                                                let crf_v = next.recipe.crf as f32;
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.crf_slider.update(
+                                                                        cx,
+                                                                        |st, cx| {
+                                                                            st.set_range_and_value(
+                                                                                0.0, 51.0, crf_v,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    this.status_message = Some(
+                                                                        "Applied Anime 10-bit HEVC tuning."
+                                                                            .to_string(),
+                                                                    );
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("Anime Preset"),
+                                                )
+                                            }),
+                                    )
+                                    .when(is_av1, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Content Tune & AQ Mode apply to HEVC (x265) only."),
+                                        )
+                                    })
+                                    .when(!is_av1, |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .children(tune_opts.into_iter().map(
+                                                    |(val, lbl)| {
+                                                        let on = recipe.tune.as_deref() == val;
+                                                        let tab_t = tab.clone();
+                                                        let val_o = val.map(str::to_string);
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "tune-{}",
+                                                                val.unwrap_or("default")
+                                                            )))
+                                                            .px(px(7.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if on {
+                                                                Palette::accent_soft()
+                                                            } else {
+                                                                Palette::surface()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if on {
+                                                                Palette::accent_border()
+                                                            } else {
+                                                                Palette::border()
+                                                            })
+                                                            .text_color(if on {
+                                                                Palette::accent_text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_t.clone();
+                                                                    next.recipe.tune =
+                                                                        val_o.clone();
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(format!("Tune: {lbl}"))
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .children(aq_opts.into_iter().map(
+                                                    |(val, lbl)| {
+                                                        let on = recipe.aq_mode == val;
+                                                        let tab_a = tab.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "aq-{}",
+                                                                val.map(|v| v.to_string())
+                                                                    .unwrap_or_else(|| {
+                                                                        "default".to_string()
+                                                                    })
+                                                            )))
+                                                            .px(px(7.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if on {
+                                                                Palette::accent_soft()
+                                                            } else {
+                                                                Palette::surface()
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if on {
+                                                                Palette::accent_border()
+                                                            } else {
+                                                                Palette::border()
+                                                            })
+                                                            .text_color(if on {
+                                                                Palette::accent_text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_a.clone();
+                                                                    next.recipe.aq_mode = val;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(lbl)
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .when(help_tune, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("HEVC Fine-Tuning: Animation (-tune animation) preserves flat cel art & crisp lines; AQ 3 (aq-mode=3) allocates extra bits to dark shadows to prevent banding; Film/Grain keeps organic grain."),
+                                        )
+                                    }),
+                            )
+                            // 10-bit Color Depth toggle
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id("toggle-10bit")
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .pt(px(2.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_10bit.clone();
+                                                next.recipe.ten_bit = !next.recipe.ten_bit;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
+                                            }))
                                             .child(
                                                 div()
-                                                    .id("rec-mp4")
-                                                    .flex_1()
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
                                                     .flex()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(if recipe.container == ContainerFormat::Mp4 {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if recipe.container == ContainerFormat::Mp4 {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = this.backend.update_queue_recipe(
-                                                            &qid_mp4,
-                                                            r_mp4.codec,
-                                                            ContainerFormat::Mp4,
-                                                            r_mp4.crf,
-                                                            r_mp4.effort.clone(),
-                                                            r_mp4.ten_bit,
-                                                            cleanup,
-                                                        );
-                                                        this.reload_meta_only(cx);
-                                                    }))
-                                                    .child("MP4"),
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("10-bit Color Depth")
+                                                            .child(help_btn(
+                                                                "help-btn-tenbit",
+                                                                "tenbit",
+                                                                help_tenbit,
+                                                                cx,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child("On by default (HEVC Main 10 & AV1)"),
+                                                    ),
+                                            )
+                                            .child(render_toggle_pill(recipe.ten_bit)),
+                                    )
+                                    .when(help_tenbit, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("On: 10-bit (yuv420p10le) gives smoother gradients and less banding (~15-25% slower). Off: 8-bit (yuv420p) for faster encodes and legacy players."),
+                                        )
+                                    }),
+                            )
+                            // Custom FFmpeg Flags
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .text_color(Palette::muted())
+                                                    .child("Custom FFmpeg Flags")
+                                                    .child(help_btn(
+                                                        "help-btn-flags",
+                                                        "flags",
+                                                        help_flags,
+                                                        cx,
+                                                    )),
+                                            )
+                                            .when(
+                                                recipe
+                                                    .custom_flags
+                                                    .as_deref()
+                                                    .map(|s| !s.trim().is_empty())
+                                                    .unwrap_or(false),
+                                                |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("btn-clr-custom-flags")
+                                                            .cursor_pointer()
+                                                            .text_color(Palette::accent_text())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next =
+                                                                        tab_clr_flags.clone();
+                                                                    next.recipe.custom_flags = None;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("Clear"),
+                                                    )
+                                                },
                                             ),
-                                    ),
-                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(Palette::canvas())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(if recipe.custom_flags.is_some() {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .child(
+                                                recipe
+                                                    .custom_flags
+                                                    .clone()
+                                                    .unwrap_or_else(|| "None (using recipe defaults)".to_string()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(flag_presets.into_iter().map(
+                                                |(lbl, flg)| {
+                                                    let on = recipe
+                                                        .custom_flags
+                                                        .as_deref()
+                                                        .map(|s| s.contains(flg))
+                                                        .unwrap_or(false);
+                                                    let tab_f = tab.clone();
+                                                    let flg_s = flg.to_string();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "cflg-{lbl}"
+                                                        )))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if on {
+                                                            Palette::accent_soft()
+                                                        } else {
+                                                            Palette::surface()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if on {
+                                                            Palette::accent_border()
+                                                        } else {
+                                                            Palette::border()
+                                                        })
+                                                        .text_color(if on {
+                                                            Palette::accent_text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_f.clone();
+                                                                if on {
+                                                                    next.recipe.custom_flags = None;
+                                                                } else {
+                                                                    next.recipe.custom_flags =
+                                                                        Some(flg_s.clone());
+                                                                }
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(format!("+ {lbl}"))
+                                                },
+                                            )),
+                                    )
+                                    .when(help_flags, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Appended to the FFmpeg output command for this queue (saved with queue profiles and presets)."),
+                                        )
+                                    }),
+                            )
+                            // Saved Presets (when any exist in SQLite)
+                            .when(!named_presets.is_empty(), |d| {
+                                let qid_pr = tab.id.clone();
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Saved Presets"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .children(named_presets.into_iter().map(|pr| {
+                                                    let on = recipe.preset_name.as_deref()
+                                                        == Some(pr.name.as_str());
+                                                    let qid_p = qid_pr.clone();
+                                                    let pid = pr.id.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "preset-{}",
+                                                            pr.id
+                                                        )))
+                                                        .px(px(7.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(6.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if on {
+                                                            Palette::accent_soft()
+                                                        } else {
+                                                            Palette::surface()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if on {
+                                                            Palette::accent_border()
+                                                        } else {
+                                                            Palette::border()
+                                                        })
+                                                        .text_color(if on {
+                                                            Palette::accent_text()
+                                                        } else {
+                                                            Palette::text()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Ok(updated) = this
+                                                                    .backend
+                                                                    .apply_named_preset_to_queue(
+                                                                        &qid_p, &pid,
+                                                                    )
+                                                                {
+                                                                    let max_c = updated
+                                                                        .recipe
+                                                                        .codec
+                                                                        .crf_range()
+                                                                        .1
+                                                                        as f32;
+                                                                    this.crf_slider.update(
+                                                                        cx,
+                                                                        |st, cx| {
+                                                                            st.set_range_and_value(
+                                                                                0.0,
+                                                                                max_c,
+                                                                                updated.recipe.crf
+                                                                                    as f32,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(pr.name)
+                                                })),
+                                        ),
+                                )
+                            })
+                    }),
+            )
+            // 3. Encoded File Location & Storage Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child("Encoded File Location & Storage"),
                     )
-                    // Preset Tier: Balanced | Best
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(div().text_xs().text_color(Palette::muted()).child("Preset Tier"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Where to Put Encoded Files"),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -6025,7 +8594,7 @@ impl MediaShackApp {
                                     .border_color(Palette::border())
                                     .child(
                                         div()
-                                            .id("tier-balanced")
+                                            .id("seg-out-folder")
                                             .flex_1()
                                             .py(px(4.0))
                                             .rounded(px(5.0))
@@ -6033,44 +8602,29 @@ impl MediaShackApp {
                                             .justify_center()
                                             .cursor_pointer()
                                             .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .bg(if !is_best_tier {
+                                            .bg(if !replacing {
                                                 Palette::seg_active()
                                             } else {
                                                 rgba(0x00000000)
                                             })
-                                            .text_color(if !is_best_tier {
+                                            .text_color(if !replacing {
                                                 Palette::text()
                                             } else {
                                                 Palette::muted()
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let eff = if r_bal.codec == VideoCodec::Hevc {
-                                                    "slow"
-                                                } else {
-                                                    "6"
-                                                };
-                                                let crf = if r_bal.codec == VideoCodec::Hevc {
-                                                    20
-                                                } else {
-                                                    28
-                                                };
-                                                let _ = this.backend.update_queue_recipe(
-                                                    &qid_bal,
-                                                    r_bal.codec,
-                                                    r_bal.container,
-                                                    crf,
-                                                    eff.to_string(),
-                                                    r_bal.ten_bit,
-                                                    cleanup,
-                                                );
-                                                this.reload_meta_only(cx);
+                                                let mut next = tab_out_folder.clone();
+                                                next.output_config.mode =
+                                                    OutputMode::TemplateFolder;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
                                             }))
-                                            .child("Balanced"),
+                                            .child("Save to Folder"),
                                     )
                                     .child(
                                         div()
-                                            .id("tier-best")
+                                            .id("seg-out-replace")
                                             .flex_1()
                                             .py(px(4.0))
                                             .rounded(px(5.0))
@@ -6078,85 +8632,337 @@ impl MediaShackApp {
                                             .justify_center()
                                             .cursor_pointer()
                                             .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .bg(if is_best_tier {
+                                            .bg(if replacing {
                                                 Palette::seg_active()
                                             } else {
                                                 rgba(0x00000000)
                                             })
-                                            .text_color(if is_best_tier {
+                                            .text_color(if replacing {
                                                 Palette::text()
                                             } else {
                                                 Palette::muted()
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let eff = if r_best.codec == VideoCodec::Hevc {
-                                                    "slower"
-                                                } else {
-                                                    "4"
-                                                };
-                                                let crf = if r_best.codec == VideoCodec::Hevc {
-                                                    18
-                                                } else {
-                                                    24
-                                                };
-                                                let _ = this.backend.update_queue_recipe(
-                                                    &qid_best,
-                                                    r_best.codec,
-                                                    r_best.container,
-                                                    crf,
-                                                    eff.to_string(),
-                                                    r_best.ten_bit,
-                                                    cleanup,
-                                                );
-                                                this.reload_meta_only(cx);
+                                                let mut next = tab_out_replace.clone();
+                                                next.output_config.mode =
+                                                    OutputMode::ReplaceOriginal;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
                                             }))
-                                            .child("Best"),
+                                            .child("Replace Original"),
                                     ),
                             ),
                     )
-                    // Constant Quality (CRF 0–51) interactive draggable slider + numeric badge
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
+                    .when(!replacing, |card| {
+                        let tmpl_presets: [(Option<&str>, &str); 3] = [
+                            (None, "Default"),
+                            (
+                                Some("$sourceFolder/encoded/$sourceFileName"),
+                                "$sourceFolder/encoded",
+                            ),
+                            (
+                                Some("$sourceFilePath/../${sourceFileNameStem}.encoded.${ext}"),
+                                "../*.encoded",
+                            ),
+                        ];
+                        card
+                            // Base Folder + Change + Reset
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .text_xs()
+                                    .gap(px(8.0))
                                     .child(
                                         div()
-                                            .text_color(Palette::muted())
-                                            .child("Constant Quality (CRF 0–51)"),
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .text_color(Palette::muted())
+                                                            .child("Base Folder"),
+                                                    )
+                                                    .when(tab.destination_root.is_some(), |row| {
+                                                        row.child(
+                                                            div()
+                                                                .id("btn-reset-dest-root")
+                                                                .cursor_pointer()
+                                                                .text_color(Palette::accent_text())
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let mut next =
+                                                                            tab_reset_dest.clone();
+                                                                        next.destination_root =
+                                                                            None;
+                                                                        if this
+                                                                            .backend
+                                                                            .update_queue_tab(&next)
+                                                                            .is_ok()
+                                                                        {
+                                                                            this.reload_meta_only(
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                ))
+                                                                .child("Reset"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .truncate()
+                                                    .child(
+                                                        tab.destination_root
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                "Same folder as source".to_string()
+                                                            }),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
+                                            .id("btn-choose-dest-folder")
                                             .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .bg(Palette::canvas())
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface())
                                             .border_1()
                                             .border_color(Palette::border())
-                                            .font_weight(FontWeight::BOLD)
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .text_xs()
                                             .text_color(Palette::text())
-                                            .child(format!("{}", recipe.crf)),
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                    files: false,
+                                                    directories: true,
+                                                    multiple: false,
+                                                    prompt: Some(
+                                                        "Choose Encoded Output Folder".into(),
+                                                    ),
+                                                });
+                                                let tab_bg = tab_choose_dest.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let Ok(Ok(Some(paths))) = rx.await else {
+                                                        return;
+                                                    };
+                                                    let Some(first) = paths.first() else {
+                                                        return;
+                                                    };
+                                                    let chosen =
+                                                        first.to_string_lossy().to_string();
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        let mut next = tab_bg.clone();
+                                                        next.destination_root = Some(chosen);
+                                                        if app
+                                                            .backend
+                                                            .update_queue_tab(&next)
+                                                            .is_ok()
+                                                        {
+                                                            app.reload_meta_only(cx);
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
+                                            }))
+                                            .child("Change"),
                                     ),
                             )
-                            .child(div().w_full().py(px(2.0)).child(self.crf_slider.clone()))
+                            // Path & Name Template
                             .child(
                                 div()
                                     .flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Higher quality")
-                                    .child("Smaller file"),
-                            ),
-                    )
-                    // Encoding Effort 4-segment bar
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Path & Name Template")
+                                            .child(help_btn(
+                                                "help-btn-tmpl",
+                                                "tmpl",
+                                                help_tmpl,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(tmpl_presets.into_iter().map(
+                                                |(val, lbl)| {
+                                                    let on = output.path_template.as_deref() == val;
+                                                    let tab_tm = tab.clone();
+                                                    let val_o = val.map(str::to_string);
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "tmpl-{lbl}"
+                                                        )))
+                                                        .px(px(7.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(6.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if on {
+                                                            Palette::accent_soft()
+                                                        } else {
+                                                            Palette::surface()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if on {
+                                                            Palette::accent_border()
+                                                        } else {
+                                                            Palette::border()
+                                                        })
+                                                        .text_color(if on {
+                                                            Palette::accent_text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_tm.clone();
+                                                                next.output_config.path_template =
+                                                                    val_o.clone();
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                },
+                                            )),
+                                    )
+                                    .when(help_tmpl, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Variables: $sourceFolder · $sourceFilePath · $sourceFileName · $sourceFileNameStem · $sourceExt · $ext · $tag · $codec · $crf · $destRoot · $relDir"),
+                                        )
+                                    }),
+                            )
+                    })
+                    .when(replacing, |card| {
+                        let keep_cmp =
+                            output.replace_behavior == ReplaceBehavior::KeepForComparison;
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child("Original File Handling"),
+                                )
+                                .child(
+                                    div()
+                                        .id("rep-keep-cmp")
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if keep_cmp {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface()
+                                        })
+                                        .border_1()
+                                        .border_color(if keep_cmp {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if keep_cmp {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_rep_cmp.clone();
+                                            next.output_config.replace_behavior =
+                                                ReplaceBehavior::KeepForComparison;
+                                            if this.backend.update_queue_tab(&next).is_ok() {
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child("Compare before deleting original (safest)"),
+                                )
+                                .child(
+                                    div()
+                                        .id("rep-auto-del")
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if !keep_cmp {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface()
+                                        })
+                                        .border_1()
+                                        .border_color(if !keep_cmp {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if !keep_cmp {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_rep_auto.clone();
+                                            next.output_config.replace_behavior =
+                                                ReplaceBehavior::AutoDeleteOriginal;
+                                            if this.backend.update_queue_tab(&next).is_ok() {
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child("Replace & remove original after verify"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child("Uses fault-tolerant staged replacement: verifies new output first, backs up original before swap, and preserves staged output if anything fails."),
+                                ),
+                        )
+                    })
+                    // Free Space bar
                     .child(
                         div()
                             .flex()
@@ -6164,198 +8970,40 @@ impl MediaShackApp {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Encoding Effort"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .children(efforts.into_iter().map(|(val, lbl)| {
-                                        let active = recipe.effort.eq_ignore_ascii_case(val);
-                                        let qid_e = qid.clone();
-                                        let r_e = recipe.clone();
-                                        let val_s = val.to_string();
-                                        div()
-                                            .id(SharedString::from(format!("eff-{val}")))
-                                            .flex_1()
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if active {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(if active {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.backend.update_queue_recipe(
-                                                    &qid_e,
-                                                    r_e.codec,
-                                                    r_e.container,
-                                                    r_e.crf,
-                                                    val_s.clone(),
-                                                    r_e.ten_bit,
-                                                    cleanup,
-                                                );
-                                                this.reload_meta_only(cx);
-                                            }))
-                                            .child(lbl)
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Faster encode")
-                                    .child("Smaller file (more CPU time)"),
-                            ),
-                    )
-                    // Fine-Tuning (Anime Preset + Content Tune + AQ)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .text_xs()
-                                    .child(div().text_color(Palette::muted()).child("Fine-Tuning"))
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .bg(Palette::accent_soft())
-                                            .border_1()
-                                            .border_color(Palette::accent_border())
-                                            .text_color(Palette::accent_text())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("Anime Preset"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_xs()
-                                    .text_color(Palette::text())
-                                    .child("Content Tune: Default")
-                                    .child(lucide_icon(
-                                        IconName::ChevronDown,
-                                        12.0,
-                                        Palette::muted(),
+                                    .child(div().text_color(Palette::muted()).child("Free Space"))
+                                    .child(div().text_color(Palette::text()).child(
+                                        match volume.as_ref() {
+                                            Some(v) => format!(
+                                                "{} free ({})",
+                                                format_bytes(v.free_bytes),
+                                                v.mount_point
+                                            ),
+                                            None => "Auto".to_string(),
+                                        },
                                     )),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_xs()
-                                    .text_color(Palette::text())
-                                    .child("AQ: Encoder Default")
-                                    .child(lucide_icon(
-                                        IconName::ChevronDown,
-                                        12.0,
-                                        Palette::muted(),
-                                    )),
-                            ),
-                    )
-                    // 10-bit Color Depth toggle row
-                    .child(
-                        div()
-                            .id("toggle-10bit")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(4.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.backend.update_queue_recipe(
-                                    &qid_10bit,
-                                    r_10bit.codec,
-                                    r_10bit.container,
-                                    r_10bit.crf,
-                                    r_10bit.effort.clone(),
-                                    !r_10bit.ten_bit,
-                                    cleanup,
-                                );
-                                this.reload_meta_only(cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Palette::text())
-                                            .child("10-bit Color Depth"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(Palette::muted())
-                                            .child("On by default (HEVC Main 10 & AV1)"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(34.0))
-                                    .h(px(19.0))
-                                    .p(px(2.0))
+                                    .h(px(5.0))
+                                    .w_full()
                                     .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .when(recipe.ten_bit, |s| s.justify_end().bg(Palette::accent()))
-                                    .when(!recipe.ten_bit, |s| {
-                                        s.justify_start().bg(Palette::canvas())
-                                    })
+                                    .bg(Palette::canvas())
+                                    .overflow_hidden()
                                     .child(
                                         div()
-                                            .w(px(15.0))
-                                            .h(px(15.0))
+                                            .h_full()
+                                            .w(relative(disk_ratio))
                                             .rounded_full()
-                                            .bg(Palette::text()),
+                                            .bg(Palette::accent()),
                                     ),
                             ),
                     ),
             )
-            // 3. Source File Safeguards Card
+            // 4. Originals & Decide Later Card
             .child(
                 div()
                     .flex()
@@ -6368,107 +9016,620 @@ impl MediaShackApp {
                     .border_color(Palette::border())
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::ok())
-                            .child(lucide_icon(IconName::ShieldCheck, 13.0, Palette::ok()))
-                            .child("Source File Safeguards"),
+                            .text_color(Palette::text())
+                            .child("Originals & Decide Later"),
                     )
+                    .when(!replacing, |card| {
+                        let policies = [
+                            (CleanupPolicy::KeepOriginals, "Keep originals (default)"),
+                            (
+                                CleanupPolicy::ReviewAfterCompletion,
+                                "Keep & prompt to review later",
+                            ),
+                            (
+                                CleanupPolicy::TrashAfterEachFile,
+                                "Auto-delete / Trash after verify",
+                            ),
+                        ];
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child("After Encoding Policy"),
+                                )
+                                .children(policies.into_iter().map(|(pol, lbl)| {
+                                    let on = tab.cleanup_policy == pol;
+                                    let tab_p = tab.clone();
+                                    div()
+                                        .id(SharedString::from(format!("clean-{pol:?}")))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface()
+                                        })
+                                        .border_1()
+                                        .border_color(if on {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_p.clone();
+                                            next.cleanup_policy = pol;
+                                            if this.backend.update_queue_tab(&next).is_ok() {
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child(lbl)
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child(cleanup_hint),
+                                ),
+                        )
+                    })
+                    // Minimum savings guardrail + Tauri presets
                     .child(
                         div()
                             .flex()
-                            .gap(px(4.0))
+                            .flex_col()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .id("clean-keep")
-                                    .flex_1()
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .bg(if cleanup == CleanupPolicy::KeepOriginals {
-                                        Palette::ok_soft()
-                                    } else {
-                                        Palette::surface()
-                                    })
-                                    .text_color(if cleanup == CleanupPolicy::KeepOriginals {
-                                        Palette::ok()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.update_queue_recipe(
-                                            &qid_keep,
-                                            r_keep.codec,
-                                            r_keep.container,
-                                            r_keep.crf,
-                                            r_keep.effort.clone(),
-                                            r_keep.ten_bit,
-                                            CleanupPolicy::KeepOriginals,
-                                        );
-                                        this.reload_meta_only(cx);
-                                    }))
-                                    .child("Keep Originals"),
-                            )
-                            .child(
-                                div()
-                                    .id("clean-review")
-                                    .flex_1()
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
+                                    .id("toggle-min-savings")
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .gap(px(4.0))
+                                    .justify_between()
                                     .cursor_pointer()
-                                    .text_xs()
-                                    .bg(if cleanup == CleanupPolicy::ReviewAfterCompletion {
-                                        Palette::warn_soft()
-                                    } else {
-                                        Palette::surface()
-                                    })
-                                    .text_color(
-                                        if cleanup == CleanupPolicy::ReviewAfterCompletion {
-                                            Palette::warn()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.update_queue_recipe(
-                                            &qid_rev,
-                                            r_rev.codec,
-                                            r_rev.container,
-                                            r_rev.crf,
-                                            r_rev.effort.clone(),
-                                            r_rev.ten_bit,
-                                            CleanupPolicy::ReviewAfterCompletion,
-                                        );
-                                        this.reload_meta_only(cx);
+                                        let mut next = tab_min_sav_tog.clone();
+                                        next.min_savings_enabled = !next.min_savings_enabled;
+                                        if this.backend.update_queue_tab(&next).is_ok() {
+                                            this.reload_meta_only(cx);
+                                        }
                                     }))
-                                    .child(lucide_icon(
-                                        IconName::Trash,
-                                        11.5,
-                                        if cleanup == CleanupPolicy::ReviewAfterCompletion {
-                                            Palette::warn()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    ))
-                                    .child("Review Trash"),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Minimum savings guardrail"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child(format!(
+                                                        "Keep original if < {:.0}% or < {:.0} MB",
+                                                        tab.min_savings_pct, tab.min_savings_mb
+                                                    )),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(tab.min_savings_enabled)),
+                            )
+                            .when(tab.min_savings_enabled, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id("btn-sav-pct-dec")
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_pct_dec.clone();
+                                                                next.min_savings_pct =
+                                                                    (next.min_savings_pct - 1.0)
+                                                                        .max(0.0);
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("−"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(Palette::text())
+                                                        .child(format!(
+                                                            "{:.0}%",
+                                                            tab.min_savings_pct
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-sav-pct-inc")
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_pct_inc.clone();
+                                                                next.min_savings_pct =
+                                                                    (next.min_savings_pct + 1.0)
+                                                                        .min(95.0);
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("+"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id("btn-sav-mb-dec")
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_mb_dec.clone();
+                                                                next.min_savings_mb =
+                                                                    (next.min_savings_mb - 5.0)
+                                                                        .max(0.0);
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("−"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(Palette::text())
+                                                        .child(format!(
+                                                            "{:.0} MB",
+                                                            tab.min_savings_mb
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-sav-mb-inc")
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_mb_inc.clone();
+                                                                next.min_savings_mb =
+                                                                    (next.min_savings_mb + 5.0)
+                                                                        .min(50000.0);
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("+"),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .child({
+                                        let on = tab.min_savings_enabled
+                                            && (tab.min_savings_pct - 5.0).abs() < 0.01
+                                            && (tab.min_savings_mb - 50.0).abs() < 0.01;
+                                        div()
+                                            .id("preset-sav-5-50")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface()
+                                            })
+                                            .border_1()
+                                            .border_color(if on {
+                                                Palette::accent_border()
+                                            } else {
+                                                Palette::border()
+                                            })
+                                            .text_color(if on {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_sav_50.clone();
+                                                next.min_savings_enabled = true;
+                                                next.min_savings_pct = 5.0;
+                                                next.min_savings_mb = 50.0;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
+                                            }))
+                                            .child("Preset: 5% & 50 MB")
+                                    })
+                                    .child({
+                                        let on = tab.min_savings_enabled
+                                            && (tab.min_savings_pct - 5.0).abs() < 0.01
+                                            && (tab.min_savings_mb - 5.0).abs() < 0.01;
+                                        div()
+                                            .id("preset-sav-5-5")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(if on {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface()
+                                            })
+                                            .border_1()
+                                            .border_color(if on {
+                                                Palette::accent_border()
+                                            } else {
+                                                Palette::border()
+                                            })
+                                            .text_color(if on {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_sav_5.clone();
+                                                next.min_savings_enabled = true;
+                                                next.min_savings_pct = 5.0;
+                                                next.min_savings_mb = 5.0;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
+                                            }))
+                                            .child("Preset: 5% & 5 MB")
+                                    }),
                             ),
-                    )
+                    ),
+            )
+            // 5. Overnight & System Rules (Collapsible Accordion Card)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .overflow_hidden()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(Palette::muted())
-                            .child("Originals stay protected across queues by default. Cleanup always uses recoverable OS Trash."),
-                    ),
+                            .id("btn-toggle-advanced-rules")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .p(px(12.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Palette::hover_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.setup_advanced_open = !this.setup_advanced_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Overnight & System Rules"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(advanced_summary),
+                                    ),
+                            )
+                            .child(lucide_icon(
+                                if self.setup_advanced_open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                },
+                                13.0,
+                                Palette::muted(),
+                            )),
+                    )
+                    .when(self.setup_advanced_open, |card| {
+                        let prios = [
+                            (ProcessPriority::Background, "Background"),
+                            (ProcessPriority::BelowNormal, "Quiet"),
+                            (ProcessPriority::Normal, "Normal"),
+                        ];
+                        let err_policies = [
+                            (ErrorPolicy::Continue, "Continue on error"),
+                            (ErrorPolicy::PauseOnFirst, "Pause on first error"),
+                        ];
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .px(px(12.0))
+                                .pb(px(12.0))
+                                .pt(px(2.0))
+                                .border_t_1()
+                                .border_color(Palette::border())
+                                // CPU Priority
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("CPU Priority (applies live & next files)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(2.0))
+                                                .p(px(2.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::seg_track())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .children(prios.into_iter().map(|(pr, lbl)| {
+                                                    let on = tab.priority == pr;
+                                                    let tab_pr = tab.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "prio-{pr:?}"
+                                                        )))
+                                                        .flex_1()
+                                                        .py(px(4.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if on {
+                                                            Palette::seg_active()
+                                                        } else {
+                                                            rgba(0x00000000)
+                                                        })
+                                                        .text_color(if on {
+                                                            Palette::text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_pr.clone();
+                                                                next.priority = pr;
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                })),
+                                        ),
+                                )
+                                // Error Policy
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Error Policy"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(2.0))
+                                                .p(px(2.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::seg_track())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .children(err_policies.into_iter().map(
+                                                    |(ep, lbl)| {
+                                                        let on = tab.error_policy == ep;
+                                                        let tab_ep = tab.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "errpol-{ep:?}"
+                                                            )))
+                                                            .flex_1()
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if on {
+                                                                Palette::seg_active()
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .text_color(if on {
+                                                                Palette::text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_ep.clone();
+                                                                    next.error_policy = ep;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(lbl)
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                // Toggles: Include nested subfolders, Keep computer awake, Full A/V decode verify
+                                .child(
+                                    div()
+                                        .id("tog-recursive-import")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_rec.clone();
+                                            next.recursive_import = !next.recursive_import;
+                                            if this.backend.update_queue_tab(&next).is_ok() {
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::text())
+                                                .child("Include nested subfolders"),
+                                        )
+                                        .child(render_toggle_pill(tab.recursive_import)),
+                                )
+                                .child(
+                                    div()
+                                        .id("tog-keep-awake")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_awake.clone();
+                                            next.keep_awake = !next.keep_awake;
+                                            if this.backend.update_queue_tab(&next).is_ok() {
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::text())
+                                                .child("Keep computer awake"),
+                                        )
+                                        .child(render_toggle_pill(tab.keep_awake)),
+                                )
+                                .child(
+                                    div()
+                                        .id("tog-full-decode")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut next = tab_decode.clone();
+                                            next.full_decode_verify = !next.full_decode_verify;
+                                            if this.backend.update_queue_tab(&next).is_ok() {
+                                                this.reload_meta_only(cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::text())
+                                                .child("Full A/V decode verify"),
+                                        )
+                                        .child(render_toggle_pill(tab.full_decode_verify)),
+                                ),
+                        )
+                    }),
             )
     }
 
@@ -7239,7 +10400,8 @@ impl MediaShackApp {
             .items_center()
             .justify_between()
             .h(px(26.0))
-            .px(px(10.0))
+            .pl(px(10.0))
+            .pr(px(0.0))
             .bg(Palette::tab_strip())
             .border_t_1()
             .border_color(Palette::border())
@@ -7303,16 +10465,68 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(0.0))
                     .h_full()
+                    .when(cfg!(debug_assertions), |el| {
+                        let sandbox_on = !self.ui_settings.allow_external_files;
+                        el.child(
+                            div()
+                                .id("btn-status-sandbox")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(10.0))
+                                .h_full()
+                                .border_l_1()
+                                .border_color(Palette::border())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Palette::surface_elevated()))
+                                .text_color(if sandbox_on {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::warn()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ui_settings.allow_external_files =
+                                        !this.ui_settings.allow_external_files;
+                                    this.persist_settings();
+                                    this.status_message = Some(if this.ui_settings.allow_external_files {
+                                        "Sandbox Mode disabled (Dev) — external local file & folder access is now allowed."
+                                            .to_string()
+                                    } else {
+                                        "Sandbox Mode enabled (Dev) — restricted to isolated mock catalog."
+                                            .to_string()
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(if sandbox_on {
+                                            Palette::accent()
+                                        } else {
+                                            Palette::warn()
+                                        }),
+                                )
+                                .child(if sandbox_on {
+                                    "Sandbox"
+                                } else {
+                                    "Sandbox: Off"
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-recheck-tools")
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .px(px(7.0))
+                            .px(px(10.0))
                             .h_full()
+                            .border_l_1()
+                            .border_color(Palette::border())
                             .cursor_pointer()
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .text_color(Palette::text())
@@ -7333,15 +10547,16 @@ impl MediaShackApp {
                             )
                             .child(tools_label),
                     )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     .child(
                         div()
                             .id("btn-open-settings-tab")
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(26.0))
+                            .w(px(32.0))
                             .h_full()
+                            .border_l_1()
+                            .border_color(Palette::border())
                             .cursor_pointer()
                             .bg(if self.settings_open {
                                 Palette::accent_soft()
@@ -7537,6 +10752,91 @@ impl MediaShackApp {
                                 ),
                         )
                     })
+                    // 0. Developer Sandbox Mode Card (Dev builds only — hidden in production)
+                    .when(cfg!(debug_assertions), |page| {
+                        let sandbox_on = !s.allow_external_files;
+                        page.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .p(px(16.0))
+                                .rounded(px(12.0))
+                                .bg(Palette::surface())
+                                .border_1()
+                                .border_color(if sandbox_on {
+                                    Palette::accent_border()
+                                } else {
+                                    Palette::warn()
+                                })
+                                .child(
+                                    div()
+                                        .id("st-sandbox-mode")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ui_settings.allow_external_files =
+                                                !this.ui_settings.allow_external_files;
+                                            this.persist_settings();
+                                            this.settings_banner = Some(if this.ui_settings.allow_external_files {
+                                                "Sandbox Mode disabled — use + Files or Folder in any tab to read real local media (isolated dev DB; originals untouched)."
+                                                    .to_string()
+                                            } else {
+                                                "Sandbox Mode enabled — restricted to isolated synthetic Mock DB."
+                                                    .to_string()
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Palette::text())
+                                                                .child("Sandbox Mode"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .py(px(1.0))
+                                                                .rounded_full()
+                                                                .bg(if sandbox_on {
+                                                                    Palette::accent_soft()
+                                                                } else {
+                                                                    Palette::warn_soft()
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(if sandbox_on {
+                                                                    Palette::accent_text()
+                                                                } else {
+                                                                    Palette::warn()
+                                                                })
+                                                                .child("Dev Only"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(Palette::muted())
+                                                        .child("When enabled, restricts this dev build to the isolated mock catalog. Turn off to read external local files & folders into the dev DB."),
+                                                ),
+                                        )
+                                        .child(render_toggle_pill(sandbox_on)),
+                                ),
+                        )
+                    })
                     // 1. Appearance & Theme Card
                     .child(
                         div()
@@ -7612,6 +10912,9 @@ impl MediaShackApp {
                                                             } else {
                                                                 Palette::muted()
                                                             })
+                                                            .when(!on, |el| {
+                                                                el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                            })
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.ui_settings.theme = key.to_string();
                                                                 Palette::set_theme_mode(key, Some(cx));
@@ -7669,6 +10972,9 @@ impl MediaShackApp {
                                                                         Palette::text()
                                                                     } else {
                                                                         Palette::muted()
+                                                                    })
+                                                                    .when(!on, |el| {
+                                                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
                                                                     })
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                                         this.ui_settings.accent = key.to_string();
@@ -7778,6 +11084,9 @@ impl MediaShackApp {
                                                             } else {
                                                                 Palette::muted()
                                                             })
+                                                            .when(!on, |el| {
+                                                                el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                                            })
                                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                                 this.ui_settings.window_material = key.to_string();
                                                                 Palette::set_window_material(
@@ -7785,7 +11094,7 @@ impl MediaShackApp {
                                                                     this.ui_settings.titlebar_alpha,
                                                                     this.ui_settings.bg_alpha,
                                                                 );
-                                                                Palette::apply_window_appearance(window);
+                                                                Palette::apply_window_appearance(window, cx);
                                                                 this.persist_settings();
                                                                 cx.notify();
                                                             }))
@@ -7832,6 +11141,9 @@ impl MediaShackApp {
                                                                     Palette::text()
                                                                 } else {
                                                                     Palette::muted()
+                                                                })
+                                                                .when(!on, |el| {
+                                                                    el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
                                                                 })
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     this.ui_settings.glass_style = key.to_string();
@@ -7986,6 +11298,221 @@ impl MediaShackApp {
                                             ),
                                     )
                                     .child(render_toggle_pill(s.show_inline_preview)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("Preview Player (GPUI)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(if self.mpv_status.available {
+                                                                Palette::ok_soft()
+                                                            } else {
+                                                                Palette::warn_soft()
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(if self.mpv_status.available {
+                                                                Palette::ok()
+                                                            } else {
+                                                                Palette::warn()
+                                                            })
+                                                            .child(if self.mpv_status.available {
+                                                                "libmpv ready"
+                                                            } else {
+                                                                "libmpv not found"
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child(if self.mpv_status.available {
+                                                        format!(
+                                                            "Native GPU playback via libmpv ({}) or launch your OS external player.",
+                                                            self.mpv_status.library_path.as_deref().unwrap_or("libmpv")
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} — or switch to External Player.",
+                                                            self.mpv_status.install_hint
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(2.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(Palette::seg_track())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .children(
+                                                        [
+                                                            ("internal_mpv", "Internal (MPV)"),
+                                                            ("external", "External Player"),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(key, lbl)| {
+                                                            let on = s.preview_player == key;
+                                                            div()
+                                                                .id(SharedString::from(format!("st-prev-player-{key}")))
+                                                                .px(px(9.0))
+                                                                .py(px(4.0))
+                                                                .rounded(px(6.0))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .bg(if on {
+                                                                    Palette::seg_active()
+                                                                } else {
+                                                                    rgba(0x00000000)
+                                                                })
+                                                                .text_color(if on {
+                                                                    Palette::text()
+                                                                } else {
+                                                                    Palette::muted()
+                                                                })
+                                                                .when(!on, |el| {
+                                                                    el.hover(|st| {
+                                                                        st.bg(Palette::hover_bg())
+                                                                            .text_color(Palette::text())
+                                                                    })
+                                                                })
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.ui_settings.preview_player = key.to_string();
+                                                                    if key == "external" {
+                                                                        this.stop_inline_preview();
+                                                                    }
+                                                                    this.persist_settings();
+                                                                    this.sync_inline_preview_for_selected(cx);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(lbl)
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-recheck-libmpv")
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .hover(|st| st.bg(Palette::hover_bg()))
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.mpv_status = probe_libmpv_status();
+                                                        if this.mpv_status.available && this.mpv_player.is_none() {
+                                                            this.mpv_player = MpvPlayer::new().ok();
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Recheck"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Table Font Size"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Adjust text size for queue, explore, and organize tables (default 11px)"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(2.0))
+                                            .p(px(2.0))
+                                            .rounded(px(8.0))
+                                            .bg(Palette::seg_track())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .children([10u8, 11, 12, 13, 14].into_iter().map(|sz| {
+                                                let on = s.table_font_size == sz;
+                                                div()
+                                                    .id(SharedString::from(format!("st-tbl-fs-{sz}")))
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .bg(if on {
+                                                        Palette::seg_active()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if on {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .when(!on, |el| {
+                                                        el.hover(|st| {
+                                                            st.bg(Palette::hover_bg())
+                                                                .text_color(Palette::text())
+                                                        })
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.ui_settings.table_font_size = sz;
+                                                        this.persist_settings();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(format!("{sz}px"))
+                                            })),
+                                    ),
                             ),
                     )
                     // 2. Software Updates Card
@@ -8491,49 +12018,7 @@ impl MediaShackApp {
                                 },
                                 true,
                             ))
-                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
-                            .child(
-                                div()
-                                    .id("st-allow-external-files")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ui_settings.allow_external_files =
-                                            !this.ui_settings.allow_external_files;
-                                        this.persist_settings();
-                                        this.settings_banner = Some(if this.ui_settings.allow_external_files {
-                                            "External local file & folder access enabled in Dev Mode — use + Files or Folder in any tab to load real media (isolated dev DB; originals untouched)."
-                                                .to_string()
-                                        } else {
-                                            "External local file access disabled — back to synthetic Mock DB mode."
-                                                .to_string()
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(1.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(Palette::text())
-                                                    .child("Allow external local file & folder access (Dev Mode)"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(Palette::muted())
-                                                    .child("Enable native file & folder pickers to read real local media into the isolated dev catalog (read-only scan; production DB untouched)."),
-                                            ),
-                                    )
-                                    .child(render_toggle_pill(s.allow_external_files)),
-                            ),
+
                     )
                     // 4. Privacy & Optional Intelligence Card
                     .child(
@@ -8939,6 +12424,10 @@ impl Render for MediaShackApp {
             .flex()
             .flex_col()
             .size_full()
+            .track_focus(&self.filter_focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                this.handle_filter_key_down(ev, cx);
+            }))
             .bg(Palette::canvas())
             .text_color(Palette::text())
             .child(self.render_tab_bar(cx))

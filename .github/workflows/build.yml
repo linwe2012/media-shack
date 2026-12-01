@@ -19,17 +19,23 @@ jobs:
           - name: macos-arm64
             os: macos-latest
             rust_target: aarch64-apple-darwin
-            bundle_glob: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            build_gpui: true
+            bundle_glob: |
+              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+              target/aarch64-apple-darwin/release/bundle/gpui/*.zip
           - name: macos-x64
             os: macos-15-intel
             rust_target: x86_64-apple-darwin
+            build_gpui: false
             bundle_glob: target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
           - name: windows-x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
+            build_gpui: true
             bundle_glob: |
               target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
               target/x86_64-pc-windows-msvc/release/bundle/portable/*.zip
+              target/x86_64-pc-windows-msvc/release/bundle/gpui/*.zip
 
     runs-on: ${{ matrix.os }}
 
@@ -171,6 +177,89 @@ jobs:
           $zipPath = "$outDir/Media-Shack_${ver}_x64-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
           Write-Host "Packaged portable archive: $zipPath"
+
+      - name: Build and package GPUI app (macOS Apple Silicon)
+        if: matrix.build_gpui && runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.rust_target }}"
+          VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          cargo build --release -p media-shack-gpui --target "$TARGET"
+
+          REL_DIR="target/${TARGET}/release"
+          OUT_DIR="${REL_DIR}/bundle/gpui"
+          APP_DIR="${OUT_DIR}/Media Shack GPUI.app"
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+          cp "${REL_DIR}/media-shack-gpui" "$APP_DIR/Contents/MacOS/media-shack-gpui"
+          chmod +x "$APP_DIR/Contents/MacOS/media-shack-gpui"
+          cp "src-tauri/binaries/ffmpeg-${TARGET}" "$APP_DIR/Contents/MacOS/ffmpeg"
+          cp "src-tauri/binaries/ffprobe-${TARGET}" "$APP_DIR/Contents/MacOS/ffprobe"
+          chmod +x "$APP_DIR/Contents/MacOS/ffmpeg" "$APP_DIR/Contents/MacOS/ffprobe"
+          if [ -f "src-tauri/icons/icon.icns" ]; then
+            cp "src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
+          fi
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Media Shack GPUI</string>
+            <key>CFBundleExecutable</key><string>media-shack-gpui</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundleIdentifier</key><string>com.mediashack.gpui</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Media Shack GPUI</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP_DIR" || true
+          ZIP_PATH="${OUT_DIR}/Media-Shack-GPUI_${VER}_aarch64-macos.zip"
+          rm -f "$ZIP_PATH"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+          echo "Packaged GPUI macOS archive: $ZIP_PATH"
+
+      - name: Build and package GPUI app (Windows x64)
+        if: matrix.build_gpui && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = '${{ matrix.rust_target }}'
+          cargo build --release -p media-shack-gpui --target $target
+          if ($LASTEXITCODE -ne 0) { throw "media-shack-gpui release build failed" }
+
+          $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $relDir = "target/$target/release"
+          $stage = "$env:RUNNER_TEMP/gpui-stage"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null
+
+          Copy-Item "$relDir/media-shack-gpui.exe" "$stage/media-shack-gpui.exe" -Force
+          Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
+          Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
+
+          Set-Content -Path "$stage/GPUI_README.txt" -Value @"
+          Media Shack GPUI (Alpha v$ver - Windows x64)
+          =============================================
+
+          - Executable: media-shack-gpui.exe
+          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe
+          "@ -Encoding UTF8
+
+          $outDir = "$relDir/bundle/gpui"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = "$outDir/Media-Shack-GPUI_${ver}_x64-windows.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Write-Host "Packaged GPUI Windows archive: $zipPath"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
