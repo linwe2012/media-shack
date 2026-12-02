@@ -6099,23 +6099,17 @@ body.os-windows .window-controls-slot:empty {
   display: none;
 }
 
-.action-bar .mode-switcher {
+.action-bar .mode-switcher,
+.action-bar .btn-segmented-group {
   height: 30px;
+  min-height: 30px;
+  max-height: 30px;
+  margin: 0;
   padding: 2px;
   gap: 2px;
   border-radius: 8px;
-  box-sizing: border-box;
-  align-items: stretch;
-}
-
-.action-bar .btn-segmented-group {
-  height: 30px;
-  padding: 0;
-  gap: 0;
-  border-radius: 8px;
-  background: var(--surface-3);
+  background: var(--seg-track-bg);
   border: 1px solid var(--border);
-  overflow: hidden;
   box-sizing: border-box;
   align-items: stretch;
 }
@@ -6126,6 +6120,9 @@ body.os-windows .window-controls-slot:empty {
 .action-bar .pill-filter-btn,
 .action-bar .counts-pill {
   height: 30px;
+  min-height: 30px;
+  max-height: 30px;
+  margin: 0;
   padding: 0 9px;
   border-radius: 8px;
   font-size: 12px;
@@ -6137,37 +6134,30 @@ body.os-windows .window-controls-slot:empty {
 }
 
 .action-bar .btn-primary {
-  background-clip: padding-box;
+  background-clip: border-box;
+  border-color: var(--accent-solid);
 }
 
 .action-bar .btn.primary-cta-btn {
   padding: 0 11px;
 }
 
-.action-bar .mode-switcher .tab-mode-btn {
-  height: 100%;
-  padding: 0 9px;
-  gap: 5px;
-  border-radius: 6px;
-  font-size: 12px;
-  line-height: 1;
-}
-
+.action-bar .mode-switcher .tab-mode-btn,
 .action-bar .btn-segmented-group .btn,
 .action-bar .btn-segmented-group .btn.btn-sm {
   height: 100%;
+  min-height: 0;
+  max-height: 100%;
+  margin: 0;
   padding: 0 9px;
   gap: 5px;
-  border-radius: 0;
+  border-radius: 6px;
   border: none;
   background: transparent;
   box-shadow: none;
   font-size: 12px;
   line-height: 1;
-}
-
-.action-bar .btn-segmented-group .btn + .btn {
-  border-left: 1px solid var(--border);
+  box-sizing: border-box;
 }
 
 .action-bar .btn-segmented-group .btn:hover:not(:disabled) {
@@ -6178,6 +6168,8 @@ body.os-windows .window-controls-slot:empty {
 .action-bar .btn.action-icon-btn {
   width: 30px;
   height: 30px;
+  min-height: 30px;
+  max-height: 30px;
   padding: 0;
   border-color: transparent;
   background: transparent;
