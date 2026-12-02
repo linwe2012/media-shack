@@ -1925,18 +1925,18 @@ body {
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 10px 14px;
+  padding: 6px 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .lineage-bar {
   display: flex;
   flex-direction: column;
   gap: 0;
-  padding: 6px 11px;
-  border-radius: 10px;
+  padding: 3px 9px;
+  border-radius: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
   font-size: 11.5px;

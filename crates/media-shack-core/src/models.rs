@@ -1200,12 +1200,22 @@ pub struct MoveByTagResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TabSourceSummary {
+    pub path: String,
+    pub kind: String,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TabJobSummary {
     pub total_count: usize,
     #[serde(default)]
     pub total_bytes: u64,
     pub encoding_count: usize,
     pub active_count: usize,
+    #[serde(default)]
+    pub sources: Vec<TabSourceSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

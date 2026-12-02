@@ -245,11 +245,19 @@ export interface TabOrganizeOverview {
   hash_cache: HashCacheStats;
 }
 
+export interface TabSourceSummary {
+  path: string;
+  kind: "folder" | "file" | string;
+  count: number;
+  bytes: number;
+}
+
 export interface TabJobSummary {
   total_count: number;
   total_bytes: number;
   encoding_count: number;
   active_count: number;
+  sources?: TabSourceSummary[];
 }
 
 export interface TabJobsPage {

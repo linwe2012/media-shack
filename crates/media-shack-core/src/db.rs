@@ -1299,6 +1299,7 @@ impl Database {
                         total_bytes: r.get::<_, i64>(2)?.max(0) as u64,
                         encoding_count: r.get::<_, i64>(3)?.max(0) as usize,
                         active_count: r.get::<_, i64>(4)?.max(0) as usize,
+                        sources: Vec::new(),
                     },
                 ))
             })
@@ -1307,6 +1308,46 @@ impl Database {
         for row in rows {
             let (qid, summary) = row.map_err(|e| e.to_string())?;
             out.insert(qid, summary);
+        }
+
+        // Aggregate all attached folders & individual files per tab directly in SQLite
+        // so paged tabs (e.g. >500 items) still list every added source.
+        let mut src_stmt = conn
+            .prepare(
+                "SELECT queue_id,
+                        CASE
+                            WHEN source_root IS NOT NULL AND TRIM(source_root) != '' AND source_root NOT LIKE 'mock://%' THEN source_root
+                            ELSE source_path
+                        END AS src_key,
+                        CASE
+                            WHEN source_root IS NOT NULL AND TRIM(source_root) != '' AND source_root NOT LIKE 'mock://%' THEN 'folder'
+                            ELSE 'file'
+                        END AS src_kind,
+                        COUNT(*),
+                        COALESCE(SUM(input_bytes), 0)
+                 FROM jobs
+                 GROUP BY queue_id, src_key, src_kind
+                 ORDER BY CASE WHEN src_kind = 'folder' THEN 0 ELSE 1 END, COALESCE(SUM(input_bytes), 0) DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let src_rows = src_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    crate::models::TabSourceSummary {
+                        path: r.get::<_, String>(1)?,
+                        kind: r.get::<_, String>(2)?,
+                        count: r.get::<_, i64>(3)?.max(0) as usize,
+                        bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in src_rows {
+            let (qid, src) = row.map_err(|e| e.to_string())?;
+            if let Some(summary) = out.get_mut(&qid) {
+                summary.sources.push(src);
+            }
         }
         Ok(out)
     }

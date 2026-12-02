@@ -1806,37 +1806,48 @@ export function startApp() {
       ? summary.total_bytes
       : jobs.reduce((sum, job) => sum + (job.input_bytes || 0), 0);
 
-    const grouped = new Map<string, { path: string; kind: "folder" | "file"; count: number; bytes: number }>();
-    for (const job of jobs) {
-      const sr = (job.source_root || "").trim();
-      const isFolder = Boolean(sr && !sr.startsWith("mock://"));
-      const key = isFolder ? sr : job.source_path;
-      const existing = grouped.get(key);
-      if (existing) {
-        existing.count += 1;
-        existing.bytes += job.input_bytes || 0;
-      } else {
-        grouped.set(key, {
-          path: key,
-          kind: isFolder ? "folder" : "file",
-          count: 1,
-          bytes: job.input_bytes || 0,
-        });
-      }
-    }
     const tabRescanning = rescanningQueues.has(q.id);
-    const sources = Array.from(grouped.values())
-      .sort((a, b) => (a.kind === b.kind ? b.bytes - a.bytes : a.kind === "folder" ? -1 : 1))
-      .map((item) => ({
-        path: item.path,
-        label: item.path,
-        kind: item.kind,
-        count: item.count,
-        bytes: item.bytes,
-        bytesLabel: fmtBytes(item.bytes),
-        rescanning: tabRescanning || rescanningTargets.has(`${q.id}::${item.path}`),
-        rescan: () => { void rescanTabFolders(q, item.path); },
-      }));
+    const rawSources: { path: string; kind: "folder" | "file"; count: number; bytes: number }[] =
+      summary?.sources && summary.sources.length > 0
+        ? summary.sources.map((s) => ({
+            path: s.path,
+            kind: s.kind === "folder" ? "folder" : "file",
+            count: s.count,
+            bytes: s.bytes,
+          }))
+        : (() => {
+            const grouped = new Map<string, { path: string; kind: "folder" | "file"; count: number; bytes: number }>();
+            for (const job of jobs) {
+              const sr = (job.source_root || "").trim();
+              const isFolder = Boolean(sr && !sr.startsWith("mock://"));
+              const key = isFolder ? sr : job.source_path;
+              const existing = grouped.get(key);
+              if (existing) {
+                existing.count += 1;
+                existing.bytes += job.input_bytes || 0;
+              } else {
+                grouped.set(key, {
+                  path: key,
+                  kind: isFolder ? "folder" : "file",
+                  count: 1,
+                  bytes: job.input_bytes || 0,
+                });
+              }
+            }
+            return Array.from(grouped.values()).sort((a, b) =>
+              a.kind === b.kind ? b.bytes - a.bytes : a.kind === "folder" ? -1 : 1
+            );
+          })();
+    const sources = rawSources.map((item) => ({
+      path: item.path,
+      label: item.path,
+      kind: item.kind,
+      count: item.count,
+      bytes: item.bytes,
+      bytesLabel: fmtBytes(item.bytes),
+      rescanning: tabRescanning || rescanningTargets.has(`${q.id}::${item.path}`),
+      rescan: () => { void rescanTabFolders(q, item.path); },
+    }));
 
     chromeState.lineage = {
       forwardedFrom: meta.forwarded_from,
