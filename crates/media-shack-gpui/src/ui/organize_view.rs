@@ -709,6 +709,7 @@ impl MediaShackApp {
 
             if !ov.face_groups.is_empty() {
                 let q_f = qid.clone();
+                let q_purge = qid.clone();
                 cards.push(
                     div()
                         .flex()
@@ -723,52 +724,82 @@ impl MediaShackApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::text())
-                                .child(lucide_icon(IconName::Users, 12.5, Palette::accent_text()))
-                                .child(format!("Detected People ({})", ov.face_groups.len())),
-                        )
-                        .child(Input::new(&self.organize_ui.face_label_input).with_size(ComponentSize::XSmall))
-                        .children(ov.face_groups.iter().take(6).enumerate().map(|(i, fg)| {
-                            let gid = fg.group_id.clone();
-                            let q2 = q_f.clone();
-                            div()
-                                .flex()
-                                .items_center()
                                 .justify_between()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(Palette::canvas())
-                                .text_xs()
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::text())
-                                        .child(format!(
-                                            "{} ({} clips)",
-                                            fg.label.clone().unwrap_or_else(|| format!("Person #{}", i + 1)),
-                                            fg.matched_job_ids.len()
-                                        )),
+                                        .child(lucide_icon(IconName::Users, 12.5, Palette::accent_text()))
+                                        .child(format!("Detected People ({})", ov.face_groups.len())),
                                 )
                                 .child(modal_btn(
-                                    SharedString::from(format!("fg-lbl-{i}")),
-                                    "Label",
+                                    "fg-purge-bio",
+                                    "Purge Biometrics",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        let lbl = this.organize_ui.face_label_input.read(cx).value().to_string();
-                                        match this.backend.tab_label_face_and_tag(&q2, &gid, &lbl) {
+                                        match this.backend.faces_purge_all_biometrics() {
                                             Ok(n) => {
-                                                this.set_status(format!("Labeled face and tagged {n} clip(s)."));
-                                                this.refresh_organize_overview(&q2);
+                                                this.set_status(format!("Purged {n} biometric face record(s) and crops."));
+                                                this.refresh_organize_overview(&q_purge);
                                             }
                                             Err(e) => this.set_error(e),
                                         }
                                         cx.notify();
                                     }),
-                                ))
-                        }))
+                                )),
+                        )
+                        .child(Input::new(&self.organize_ui.face_label_input).with_size(ComponentSize::XSmall))
+                        .child(
+                            div()
+                                .id("fg-list-scroll")
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .max_h(px(220.0))
+                                .overflow_y_scroll()
+                                .children(ov.face_groups.iter().enumerate().map(|(i, fg)| {
+                                    let gid = fg.group_id.clone();
+                                    let q2 = q_f.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(Palette::canvas())
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(Palette::text())
+                                                .child(format!(
+                                                    "{} ({} clips)",
+                                                    fg.label.clone().unwrap_or_else(|| format!("Person #{}", i + 1)),
+                                                    fg.matched_job_ids.len()
+                                                )),
+                                        )
+                                        .child(modal_btn(
+                                            SharedString::from(format!("fg-lbl-{i}")),
+                                            "Label",
+                                            false,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let lbl = this.organize_ui.face_label_input.read(cx).value().to_string();
+                                                match this.backend.tab_label_face_and_tag(&q2, &gid, &lbl) {
+                                                    Ok(n) => {
+                                                        this.set_status(format!("Labeled face and tagged {n} clip(s)."));
+                                                        this.refresh_organize_overview(&q2);
+                                                    }
+                                                    Err(e) => this.set_error(e),
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                })),
+                        )
                         .into_any_element(),
                 );
             }

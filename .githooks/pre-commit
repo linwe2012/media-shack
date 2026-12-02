@@ -29,6 +29,10 @@ for p in ['src-tauri/tauri.conf.json', 'src-tauri/tauri.bundle.json', 'src-tauri
     with open(p, 'r', encoding='utf-8') as f:
         json.load(f)
 "
+  if [ -f scripts/check-ui-parity.py ]; then
+    echo "[lint] Running UI/Core parity guard..."
+    python3 scripts/check-ui-parity.py
+  fi
 fi
 
 if command -v cargo >/dev/null 2>&1; then

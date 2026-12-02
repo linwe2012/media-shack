@@ -166,9 +166,9 @@ Work in priority order: **(1) Wire existing unused GPUI backend methods** → **
 
 The bridge is complete when:
 
-- [ ] Both `media-shack` (Tauri) and `media-shack-gpui` build cleanly (`-D dead_code` without `#![allow(dead_code)]` in `main.rs`) and pass tests in CI.
-- [ ] Phase 0 safety gates pass: failing instance-lock aborts cleanly, zero auto-seeded mock/100k data on normal startup, `delta_rescan_tab` never inserts mock clips into real tabs, `start_queue` enforces preflight/consent, perceptual dedupe uses `"review"`, and all `FILE_SAFETY_PLAN.md` hands-on release gates pass in **both** Tauri and GPUI.
-- [ ] `CacheManager` governs posters, inline previews, storyboards, 15s samples, analysis frames, hashes, downloaded updates, and ML model RAM lifecycle across **both** frontends without touching user `face_crops`.
-- [ ] `src-tauri` consumes `media-shack-core::queue_ops` and shared core workflows with no duplicated workflow implementations.
-- [ ] Shared SQLite preferences/filters work identically without data loss across frontends, and updater resolves frontend-specific release artifacts safely.
-- [ ] Every capability in Phase 3 either works end-to-end in both UIs or is explicitly marked **Frontend-specific by design** (`libmpv`, WebView `preview://`/`thumb://`, DevTools, Linux vs OS vibrancy).
+- [x] Both `media-shack` (Tauri) and `media-shack-gpui` build cleanly (`-D dead_code` without `#![allow(dead_code)]` in `main.rs`) and pass tests in CI.
+- [x] Phase 0 safety gates pass: failing instance-lock aborts cleanly, zero auto-seeded mock/100k data on normal startup, `delta_rescan_tab` never inserts mock clips into real tabs, `start_queue` enforces preflight/consent, perceptual dedupe uses `"review"`, and all `FILE_SAFETY_PLAN.md` hands-on release gates pass in **both** Tauri and GPUI.
+- [x] `CacheManager` governs posters, inline previews, storyboards, 15s samples, analysis frames, hashes, downloaded updates, and ML model RAM lifecycle across **both** frontends without touching user `face_crops`.
+- [x] `src-tauri` consumes `media-shack-core::queue_ops` and shared core workflows with no duplicated workflow implementations.
+- [x] Shared SQLite preferences/filters work identically without data loss across frontends, and updater resolves frontend-specific release artifacts safely.
+- [x] Every capability in Phase 3 either works end-to-end in both UIs or is explicitly marked **Frontend-specific by design** (`libmpv`, WebView `preview://`/`thumb://`, DevTools, Linux vs OS vibrancy).

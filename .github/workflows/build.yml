@@ -122,10 +122,12 @@ jobs:
           ffmpeg -version
           ffprobe -version
 
-      - name: Run Rust unit & integration tests (Core + Tauri; alpha GPUI excluded)
+      - name: Run Rust unit & integration tests (Core + Tauri + GPUI)
         run: |
           cargo build -p media-shack --bin media-shack --bin video-recover
-          cargo test -p media-shack-core -p media-shack
+          cargo check -p media-shack-gpui --all-targets
+          cargo test -p media-shack-core -p media-shack -p media-shack-gpui
+          python3 scripts/check-ui-parity.py
 
       - name: Cache Tauri bundler tools (Windows)
         if: runner.os == 'Windows'
@@ -189,20 +191,28 @@ jobs:
           TARGET="${{ matrix.rust_target }}"
           VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
           cargo build --release -p media-shack-gpui --target "$TARGET"
+          cargo build --release -p media-shack --target "$TARGET" --bin video-recover
 
           REL_DIR="target/${TARGET}/release"
           OUT_DIR="${REL_DIR}/bundle/gpui"
           APP_DIR="${OUT_DIR}/Media Shack GPUI.app"
           rm -rf "$APP_DIR"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Resources/workers"
 
           cp "${REL_DIR}/media-shack-gpui" "$APP_DIR/Contents/MacOS/media-shack-gpui"
-          chmod +x "$APP_DIR/Contents/MacOS/media-shack-gpui"
+          cp "${REL_DIR}/video-recover" "$APP_DIR/Contents/MacOS/video-recover"
+          chmod +x "$APP_DIR/Contents/MacOS/media-shack-gpui" "$APP_DIR/Contents/MacOS/video-recover"
           cp "src-tauri/binaries/ffmpeg-${TARGET}" "$APP_DIR/Contents/MacOS/ffmpeg"
           cp "src-tauri/binaries/ffprobe-${TARGET}" "$APP_DIR/Contents/MacOS/ffprobe"
           chmod +x "$APP_DIR/Contents/MacOS/ffmpeg" "$APP_DIR/Contents/MacOS/ffprobe"
+          if [ -f "workers/ml_worker.py" ]; then
+            cp "workers/ml_worker.py" "$APP_DIR/Contents/Resources/workers/ml_worker.py"
+          fi
           if [ -f "src-tauri/icons/icon.icns" ]; then
             cp "src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
+          fi
+          if [ -x "scripts/bundle-libmpv-macos.sh" ]; then
+            ./scripts/bundle-libmpv-macos.sh "$APP_DIR" || true
           fi
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -247,9 +257,16 @@ jobs:
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null
 
+          New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
           Copy-Item "$relDir/media-shack-gpui.exe" "$stage/media-shack-gpui.exe" -Force
+          if (Test-Path "$relDir/video-recover.exe") {
+            Copy-Item "$relDir/video-recover.exe" "$stage/video-recover.exe" -Force
+          }
           Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
           Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
+          if (Test-Path "workers/ml_worker.py") {
+            Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
+          }
 
           Set-Content -Path "$stage/GPUI_README.txt" -Value @"
           Media Shack GPUI (Alpha v$ver - Windows x64)

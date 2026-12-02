@@ -1983,4 +1983,22 @@ mod tests {
         assert!(report.regex_error.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn enqueue_skips_unprobed_job_without_plan() {
+        let dir = temp_test_dir("no_plan");
+        let db = Database::open(&dir).unwrap();
+        let q = seed_queue(&db, &dir);
+
+        let mut job = seed_job(&db, &dir, &q.id, "unprobed.mp4", JobStatus::Listed);
+        job.plan = None;
+        db.upsert_job(&job).unwrap();
+
+        let (resp, updated) =
+            enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), None).unwrap();
+        assert!(!resp.started);
+        assert!(updated.is_empty());
+        assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

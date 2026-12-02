@@ -176,6 +176,9 @@ pub struct MediaShackApp {
     forward_menu_open: bool,
     enc_actions_menu_open: bool,
     ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
+    ocr_pending_count: usize,
+    vision_engine: Option<crate::intelligence::VisionEngineStatus>,
+    face_engine: Option<crate::intelligence::FaceEngineStatus>,
     ocr_downloading: bool,
     ocr_download_error: Option<String>,
     cache_overview: Option<crate::cache::CacheOverview>,
@@ -200,7 +203,6 @@ pub struct MediaShackApp {
     import_poll_tick: usize,
     pub(super) status_message: Option<String>,
     pub(super) status_is_error: bool,
-    confirm_close_tab_id: Option<String>,
     pub(super) confirm_quit_open: bool,
     // Phase 1–4 feature parity state
     pub(super) palette_open: bool,
@@ -216,6 +218,7 @@ pub struct MediaShackApp {
     pub(super) regex_replace_input: Entity<InputState>,
     pub(super) llm_endpoint_input: Entity<InputState>,
     pub(super) llm_model_input: Entity<InputState>,
+    pub(super) llm_api_key_input: Entity<InputState>,
     pub(super) ocr_alias_from_input: Entity<InputState>,
     pub(super) ocr_alias_to_input: Entity<InputState>,
     pub(super) job_edit_id: Option<String>,
@@ -239,7 +242,23 @@ pub struct MediaShackApp {
 
 impl MediaShackApp {
     pub fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let ui_settings = backend.load_ui_settings();
+        let mut ui_settings = backend.load_ui_settings();
+        let mut initial_llm_api_key = String::new();
+        if let Ok(llm_cfg) = backend.llm_get_config() {
+            ui_settings.llm_enabled = llm_cfg.enabled;
+            if !llm_cfg.provider.is_empty() {
+                ui_settings.llm_provider = llm_cfg.provider;
+            }
+            if !llm_cfg.endpoint_url.is_empty() {
+                ui_settings.llm_endpoint = llm_cfg.endpoint_url;
+            }
+            if !llm_cfg.model_name.is_empty() {
+                ui_settings.llm_model = llm_cfg.model_name;
+            }
+            if let Some(k) = llm_cfg.api_key {
+                initial_llm_api_key = k;
+            }
+        }
         Palette::set_theme_mode(&ui_settings.theme, Some(cx));
         Palette::set_accent_key(&ui_settings.accent, Some(cx));
         Palette::set_window_material(
@@ -250,6 +269,12 @@ impl MediaShackApp {
         Palette::apply_window_appearance(window, cx);
         let optional_tools = backend.detect_optional_tools();
         let ocr_engine = backend.get_ocr_engine_status().ok();
+        let ocr_pending_count = backend
+            .ocr_list_detections(Some("pending"))
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let vision_engine = backend.vision_get_engine_status().ok();
+        let face_engine = backend.faces_get_engine_status().ok();
         let cache_overview = backend.get_cache_overview().ok();
         let initial_meta = backend.ui_meta_snapshot().ok();
         let initial_crf = initial_meta
@@ -453,6 +478,11 @@ impl MediaShackApp {
                 .placeholder("qwen2.5:7b")
                 .default_value(ui_settings.llm_model.clone())
         });
+        let llm_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API key (optional)")
+                .default_value(initial_llm_api_key)
+        });
         let ocr_alias_from_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("OCR alias (e.g. @user_old)"));
         let ocr_alias_to_input =
@@ -585,6 +615,9 @@ impl MediaShackApp {
             forward_menu_open: false,
             enc_actions_menu_open: false,
             ocr_engine,
+            ocr_pending_count,
+            vision_engine,
+            face_engine,
             ocr_downloading: false,
             ocr_download_error: None,
             cache_overview,
@@ -609,7 +642,6 @@ impl MediaShackApp {
             import_poll_tick: 0,
             status_message: None,
             status_is_error: false,
-            confirm_close_tab_id: None,
             confirm_quit_open: false,
             palette_open: false,
             palette_input,
@@ -624,6 +656,7 @@ impl MediaShackApp {
             regex_replace_input,
             llm_endpoint_input,
             llm_model_input,
+            llm_api_key_input,
             ocr_alias_from_input,
             ocr_alias_to_input,
             job_edit_id: None,
@@ -652,6 +685,27 @@ impl MediaShackApp {
             app.refresh_organize_overview(&init_qid);
         }
         app.rebuild_filtered_cache();
+        if app.ui_settings.auto_update_check {
+            let backend_upd = app.backend.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { backend_upd.check_for_updates() })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Ok(info) = res {
+                        if info.update_available {
+                            app.update_badge_text = format!("Update {} available", info.latest_version);
+                        } else {
+                            app.update_badge_text = "Up to date".to_string();
+                        }
+                        app.tasks_ui.update_result = Some(info);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         app
     }
 
@@ -681,9 +735,50 @@ impl MediaShackApp {
                 }
                 if let Some(mb) = obj.get("size_min_mb").and_then(|v| v.as_f64()) {
                     self.size_min_mb = mb;
+                    if mb >= 1024.0 {
+                        self.size_unit_gb = true;
+                        self.size_input_text = format!("{:.1}", mb / 1024.0).trim_end_matches(".0").to_string();
+                    } else if mb > 0.0 {
+                        self.size_unit_gb = false;
+                        self.size_input_text = format!("{:.0}", mb);
+                    }
                 }
                 if let Some(lt) = obj.get("size_lt").and_then(|v| v.as_bool()) {
                     self.size_lt = lt;
+                }
+                if let Some(br) = obj.get("bitrate_mbps").and_then(|v| v.as_f64()) {
+                    self.bitrate_mbps = br;
+                    if br > 0.0 {
+                        self.bitrate_input_text = format!("{:.1}", br).trim_end_matches(".0").to_string();
+                    }
+                }
+                if let Some(lt) = obj.get("bitrate_lt").and_then(|v| v.as_bool()) {
+                    self.bitrate_lt = lt;
+                }
+                if let Some(rh) = obj.get("res_height").and_then(|v| v.as_u64()) {
+                    self.res_height = rh as u32;
+                    if rh > 0 {
+                        self.res_input_text = rh.to_string();
+                    }
+                }
+                if let Some(lt) = obj.get("res_lt").and_then(|v| v.as_bool()) {
+                    self.res_lt = lt;
+                }
+                if let Some(ds) = obj.get("dur_secs").and_then(|v| v.as_u64()) {
+                    self.dur_secs = ds as u32;
+                    if ds >= 3600 {
+                        self.dur_unit = "h";
+                        self.dur_input_text = format!("{}", ds / 3600);
+                    } else if ds >= 60 {
+                        self.dur_unit = "m";
+                        self.dur_input_text = format!("{}", ds / 60);
+                    } else if ds > 0 {
+                        self.dur_unit = "s";
+                        self.dur_input_text = ds.to_string();
+                    }
+                }
+                if let Some(lt) = obj.get("dur_lt").and_then(|v| v.as_bool()) {
+                    self.dur_lt = lt;
                 }
             }
         }
@@ -702,8 +797,11 @@ impl MediaShackApp {
                 "size_min_mb": self.size_min_mb,
                 "size_lt": self.size_lt,
                 "bitrate_mbps": self.bitrate_mbps,
+                "bitrate_lt": self.bitrate_lt,
                 "res_height": self.res_height,
+                "res_lt": self.res_lt,
                 "dur_secs": self.dur_secs,
+                "dur_lt": self.dur_lt,
             }),
         );
     }
@@ -1613,6 +1711,7 @@ impl MediaShackApp {
                 };
             }
         }
+        self.persist_ui_filters();
     }
 
     fn handle_filter_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1680,9 +1779,6 @@ impl MediaShackApp {
                     }
                     if self.batch_resolve_open {
                         self.batch_resolve_open = false;
-                        changed = true;
-                    }
-                    if self.confirm_close_tab_id.take().is_some() {
                         changed = true;
                     }
                     if self.forward_menu_open {
@@ -1834,6 +1930,7 @@ impl MediaShackApp {
         self.dur_lt = false;
         self.dur_input_text.clear();
         self.active_filter_input = None;
+        self.persist_ui_filters();
     }
 
     fn active_filter_count(&self) -> usize {
@@ -1968,7 +2065,19 @@ impl MediaShackApp {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Left, {
+                                let qid_dbl = tab.id.clone();
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        if let Some(ref mut meta) = this.meta {
+                                            meta.active_queue_id = qid_dbl.clone();
+                                        }
+                                        let _ = this.backend.select_queue_tab(&qid_dbl);
+                                        this.open_rename_active_tab(window, cx);
+                                    }
+                                })
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 // Save outgoing tab's selection before switching tabs.
                                 this.persist_selected_ids();
@@ -1978,7 +2087,6 @@ impl MediaShackApp {
                                     meta.active_queue_id = qid_select.clone();
                                 }
                                 let _ = this.backend.select_queue_tab(&qid_select);
-                                this.confirm_close_tab_id = None;
                                 this.settings_open = false;
                                 this.library_view_active = false;
                                 this.selected_job_id = None;
@@ -2010,23 +2118,6 @@ impl MediaShackApp {
                                 },
                             ))
                             .child(tab.name.clone())
-                            .when(is_active, |el| {
-                                let qid_ren = tab.id.clone();
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("ren-{}", tab.id)))
-                                        .p(px(2.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(Palette::surface_elevated()))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.rename_tab_id = Some(qid_ren.clone());
-                                            this.open_rename_active_tab(window, cx);
-                                        }))
-                                        .child(lucide_icon(IconName::Pencil, 10.0, Palette::muted())),
-                                )
-                            })
                             .child(
                                 div()
                                     .px(px(6.0))
@@ -2049,35 +2140,16 @@ impl MediaShackApp {
                                     }),
                             )
                             .when(tab_count > 1, |el| {
-                                let confirming = self.confirm_close_tab_id.as_deref() == Some(tab.id.as_str());
-                                let needs_confirm = count > 0 || tab.is_running;
                                 el.child(
                                     div()
                                         .id(SharedString::from(format!("close-{}", tab.id)))
-                                        .px(if confirming { px(5.0) } else { px(2.0) })
-                                        .py(px(2.0))
+                                        .p(px(2.0))
                                         .rounded_full()
                                         .cursor_pointer()
-                                        .when(confirming, |b| {
-                                            b.bg(Palette::danger())
-                                                .text_color(Palette::danger_fg())
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                        })
-                                        .when(!confirming, |b| {
-                                            b.hover(|s| s.bg(Palette::surface_elevated()))
-                                        })
+                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            let already_confirmed = this.confirm_close_tab_id.as_deref()
-                                                == Some(qid_close.as_str());
-                                            if needs_confirm && !already_confirmed {
-                                                this.confirm_close_tab_id = Some(qid_close.clone());
-                                                this.set_status("Click 'Close?' again on the tab (or press Esc) to confirm closing non-empty tab.");
-                                                cx.notify();
-                                                return;
-                                            }
-                                            this.confirm_close_tab_id = None;
                                             this.persist_selected_ids();
                                             if let Err(err) =
                                                 this.backend.delete_queue_tab(&qid_close)
@@ -2101,10 +2173,7 @@ impl MediaShackApp {
                                                 this.selected_ids.clear();
                                             }
                                         }))
-                                        .when(confirming, |b| b.child("Close?"))
-                                        .when(!confirming, |b| {
-                                            b.child(lucide_icon(IconName::X, 11.0, Palette::muted()))
-                                        }),
+                                        .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
                                 )
                             })
                     }))
@@ -2334,84 +2403,7 @@ impl MediaShackApp {
                                     ))
                                     .child("Folder"),
                             ),
-                    )
-                    .when(cfg!(debug_assertions), |el| {
-                        el.child(
-                            div()
-                                .id("btn-load-100k")
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(8.0))
-                                .cursor_pointer()
-                                .bg(Palette::surface_elevated())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .text_xs()
-                                .text_color(Palette::text())
-                                .hover(|s| s.border_color(Palette::accent_border()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.is_generating_stress {
-                                        return;
-                                    }
-                                    this.is_generating_stress = true;
-                                    this.status_message = Some(
-                                        "Generating 100,000 synthetic videos in isolated mock DB…"
-                                            .to_string(),
-                                    );
-                                    cx.notify();
-                                    let backend = this.backend.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let started = Instant::now();
-                                        let res = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let tab = backend.create_mock_stress_tab(100_000, true)?;
-                                                let meta = backend.ui_meta_snapshot()?;
-                                                let t_load = Instant::now();
-                                                let rows = backend.load_tab_rows(&tab.id)?;
-                                                let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                                                Ok::<_, String>((tab.id, meta, rows, load_ms))
-                                            })
-                                            .await;
-                                        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                                        let _ = this.update(cx, |app, cx| {
-                                            app.is_generating_stress = false;
-                                            match res {
-                                                Ok((qid, meta, rows, load_ms)) => {
-                                                    app.active_progress = meta.active_progress.clone();
-                                                    app.meta = Some(meta);
-                                                    app.tab_rows_cache.insert(qid, Arc::new(rows));
-                                                    app.last_load_ms = load_ms;
-                                                    app.last_from_cache = false;
-                                                    app.selected_ids.clear();
-                                                    app.selected_job_id = None;
-                                                    app.selected_job_index = None;
-                                                    app.rebuild_filtered_cache();
-                                                    app.status_message = Some(format!(
-                                                        "Generated 100k videos in {:.0} ms · scalar read: {:.1} ms · filter: {:.1} ms (cached in RAM).",
-                                                        total_ms, load_ms, app.last_filter_ms
-                                                    ));
-                                                }
-                                                Err(err) => {
-                                                    app.status_message = Some(err);
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
-                                }))
-                                .child(lucide_icon(IconName::Database, 13.0, Palette::accent_text()))
-                                .child(if self.is_generating_stress {
-                                    "Generating 100k…"
-                                } else {
-                                    "+ 100k"
-                                }),
-                        )
-                    }),
+                    ),
             )
             .child(
                 div()
@@ -2709,27 +2701,6 @@ impl MediaShackApp {
                                 )
                             },
                         )
-                        .when(!is_running && self.has_paused_waiting_jobs(), |el| {
-                            el.child(
-                                div()
-                                    .id("btn-start-all-ready")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .bg(Palette::accent())
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::accent_fg())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_start_all_ready_queues(None, cx);
-                                    }))
-                                    .child("Start All Ready"),
-                            )
-                        })
                     })
                     .child(
                         div()
@@ -6432,6 +6403,7 @@ impl MediaShackApp {
                                     this.sidebar_open = true;
                                     this.sidebar_tab = SidebarTab::JobDetails;
                                     this.sync_inline_preview_for_selected(cx);
+                                    this.ensure_detail_job_loaded(&job_id, cx);
                                     cx.notify();
                                 }))
                                 .child(
@@ -11634,7 +11606,11 @@ impl MediaShackApp {
                 .and_then(|m| active_tab.as_ref().and_then(|t| m.tab_dedupe_groups.get(&t.id)))
             {
                 if !groups.is_empty() {
-                    let g = &groups[0];
+                    let (g_idx, g) = groups
+                        .iter()
+                        .enumerate()
+                        .find(|(_, grp)| grp.items.iter().any(|it| it.job_id == job.id))
+                        .unwrap_or((0, &groups[0]));
                     out = out.child(
                         div()
                             .flex()
@@ -11655,7 +11631,7 @@ impl MediaShackApp {
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::text())
-                                            .child(format!("Duplicate Group #1 ({})", g.match_type)),
+                                            .child(format!("Duplicate Group #{} ({})", g_idx + 1, g.match_type)),
                                     )
                                     .child(
                                         div()
@@ -14269,6 +14245,15 @@ impl MediaShackApp {
                                                     .gap(px(4.0))
                                                     .child(div().text_xs().text_color(Palette::muted()).child("Model"))
                                                     .child(Input::new(&self.llm_model_input).with_size(ComponentSize::XSmall)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .w(px(150.0))
+                                                    .gap(px(4.0))
+                                                    .child(div().text_xs().text_color(Palette::muted()).child("API Key"))
+                                                    .child(Input::new(&self.llm_api_key_input).with_size(ComponentSize::XSmall)),
                                             ),
                                     )
                                     .child(
@@ -14299,6 +14284,7 @@ impl MediaShackApp {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         let ep = this.llm_endpoint_input.read(cx).value().trim().to_string();
                                                         let mdl = this.llm_model_input.read(cx).value().trim().to_string();
+                                                        let key_raw = this.llm_api_key_input.read(cx).value().trim().to_string();
                                                         if !ep.is_empty() {
                                                             this.ui_settings.llm_endpoint = ep;
                                                         }
@@ -14311,7 +14297,7 @@ impl MediaShackApp {
                                                             provider: this.ui_settings.llm_provider.clone(),
                                                             endpoint_url: this.ui_settings.llm_endpoint.clone(),
                                                             model_name: this.ui_settings.llm_model.clone(),
-                                                            api_key: None,
+                                                            api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
                                                         };
                                                         let _ = this.backend.llm_save_config(&cfg);
                                                         this.settings_banner = Some(format!(
@@ -14324,6 +14310,115 @@ impl MediaShackApp {
                                             ),
                                     ),
                             ),
+                    )
+                    // 4b. Vision (SigLIP 2) & Face Recognition Engines Card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Vision (SigLIP 2) & Face Engines"),
+                            )
+                            .child({
+                                let v_mode = self.vision_engine.as_ref().map(|v| v.mode.as_str()).unwrap_or("auto");
+                                let v_ready = self.vision_engine.as_ref().map(|v| v.rust_model_ready).unwrap_or(false);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(Palette::text())
+                                            .child(format!("Vision Semantic Engine ({})", if v_ready { "Models Ready" } else { "Not Downloaded" })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .children(["auto", "rust", "python"].into_iter().map(|m| {
+                                                let on = v_mode == m;
+                                                div()
+                                                    .id(SharedString::from(format!("st-vis-mode-{m}")))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                                    .border_1()
+                                                    .border_color(if on { Palette::accent_border() } else { Palette::border() })
+                                                    .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match this.backend.vision_set_engine_mode(m) {
+                                                            Ok(st) => {
+                                                                this.vision_engine = Some(st);
+                                                                this.settings_banner = Some(format!("Vision engine set to {m}."));
+                                                            }
+                                                            Err(e) => this.settings_banner = Some(e),
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(m)
+                                            })),
+                                    )
+                            })
+                            .child({
+                                let f_mode = self.face_engine.as_ref().map(|f| f.mode.as_str()).unwrap_or("auto");
+                                let f_ready = self.face_engine.as_ref().map(|f| f.fast_models_ready || f.quality_models_ready).unwrap_or(false);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(Palette::text())
+                                            .child(format!("Face Recognition Engine ({})", if f_ready { "Models Ready" } else { "Not Downloaded" })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .children(["auto", "rust", "python"].into_iter().map(|m| {
+                                                let on = f_mode == m;
+                                                div()
+                                                    .id(SharedString::from(format!("st-face-mode-{m}")))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                                    .border_1()
+                                                    .border_color(if on { Palette::accent_border() } else { Palette::border() })
+                                                    .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match this.backend.faces_set_engine_mode(m) {
+                                                            Ok(st) => {
+                                                                this.face_engine = Some(st);
+                                                                this.settings_banner = Some(format!("Face engine set to {m}."));
+                                                            }
+                                                            Err(e) => this.settings_banner = Some(e),
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(m)
+                                            })),
+                                    )
+                            }),
                     )
                     // 5. OCR & Watermark Review Queue Card
                     .child(
@@ -14366,7 +14461,7 @@ impl MediaShackApp {
                                                             .bg(Palette::surface_elevated())
                                                             .text_xs()
                                                             .text_color(Palette::muted())
-                                                            .child("0 pending"),
+                                                            .child(format!("{} pending", self.ocr_pending_count)),
                                                     ),
                                             )
                                             .child(

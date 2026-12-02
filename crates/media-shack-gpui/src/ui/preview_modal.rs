@@ -301,6 +301,23 @@ impl MediaShackApp {
                                         cx.notify();
                                     }),
                                 ))
+                                .when(cs.show_delta, |d| {
+                                    d.children([(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")].into_iter().map(|(g, lbl)| {
+                                        let active = (cs.delta_gain - g).abs() < 0.1;
+                                        modal_btn(
+                                            SharedString::from(format!("cmp-gain-{}", g as u32)),
+                                            lbl,
+                                            active,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.compare_state.delta_gain = g;
+                                                if !this.compare_state.live_mode {
+                                                    this.fetch_sample_comparison_frames(cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }))
+                                })
                                 .child(modal_btn(
                                     "cmp-toggle-full",
                                     if cs.full_res { "Full Res" } else { "Fast Scaled" },

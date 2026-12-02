@@ -101,6 +101,10 @@ impl MediaShackApp {
                 .child({
                     let b_cpu_dec = budgets.clone();
                     let b_cpu_inc = budgets.clone();
+                    let b_io_dec = budgets.clone();
+                    let b_io_inc = budgets.clone();
+                    let b_cache_dec = budgets.clone();
+                    let b_cache_inc = budgets.clone();
                     let b_thr = budgets.clone();
                     div()
                         .flex()
@@ -118,7 +122,7 @@ impl MediaShackApp {
                             div()
                                 .text_color(Palette::text())
                                 .child(format!(
-                                    "CPU Workers: {} · I/O: {} · Cache Budget: {} MB",
+                                    "CPU Workers: {} · Disk I/O: {} · Cache Budget: {} MB",
                                     budgets.cpu_workers,
                                     budgets.disk_io_concurrency,
                                     budgets.cache_max_mb
@@ -127,30 +131,89 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(5.0))
                                 .child(modal_btn(
                                     "tm-cpu-dec",
-                                    "− Worker",
+                                    "− CPU",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
                                         let mut next = b_cpu_dec.clone();
                                         next.cpu_workers = next.cpu_workers.saturating_sub(1).max(1);
-                                        if let Ok(saved) = this.backend.tasks_save_budgets(next) {
-                                            this.tasks_ui.budgets = Some(saved);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
                                         }
                                         cx.notify();
                                     }),
                                 ))
                                 .child(modal_btn(
                                     "tm-cpu-inc",
-                                    "+ Worker",
+                                    "+ CPU",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
                                         let mut next = b_cpu_inc.clone();
                                         next.cpu_workers = (next.cpu_workers + 1).min(32);
-                                        if let Ok(saved) = this.backend.tasks_save_budgets(next) {
-                                            this.tasks_ui.budgets = Some(saved);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-io-dec",
+                                    "− I/O",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_io_dec.clone();
+                                        next.disk_io_concurrency = next.disk_io_concurrency.saturating_sub(1).max(1);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-io-inc",
+                                    "+ I/O",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_io_inc.clone();
+                                        next.disk_io_concurrency = (next.disk_io_concurrency + 1).min(16);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-cache-dec",
+                                    "−256 MB",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_cache_dec.clone();
+                                        next.cache_max_mb = next.cache_max_mb.saturating_sub(256).max(256);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-cache-inc",
+                                    "+256 MB",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_cache_inc.clone();
+                                        next.cache_max_mb = (next.cache_max_mb + 256).min(32_768);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
                                         }
                                         cx.notify();
                                     }),
@@ -167,8 +230,9 @@ impl MediaShackApp {
                                         let mut next = b_thr.clone();
                                         next.throttle_analysis_while_transcoding =
                                             !next.throttle_analysis_while_transcoding;
-                                        if let Ok(saved) = this.backend.tasks_save_budgets(next) {
-                                            this.tasks_ui.budgets = Some(saved);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
                                         }
                                         cx.notify();
                                     }),
