@@ -3516,7 +3516,7 @@ input[type="checkbox"].switch-chk {
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--text) 24%, transparent);
   background-color: var(--surface-3);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23A1A1AA'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23FFFFFF'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: left 2px center;
   background-size: 14px 14px;
@@ -3535,21 +3535,6 @@ input[type="checkbox"].switch-chk:checked {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23FFFFFF'/%3E%3C/svg%3E");
   background-position: right 2px center;
   box-shadow: 0 0 0 2px var(--accent-soft);
-}
-
-:root[data-theme="dark"][data-accent="neutral"] input[type="checkbox"].switch-chk:checked,
-:root[data-theme="dark"][data-accent="amber"] input[type="checkbox"].switch-chk:checked,
-:root[data-theme="dark"][data-accent="sage"] input[type="checkbox"].switch-chk:checked,
-:root[data-accent="custom"][data-accent-bright="true"] input[type="checkbox"].switch-chk:checked {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23141414'/%3E%3C/svg%3E");
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"])[data-accent="neutral"] input[type="checkbox"].switch-chk:checked,
-  :root:not([data-theme="light"])[data-accent="amber"] input[type="checkbox"].switch-chk:checked,
-  :root:not([data-theme="light"])[data-accent="sage"] input[type="checkbox"].switch-chk:checked {
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23141414'/%3E%3C/svg%3E");
-  }
 }
 
 /* Custom Minimal AI-Style Checkboxes (multi-select lists & tables) */
