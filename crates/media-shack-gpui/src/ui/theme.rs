@@ -224,11 +224,45 @@ impl Palette {
         }
     }
 
+    pub fn is_light() -> bool {
+        Self::mode() == MODE_LIGHT
+    }
+
+    pub fn is_high_contrast() -> bool {
+        Self::mode() == MODE_HIGH_CONTRAST
+    }
+
+    fn relative_luminance(rgb24: u32) -> f32 {
+        fn channel(v: u32) -> f32 {
+            let s = (v & 0xFF) as f32 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(rgb24 >> 16) + 0.7152 * channel(rgb24 >> 8) + 0.0722 * channel(rgb24)
+    }
+
+    /// Picks dark (`#0F1714`) or white (`#FFFFFF`) text with higher WCAG contrast against `bg_rgb`.
+    pub fn fg_on_rgb(bg_rgb: u32) -> Rgba {
+        let l_bg = Self::relative_luminance(bg_rgb);
+        let l_dark = Self::relative_luminance(0x0F1714);
+        let l_light = 1.0_f32;
+        let c_dark = (l_bg.max(l_dark) + 0.05) / (l_bg.min(l_dark) + 0.05);
+        let c_light = (l_light + 0.05) / (l_bg + 0.05);
+        if c_dark >= c_light {
+            rgb(0x0F1714)
+        } else {
+            rgb(0xFFFFFF)
+        }
+    }
+
     pub fn muted() -> Rgba {
         match Self::mode() {
-            MODE_LIGHT => rgb(0x63636E),
-            MODE_HIGH_CONTRAST => rgb(0xD4D4D8),
-            _ => rgb(0x8A8A93),
+            MODE_LIGHT => rgb(0x52525B),
+            MODE_HIGH_CONTRAST => rgb(0xE4E4E7),
+            _ => rgb(0xA1A1AA),
         }
     }
 
@@ -253,9 +287,9 @@ impl Palette {
         let g = ((base >> 8) & 0xFF) as f32;
         let b = (base & 0xFF) as f32;
         if Self::mode() == MODE_LIGHT {
-            let dr = (r * 0.72) as u32;
-            let dg = (g * 0.72) as u32;
-            let db = (b * 0.72) as u32;
+            let dr = (r * 0.58) as u32;
+            let dg = (g * 0.58) as u32;
+            let db = (b * 0.58) as u32;
             rgb((dr << 16) | (dg << 8) | db)
         } else {
             let lr = (r + (255.0 - r) * 0.06).min(255.0) as u32;
@@ -266,56 +300,78 @@ impl Palette {
     }
 
     pub fn accent_fg() -> Rgba {
-        let base = ACCENT_RGB.load(Ordering::Relaxed);
-        let r = ((base >> 16) & 0xFF) as f32;
-        let g = ((base >> 8) & 0xFF) as f32;
-        let b = (base & 0xFF) as f32;
-        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        if luma > 155.0 {
-            rgb(0x0F1714)
-        } else {
-            rgb(0xFFFFFF)
+        Self::fg_on_rgb(ACCENT_RGB.load(Ordering::Relaxed))
+    }
+
+    fn ok_rgb() -> u32 {
+        match Self::mode() {
+            MODE_LIGHT => 0x15803D,
+            _ => 0x4ADE80,
         }
     }
 
     pub fn ok() -> Rgba {
-        if Self::mode() == MODE_LIGHT {
-            rgb(0x16A34A)
-        } else {
-            rgb(0x4ADE80)
-        }
+        rgb(Self::ok_rgb())
+    }
+
+    pub fn ok_fg() -> Rgba {
+        Self::fg_on_rgb(Self::ok_rgb())
     }
 
     pub fn ok_soft() -> Rgba {
-        rgba(0x4ADE8022)
+        if Self::is_light() {
+            rgba(0x15803D1A)
+        } else {
+            rgba(0x4ADE8022)
+        }
+    }
+
+    fn warn_rgb() -> u32 {
+        match Self::mode() {
+            MODE_LIGHT => 0xB45309,
+            MODE_HIGH_CONTRAST => 0xFACC15,
+            _ => 0xFBBF24,
+        }
     }
 
     pub fn warn() -> Rgba {
-        if Self::mode() == MODE_LIGHT {
-            rgb(0xB45309)
-        } else {
-            rgb(0xFBBF24)
-        }
+        rgb(Self::warn_rgb())
+    }
+
+    pub fn warn_fg() -> Rgba {
+        Self::fg_on_rgb(Self::warn_rgb())
     }
 
     pub fn warn_soft() -> Rgba {
-        rgba(0xFBBF2422)
-    }
-
-    pub fn danger() -> Rgba {
-        if Self::mode() == MODE_LIGHT {
-            rgb(0xDC2626)
+        if Self::is_light() {
+            rgba(0xB453091A)
         } else {
-            rgb(0xF87171)
+            rgba(0xFBBF2422)
         }
     }
 
-    pub fn danger_soft() -> Rgba {
-        rgba(0xF8717122)
+    fn danger_rgb() -> u32 {
+        match Self::mode() {
+            MODE_LIGHT => 0xDC2626,
+            MODE_HIGH_CONTRAST => 0xFF6B6B,
+            _ => 0xF87171,
+        }
     }
 
-    pub fn is_high_contrast() -> bool {
-        Self::mode() == MODE_HIGH_CONTRAST
+    pub fn danger() -> Rgba {
+        rgb(Self::danger_rgb())
+    }
+
+    pub fn danger_fg() -> Rgba {
+        Self::fg_on_rgb(Self::danger_rgb())
+    }
+
+    pub fn danger_soft() -> Rgba {
+        if Self::is_light() {
+            rgba(0xDC26261A)
+        } else {
+            rgba(0xF8717122)
+        }
     }
 
     pub fn slider_track() -> Rgba {

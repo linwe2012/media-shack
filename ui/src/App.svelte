@@ -84,20 +84,20 @@
       <section class="action-bar" aria-label="Tab Mode and Resource Actions">
         <div class="action-bar-left">
           <div id="tab-mode-switcher" class="mode-switcher" role="tablist" aria-label="Tab action mode">
-            <button data-tab-mode="explore" class="tab-mode-btn" class:active={actions.mode === "explore"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
+            <button data-tab-mode="explore" role="tab" aria-selected={actions.mode === "explore"} class="tab-mode-btn" class:active={actions.mode === "explore"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
               <span>Explore</span>
             </button>
-            <button data-tab-mode="encode" class="tab-mode-btn" class:active={actions.mode === "encode"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
+            <button data-tab-mode="encode" role="tab" aria-selected={actions.mode === "encode"} class="tab-mode-btn" class:active={actions.mode === "encode"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
               <span>Transcode</span>
             </button>
-            <button data-tab-mode="organize" class="tab-mode-btn" class:active={actions.mode === "organize"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 9.776c.112-.017.227-.026.344-.026h15.812c.117 0 .232.009.344.026m-16.5 0a2.25 2.25 0 0 0-1.883 2.542l.857 6a2.25 2.25 0 0 0 2.227 1.932H19.05a2.25 2.25 0 0 0 2.227-1.932l.857-6a2.25 2.25 0 0 0-1.883-2.542m-16.5 0V6A2.25 2.25 0 0 1 6 3.75h3.879a1.5 1.5 0 0 1 1.06.44l2.122 2.12a1.5 1.5 0 0 0 1.06.44H18A2.25 2.25 0 0 1 20.25 9v.776"/></svg>
+            <button data-tab-mode="organize" role="tab" aria-selected={actions.mode === "organize"} class="tab-mode-btn" class:active={actions.mode === "organize"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 9.776c.112-.017.227-.026.344-.026h15.812c.117 0 .232.009.344.026m-16.5 0a2.25 2.25 0 0 0-1.883 2.542l.857 6a2.25 2.25 0 0 0 2.227 1.932H19.05a2.25 2.25 0 0 0 2.227-1.932l.857-6a2.25 2.25 0 0 0-1.883-2.542m-16.5 0V6A2.25 2.25 0 0 1 6 3.75h3.879a1.5 1.5 0 0 1 1.06.44l2.122 2.12a1.5 1.5 0 0 0 1.06.44H18A2.25 2.25 0 0 1 20.25 9v.776"/></svg>
               <span>Organize</span>
             </button>
-            <button data-tab-mode="repair" class="tab-mode-btn" class:active={actions.mode === "repair"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.repair.iconPath}/></svg>
+            <button data-tab-mode="repair" role="tab" aria-selected={actions.mode === "repair"} class="tab-mode-btn" class:active={actions.mode === "repair"} type="button">
+              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.repair.iconPath}/></svg>
               <span>Repair</span>
             </button>
           </div>
@@ -303,10 +303,13 @@
                     <div id="enc-search-mode-seg" class="enc-search-mode-seg" role="group" aria-label="Search target">
                       <button type="button" class="enc-mode-btn active" data-search-mode="name" title="Match file name only">Name</button>
                       <button type="button" class="enc-mode-btn" data-search-mode="path" title="Match full file path">Path</button>
-                      <button type="button" class="enc-mode-btn" data-search-mode="regex" title="Match regular expression (against full path)">.*</button>
+                      <button type="button" class="enc-mode-btn" data-search-mode="regex" aria-label="Regular expression search" title="Match regular expression (against full path)">.*</button>
                     </div>
                   </div>
-                  <button id="btn-more-filters" class="btn btn-sm btn-secondary" type="button" aria-expanded="false">Filters ▾</button>
+                  <button id="btn-more-filters" class="btn btn-sm btn-secondary" type="button" aria-expanded="false">
+                    <span id="lbl-more-filters">Filters</span>
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
                   <div id="enc-active-chips" class="enc-active-chips"></div>
                   <span id="lbl-queue-filter-bar" class="tabular-nums muted hidden"></span>
                 </div>
@@ -321,8 +324,10 @@
                       aria-haspopup="menu"
                       aria-expanded={encActionsMenuOpen}
                       onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = !encActionsMenuOpen; }}
-                    >Actions ▾</button>
-                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    >
+                      <span>Actions</span>
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
                     <div
                       id="enc-actions-menu"
                       class="qp-row-menu enc-actions-menu"
@@ -330,6 +335,25 @@
                       role="menu"
                       tabindex="-1"
                       onclick={() => { encActionsMenuOpen = false; }}
+                      onkeydown={(e) => {
+                        const menuEl = e.currentTarget;
+                        const items = Array.from(menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).filter((b) => !b.classList.contains('hidden'));
+                        const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          items[(idx + 1) % Math.max(1, items.length)]?.focus();
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          items[(idx - 1 + items.length) % Math.max(1, items.length)]?.focus();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          encActionsMenuOpen = false;
+                        } else if (e.key === 'Enter' || e.key === ' ') {
+                          if (document.activeElement instanceof HTMLButtonElement && menuEl.contains(document.activeElement)) {
+                            encActionsMenuOpen = false;
+                          }
+                        }
+                      }}
                     >
                       <button id="btn-sel-non-modern" class="qp-row-menu-item" role="menuitem" type="button" title="Select all ready files not yet encoded in HEVC or AV1">Select Non-HEVC/AV1</button>
                       <button id="btn-desel-all" class="qp-row-menu-item hidden" role="menuitem" type="button">Clear Selection</button>
@@ -382,7 +406,10 @@
                           <option value="online">Online only</option>
                           <option value="offline">Offline only</option>
                         </select>
-                        <button id="btn-lib-adv-filters" class="btn btn-ghost btn-sm" type="button">Filters ▾</button>
+                        <button id="btn-lib-adv-filters" class="btn btn-ghost btn-sm" type="button">
+                          <span>Filters</span>
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                        </button>
                       </div>
                       <div class="toolbar-right">
                         <button id="btn-lib-view-mode" class="btn btn-ghost btn-sm" type="button">Grid</button>
@@ -390,7 +417,10 @@
                         <button id="btn-lib-bulk-tag" class="btn btn-secondary btn-sm" type="button">Tag</button>
                         <button id="btn-lib-send-organize" class="btn btn-secondary btn-sm" type="button">Organize</button>
                         <button id="btn-lib-send-transcode" class="btn btn-secondary btn-sm" type="button">Transcode</button>
-                        <button id="btn-lib-analyze-menu" class="btn btn-ghost btn-sm" type="button">Analyze ▾</button>
+                        <button id="btn-lib-analyze-menu" class="btn btn-ghost btn-sm" type="button">
+                          <span>Analyze</span>
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                        </button>
                       </div>
                     </section>
 

@@ -308,12 +308,15 @@ export function startApp() {
 
   const ENCODE_VIRTUAL_ROW_H = 52;
   const ENCODE_VIRTUAL_HEADER_H = 34;
+  const ENCODE_VIRTUAL_MAX_H = 12_000_000;
+  const ENCODE_VIRTUAL_OVERSCAN = 6;
+  const ENCODE_VIRTUAL_CHUNK = 4;
   const ORG_LARGEST_ROW_H = 68;
   const ORG_LARGEST_OVERSCAN = 10;
   const rescanningQueues = new Set<string>();
   let virtualScrollRaf: number | null = null;
   let virtualForceNext = false;
-  let lastEncodeVirtualRange: { queueId: string; start: number; end: number; total: number; offsetPx: number } | null = null;
+  let lastEncodeVirtualRange: { queueId: string; start: number; end: number; total: number; topPx: number } | null = null;
   let lastOrgLargestVirtualRange: { queueId: string; start: number; end: number; total: number } | null = null;
 
   function scheduleVirtualWindowRender(force = false) {
@@ -2851,7 +2854,9 @@ export function startApp() {
     if (moreBtn) {
       const nonSearchCount = chips.filter((c) => c.key !== "search").length;
       const isOpen = !$("encode-more-filter-drawer")?.classList.contains("hidden");
-      moreBtn.textContent = nonSearchCount > 0 ? `Filters (${nonSearchCount}) ${isOpen ? "▴" : "▾"}` : `Filters ${isOpen ? "▴" : "▾"}`;
+      const lbl = $("lbl-more-filters");
+      if (lbl) lbl.textContent = nonSearchCount > 0 ? `Filters (${nonSearchCount})` : "Filters";
+      else moreBtn.textContent = nonSearchCount > 0 ? `Filters (${nonSearchCount})` : "Filters";
       moreBtn.classList.toggle("active", isOpen || nonSearchCount > 0);
     }
     const resetSortBtn = $("btn-reset-col-sort");
@@ -4642,17 +4647,29 @@ export function startApp() {
     const total = buf.totalCount;
     const viewportH = rowsEl.clientHeight || document.querySelector<HTMLElement>(".ws-main")?.clientHeight || 720;
     const bodyViewportH = Math.max(120, viewportH - ENCODE_VIRTUAL_HEADER_H);
-    const virtualTotalPx = total * ENCODE_VIRTUAL_ROW_H + ENCODE_VIRTUAL_HEADER_H;
+    const rawTotalPx = total * ENCODE_VIRTUAL_ROW_H + ENCODE_VIRTUAL_HEADER_H;
+    const virtualTotalPx = Math.min(ENCODE_VIRTUAL_MAX_H, rawTotalPx);
     const maxScrollTop = Math.max(0, virtualTotalPx - viewportH);
-    const relScrollTop = Math.max(0, Math.min(maxScrollTop, rowsEl.scrollTop || 0));
-    const visibleCount = Math.ceil(bodyViewportH / ENCODE_VIRTUAL_ROW_H) + 3;
-    const start = Math.max(0, Math.min(Math.max(0, total - visibleCount), Math.floor(relScrollTop / ENCODE_VIRTUAL_ROW_H)));
-    const end = Math.min(total, start + visibleCount);
-    const virtualOffsetPx = -Math.round(relScrollTop - start * ENCODE_VIRTUAL_ROW_H);
-    if (!force && lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === q.id && lastEncodeVirtualRange.start === start && lastEncodeVirtualRange.end === end && lastEncodeVirtualRange.total === total && lastEncodeVirtualRange.offsetPx === virtualOffsetPx) {
+    const rawScrollTop = Math.max(0, Math.min(maxScrollTop, rowsEl.scrollTop || 0));
+    const rawMaxScroll = Math.max(1, rawTotalPx - viewportH);
+    const virtualScrollTop = rawTotalPx > ENCODE_VIRTUAL_MAX_H && maxScrollTop > 0
+      ? (rawScrollTop / maxScrollTop) * rawMaxScroll
+      : rawScrollTop;
+    const firstVisible = Math.floor(virtualScrollTop / ENCODE_VIRTUAL_ROW_H);
+    const visibleCount = Math.ceil(bodyViewportH / ENCODE_VIRTUAL_ROW_H) + 2;
+    const maxStart = Math.max(0, total - visibleCount - ENCODE_VIRTUAL_OVERSCAN);
+    const chunkedFirst = Math.floor(firstVisible / ENCODE_VIRTUAL_CHUNK) * ENCODE_VIRTUAL_CHUNK;
+    const start = Math.max(0, Math.min(maxStart, chunkedFirst - ENCODE_VIRTUAL_OVERSCAN));
+    const end = Math.min(total, start + visibleCount + ENCODE_VIRTUAL_OVERSCAN * 2);
+    const windowPx = (end - start) * ENCODE_VIRTUAL_ROW_H;
+    const virtualTopPx = rawTotalPx > ENCODE_VIRTUAL_MAX_H
+      ? Math.max(0, Math.round(rawScrollTop - (virtualScrollTop - start * ENCODE_VIRTUAL_ROW_H)))
+      : start * ENCODE_VIRTUAL_ROW_H;
+    const virtualBottomPx = Math.max(0, virtualTotalPx - ENCODE_VIRTUAL_HEADER_H - virtualTopPx - windowPx);
+    if (!force && lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === q.id && lastEncodeVirtualRange.start === start && lastEncodeVirtualRange.end === end && lastEncodeVirtualRange.total === total && (rawTotalPx <= ENCODE_VIRTUAL_MAX_H || Math.abs(lastEncodeVirtualRange.topPx - virtualTopPx) < 4)) {
       return;
     }
-    lastEncodeVirtualRange = { queueId: q.id, start, end, total, offsetPx: virtualOffsetPx };
+    lastEncodeVirtualRange = { queueId: q.id, start, end, total, topPx: virtualTopPx };
 
     const loadedSlice: JobRecord[] = [];
     let hasMissing = false;
@@ -4674,7 +4691,7 @@ export function startApp() {
         windowRows.push(makeEncodePlaceholderRow(i));
       }
     }
-    renderEncodeRowsSurfaceVirtual(q, loadedSlice, windowRows, virtualTotalPx, virtualOffsetPx);
+    renderEncodeRowsSurfaceVirtual(q, loadedSlice, windowRows, virtualTotalPx, virtualTopPx, virtualBottomPx);
     if (hasMissing) {
       void ensureJobsWindowLoaded(buf, start, end);
     }
@@ -5103,7 +5120,7 @@ export function startApp() {
     }
   }
 
-  function renderEncodeRowsSurfaceVirtual(q: QueueTab, loadedJobs: JobRecord[], windowRows: EncodeQueueRow[], virtualTotalPx: number, virtualOffsetPx: number): void {
+  function renderEncodeRowsSurfaceVirtual(q: QueueTab, loadedJobs: JobRecord[], windowRows: EncodeQueueRow[], virtualTotalPx: number, virtualTopPx: number, virtualBottomPx: number): void {
     const rowsEl = $("queue-rows");
     if (!rowsEl) return;
     renderedEncodeAllJobs = loadedJobs;
@@ -5125,7 +5142,8 @@ export function startApp() {
       allChecked: selectableVisible.length > 0 && checkedVisible === selectableVisible.length,
       someChecked: checkedVisible > 0 && checkedVisible < selectableVisible.length,
       virtualTotalPx,
-      virtualOffsetPx,
+      virtualTopPx,
+      virtualBottomPx,
     };
     if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false) {
       renderEncodeRowsSurface(q, loadedJobs, loadedJobs, false);

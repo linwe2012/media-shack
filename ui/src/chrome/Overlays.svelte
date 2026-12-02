@@ -125,6 +125,7 @@
   role="dialog"
   aria-modal="true"
   aria-labelledby="modal-title"
+  tabindex="-1"
   onkeydown={handleModalKeydown}
 >
   <div
@@ -141,7 +142,13 @@
         <div class="modal-head-actions">
           {#if modal.wide}
             <button type="button" class="btn btn-ghost btn-sm" title="Toggle larger / fullscreen preview" onclick={() => chromeState.modalExpanded = !chromeState.modalExpanded}>
-              {chromeState.modalExpanded ? '⤡ Restore' : '⤢ Expand'}
+              {#if chromeState.modalExpanded}
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                <span>Restore</span>
+              {:else}
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                <span>Expand</span>
+              {/if}
             </button>
           {/if}
           <button type="button" class="btn btn-ghost btn-sm" aria-label="Close dialog" onclick={modal.close}>×</button>
@@ -177,7 +184,7 @@
       {/key}
       <div class="modal-foot">
         {#key modal}
-          {#each modal.buttons as button}
+          {#each modal.buttons as button (button.label)}
             <!-- svelte-ignore a11y_autofocus (existing explicit action for dialogs) -->
             <button type="button" class={button.cls || 'btn'} disabled={button.disabled} autofocus={button.autofocus} onclick={button.onClick}>
               {button.label}

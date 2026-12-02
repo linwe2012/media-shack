@@ -363,6 +363,7 @@
     role="dialog"
     aria-modal="true"
     aria-label="Command Palette"
+    tabindex="-1"
     onmousedown={(event) => {
       if (event.target === event.currentTarget) closePalette();
     }}

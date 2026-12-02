@@ -58,7 +58,8 @@
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
   let virtualTotalPx = $state(untrack(() => props.virtualTotalPx ?? 0));
-  let virtualOffsetPx = $state(untrack(() => props.virtualOffsetPx ?? 0));
+  let virtualTopPx = $state(untrack(() => props.virtualTopPx ?? 0));
+  let virtualBottomPx = $state(untrack(() => props.virtualBottomPx ?? 0));
   let openMenuRowId = $state<string | null>(null);
   const openLogRowIds = new SvelteSet<string>();
   let masterInput: HTMLInputElement;
@@ -100,7 +101,8 @@
     allChecked = next.allChecked;
     someChecked = next.someChecked;
     virtualTotalPx = next.virtualTotalPx ?? 0;
-    virtualOffsetPx = next.virtualOffsetPx ?? 0;
+    virtualTopPx = next.virtualTopPx ?? 0;
+    virtualBottomPx = next.virtualBottomPx ?? 0;
   }
 
   export function update(next: EncodeQueueSurfaceState): void {
@@ -219,8 +221,6 @@
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
-<div class:tc-virtual-track={virtualTotalPx > 0} style:height={virtualTotalPx > 0 ? `${virtualTotalPx}px` : undefined}>
-<div class:tc-virtual-viewport={virtualTotalPx > 0}>
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact} class:tc-virtual-table={virtualTotalPx > 0}>
   <thead>
     <tr>
@@ -244,8 +244,11 @@
       {#if compact}<th>Actions</th>{:else}<th style="width:132px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
+  {#if virtualTopPx > 0}
+    <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualTopPx}px`}><td colspan={compact ? 10 : 9}></td></tr></tbody>
+  {/if}
   {#each rowGroups as group, groupIndex (groupIndex)}
-    <tbody class:tc-compact-group={compact} style={virtualTotalPx > 0 ? `transform:translateY(${virtualOffsetPx}px);will-change:transform;` : (compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined)}>
+    <tbody class:tc-compact-group={compact} style={virtualTotalPx === 0 && compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined}>
     {#each group as state (state.id)}
       {@const row = state.data}
       {@const progress = row.progress}
@@ -275,7 +278,9 @@
         <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
         <td data-col="file" class="min-w-0" class:tc-compact-file={compact}>
           {#if compact}
-            <button type="button" class="job-chevron" class:open={row.expanded} aria-expanded={row.expanded} title="Toggle stream tracks" aria-label={row.expanded ? 'Hide stream tracks' : 'Show stream tracks'} data-row-action="details">›</button>
+            <button type="button" class="job-chevron" class:open={row.expanded} aria-expanded={row.expanded} title="Toggle stream tracks" aria-label={row.expanded ? 'Hide stream tracks' : 'Show stream tracks'} data-row-action="details">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+            </button>
             <div class="tc-compact-file-text">
               <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
               <small class="tc-compact-path mono muted truncate" title={row.relativePath}>{row.relativePath}</small>
@@ -404,6 +409,7 @@
     {/each}
     </tbody>
   {/each}
+  {#if virtualBottomPx > 0}
+    <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualBottomPx}px`}><td colspan={compact ? 10 : 9}></td></tr></tbody>
+  {/if}
 </table>
-</div>
-</div>

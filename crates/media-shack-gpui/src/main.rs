@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod backend;
+pub mod backend_ext;
 pub mod mpv_player;
 pub mod ui;
 
@@ -8,8 +9,8 @@ pub mod ui;
 // `crate::db`, `crate::models`, `crate::planner`, etc. cleanly.
 pub use media_shack_core::{
     analysis, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop, models,
-    organize, planner, platform, preview, recovery, repair, runner, scanner, scheduler, tasks,
-    tools, updater, verify,
+    organize, planner, platform, preview, queue_ops, recovery, repair, runner, scanner, scheduler,
+    tasks, tools, updater, verify,
 };
 
 use crate::backend::Backend;
@@ -51,7 +52,30 @@ icon_assets!(
         RotateCcw,
         List,
         Copy,
-        Activity
+        Activity,
+        ArrowUp,
+        ArrowDown,
+        ArrowUpDown,
+        Columns2,
+        Command,
+        Cpu,
+        Download,
+        ExternalLink,
+        FileCheck,
+        FileText,
+        HardDrive,
+        Layers,
+        ListTodo,
+        Pencil,
+        RefreshCw,
+        Save,
+        ShieldAlert,
+        Sparkles,
+        Tag,
+        Terminal,
+        TriangleAlert,
+        Undo2,
+        Users
     ]
 );
 

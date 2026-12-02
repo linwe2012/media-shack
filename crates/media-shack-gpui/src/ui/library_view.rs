@@ -1,0 +1,779 @@
+use super::app_shell::{format_bytes_pub, lucide_icon, MediaShackApp};
+use crate::analysis::BlackFrozenReport;
+use crate::catalog::{AssetDetail, CatalogFilter, CatalogPage, CatalogStats, LibraryRoot, VolumeRecord};
+use crate::intelligence::{LlmOrganizationProposal, SemanticSearchHit};
+use crate::organize::{CollectionRecord, FileOpPreviewResult, OperationHistoryRecord, RenameOptions};
+use crate::ui::palette::modal_btn;
+use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{Sizable, Size as ComponentSize};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::collections::HashSet;
+
+pub struct LibraryUiState {
+    pub roots: Vec<LibraryRoot>,
+    pub volumes: Vec<VolumeRecord>,
+    pub stats: Option<CatalogStats>,
+    pub collections: Vec<CollectionRecord>,
+    pub active_collection_id: Option<String>,
+    pub page: Option<CatalogPage>,
+    pub selected_keys: HashSet<String>,
+    pub active_key: Option<String>,
+    pub active_detail: Option<AssetDetail>,
+    pub semantic_mode: bool,
+    pub semantic_hits: Vec<SemanticSearchHit>,
+    pub black_frozen: Option<BlackFrozenReport>,
+    pub batch_preview: Option<FileOpPreviewResult>,
+    pub history: Vec<OperationHistoryRecord>,
+    pub llm_proposal: Option<LlmOrganizationProposal>,
+    pub busy: bool,
+    pub search_input: Entity<InputState>,
+    pub collection_name_input: Entity<InputState>,
+    pub rename_tmpl_input: Entity<InputState>,
+    pub move_dest_input: Entity<InputState>,
+    pub llm_prompt_input: Entity<InputState>,
+}
+
+impl LibraryUiState {
+    pub fn new(window: &mut Window, cx: &mut Context<MediaShackApp>) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search catalog text, tags, codec, or visual scene…")
+        });
+        let collection_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New Smart Collection name"));
+        let rename_tmpl_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("{date}_{codec}_{filename}.{extension}")
+                .default_value("{codec}_{filename}.{extension}")
+        });
+        let move_dest_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Batch Move destination folder"));
+        let llm_prompt_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Ask Local LLM to propose tags/organization…")
+        });
+        Self {
+            roots: Vec::new(),
+            volumes: Vec::new(),
+            stats: None,
+            collections: Vec::new(),
+            active_collection_id: None,
+            page: None,
+            selected_keys: HashSet::new(),
+            active_key: None,
+            active_detail: None,
+            semantic_mode: false,
+            semantic_hits: Vec::new(),
+            black_frozen: None,
+            batch_preview: None,
+            history: Vec::new(),
+            llm_proposal: None,
+            busy: false,
+            search_input,
+            collection_name_input,
+            rename_tmpl_input,
+            move_dest_input,
+            llm_prompt_input,
+        }
+    }
+}
+
+impl MediaShackApp {
+    pub(super) fn refresh_library_data(&mut self, cx: &mut Context<Self>) {
+        if let Ok(roots) = self.backend.catalog_list_roots() {
+            self.library_ui.roots = roots;
+        }
+        if let Ok(vols) = self.backend.catalog_refresh_volumes() {
+            self.library_ui.volumes = vols;
+        }
+        self.library_ui.stats = self.backend.catalog_get_stats().ok();
+        if let Ok(cols) = self.backend.collections_list() {
+            self.library_ui.collections = cols;
+        }
+        if let Ok(hist) = self.backend.organize_list_history() {
+            self.library_ui.history = hist;
+        }
+        self.run_library_query(cx);
+    }
+
+    pub(super) fn run_library_query(&mut self, cx: &mut Context<Self>) {
+        let q = self.library_ui.search_input.read(cx).value().trim().to_string();
+        if self.library_ui.semantic_mode && !q.is_empty() {
+            match self.backend.semantic_search(&q, 50) {
+                Ok(hits) => self.library_ui.semantic_hits = hits,
+                Err(e) => self.set_error(e),
+            }
+            cx.notify();
+            return;
+        }
+        self.library_ui.semantic_hits.clear();
+        if let Some(ref cid) = self.library_ui.active_collection_id {
+            match self.backend.collections_evaluate(cid) {
+                Ok(p) => self.library_ui.page = Some(p),
+                Err(e) => self.set_error(e),
+            }
+        } else {
+            let mut filter = CatalogFilter::default();
+            if !q.is_empty() {
+                filter.search_text = Some(q);
+            }
+            filter.limit = Some(250);
+            match self.backend.catalog_query(&filter) {
+                Ok(p) => self.library_ui.page = Some(p),
+                Err(e) => self.set_error(e),
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lib = &self.library_ui;
+        let selected_keys: Vec<String> = lib.selected_keys.iter().cloned().collect();
+        let all_visible_keys: Vec<String> = lib
+            .page
+            .as_ref()
+            .map(|p| p.items.iter().map(|i| i.file_key.clone()).collect())
+            .unwrap_or_default();
+        let target_keys = if selected_keys.is_empty() {
+            lib.active_key.clone().into_iter().collect::<Vec<_>>()
+        } else {
+            selected_keys.clone()
+        };
+
+        div()
+            .id("catalog-library-view")
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(Palette::canvas())
+            // Left column: Roots, Volumes & Smart Collections
+            .child(
+                div()
+                    .id("lib-left-col")
+                    .w(px(270.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(12.0))
+                    .bg(Palette::surface())
+                    .border_r_1()
+                    .border_color(Palette::border())
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(lucide_icon(IconName::Database, 14.0, Palette::accent_text()))
+                                    .child("Catalog Library"),
+                            )
+                            .child(modal_btn(
+                                "lib-back-ws",
+                                "Back",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.library_view_active = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .when_some(lib.stats.as_ref(), |d, st| {
+                        d.child(
+                            div()
+                                .p(px(9.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child(format!(
+                                    "{} files ({}) · {} online · {} tags · {} dup edges",
+                                    st.total_files,
+                                    format_bytes_pub(st.total_bytes),
+                                    st.online_files,
+                                    st.total_tags,
+                                    st.duplicate_edges
+                                )),
+                        )
+                    })
+                    // Library Roots
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Palette::text()).child("Library Roots"))
+                            .child(modal_btn(
+                                "lib-add-root",
+                                "+ Folder…",
+                                true,
+                                cx.listener(|_this, _, window, cx| {
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some("Select Library Root Folder".into()),
+                                    });
+                                    let win_h = window.window_handle();
+                                    cx.spawn(async move |this, cx| {
+                                        let Ok(Ok(Some(paths))) = rx.await else { return };
+                                        let Some(p) = paths.first() else { return };
+                                        let path_s = p.to_string_lossy().to_string();
+                                        let _ = cx.update_window(win_h, |_, _, cx| {
+                                            let _ = this.update(cx, |app, cx| {
+                                                match app.backend.catalog_add_root(&path_s, None) {
+                                                    Ok(root) => {
+                                                        let _ = app.backend.catalog_scan_root(&root.id);
+                                                        app.set_status(format!("Added root {} and started scan.", root.path));
+                                                        app.refresh_library_data(cx);
+                                                    }
+                                                    Err(e) => app.set_error(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            )),
+                    )
+                    .children(lib.roots.iter().enumerate().map(|(i, r)| {
+                        let rid_scan = r.id.clone();
+                        let rid_rem = r.id.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .p(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(Palette::text()).truncate().child(r.path.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(modal_btn(
+                                        SharedString::from(format!("lib-rscan-{i}")),
+                                        "Scan",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            match this.backend.catalog_scan_root(&rid_scan) {
+                                                Ok(_) => this.set_status("Started catalog root scan in Task Manager."),
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        SharedString::from(format!("lib-rrem-{i}")),
+                                        "Remove",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let _ = this.backend.catalog_remove_root(&rid_rem, false);
+                                            this.refresh_library_data(cx);
+                                        }),
+                                    )),
+                            )
+                    }))
+                    // Smart Collections
+                    .child(div().pt(px(6.0)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(Palette::text()).child("Smart Collections"))
+                    .child(
+                        div()
+                            .id("lib-col-all")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if lib.active_collection_id.is_none() { Palette::accent_soft() } else { Palette::surface_elevated() })
+                            .text_color(if lib.active_collection_id.is_none() { Palette::accent_text() } else { Palette::text() })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library_ui.active_collection_id = None;
+                                this.run_library_query(cx);
+                            }))
+                            .child("All Catalog Media"),
+                    )
+                    .children(lib.collections.iter().enumerate().map(|(i, col)| {
+                        let cid = col.id.clone();
+                        let on = lib.active_collection_id.as_deref() == Some(col.id.as_str());
+                        div()
+                            .id(SharedString::from(format!("lib-col-{i}")))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                            .text_color(if on { Palette::accent_text() } else { Palette::text() })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.library_ui.active_collection_id = Some(cid.clone());
+                                this.run_library_query(cx);
+                            }))
+                            .child(col.name.clone())
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .child(div().flex_1().child(Input::new(&lib.collection_name_input).with_size(ComponentSize::XSmall)))
+                            .child(modal_btn(
+                                "lib-col-save",
+                                "Save",
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    let name = this.library_ui.collection_name_input.read(cx).value().trim().to_string();
+                                    let q = this.library_ui.search_input.read(cx).value().trim().to_string();
+                                    let mut filter = CatalogFilter::default();
+                                    if !q.is_empty() {
+                                        filter.search_text = Some(q);
+                                    }
+                                    match this.backend.collections_save(None, &name, None, &filter) {
+                                        Ok(c) => {
+                                            this.library_ui.collection_name_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.set_status(format!("Saved smart collection '{}'.", c.name));
+                                            this.refresh_library_data(cx);
+                                        }
+                                        Err(e) => this.set_error(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            // Center: Search, Results List, Batch Rename / Move, Undo History & LLM Proposal
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .p(px(14.0))
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_1().child(Input::new(&lib.search_input).with_size(ComponentSize::Small)))
+                            .child(modal_btn(
+                                "lib-mode-sem",
+                                if lib.semantic_mode { "AI Visual Search" } else { "FTS Metadata" },
+                                lib.semantic_mode,
+                                cx.listener(|this, _, _, cx| {
+                                    this.library_ui.semantic_mode = !this.library_ui.semantic_mode;
+                                    this.run_library_query(cx);
+                                }),
+                            ))
+                            .child(modal_btn(
+                                "lib-search-go",
+                                "Search",
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.run_library_query(cx);
+                                }),
+                            ))
+                            .child(modal_btn(
+                                "lib-sem-index",
+                                "Index AI Embeddings",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let keys = if target_keys.is_empty() {
+                                        all_visible_keys.clone()
+                                    } else {
+                                        target_keys.clone()
+                                    };
+                                    let backend = this.backend.clone();
+                                    this.set_status(format!("Indexing semantic visual embeddings for {} file(s)…", keys.len()));
+                                    cx.notify();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { backend.semantic_index_files(&keys) })
+                                            .await;
+                                        let _ = this.update(cx, |app, cx| {
+                                            match res {
+                                                Ok(n) => app.set_status(format!("Indexed {n} frame embedding(s).")),
+                                                Err(e) => app.set_error(e),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            )),
+                    )
+                    // Batch / Intelligence toolbar
+                    .child({
+                        let keys_action: Vec<String> = if lib.selected_keys.is_empty() {
+                            lib.active_key.clone().into_iter().collect()
+                        } else {
+                            lib.selected_keys.iter().cloned().collect()
+                        };
+                        let k_q = keys_action.clone();
+                        let k_sync = keys_action.clone();
+                        let k_side = keys_action.clone();
+                        let k_ren = keys_action.clone();
+                        let k_mv = keys_action.clone();
+                        let k_bf = keys_action.first().cloned();
+                        let k_int = keys_action.first().cloned();
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(modal_btn(
+                                "lib-send-enc",
+                                "Send to Transcode Queue",
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    let qid = this.active_queue_id();
+                                    match this.backend.transcode_enqueue_from_catalog(&qid, &k_q) {
+                                        Ok(n) => {
+                                            this.set_status(format!("Added {n} catalog video(s) to current tab."));
+                                            this.ensure_tab_rows_loaded(&qid, true, cx);
+                                        }
+                                        Err(e) => this.set_error(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(modal_btn(
+                                "lib-sync-os",
+                                "Sync OS Tags",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    match this.backend.metadata_sync_os_tags(&k_sync, "push") {
+                                        Ok(r) => this.set_status(format!("Synced OS tags for {} file(s).", r.len())),
+                                        Err(e) => this.set_error(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(modal_btn(
+                                "lib-sidecars",
+                                "Export Sidecars",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    match this.backend.metadata_export_sidecars(&k_side) {
+                                        Ok(n) => this.set_status(format!("Exported JSON/XMP sidecars for {n} file(s).")),
+                                        Err(e) => this.set_error(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .when_some(k_bf, |d, fk| {
+                                d.child(modal_btn(
+                                    "lib-black-frozen",
+                                    "Inspect Black/Frozen",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let backend = this.backend.clone();
+                                        let k = fk.clone();
+                                        this.set_status("Scanning sampled frames for black/frozen video…");
+                                        cx.notify();
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { backend.analyze_black_frozen(&k) })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                match res {
+                                                    Ok(rep) => {
+                                                        app.set_status(format!(
+                                                            "Quality scan: {:.0}% black · {} frozen segment(s).",
+                                                            rep.black_ratio * 100.0,
+                                                            rep.frozen_intervals.len()
+                                                        ));
+                                                        app.library_ui.black_frozen = Some(rep);
+                                                    }
+                                                    Err(e) => app.set_error(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                            })
+                            .when_some(k_int, |d, fk| {
+                                d.child(modal_btn(
+                                    "lib-verify-int",
+                                    "Verify Hash/Integrity",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let backend = this.backend.clone();
+                                        let k = fk.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { backend.verify_file_integrity(&k, false) })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                match res {
+                                                    Ok(rec) => app.set_status(format!("Integrity verify: {}", rec.status)),
+                                                    Err(e) => app.set_error(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                            })
+                            .child(modal_btn(
+                                "lib-prev-rename",
+                                "Preview Batch Rename",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let tmpl = this.library_ui.rename_tmpl_input.read(cx).value().to_string();
+                                    let opts = RenameOptions {
+                                        template: tmpl,
+                                        ..RenameOptions::default()
+                                    };
+                                    match this.backend.organize_preview_rename(&k_ren, &opts) {
+                                        Ok(prev) => {
+                                            this.set_status(format!("Rename preview: {} valid, {} collision(s).", prev.valid_count, prev.collision_count));
+                                            this.library_ui.batch_preview = Some(prev);
+                                        }
+                                        Err(e) => this.set_error(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(modal_btn(
+                                "lib-prev-move",
+                                "Preview Batch Move",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let dest = this.library_ui.move_dest_input.read(cx).value().to_string();
+                                    match this.backend.organize_preview_move_copy(&k_mv, &dest, None, false) {
+                                        Ok(prev) => {
+                                            this.set_status(format!("Move preview: {} valid.", prev.valid_count));
+                                            this.library_ui.batch_preview = Some(prev);
+                                        }
+                                        Err(e) => this.set_error(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(div().flex_1().child(Input::new(&lib.rename_tmpl_input).with_size(ComponentSize::XSmall)))
+                            .child(div().flex_1().child(Input::new(&lib.move_dest_input).with_size(ComponentSize::XSmall))),
+                    )
+                    .when_some(lib.batch_preview.as_ref().and_then(|p| p.plan_id.clone()), |d, pid| {
+                        let valid_cnt = lib.batch_preview.as_ref().map(|p| p.valid_count).unwrap_or(0);
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::accent_soft())
+                                .text_xs()
+                                .child(div().text_color(Palette::accent_text()).child(format!("Reviewed batch plan ready ({valid_cnt} valid)")))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(modal_btn(
+                                            "lib-exec-batch",
+                                            "Execute Plan",
+                                            true,
+                                            cx.listener(move |this, _, _, cx| {
+                                                match this.backend.organize_execute_batch(&pid, "Catalog batch op") {
+                                                    Ok(res) => {
+                                                        this.library_ui.batch_preview = None;
+                                                        this.set_status(format!("Executed batch op: {} succeeded.", res.succeeded));
+                                                        this.refresh_library_data(cx);
+                                                    }
+                                                    Err(e) => this.set_error(e),
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(modal_btn(
+                                            "lib-clr-batch",
+                                            "Cancel",
+                                            false,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.library_ui.batch_preview = None;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        )
+                    })
+                    // Results List
+                    .child(
+                        div()
+                            .id("lib-results-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .rounded(px(10.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .when(!lib.semantic_hits.is_empty(), |d| {
+                                d.children(lib.semantic_hits.iter().enumerate().map(|(i, h)| {
+                                    let fk = h.file_key.clone();
+                                    div()
+                                        .id(SharedString::from(format!("lib-hit-{i}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .border_b_1()
+                                        .border_color(Palette::border())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.library_ui.active_key = Some(fk.clone());
+                                            this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk).ok();
+                                            cx.notify();
+                                        }))
+                                        .child(div().text_xs().text_color(Palette::text()).child(format!("{} @ {:.1}s", h.filename, h.best_timestamp_secs)))
+                                        .child(div().text_xs().text_color(Palette::accent_text()).child(format!("{:.1}%", h.score * 100.0)))
+                                }))
+                            })
+                            .when(lib.semantic_hits.is_empty(), |d| {
+                                let entries = lib.page.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+                                d.children(entries.into_iter().enumerate().map(|(i, e)| {
+                                    let checked = lib.selected_keys.contains(&e.file_key);
+                                    let fk_row = e.file_key.clone();
+                                    let fk_chk = e.file_key.clone();
+                                    div()
+                                        .id(SharedString::from(format!("lib-row-{i}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .border_b_1()
+                                        .border_color(Palette::border())
+                                        .cursor_pointer()
+                                        .bg(if checked { Palette::accent_soft() } else { Palette::surface() })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.library_ui.active_key = Some(fk_row.clone());
+                                            this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk_row).ok();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("lib-chk-{i}")))
+                                                        .w(px(15.0))
+                                                        .h(px(15.0))
+                                                        .rounded(px(4.0))
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .bg(if checked { Palette::accent() } else { Palette::canvas() })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if !this.library_ui.selected_keys.remove(&fk_chk) {
+                                                                this.library_ui.selected_keys.insert(fk_chk.clone());
+                                                            }
+                                                            cx.notify();
+                                                        }))
+                                                        .when(checked, |c| c.child(lucide_icon(IconName::Check, 10.0, Palette::accent_fg()))),
+                                                )
+                                                .child(div().text_xs().text_color(Palette::text()).truncate().child(e.filename))
+                                                .child(div().text_xs().text_color(Palette::muted()).child(e.video_codec.unwrap_or_else(|| e.media_type))),
+                                        )
+                                        .child(div().text_xs().text_color(Palette::muted()).child(format_bytes_pub(e.size_bytes)))
+                                }))
+                            }),
+                    )
+                    // Local LLM Proposal + Operation Undo footer
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_1().child(Input::new(&lib.llm_prompt_input).with_size(ComponentSize::XSmall)))
+                            .child(modal_btn(
+                                "lib-llm-go",
+                                "Propose w/ Local LLM",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    let keys: Vec<String> = this.library_ui.selected_keys.iter().cloned().collect();
+                                    let prompt = this.library_ui.llm_prompt_input.read(cx).value().to_string();
+                                    let backend = this.backend.clone();
+                                    this.set_status("Generating local LLM organization proposal…");
+                                    cx.notify();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { backend.llm_propose_organization(&prompt, &keys) })
+                                            .await;
+                                        let _ = this.update(cx, |app, cx| {
+                                            match res {
+                                                Ok(prop) => {
+                                                    app.set_status(prop.summary.clone());
+                                                    app.library_ui.llm_proposal = Some(prop);
+                                                }
+                                                Err(e) => app.set_error(e),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ))
+                            .when_some(lib.history.first().filter(|h| h.state != "undone").map(|h| h.id.clone()), |d, op_id| {
+                                d.child(modal_btn(
+                                    "lib-undo-last",
+                                    "Undo Last File Op",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        match this.backend.organize_undo(&op_id) {
+                                            Ok(r) => {
+                                                this.set_status(format!("Undid batch operation ({} restored).", r.succeeded));
+                                                this.refresh_library_data(cx);
+                                            }
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    ),
+            )
+    }
+}

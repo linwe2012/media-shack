@@ -330,24 +330,36 @@ export function startPlatform() {
     ["--accent", "--accent-hover", "--accent-solid", "--accent-solid-text", "--accent-soft", "--accent-border", "--accent-text", "--accent-progress"].forEach((k) => st.removeProperty(k));
   }
 
+  function relativeLuminance(rgb: { r: number; g: number; b: number }): number {
+    const ch = (v: number) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * ch(rgb.r) + 0.7152 * ch(rgb.g) + 0.0722 * ch(rgb.b);
+  }
+
   function applyCustomAccentVars(hex) {
     const norm = normalizeHex(hex);
     const rgb = hexToRgb(norm);
-    const lum = (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) / 255;
+    const relLum = relativeLuminance(rgb);
     const dark = isEffectiveDark();
     const st = document.documentElement.style;
     const white = { r: 255, g: 255, b: 255 };
     const black = { r: 15, g: 15, b: 18 };
     const hoverRgb = dark ? mixRgb(rgb, white, 0.2) : mixRgb(rgb, black, 0.16);
-    const textRgb = dark ? (lum < 0.45 ? mixRgb(rgb, white, 0.42) : rgb) : (lum > 0.62 ? mixRgb(rgb, black, 0.45) : rgb);
+    const darkFgLum = relativeLuminance({ r: 20, g: 20, b: 20 });
+    const contrastWhite = 1.05 / (relLum + 0.05);
+    const contrastDark = (Math.max(relLum, darkFgLum) + 0.05) / (Math.min(relLum, darkFgLum) + 0.05);
+    const preferDarkText = contrastDark >= contrastWhite;
+    const textRgb = dark ? (relLum < 0.22 ? mixRgb(rgb, white, 0.42) : rgb) : (relLum > 0.28 ? mixRgb(rgb, black, 0.45) : rgb);
     const hoverHex = rgbToHex(hoverRgb.r, hoverRgb.g, hoverRgb.b);
     const textHex = rgbToHex(textRgb.r, textRgb.g, textRgb.b);
 
     st.setProperty("--accent", norm);
     st.setProperty("--accent-hover", hoverHex);
     st.setProperty("--accent-solid", norm);
-    st.setProperty("--accent-solid-text", lum > 0.60 ? "#141414" : "#FFFFFF");
-    document.documentElement.setAttribute("data-accent-bright", lum > 0.60 ? "true" : "false");
+    st.setProperty("--accent-solid-text", preferDarkText ? "#141414" : "#FFFFFF");
+    document.documentElement.setAttribute("data-accent-bright", preferDarkText ? "true" : "false");
     st.setProperty("--accent-soft", `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${dark ? 0.16 : 0.12})`);
     st.setProperty("--accent-border", `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${dark ? 0.42 : 0.36})`);
     st.setProperty("--accent-text", textHex);
@@ -766,6 +778,8 @@ export function startPlatform() {
       semantic: Boolean(state.semanticResults),
       totalCount: state.semanticResults ? items.length : page.total_count,
       totalBytes: page.total_bytes,
+      sortBy: state.filter.sort_by,
+      sortDir: state.filter.sort_dir === 'desc' ? 'desc' : 'asc',
     });
     $("lib-page-info").textContent = state.semanticResults
       ? `${items.length} semantic visual matches`

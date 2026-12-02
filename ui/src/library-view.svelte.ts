@@ -79,6 +79,8 @@ export interface LibraryViewState {
   semantic: boolean;
   totalCount: number;
   totalBytes: number;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
 }
 
 export interface DuplicateMember { entry: LibraryItem; suggested_keep: boolean; keep_reason: string; relationship_note: string | null; }
@@ -100,6 +102,8 @@ export const libraryView = $state<LibraryViewState>({
   semantic: false,
   totalCount: 0,
   totalBytes: 0,
+  sortBy: 'filename',
+  sortDir: 'asc',
 });
 
 export function setLibraryView(next: LibraryViewState): void {
@@ -110,4 +114,6 @@ export function setLibraryView(next: LibraryViewState): void {
   libraryView.semantic = next.semantic;
   libraryView.totalCount = next.totalCount;
   libraryView.totalBytes = next.totalBytes;
+  libraryView.sortBy = next.sortBy ?? 'filename';
+  libraryView.sortDir = next.sortDir ?? 'asc';
 }

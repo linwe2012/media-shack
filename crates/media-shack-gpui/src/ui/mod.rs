@@ -1,3 +1,10 @@
 pub mod app_shell;
+pub mod job_details;
+pub mod library_view;
+pub mod organize_view;
+pub mod palette;
+pub mod preview_modal;
+pub mod repair_view;
 pub mod slider;
+pub mod tasks_view;
 pub mod theme;

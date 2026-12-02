@@ -50,5 +50,7 @@ export type EncodeQueueSurfaceState = {
   allChecked: boolean;
   someChecked: boolean;
   virtualTotalPx?: number;
+  virtualTopPx?: number;
+  virtualBottomPx?: number;
   virtualOffsetPx?: number;
 };

@@ -3,7 +3,9 @@ use crate::catalog::{
     CatalogFilter, CatalogPage,
 };
 use crate::db::{Database, FileOpJournalRecord};
-use crate::models::{JobStatus, MoveByTagItem, MoveByTagResult};
+use crate::models::{
+    JobStatus, MoveByTagItem, MoveByTagResult, TabFaceGroupView, TabOrganizeOverview,
+};
 use crate::planner::{build_track_plan, sanitize_path_segment};
 use crate::platform::{
     atomic_publish_no_replace, capture_file_identity, capture_file_identity_with_blake3,
@@ -2167,4 +2169,167 @@ pub fn execute_tab_move_by_tag_plan(
         operation_id: Some(exec_res.operation_id),
         errors: all_errors,
     })
+}
+
+/// Builds the full Organize workspace overview (tags, OCR detections, face groups, hash cache)
+/// for all catalog-linked items in a given tab.
+pub fn tab_get_organize_overview_in_db(
+    db: &Database,
+    queue_id: &str,
+) -> Result<TabOrganizeOverview, String> {
+    let hash_cache = db.get_hash_cache_stats().unwrap_or_default();
+    let mut job_tags: HashMap<String, Vec<String>> = HashMap::new();
+    let mut avail_set: HashSet<String> = HashSet::new();
+    let mut fkey_to_job: HashMap<String, String> = HashMap::new();
+    let mut path_to_job: HashMap<String, String> = HashMap::new();
+
+    {
+        let conn = db.lock_conn()?;
+        let loc_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_locations WHERE is_current = 1", [], |r| r.get(0))
+            .unwrap_or(0);
+        if loc_count > 0 {
+            let mut jstmt = conn
+                .prepare("SELECT id, source_path FROM jobs WHERE queue_id = ?1")
+                .map_err(|e| e.to_string())?;
+            for (jid, sp) in jstmt
+                .query_map(rusqlite::params![queue_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+            {
+                if !sp.starts_with("mock://") {
+                    path_to_job.insert(
+                        crate::catalog::normalize_display_path(Path::new(&sp)),
+                        jid.clone(),
+                    );
+                }
+                path_to_job.insert(sp, jid);
+            }
+            drop(jstmt);
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT fl.path, fl.file_key, mf.asset_id FROM file_locations fl
+                     JOIN media_files mf ON mf.file_key = fl.file_key
+                     WHERE fl.is_current = 1",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut asset_to_jobs: HashMap<String, Vec<String>> = HashMap::new();
+            for (p, fk, aid) in stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+            {
+                if let Some(jid) = path_to_job.get(&p) {
+                    fkey_to_job.insert(fk, jid.clone());
+                    asset_to_jobs.entry(aid).or_default().push(jid.clone());
+                }
+            }
+            drop(stmt);
+
+            if !asset_to_jobs.is_empty() {
+                let mut tstmt = conn
+                    .prepare(
+                        "SELECT mt.asset_id, t.name FROM media_tags mt
+                         JOIN tags t ON t.id = mt.tag_id
+                         WHERE mt.status = 'active'",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for (aid, tname) in tstmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?
+                    .flatten()
+                {
+                    if let Some(jids) = asset_to_jobs.get(&aid) {
+                        avail_set.insert(tname.clone());
+                        for jid in jids {
+                            let list = job_tags.entry(jid.clone()).or_default();
+                            if !list.contains(&tname) {
+                                list.push(tname.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ocr_detections = crate::intelligence::list_ocr_detections(db, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| fkey_to_job.contains_key(&o.file_key) || path_to_job.contains_key(&o.path))
+        .collect();
+
+    let mut face_groups = Vec::new();
+    if let Ok(all_groups) = crate::intelligence::list_face_groups(db) {
+        for g in all_groups {
+            let obs = crate::intelligence::list_face_observations(db, &g.id).unwrap_or_default();
+            let matched: Vec<String> = obs
+                .iter()
+                .filter_map(|o| {
+                    fkey_to_job
+                        .get(&o.file_key)
+                        .cloned()
+                        .or_else(|| path_to_job.get(&o.path).cloned())
+                })
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if !matched.is_empty() {
+                face_groups.push(TabFaceGroupView {
+                    group_id: g.id,
+                    label: g.label,
+                    sample_crop_path: g.sample_crop_path,
+                    observation_count: obs.len(),
+                    matched_job_ids: matched,
+                });
+            }
+        }
+    }
+
+    let mut available_tags: Vec<String> = avail_set.into_iter().collect();
+    available_tags.sort();
+    Ok(TabOrganizeOverview {
+        job_tags,
+        available_tags,
+        ocr_detections,
+        face_groups,
+        hash_cache,
+    })
+}
+
+/// Removes one active tag from a tab resource by job ID and tag name.
+pub fn tab_untag_resource_in_db(db: &Database, job_id: &str, tag_name: &str) -> Result<(), String> {
+    let Some(job) = db.get_job(job_id)? else {
+        return Ok(());
+    };
+    let norm = crate::catalog::normalize_display_path(Path::new(&job.source_path));
+    let conn = db.lock_conn()?;
+    let asset_id: Option<String> = conn
+        .query_row(
+            "SELECT mf.asset_id FROM file_locations fl JOIN media_files mf ON mf.file_key = fl.file_key WHERE (fl.path = ?1 OR fl.path = ?2) AND fl.is_current = 1 LIMIT 1",
+            rusqlite::params![norm, job.source_path],
+            |r| r.get(0),
+        )
+        .ok();
+    let tag_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM tags WHERE LOWER(name) = LOWER(?1)",
+            rusqlite::params![tag_name.trim()],
+            |r| r.get(0),
+        )
+        .ok();
+    drop(conn);
+    if let (Some(aid), Some(tid)) = (asset_id, tag_id) {
+        let _ = remove_tags_bulk(db, &[aid], &[tid], false)?;
+    }
+    Ok(())
 }

@@ -3,6 +3,8 @@ pub mod common;
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 use crate::models::{ProcessPriority, SourceFingerprint};
 use std::path::{Path, PathBuf};
@@ -32,6 +34,14 @@ pub use macos::{
 
 #[cfg(target_os = "windows")]
 pub use windows::{
+    acquire_instance_lock, apply_process_group_priority, apply_process_priority,
+    atomic_publish_no_replace, check_trash_support, destination_capabilities, disk_space_for_path,
+    move_to_recoverable_trash_verified, run_supervisor_entrypoint, spawn_supervised_ffmpeg,
+    InstanceLock, PowerAssertion, SupervisedChild,
+};
+
+#[cfg(target_os = "linux")]
+pub use linux::{
     acquire_instance_lock, apply_process_group_priority, apply_process_priority,
     atomic_publish_no_replace, check_trash_support, destination_capabilities, disk_space_for_path,
     move_to_recoverable_trash_verified, run_supervisor_entrypoint, spawn_supervised_ffmpeg,
@@ -76,6 +86,15 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    {
+        let target = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal file in file manager: {e}"))?;
+        return Ok(());
+    }
     #[allow(unreachable_code)]
     Err("Unsupported platform".to_string())
 }
@@ -93,6 +112,14 @@ pub fn open_in_default_player(path: &Path) -> Result<(), String> {
     {
         std::process::Command::new("cmd")
             .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
             .arg(path)
             .spawn()
             .map_err(|e| format!("Failed to open file: {e}"))?;

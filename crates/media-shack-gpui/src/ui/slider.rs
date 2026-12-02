@@ -18,6 +18,7 @@ pub struct MediaSlider {
     value: f32,
     dragging: Rc<Cell<bool>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    focus_handle: Option<FocusHandle>,
 }
 
 impl EventEmitter<MediaSliderEvent> for MediaSlider {}
@@ -31,6 +32,18 @@ impl MediaSlider {
             value: value.clamp(min, max),
             dragging: Rc::new(Cell::new(false)),
             bounds: Rc::new(Cell::new(Bounds::default())),
+            focus_handle: None,
+        }
+    }
+
+    fn nudge(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let clamped = (self.value + delta).clamp(self.min, self.max);
+        let stepped = ((clamped - self.min) / self.step).round() * self.step + self.min;
+        let next = stepped.clamp(self.min, self.max);
+        if (self.value - next).abs() > f32::EPSILON {
+            self.value = next;
+            cx.emit(MediaSliderEvent::Change(next));
+            cx.notify();
         }
     }
 
@@ -75,6 +88,10 @@ impl MediaSlider {
 
 impl Render for MediaSlider {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus_handle = self
+            .focus_handle
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
         let ratio = self.ratio();
         let track_h = if Palette::is_high_contrast() {
             px(6.0)
@@ -96,6 +113,7 @@ impl Render for MediaSlider {
         let bounds_cell = self.bounds.clone();
         let dragging_cell = self.dragging.clone();
         let entity = cx.entity().clone();
+        let focus_for_click = focus_handle.clone();
 
         div()
             .relative()
@@ -104,13 +122,23 @@ impl Render for MediaSlider {
             .flex()
             .items_center()
             .cursor_pointer()
+            .track_focus(&focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&focus_for_click, cx);
                     this.dragging.set(true);
                     this.update_from_x(ev.position.x, cx);
                 }),
             )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                let mult = if ev.keystroke.modifiers.shift { 5.0 } else { 1.0 };
+                match ev.keystroke.key.as_str() {
+                    "left" | "down" => this.nudge(-this.step * mult, cx),
+                    "right" | "up" => this.nudge(this.step * mult, cx),
+                    _ => {}
+                }
+            }))
             // Capture exact bounds & listen for global mouse move/up while dragging
             .child(
                 canvas(

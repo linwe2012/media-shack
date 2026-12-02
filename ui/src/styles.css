@@ -1161,8 +1161,8 @@ select, input[type="number"], input[type="text"] {
 /* Accent variants: neutral | amber | sage */
 :root[data-accent="amber"] {
   --accent: #D97706;
-  --accent-hover: #B45309;
-  --accent-solid: #D97706;
+  --accent-hover: #92400E;
+  --accent-solid: #B45309;
   --accent-solid-text: #FFFFFF;
   --accent-soft: rgba(245, 158, 11, 0.12);
   --accent-border: rgba(245, 158, 11, 0.32);
@@ -2805,21 +2805,17 @@ body {
   transition: width 160ms ease;
 }
 
-.tc-virtual-track {
-  position: relative;
-  width: 100%;
-}
-
-.tc-virtual-viewport {
-  position: sticky;
-  top: 0;
-  left: 0;
-  width: 100%;
-  overflow: hidden;
-}
-
 .tc-virtual-table tbody tr.tc-row {
   height: 52px;
+}
+
+.tc-virtual-spacer,
+.tc-virtual-spacer tr,
+.tc-virtual-spacer td {
+  border: 0 !important;
+  padding: 0 !important;
+  background: transparent !important;
+  pointer-events: none;
 }
 
 .ws-main:has(#mode-view-encode:not(.hidden) #tab-encode-list-view:not(.hidden)) {
@@ -7422,6 +7418,25 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
 :root[data-theme="light"] .tab-mode-btn[data-tab-mode="repair"],
 :root[data-theme="light"] .empty-mode-card[data-empty-mode="repair"] {
   --mode-hue: #e11d48;
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="explore"],
+  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="explore"] {
+    --mode-hue: #0284c7;
+  }
+  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="encode"],
+  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="encode"] {
+    --mode-hue: #059669;
+  }
+  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="organize"],
+  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="organize"] {
+    --mode-hue: #d97706;
+  }
+  :root[data-theme="auto"] .tab-mode-btn[data-tab-mode="repair"],
+  :root[data-theme="auto"] .empty-mode-card[data-empty-mode="repair"] {
+    --mode-hue: #e11d48;
+  }
 }
 
 :root:not([data-theme="high-contrast"]) .tab-mode-btn[data-tab-mode] svg {

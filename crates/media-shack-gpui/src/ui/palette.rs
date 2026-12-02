@@ -1,0 +1,1007 @@
+use super::app_shell::{lucide_icon, MediaShackApp};
+use crate::models::{ContainerFormat, PresetFamily, TabType, VideoCodec};
+use crate::queue_ops::StartQueueResponse;
+use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{Sizable, Size as ComponentSize};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveNameKind {
+    Preset,
+    Profile,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingCleanupConsent {
+    pub response: StartQueueResponse,
+    /// When `Some(qid)`, single-tab enqueue for `job_ids`; when `None`, `start_all_ready_queues`.
+    pub queue_id: Option<String>,
+    pub job_ids: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct PaletteAction {
+    pub id: &'static str,
+    pub label: String,
+    pub category: &'static str,
+    pub shortcut: &'static str,
+    pub run: fn(&mut MediaShackApp, &mut Window, &mut Context<MediaShackApp>),
+}
+
+impl MediaShackApp {
+    pub(super) fn palette_actions(&self) -> Vec<PaletteAction> {
+        let mut items = vec![
+            PaletteAction {
+                id: "cmd-new-tab",
+                label: "New Queue Tab".to_string(),
+                category: "Tabs",
+                shortcut: "",
+                run: |app, _w, cx| {
+                    app.persist_selected_ids();
+                    app.settings_open = false;
+                    if let Ok(t) = app.backend.create_queue_tab(None, Some(TabType::Encode)) {
+                        app.tab_rows_cache.insert(t.id, std::sync::Arc::new(Vec::new()));
+                    }
+                    app.selected_ids.clear();
+                    app.reload_meta_only(cx);
+                },
+            },
+            PaletteAction {
+                id: "cmd-rename-tab",
+                label: "Rename Active Tab".to_string(),
+                category: "Tabs",
+                shortcut: "",
+                run: |app, w, cx| app.open_rename_active_tab(w, cx),
+            },
+            PaletteAction {
+                id: "cmd-mode-explore",
+                label: "Switch Active Tab to Explore".to_string(),
+                category: "Mode",
+                shortcut: "",
+                run: |app, _w, cx| app.switch_active_tab_mode(TabType::Explore, cx),
+            },
+            PaletteAction {
+                id: "cmd-mode-encode",
+                label: "Switch Active Tab to Transcode".to_string(),
+                category: "Mode",
+                shortcut: "",
+                run: |app, _w, cx| app.switch_active_tab_mode(TabType::Encode, cx),
+            },
+            PaletteAction {
+                id: "cmd-mode-organize",
+                label: "Switch Active Tab to Organize & Deduplicate".to_string(),
+                category: "Mode",
+                shortcut: "",
+                run: |app, _w, cx| app.switch_active_tab_mode(TabType::Organize, cx),
+            },
+            PaletteAction {
+                id: "cmd-mode-repair",
+                label: "Switch Active Tab to Video Repair".to_string(),
+                category: "Mode",
+                shortcut: "",
+                run: |app, _w, cx| app.switch_active_tab_mode(TabType::Repair, cx),
+            },
+            PaletteAction {
+                id: "cmd-queue-view",
+                label: if self.queue_view_active {
+                    "Back to Video List".to_string()
+                } else {
+                    "Open Active Tab Encode Queue".to_string()
+                },
+                category: "View",
+                shortcut: "",
+                run: |app, _w, cx| {
+                    app.queue_view_active = !app.queue_view_active;
+                    if app.queue_view_active {
+                        app.stats_view_active = false;
+                        app.library_view_active = false;
+                    }
+                    cx.notify();
+                },
+            },
+            PaletteAction {
+                id: "cmd-stats-view",
+                label: "Toggle Encode Savings Statistics".to_string(),
+                category: "View",
+                shortcut: "",
+                run: |app, _w, cx| {
+                    app.stats_view_active = !app.stats_view_active;
+                    if app.stats_view_active {
+                        app.queue_view_active = false;
+                        app.library_view_active = false;
+                    }
+                    cx.notify();
+                },
+            },
+            PaletteAction {
+                id: "cmd-library-view",
+                label: "Open Catalog Library & Collections".to_string(),
+                category: "View",
+                shortcut: "",
+                run: |app, _w, cx| {
+                    app.library_view_active = !app.library_view_active;
+                    if app.library_view_active {
+                        app.settings_open = false;
+                        app.stats_view_active = false;
+                        app.queue_view_active = false;
+                        app.refresh_library_data(cx);
+                    }
+                    cx.notify();
+                },
+            },
+            PaletteAction {
+                id: "cmd-tasks-modal",
+                label: "Open Task Manager & Visual Cache Budgets".to_string(),
+                category: "System",
+                shortcut: "",
+                run: |app, _w, cx| {
+                    app.tasks_modal_open = !app.tasks_modal_open;
+                    if app.tasks_modal_open {
+                        app.refresh_tasks_and_cache(cx);
+                    }
+                    cx.notify();
+                },
+            },
+            PaletteAction {
+                id: "cmd-settings",
+                label: "Toggle Application Settings".to_string(),
+                category: "System",
+                shortcut: "",
+                run: |app, _w, cx| {
+                    app.settings_open = !app.settings_open;
+                    cx.notify();
+                },
+            },
+            PaletteAction {
+                id: "cmd-start-all-ready",
+                label: "Start / Resume All Ready Queues".to_string(),
+                category: "Queue",
+                shortcut: "",
+                run: |app, _w, cx| app.run_start_all_ready_queues(None, cx),
+            },
+            PaletteAction {
+                id: "cmd-preflight",
+                label: "Run Output Preflight & Capability Check".to_string(),
+                category: "Queue",
+                shortcut: "",
+                run: |app, _w, cx| app.run_active_preflight_check(cx),
+            },
+            PaletteAction {
+                id: "cmd-save-preset",
+                label: "Save Current Recipe as Named Preset…".to_string(),
+                category: "Presets",
+                shortcut: "",
+                run: |app, w, cx| app.open_save_name_modal(SaveNameKind::Preset, w, cx),
+            },
+            PaletteAction {
+                id: "cmd-save-profile",
+                label: "Save Tab Setup as Workflow Profile…".to_string(),
+                category: "Presets",
+                shortcut: "",
+                run: |app, w, cx| app.open_save_name_modal(SaveNameKind::Profile, w, cx),
+            },
+            PaletteAction {
+                id: "cmd-reset-filters",
+                label: "Reset All Search & Column Filters".to_string(),
+                category: "Filters",
+                shortcut: "",
+                run: |app, w, cx| {
+                    app.reset_all_filters();
+                    app.search_query.clear();
+                    app.search_input.update(cx, |s, cx| s.set_value("", w, cx));
+                    app.rebuild_filtered_cache();
+                    cx.notify();
+                },
+            },
+            PaletteAction {
+                id: "cmd-clear-selection",
+                label: "Clear Checked Rows Selection".to_string(),
+                category: "Selection",
+                shortcut: "",
+                run: |app, _w, cx| {
+                    app.selected_ids.clear();
+                    app.persist_selected_ids();
+                    app.rebuild_filtered_cache();
+                    cx.notify();
+                },
+            },
+        ];
+
+        let q = self.palette_query.trim().to_ascii_lowercase();
+        if !q.is_empty() {
+            items.retain(|it| {
+                it.label.to_ascii_lowercase().contains(&q)
+                    || it.category.to_ascii_lowercase().contains(&q)
+            });
+        }
+        items
+    }
+
+    pub(super) fn switch_active_tab_mode(&mut self, mode: TabType, cx: &mut Context<Self>) {
+        let qid = self.active_queue_id();
+        if qid.is_empty() {
+            return;
+        }
+        if let Err(err) = self.backend.set_queue_tab_type(&qid, mode) {
+            self.set_error(err);
+        } else {
+            self.reload_meta_only(cx);
+        }
+    }
+
+    pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected_idx = 0;
+        self.palette_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_rename_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        let cur = tab.name.clone();
+        self.rename_tab_id = Some(tab.id);
+        self.rename_tab_input.update(cx, |s, cx| {
+            s.set_value(cur, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_save_name_modal(
+        &mut self,
+        kind: SaveNameKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_name_kind = Some(kind);
+        self.save_name_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn render_phase1_modals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut overlays: Vec<AnyElement> = Vec::new();
+        if self.palette_open {
+            overlays.push(self.render_command_palette_modal(cx).into_any_element());
+        }
+        if self.rename_tab_id.is_some() {
+            overlays.push(self.render_rename_tab_modal(cx).into_any_element());
+        }
+        if self.save_name_kind.is_some() {
+            overlays.push(self.render_save_name_modal(cx).into_any_element());
+        }
+        if self.pending_cleanup_consent.is_some() {
+            overlays.push(self.render_cleanup_consent_modal(cx).into_any_element());
+        }
+        if self.job_edit_id.is_some() {
+            overlays.push(self.render_job_edit_modal(cx).into_any_element());
+        }
+        if self.batch_resolve_open {
+            overlays.push(self.render_batch_resolve_modal(cx).into_any_element());
+        }
+        overlays
+    }
+
+    fn render_command_palette_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let actions = self.palette_actions();
+        let sel = self
+            .palette_selected_idx
+            .min(actions.len().saturating_sub(1));
+
+        modal_backdrop(
+            "cmd-palette-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.palette_open = false;
+                cx.notify();
+            }),
+            div()
+                .w(px(560.0))
+                .max_h(px(460.0))
+                .flex()
+                .flex_col()
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .p(px(12.0))
+                        .border_b_1()
+                        .border_color(Palette::border())
+                        .child(lucide_icon(IconName::Command, 14.0, Palette::accent_text()))
+                        .child(div().flex_1().child(Input::new(&self.palette_input).with_size(ComponentSize::Small)))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(Palette::surface_elevated())
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child("Esc"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cmd-palette-list")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .p(px(6.0))
+                        .gap(px(2.0))
+                        .when(actions.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .p(px(18.0))
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("No matching commands."),
+                            )
+                        })
+                        .children(actions.into_iter().enumerate().map(|(i, act)| {
+                            let active = i == sel;
+                            let run = act.run;
+                            div()
+                                .id(SharedString::from(format!("pal-item-{i}")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    Palette::accent_soft()
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(Palette::surface_elevated()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.palette_open = false;
+                                    (run)(this, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::text()
+                                        })
+                                        .child(act.label),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(Palette::surface_elevated())
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child(act.category),
+                                )
+                        })),
+                ),
+        )
+    }
+
+    fn render_rename_tab_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let qid = self.rename_tab_id.clone().unwrap_or_default();
+        modal_backdrop(
+            "rename-tab-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.rename_tab_id = None;
+                cx.notify();
+            }),
+            div()
+                .w(px(380.0))
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child("Rename Tab"),
+                )
+                .child(Input::new(&self.rename_tab_input).with_size(ComponentSize::Small))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(modal_btn(
+                            "rename-cancel",
+                            "Cancel",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.rename_tab_id = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "rename-commit",
+                            "Save Name",
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                let name = this.rename_tab_input.read(cx).value().to_string();
+                                if let Err(err) = this.backend.rename_queue_tab(&qid, &name) {
+                                    this.set_error(err);
+                                } else {
+                                    this.rename_tab_id = None;
+                                    this.reload_meta_only(cx);
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+    }
+
+    fn render_save_name_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let kind = self.save_name_kind.unwrap_or(SaveNameKind::Preset);
+        let title = if kind == SaveNameKind::Preset {
+            "Save Encoding Preset"
+        } else {
+            "Save Workflow Profile"
+        };
+        modal_backdrop(
+            "save-name-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.save_name_kind = None;
+                cx.notify();
+            }),
+            div()
+                .w(px(380.0))
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(title),
+                )
+                .child(Input::new(&self.save_name_input).with_size(ComponentSize::Small))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(modal_btn(
+                            "save-name-cancel",
+                            "Cancel",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.save_name_kind = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "save-name-commit",
+                            "Save",
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                let name = this.save_name_input.read(cx).value().to_string();
+                                let Some(tab) = this.active_tab().cloned() else {
+                                    return;
+                                };
+                                let res = if kind == SaveNameKind::Preset {
+                                    this.backend
+                                        .save_named_preset(&name, &tab.recipe)
+                                        .map(|p| format!("Saved preset '{}'.", p.name))
+                                } else {
+                                    this.backend
+                                        .save_profile_from_queue(&tab.id, &name, None)
+                                        .map(|p| format!("Saved workflow profile '{}'.", p.name))
+                                };
+                                match res {
+                                    Ok(msg) => {
+                                        this.save_name_kind = None;
+                                        this.set_status(msg);
+                                        this.reload_meta_only(cx);
+                                    }
+                                    Err(err) => {
+                                        this.set_error(err);
+                                        cx.notify();
+                                    }
+                                }
+                            }),
+                        )),
+                ),
+        )
+    }
+
+    fn render_cleanup_consent_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(pending) = self.pending_cleanup_consent.clone() else {
+            return div().into_any_element();
+        };
+        let count = pending.response.consent_jobs.len();
+        let total = super::app_shell::format_bytes_pub(pending.response.consent_total_bytes);
+
+        modal_backdrop(
+            "consent-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.pending_cleanup_consent = None;
+                cx.notify();
+            }),
+            div()
+                .w(px(460.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::warn())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(lucide_icon(IconName::TriangleAlert, 16.0, Palette::warn()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Confirm Automatic Original Trash Policy"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(format!(
+                            "{count} job(s) totaling {total} will automatically move each verified original file to recoverable OS Trash after its encoded output passes verification."
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(modal_btn(
+                            "consent-cancel",
+                            "Cancel",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.pending_cleanup_consent = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "consent-confirm",
+                            "Confirm & Start Encoding",
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                let p = pending.clone();
+                                this.pending_cleanup_consent = None;
+                                match p.queue_id {
+                                    Some(qid) => this.run_enqueue_with_consent(&qid, &p.job_ids, Some(true), cx),
+                                    None => this.run_start_all_ready_queues(Some(true), cx),
+                                }
+                            }),
+                        )),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_job_edit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(job_id) = self.job_edit_id.clone() else {
+            return div().into_any_element();
+        };
+        let r = self.job_edit_recipe.clone();
+        modal_backdrop(
+            "job-edit-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.job_edit_id = None;
+                cx.notify();
+            }),
+            div()
+                .w(px(460.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child("Edit Pending Job Recipe & Destination"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .children([
+                            (VideoCodec::Hevc, "HEVC"),
+                            (VideoCodec::Av1, "AV1"),
+                        ]
+                        .into_iter()
+                        .map(|(codec, lbl)| {
+                            let on = r.codec == codec;
+                            div()
+                                .id(SharedString::from(format!("je-codec-{lbl}")))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                .border_1()
+                                .border_color(if on { Palette::accent_border() } else { Palette::border() })
+                                .text_color(if on { Palette::accent_text() } else { Palette::text() })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.job_edit_recipe.codec = codec;
+                                    let (mn, mx) = codec.crf_range();
+                                    this.job_edit_recipe.crf = this.job_edit_recipe.crf.clamp(mn, mx);
+                                    cx.notify();
+                                }))
+                                .child(lbl)
+                        }))
+                        .children([
+                            (ContainerFormat::Mkv, "MKV"),
+                            (ContainerFormat::Mp4, "MP4"),
+                        ]
+                        .into_iter()
+                        .map(|(cont, lbl)| {
+                            let on = r.container == cont;
+                            div()
+                                .id(SharedString::from(format!("je-cont-{lbl}")))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                .border_1()
+                                .border_color(if on { Palette::accent_border() } else { Palette::border() })
+                                .text_color(if on { Palette::accent_text() } else { Palette::text() })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.job_edit_recipe.container = cont;
+                                    cx.notify();
+                                }))
+                                .child(lbl)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(Palette::muted()).child(format!("Quality CRF: {}", r.crf)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(modal_btn(
+                                    "je-crf-dec",
+                                    "−",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        let (mn, _) = this.job_edit_recipe.codec.crf_range();
+                                        this.job_edit_recipe.crf = this.job_edit_recipe.crf.saturating_sub(1).max(mn);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "je-crf-inc",
+                                    "+",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        let (_, mx) = this.job_edit_recipe.codec.crf_range();
+                                        this.job_edit_recipe.crf = (this.job_edit_recipe.crf + 1).min(mx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "je-remux",
+                                    if r.family == PresetFamily::Remux { "Mode: Remux" } else { "Mode: Archive" },
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.job_edit_recipe.family = if this.job_edit_recipe.family == PresetFamily::Remux {
+                                            PresetFamily::Archive
+                                        } else {
+                                            PresetFamily::Remux
+                                        };
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(div().text_xs().text_color(Palette::muted()).child("Custom Destination Path"))
+                        .child(Input::new(&self.job_edit_dest_input).with_size(ComponentSize::Small)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(modal_btn(
+                            "je-cancel",
+                            "Cancel",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.job_edit_id = None;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "je-save",
+                            "Apply Job Changes",
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                let dest_txt = this.job_edit_dest_input.read(cx).value().trim().to_string();
+                                let patch = crate::queue_ops::PendingJobPatch {
+                                    recipe: Some(this.job_edit_recipe.clone()),
+                                    compat_overrides: None,
+                                    destination_path: if dest_txt.is_empty() { None } else { Some(dest_txt) },
+                                };
+                                match this.backend.update_pending_job(&job_id, patch) {
+                                    Ok(_) => {
+                                        this.job_edit_id = None;
+                                        this.detail_job_id = None;
+                                        this.reload_meta_only(cx);
+                                        let qid = this.active_queue_id();
+                                        this.ensure_tab_rows_loaded(&qid, true, cx);
+                                        this.set_status("Updated pending job settings.");
+                                    }
+                                    Err(err) => this.set_error(err),
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_batch_resolve_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.batch_resolve_job_ids.len();
+        let ids_pub = self.batch_resolve_job_ids.clone();
+        let ids_rep = self.batch_resolve_job_ids.clone();
+        let ids_rev = self.batch_resolve_job_ids.clone();
+        let ids_tr = self.batch_resolve_job_ids.clone();
+
+        modal_backdrop(
+            "batch-res-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.batch_resolve_open = false;
+                cx.notify();
+            }),
+            div()
+                .w(px(480.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::text())
+                        .child(format!("Review & Resolve Outputs ({count} selected)")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(div().text_xs().text_color(Palette::muted()).child("Optional Target Folder Override"))
+                        .child(Input::new(&self.batch_resolve_dest_input).with_size(ComponentSize::Small)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(modal_btn(
+                            "br-publish",
+                            "Publish Staged (No Replace)",
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                let dir = this.batch_resolve_dest_input.read(cx).value().to_string();
+                                let dir_opt = if dir.trim().is_empty() { None } else { Some(dir.as_str()) };
+                                match this.backend.batch_resolve_staged_publish(
+                                    &ids_pub, "publish_no_replace", dir_opt, None, None, None, false,
+                                ) {
+                                    Ok(res) => {
+                                        this.batch_resolve_open = false;
+                                        this.set_status(format!("Published {} / {} job(s).", res.succeeded, res.total));
+                                        this.reload_meta_only(cx);
+                                    }
+                                    Err(e) => this.set_error(e),
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "br-replace",
+                            "Fault-Tolerant Replace",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                match this.backend.batch_resolve_staged_publish(
+                                    &ids_rep, "fault_tolerant_replace", None, None, None, None, false,
+                                ) {
+                                    Ok(res) => {
+                                        this.batch_resolve_open = false;
+                                        this.set_status(format!("Replaced {} / {} job(s).", res.succeeded, res.total));
+                                        this.reload_meta_only(cx);
+                                    }
+                                    Err(e) => this.set_error(e),
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "br-trash-orig",
+                            "Trash Completed Originals",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                match this.backend.trash_selected_originals(&ids_tr, false) {
+                                    Ok(res) => {
+                                        let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
+                                        this.batch_resolve_open = false;
+                                        this.set_status(format!("Moved {ok} / {} original(s) to Trash.", res.len()));
+                                        this.reload_meta_only(cx);
+                                    }
+                                    Err(e) => this.set_error(e),
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "br-revert",
+                            "Revert to Originals",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                match this.backend.revert_jobs_to_original(&ids_rev) {
+                                    Ok(res) => {
+                                        let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
+                                        this.batch_resolve_open = false;
+                                        this.set_status(format!("Reverted {ok} / {} item(s) to original.", res.len()));
+                                        this.reload_meta_only(cx);
+                                    }
+                                    Err(e) => this.set_error(e),
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .child(modal_btn(
+                            "br-close",
+                            "Close",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.batch_resolve_open = false;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+        .into_any_element()
+    }
+}
+
+pub fn modal_backdrop(
+    id: &'static str,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    child: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000099))
+        .on_click(on_dismiss)
+        .child(child)
+}
+
+pub fn modal_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    primary: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.into())
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(if primary {
+            Palette::accent()
+        } else {
+            Palette::surface_elevated()
+        })
+        .border_1()
+        .border_color(if primary {
+            Palette::accent()
+        } else {
+            Palette::border()
+        })
+        .text_color(if primary {
+            Palette::accent_fg()
+        } else {
+            Palette::text()
+        })
+        .on_click(on_click)
+        .child(label)
+}

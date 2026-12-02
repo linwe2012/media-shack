@@ -54,11 +54,11 @@
 {#if libraryView.mode === 'table'}
   <div class="lib-table-wrap">
     <table class="dense-table" id="lib-table">
-      <thead><tr><th style="width:26px"><input type="checkbox" aria-label="Select all items on this page" onchange={toggleAll} /></th>{#each libraryView.columns as column (column)}<th data-sort={column}><button type="button" class="th-sort-btn" onclick={() => sort(column)}>{labels[column] ?? column}</button></th>{/each}</tr></thead>
+      <thead><tr><th style="width:26px"><input type="checkbox" aria-label="Select all items on this page" onchange={toggleAll} /></th>{#each libraryView.columns as column (column)}<th data-sort={column} aria-sort={libraryView.sortBy === column ? (libraryView.sortDir === 'desc' ? 'descending' : 'ascending') : 'none'}><button type="button" class="th-sort-btn" onclick={() => sort(column)}>{labels[column] ?? column}</button></th>{/each}</tr></thead>
       <tbody>
         {#each libraryView.items as item, index (item.file_key)}
           {@const tags = item.tags.map((tag) => tag.name).join(', ')}
-          <tr class:selected={libraryView.selectedFileKeys.includes(item.file_key)} class:offline-row={!item.is_online} onclick={(event) => select(item, index, event)} oncontextmenu={(event) => context(event, item)}>
+          <tr tabindex="0" class:selected={libraryView.selectedFileKeys.includes(item.file_key)} class:offline-row={!item.is_online} onclick={(event) => select(item, index, event)} onkeydown={(event) => { if ((event.key === 'Enter' || event.key === ' ') && !(event.target instanceof HTMLInputElement)) { event.preventDefault(); select(item, index, event); } }} oncontextmenu={(event) => context(event, item)}>
             <td><input type="checkbox" aria-label={`Select ${item.filename}`} checked={libraryView.selectedFileKeys.includes(item.file_key)} onclick={(event) => event.stopPropagation()} onchange={(event) => select(item, index, event)} /></td>
             {#each libraryView.columns as column (column)}<td title={column === 'filename' || column === 'path' ? item.path : column === 'tags' ? tags : undefined} class:mono={column === 'path'}>{cell(item, column)}{#if column === 'filename' && !item.is_online}<span class="badge badge-warn">Offline</span>{/if}</td>{/each}
           </tr>

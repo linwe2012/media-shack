@@ -1,0 +1,729 @@
+use super::app_shell::{format_bytes_pub, lucide_icon, MediaShackApp};
+use crate::db::JobRowSummary;
+use crate::integrity::IntegrityCheckRecord;
+use crate::models::{QueueTab, TabRepairItemState};
+use crate::ui::palette::modal_btn;
+use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default)]
+pub struct RepairUiState {
+    pub items: HashMap<String, TabRepairItemState>,
+    pub busy_job_id: Option<String>,
+    pub integrity_history: Vec<IntegrityCheckRecord>,
+}
+
+impl MediaShackApp {
+    pub(super) fn refresh_repair_ui_state(&mut self) {
+        self.repair_ui.items = self.backend.get_tab_repair_items();
+        if let Ok(hist) = self.backend.list_integrity_history(12) {
+            self.repair_ui.integrity_history = hist;
+        }
+    }
+
+    pub(super) fn render_repair_setup_real(
+        &self,
+        el: Stateful<Div>,
+        active_tab: Option<QueueTab>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let Some(tab) = active_tab else {
+            return el;
+        };
+        let tab_meta = self
+            .meta
+            .as_ref()
+            .and_then(|m| m.tab_meta.get(&tab.id))
+            .cloned()
+            .unwrap_or_default();
+        let qid = tab.id.clone();
+        let qid_refs = qid.clone();
+        let qid_clr_refs = qid.clone();
+        let qid_vo = qid.clone();
+        let qid_ds = qid.clone();
+        let qid_tdec = qid.clone();
+        let qid_tinc = qid.clone();
+        let qid_run_batch = qid.clone();
+        let refs_clone = tab_meta.repair_refs.clone();
+        let sel_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        let sel_count = sel_ids.len();
+
+        el.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(lucide_icon(IconName::Wrench, 12.5, Palette::accent_text()))
+                                .child("Recovery Options & Reference Clips"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child(format!("{} ref(s)", refs_clone.len())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(modal_btn(
+                            "rep-add-ref",
+                            "+ Reference Clip…",
+                            false,
+                            cx.listener(move |_this, _, _, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: true,
+                                    prompt: Some("Select Healthy Reference Camera Clip(s)".into()),
+                                });
+                                let q = qid_refs.clone();
+                                let cur_meta = tab_meta.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let Ok(Ok(Some(paths))) = rx.await else { return };
+                                    let _ = this.update(cx, |app, cx| {
+                                        let mut next_refs = cur_meta.repair_refs.clone();
+                                        for p in paths {
+                                            let s = p.to_string_lossy().to_string();
+                                            if !next_refs.contains(&s) {
+                                                next_refs.push(s);
+                                            }
+                                        }
+                                        if app
+                                            .backend
+                                            .update_repair_tab_meta(
+                                                &q,
+                                                next_refs,
+                                                cur_meta.repair_video_only,
+                                                cur_meta.repair_deep_scan,
+                                                cur_meta.repair_timeout_secs,
+                                            )
+                                            .is_ok()
+                                        {
+                                            app.reload_meta_only(cx);
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                        .when(!refs_clone.is_empty(), |d| {
+                            let m_clr = self
+                                .meta
+                                .as_ref()
+                                .and_then(|m| m.tab_meta.get(&qid_clr_refs))
+                                .cloned()
+                                .unwrap_or_default();
+                            d.child(modal_btn(
+                                "rep-clr-ref",
+                                "Clear",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let _ = this.backend.update_repair_tab_meta(
+                                        &qid_clr_refs,
+                                        Vec::new(),
+                                        m_clr.repair_video_only,
+                                        m_clr.repair_deep_scan,
+                                        m_clr.repair_timeout_secs,
+                                    );
+                                    this.reload_meta_only(cx);
+                                }),
+                            ))
+                        }),
+                )
+                .children(refs_clone.iter().enumerate().map(|(i, rpath)| {
+                    div()
+                        .id(SharedString::from(format!("rep-ref-{i}")))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(Palette::canvas())
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .truncate()
+                        .child(rpath.clone())
+                }))
+                .child({
+                    let m_vo = self
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.tab_meta.get(&qid_vo))
+                        .cloned()
+                        .unwrap_or_default();
+                    let m_ds = m_vo.clone();
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .child(repair_toggle_chip(
+                            "rep-opt-vo",
+                            "Video Only",
+                            m_vo.repair_video_only,
+                            cx.listener(move |this, _, _, cx| {
+                                let _ = this.backend.update_repair_tab_meta(
+                                    &qid_vo,
+                                    m_vo.repair_refs.clone(),
+                                    !m_vo.repair_video_only,
+                                    m_vo.repair_deep_scan,
+                                    m_vo.repair_timeout_secs,
+                                );
+                                this.reload_meta_only(cx);
+                            }),
+                        ))
+                        .child(repair_toggle_chip(
+                            "rep-opt-ds",
+                            "Deep Bitstream Scan",
+                            m_ds.repair_deep_scan,
+                            cx.listener(move |this, _, _, cx| {
+                                let _ = this.backend.update_repair_tab_meta(
+                                    &qid_ds,
+                                    m_ds.repair_refs.clone(),
+                                    m_ds.repair_video_only,
+                                    !m_ds.repair_deep_scan,
+                                    m_ds.repair_timeout_secs,
+                                );
+                                this.reload_meta_only(cx);
+                            }),
+                        ))
+                })
+                .child({
+                    let m_td = self
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.tab_meta.get(&qid_tdec))
+                        .cloned()
+                        .unwrap_or_default();
+                    let m_ti = m_td.clone();
+                    let tsecs = m_td.repair_timeout_secs.max(30);
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(div().text_color(Palette::muted()).child(format!("Timeout: {tsecs}s")))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .child(modal_btn(
+                                    "rep-t-dec",
+                                    "−30s",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.update_repair_tab_meta(
+                                            &qid_tdec,
+                                            m_td.repair_refs.clone(),
+                                            m_td.repair_video_only,
+                                            m_td.repair_deep_scan,
+                                            tsecs.saturating_sub(30).max(30),
+                                        );
+                                        this.reload_meta_only(cx);
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "rep-t-inc",
+                                    "+30s",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.update_repair_tab_meta(
+                                            &qid_tinc,
+                                            m_ti.repair_refs.clone(),
+                                            m_ti.repair_video_only,
+                                            m_ti.repair_deep_scan,
+                                            tsecs.saturating_add(30).min(3600),
+                                        );
+                                        this.reload_meta_only(cx);
+                                    }),
+                                )),
+                        )
+                })
+                .when(sel_count > 0, |d| {
+                    let sids = sel_ids.clone();
+                    d.child(modal_btn(
+                        "rep-run-sel",
+                        if self.repair_ui.busy_job_id.is_some() {
+                            "Repairing…"
+                        } else {
+                            "Recover Checked Clips"
+                        },
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.repair_ui.busy_job_id.is_some() {
+                                return;
+                            }
+                            this.repair_ui.busy_job_id = sids.first().cloned();
+                            this.set_status(format!("Running non-destructive recovery for {} clip(s)…", sids.len()));
+                            cx.notify();
+                            let backend = this.backend.clone();
+                            let q = qid_run_batch.clone();
+                            let ids = sids.clone();
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move { backend.run_tab_repair_execute(&q, &ids) })
+                                    .await;
+                                let _ = this.update(cx, |app, cx| {
+                                    app.repair_ui.busy_job_id = None;
+                                    app.refresh_repair_ui_state();
+                                    match res {
+                                        Ok(n) => app.set_status(format!("Completed recovery ({n} succeeded).")),
+                                        Err(e) => app.set_error(e),
+                                    }
+                                    app.reload_meta_only(cx);
+                                });
+                            })
+                            .detach();
+                        }),
+                    ))
+                }),
+        )
+        // Archival Integrity & Checksum Manifest Card
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Palette::ok())
+                        .child(lucide_icon(IconName::ShieldCheck, 12.5, Palette::ok()))
+                        .child("Archival Integrity & PAR2"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .child(modal_btn(
+                            "int-export-json",
+                            "Export Checksum Manifest…",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                let rx = cx.prompt_for_new_path(
+                                    &this.backend.app_data_dir,
+                                    Some("checksum_manifest.json"),
+                                );
+                                cx.spawn(async move |this, cx| {
+                                    let Ok(Ok(Some(dest))) = rx.await else { return };
+                                    let _ = this.update(cx, |app, cx| {
+                                        match app.backend.export_checksum_manifest(
+                                            &dest.to_string_lossy(),
+                                            "json",
+                                            None,
+                                        ) {
+                                            Ok(n) => app.set_status(format!("Exported checksum manifest ({n} entries).")),
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                        .when_some(self.selected_job_id.as_ref().and_then(|jid| {
+                            self.active_rows()
+                                .and_then(|rows| rows.iter().find(|r| &r.id == jid))
+                                .filter(|r| !r.source_path.starts_with("mock://"))
+                                .map(|r| r.source_path.clone())
+                        }), |d, sp| {
+                            d.child(modal_btn(
+                                "int-make-par2",
+                                "Create PAR2 Parity (10%)",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let sp_bg = sp.clone();
+                                    let backend = this.backend.clone();
+                                    this.set_status("Creating PAR2 parity volumes…");
+                                    cx.notify();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { backend.create_par2_parity(&sp_bg, 10) })
+                                            .await;
+                                        let _ = this.update(cx, |app, cx| {
+                                            match res {
+                                                Ok(msg) => app.set_status(msg),
+                                                Err(e) => app.set_error(e),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ))
+                        }),
+                )
+                .when(!self.repair_ui.integrity_history.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .children(self.repair_ui.integrity_history.iter().take(4).map(|rec| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(6.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(Palette::canvas())
+                                    .text_size(px(10.5))
+                                    .child(div().text_color(Palette::text()).truncate().child(rec.path.clone()))
+                                    .child(div().text_color(if rec.status == "valid" { Palette::ok() } else { Palette::warn() }).child(rec.status.clone()))
+                            })),
+                    )
+                }),
+        )
+    }
+
+    pub(super) fn render_repair_detail_real(
+        &self,
+        job: &JobRowSummary,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state_opt = self.repair_ui.items.get(&job.id).cloned();
+        let busy = self.repair_ui.busy_job_id.as_deref() == Some(job.id.as_str());
+        let qid = self.active_queue_id();
+        let jid_diag = job.id.clone();
+        let qid_diag = qid.clone();
+        let jid_exec = job.id.clone();
+        let qid_exec = qid.clone();
+        let jid_exp_json = job.id.clone();
+        let jid_exp_txt = job.id.clone();
+        let is_mock = job.source_path.starts_with("mock://");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface_elevated())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child(lucide_icon(IconName::Activity, 12.5, Palette::accent_text()))
+                            .child("MP4 / MOV Atom Diagnosis & Recovery"),
+                    )
+                    .when_some(state_opt.as_ref(), |d, st| {
+                        d.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(Palette::surface())
+                                .text_color(Palette::accent_text())
+                                .child(st.status.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .when(!is_mock, |d| {
+                        d.child(modal_btn(
+                            "rep-diagnose-one",
+                            if busy { "Analyzing…" } else { "Run Atom Diagnosis" },
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.repair_ui.busy_job_id.is_some() {
+                                    return;
+                                }
+                                this.repair_ui.busy_job_id = Some(jid_diag.clone());
+                                this.set_status("Scanning container atoms…");
+                                cx.notify();
+                                let backend = this.backend.clone();
+                                let q = qid_diag.clone();
+                                let j = jid_diag.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move { backend.run_tab_repair_diagnosis(&q, &j) })
+                                        .await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.repair_ui.busy_job_id = None;
+                                        app.refresh_repair_ui_state();
+                                        match res {
+                                            Ok(st) => app.set_status(format!("Diagnosis finished: {}", st.status)),
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "rep-exec-one",
+                            "Recover File",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.repair_ui.busy_job_id.is_some() {
+                                    return;
+                                }
+                                this.repair_ui.busy_job_id = Some(jid_exec.clone());
+                                this.set_status("Running non-destructive recovery…");
+                                cx.notify();
+                                let backend = this.backend.clone();
+                                let q = qid_exec.clone();
+                                let j = jid_exec.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move { backend.run_tab_repair_execute(&q, &[j]) })
+                                        .await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.repair_ui.busy_job_id = None;
+                                        app.refresh_repair_ui_state();
+                                        match res {
+                                            Ok(n) => app.set_status(format!("Recovery completed ({n} recovered).")),
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                    }),
+            )
+            .when_some(state_opt.as_ref().and_then(|s| s.diagnosis.as_ref()), |d, diag| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::text())
+                                .child(format!(
+                                    "Container: {:?} · {} · atoms: {} · ftyp={} moov={} mdat={}",
+                                    diag.container_kind,
+                                    format_bytes_pub(diag.file_size),
+                                    diag.atoms.len(),
+                                    diag.has_ftyp,
+                                    diag.has_moov,
+                                    diag.has_mdat,
+                                )),
+                        )
+                        .children(diag.atoms.iter().take(10).map(|atom| {
+                            let ok = !atom.truncated && atom.malformed_reason.is_none();
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(Palette::canvas())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child(format!("{} @ 0x{:x}", atom.tag, atom.offset)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if ok { Palette::ok() } else { Palette::warn() })
+                                        .child(
+                                            atom.malformed_reason
+                                                .clone()
+                                                .unwrap_or_else(|| format_bytes_pub(atom.declared_size)),
+                                        ),
+                                )
+                        }))
+                        .children(diag.anomalies.iter().take(5).map(|anom| {
+                            div()
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(Palette::warn_soft())
+                                .text_xs()
+                                .text_color(Palette::warn())
+                                .child(anom.clone())
+                        })),
+                )
+            })
+            .when_some(state_opt.as_ref().and_then(|s| s.report.as_ref()), |d, rep| {
+                let sheet_path: Option<PathBuf> = state_opt
+                    .as_ref()
+                    .and_then(|s| s.preview_sheet_filename.as_ref())
+                    .map(|f| this_sheet_path(&self.backend.scheduler.previews.preview_dir, f))
+                    .filter(|p| p.is_file());
+                let out_path = rep.output_path.clone();
+                let j_json = jid_exp_json.clone();
+                let j_txt = jid_exp_txt.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .p(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(Palette::canvas())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::ok())
+                                .child(rep.honest_summary.clone()),
+                        )
+                        .when_some(sheet_path, |d2, sp| {
+                            d2.child(img(sp).w_full().h(px(140.0)).object_fit(ObjectFit::Contain))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .when_some(out_path, |d2, op| {
+                                    d2.child(modal_btn(
+                                        "rep-reveal-out",
+                                        "Reveal Recovered File",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) = this.backend.reveal_output(&op) {
+                                                this.set_error(e);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .child(modal_btn(
+                                    "rep-exp-json",
+                                    "Export JSON Report…",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let rx = cx.prompt_for_new_path(
+                                            &this.backend.app_data_dir,
+                                            Some("recovery_report.json"),
+                                        );
+                                        let j = j_json.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let Ok(Ok(Some(dest))) = rx.await else { return };
+                                            let _ = this.update(cx, |app, cx| {
+                                                match app.backend.export_tab_repair_report(
+                                                    &j,
+                                                    &dest.to_string_lossy(),
+                                                    "json",
+                                                ) {
+                                                    Ok(()) => app.set_status("Exported JSON recovery report."),
+                                                    Err(e) => app.set_error(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "rep-exp-txt",
+                                    "Export TXT Report…",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let rx = cx.prompt_for_new_path(
+                                            &this.backend.app_data_dir,
+                                            Some("recovery_report.txt"),
+                                        );
+                                        let j = j_txt.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let Ok(Ok(Some(dest))) = rx.await else { return };
+                                            let _ = this.update(cx, |app, cx| {
+                                                match app.backend.export_tab_repair_report(
+                                                    &j,
+                                                    &dest.to_string_lossy(),
+                                                    "text",
+                                                ) {
+                                                    Ok(()) => app.set_status("Exported human-readable recovery report."),
+                                                    Err(e) => app.set_error(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                )),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+fn this_sheet_path(dir: &std::path::Path, fname: &str) -> PathBuf {
+    dir.join(fname)
+}
+
+fn repair_toggle_chip(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_xs()
+        .bg(if on { Palette::accent_soft() } else { Palette::surface() })
+        .border_1()
+        .border_color(if on { Palette::accent_border() } else { Palette::border() })
+        .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+        .on_click(on_click)
+        .child(label)
+}

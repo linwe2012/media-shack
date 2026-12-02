@@ -1,0 +1,321 @@
+use super::app_shell::{format_bytes_pub, lucide_icon, MediaShackApp};
+use crate::analysis::CacheStats;
+use crate::tasks::{ResourceBudgets, TaskRecord};
+use crate::ui::palette::{modal_backdrop, modal_btn};
+use crate::ui::theme::Palette;
+use crate::updater::UpdateCheckResult;
+use gpui_kit::assets::IconName;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+#[derive(Debug, Clone, Default)]
+pub struct TasksUiState {
+    pub tasks: Vec<TaskRecord>,
+    pub budgets: Option<ResourceBudgets>,
+    pub cache_stats: Option<CacheStats>,
+    pub update_result: Option<UpdateCheckResult>,
+    pub updating: bool,
+}
+
+impl MediaShackApp {
+    pub(super) fn refresh_tasks_and_cache(&mut self, cx: &mut Context<Self>) {
+        if let Ok(t) = self.backend.tasks_list() {
+            self.tasks_ui.tasks = t;
+        }
+        if let Ok(b) = self.backend.tasks_get_budgets() {
+            self.tasks_ui.budgets = Some(b);
+        }
+        if let Ok(c) = self.backend.cache_get_stats() {
+            self.tasks_ui.cache_stats = Some(c);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_tasks_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tu = &self.tasks_ui;
+        let budgets = tu.budgets.clone().unwrap_or_default();
+
+        modal_backdrop(
+            "tasks-modal-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.tasks_modal_open = false;
+                cx.notify();
+            }),
+            div()
+                .w(px(700.0))
+                .max_h(px(620.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(lucide_icon(IconName::ListTodo, 16.0, Palette::accent_text()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child("Task Manager, Resource Budgets & Cache"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(modal_btn(
+                                    "tm-refresh",
+                                    "Refresh",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.refresh_tasks_and_cache(cx);
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-close",
+                                    "Close",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.tasks_modal_open = false;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                // Resource Budgets
+                .child({
+                    let b_cpu_dec = budgets.clone();
+                    let b_cpu_inc = budgets.clone();
+                    let b_thr = budgets.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(Palette::surface_elevated())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .text_xs()
+                        .child(
+                            div()
+                                .text_color(Palette::text())
+                                .child(format!(
+                                    "CPU Workers: {} · I/O: {} · Cache Budget: {} MB",
+                                    budgets.cpu_workers,
+                                    budgets.disk_io_concurrency,
+                                    budgets.cache_max_mb
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(modal_btn(
+                                    "tm-cpu-dec",
+                                    "− Worker",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_cpu_dec.clone();
+                                        next.cpu_workers = next.cpu_workers.saturating_sub(1).max(1);
+                                        if let Ok(saved) = this.backend.tasks_save_budgets(next) {
+                                            this.tasks_ui.budgets = Some(saved);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-cpu-inc",
+                                    "+ Worker",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_cpu_inc.clone();
+                                        next.cpu_workers = (next.cpu_workers + 1).min(32);
+                                        if let Ok(saved) = this.backend.tasks_save_budgets(next) {
+                                            this.tasks_ui.budgets = Some(saved);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-throttle",
+                                    if budgets.throttle_analysis_while_transcoding {
+                                        "Throttle During Encode: On"
+                                    } else {
+                                        "Throttle During Encode: Off"
+                                    },
+                                    budgets.throttle_analysis_while_transcoding,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_thr.clone();
+                                        next.throttle_analysis_while_transcoding =
+                                            !next.throttle_analysis_while_transcoding;
+                                        if let Ok(saved) = this.backend.tasks_save_budgets(next) {
+                                            this.tasks_ui.budgets = Some(saved);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                })
+                // Cache & Hash Cache
+                .when_some(tu.cache_stats.as_ref(), |d, cs| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .child(format!(
+                                        "Visual & Analysis Cache: {} ({} files)",
+                                        format_bytes_pub(cs.total_bytes),
+                                        cs.file_count
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(5.0))
+                                    .child(modal_btn(
+                                        "tm-clear-hash",
+                                        "Clear Hash Cache",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.clear_hash_cache() {
+                                                Ok(n) => this.set_status(format!("Cleared {n} cached file hashes.")),
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "tm-clear-cache",
+                                        "Clear Visual Cache",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.cache_clear() {
+                                                Ok(freed) => {
+                                                    this.set_status(format!("Freed {} visual cache.", format_bytes_pub(freed)));
+                                                    this.refresh_tasks_and_cache(cx);
+                                                }
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                })
+                // Background Tasks List
+                .child(
+                    div()
+                        .id("tm-tasks-list")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(180.0))
+                        .max_h(px(280.0))
+                        .overflow_y_scroll()
+                        .gap(px(4.0))
+                        .when(tu.tasks.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .p(px(16.0))
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("No background scan/AI/integrity tasks recorded yet."),
+                            )
+                        })
+                        .children(tu.tasks.iter().enumerate().map(|(i, t)| {
+                            let tid_p = t.id.clone();
+                            let tid_r = t.id.clone();
+                            let tid_c = t.id.clone();
+                            let is_paused = t.state == "paused";
+                            let is_active = matches!(t.state.as_str(), "queued" | "running" | "paused");
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .p(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child(format!(
+                                                    "{} [{}] · {:.0}%",
+                                                    t.task_type, t.state, t.progress_pct
+                                                )),
+                                        )
+                                        .when_some(t.throughput_label.as_ref(), |d2, lbl| {
+                                            d2.child(div().text_color(Palette::muted()).child(lbl.clone()))
+                                        }),
+                                )
+                                .when(is_active, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .child(modal_btn(
+                                                SharedString::from(format!("tm-pr-{i}")),
+                                                if is_paused { "Resume" } else { "Pause" },
+                                                false,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let _ = if is_paused {
+                                                        this.backend.tasks_resume(&tid_p)
+                                                    } else {
+                                                        this.backend.tasks_pause(&tid_r)
+                                                    };
+                                                    this.refresh_tasks_and_cache(cx);
+                                                }),
+                                            ))
+                                            .child(modal_btn(
+                                                SharedString::from(format!("tm-cx-{i}")),
+                                                "Cancel",
+                                                false,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.backend.tasks_cancel(&tid_c);
+                                                    this.refresh_tasks_and_cache(cx);
+                                                }),
+                                            )),
+                                    )
+                                })
+                        })),
+                ),
+        )
+    }
+}

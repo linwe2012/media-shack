@@ -11,6 +11,7 @@ pub mod organize;
 pub mod planner;
 pub mod platform;
 pub mod preview;
+pub mod queue_ops;
 pub mod recovery;
 pub mod repair;
 pub mod runner;

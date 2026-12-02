@@ -1,0 +1,1848 @@
+use crate::backend::Backend;
+use chrono::Utc;
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
+use media_shack_core::analysis::{
+    clear_analysis_cache, detect_black_and_frozen_frames, evict_cache_to_budget, get_cache_stats,
+    BlackFrozenReport, CacheStats,
+};
+use media_shack_core::catalog::{
+    add_library_root, ensure_path_in_catalog, get_asset_detail, get_catalog_stats,
+    list_library_roots, load_entries_by_file_keys, normalize_display_path, query_catalog,
+    refresh_catalog_volumes, remove_library_root, scan_library_root, update_asset_metadata_fields,
+    AssetDetail, CatalogFilter, CatalogPage, CatalogStats, LibraryRoot, VolumeRecord,
+};
+use media_shack_core::cleanup::{
+    build_cleanup_candidates, execute_guarded_trash_plan, preview_guarded_trash,
+};
+use media_shack_core::duplicates::{
+    compute_file_hashes, compute_frame_phash_dhash, dismiss_similarity_edge,
+    get_perceptual_match_threshold, list_duplicate_groups, merge_tags_from_copies,
+    run_full_duplicate_scan_with_progress, set_perceptual_match_threshold, DuplicateGroup,
+    DuplicateScanSummary,
+};
+use media_shack_core::integrity::{
+    create_par2_parity_if_available, export_checksum_manifest_file, list_integrity_history,
+    verify_file_integrity, IntegrityCheckRecord,
+};
+use media_shack_core::intelligence::{
+    dismiss_tag_suggestion, download_face_models, download_vision_model,
+    generate_llm_organization_proposal, get_creator_aliases, get_face_engine_status,
+    get_llm_config, get_vision_engine_status, index_semantic_embeddings, label_face_group,
+    list_face_groups, list_face_observations, list_ocr_detections, merge_face_groups,
+    purge_all_biometric_data, review_ocr_detections_batch, run_face_grouping_for_files,
+    run_ocr_and_watermark_analysis, save_creator_alias, save_llm_config, semantic_media_search,
+    set_face_engine_mode, set_face_grouping_enabled, set_vision_engine_mode,
+    suggest_tags_from_user_history, FaceEngineStatus, FaceGroupRecord, LlmConfig,
+    LlmOrganizationProposal, OcrDetectionRecord, SemanticSearchHit, TagSuggestionRecord,
+    VisionEngineStatus,
+};
+use media_shack_core::metadata_interop::{
+    export_sidecars_for_file, sync_os_tags_for_file, ConflictPolicy, MetadataSyncReport,
+};
+use media_shack_core::models::*;
+use media_shack_core::organize::{
+    add_tag_alias, assign_tags_bulk, delete_collection, evaluate_collection,
+    execute_batch_plan_by_id, execute_tab_move_by_tag_plan, list_collections,
+    list_operation_history, list_tags, merge_tags, preview_batch_move_or_copy,
+    preview_batch_rename, preview_tab_move_by_tag, save_collection,
+    tab_get_organize_overview_in_db, tab_untag_resource_in_db, undo_operation, BatchOpExecResult,
+    CollectionRecord, FileOpPreviewResult, OperationHistoryRecord, RenameOptions, TagRecord,
+};
+use media_shack_core::planner::{
+    build_track_plan, probe_file, resolve_destination_path_with_config,
+};
+use media_shack_core::platform::{capture_file_identity, disk_space_for_path, reveal_in_file_manager};
+use media_shack_core::preview::compute_frame_delta_jpeg;
+use media_shack_core::queue_ops::{
+    batch_resolve_staged_publish_in_scheduler, build_staged_output_info, check_queue_preflight_in_db,
+    dequeue_jobs_in_db, enqueue_jobs_in_db, execute_single_job_resolution,
+    replace_original_with_completed_output_in_db, retry_jobs_in_scheduler,
+    revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
+    trash_selected_originals_in_scheduler, update_pending_job_in_scheduler, BatchResolveResult,
+    PendingJobPatch, StartQueueResponse,
+};
+use media_shack_core::recovery::{self, RecoveryOptions};
+use media_shack_core::scheduler::PendingSampleRequest;
+use media_shack_core::tasks::{ResourceBudgets, TaskRecord};
+use media_shack_core::updater::{
+    check_latest_release, open_github_url, prepare_and_launch_self_update, UpdateCheckResult,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct DecodedComparisonFrames {
+    pub info: Option<LivePreviewInfo>,
+    pub matched_ts_secs: Option<f64>,
+    pub orig_image: Option<Arc<RenderImage>>,
+    pub enc_image: Option<Arc<RenderImage>>,
+    pub delta_image: Option<Arc<RenderImage>>,
+    pub mae_pct: Option<f64>,
+    pub psnr_db: Option<f64>,
+}
+
+/// Decodes JPEG/PNG bytes into a GPUI BGRA `RenderImage`.
+pub fn decode_image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut rgba: RgbaImage = img.to_rgba8();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
+}
+
+fn decode_data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
+    let b64 = data_url.split_once("base64,")?.1;
+    let bytes = decode_base64_str(b64).ok()?;
+    decode_image_bytes_to_render_image(&bytes)
+}
+
+fn decode_base64_str(input: &str) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(()),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+impl Backend {
+    fn tool_paths(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        self.scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| {
+                t.capabilities.as_ref().map(|c| {
+                    (
+                        Some(PathBuf::from(&c.ffmpeg_path)),
+                        Some(PathBuf::from(&c.ffprobe_path)),
+                    )
+                })
+            })
+            .unwrap_or((None, None))
+    }
+
+    // =========================================================================
+    // Phase 1: Queue, Tabs, Presets, Profiles, Filters, Preflight & Staging
+    // =========================================================================
+
+    pub fn rename_queue_tab(&self, queue_id: &str, name: &str) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Tab name cannot be empty.".to_string());
+        }
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        q.name = trimmed.to_string();
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn get_ui_filters(&self) -> Result<serde_json::Value, String> {
+        self.scheduler.db.get_workspace_json("ws_ui_filters")
+    }
+
+    pub fn save_ui_filters(&self, section: &str, value: serde_json::Value) -> Result<(), String> {
+        let mut all: serde_json::Map<String, serde_json::Value> =
+            self.scheduler.db.get_workspace_json("ws_ui_filters")?;
+        all.insert(section.to_string(), value);
+        self.scheduler
+            .db
+            .set_workspace_json("ws_ui_filters", &serde_json::Value::Object(all))
+    }
+
+    pub fn enqueue_jobs(
+        &self,
+        queue_id: &str,
+        job_ids: &[String],
+        consent_confirmed: Option<bool>,
+    ) -> Result<StartQueueResponse, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let (_, ffprobe_opt) = self.tool_paths();
+        let (resp, updated_ids) = enqueue_jobs_in_db(
+            &self.scheduler.db,
+            ffprobe_opt.as_ref(),
+            queue_id,
+            job_ids,
+            consent_confirmed,
+        )?;
+        for id in &updated_ids {
+            self.scheduler.previews.mark_sample_stale_if_matching(id);
+        }
+        if resp.started {
+            self.scheduler.wake_scheduler();
+            self.scheduler.emit_snapshot_changed();
+        }
+        Ok(resp)
+    }
+
+    pub fn dequeue_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let removed = dequeue_jobs_in_db(&self.scheduler.db, job_ids)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(removed)
+    }
+
+    pub fn start_all_ready_queues(
+        &self,
+        consent_confirmed: Option<bool>,
+    ) -> Result<StartQueueResponse, String> {
+        start_all_ready_queues_in_scheduler(&self.scheduler, consent_confirmed)
+    }
+
+    pub fn reorder_jobs(&self, queue_id: &str, ordered_job_ids: &[String]) -> Result<(), String> {
+        self.scheduler.db.reorder_jobs(queue_id, ordered_job_ids)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn remove_pending_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        let mut removed = 0usize;
+        for jid in job_ids {
+            if let Some(job) = self.scheduler.db.get_job(jid)? {
+                if !matches!(
+                    job.status,
+                    JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                ) {
+                    self.scheduler.db.delete_job(jid)?;
+                    removed += 1;
+                }
+            }
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(removed)
+    }
+
+    pub fn retry_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
+        retry_jobs_in_scheduler(&self.scheduler, job_ids)
+    }
+
+    pub fn update_pending_job(
+        &self,
+        job_id: &str,
+        patch: PendingJobPatch,
+    ) -> Result<JobRecord, String> {
+        update_pending_job_in_scheduler(&self.scheduler, job_id, patch)
+    }
+
+    pub fn save_named_preset(&self, name: &str, recipe: &EncodeRecipe) -> Result<NamedPreset, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Preset name cannot be empty.".to_string());
+        }
+        let p = self.scheduler.db.save_named_preset(trimmed, recipe)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(p)
+    }
+
+    pub fn delete_named_preset(&self, id: &str) -> Result<(), String> {
+        self.scheduler.db.delete_named_preset(id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn save_profile_from_queue(
+        &self,
+        queue_id: &str,
+        name: &str,
+        existing_profile_id: Option<&str>,
+    ) -> Result<Profile, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Profile name cannot be empty.".to_string());
+        }
+        let mut q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Queue not found".to_string())?;
+        let now = Utc::now().timestamp();
+        let existing = existing_profile_id.and_then(|pid| {
+            self.scheduler
+                .db
+                .list_profiles()
+                .ok()
+                .and_then(|list| list.into_iter().find(|p| p.id == pid))
+        });
+
+        let profile = Profile {
+            id: existing
+                .as_ref()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name: trimmed.to_string(),
+            recipe: q.recipe.clone(),
+            priority: q.priority,
+            recursive_import: q.recursive_import,
+            destination_root: q.destination_root.clone(),
+            output_config: q.output_config.clone(),
+            keep_awake: q.keep_awake,
+            error_policy: q.error_policy,
+            min_savings_enabled: q.min_savings_enabled,
+            min_savings_pct: q.min_savings_pct,
+            min_savings_mb: q.min_savings_mb,
+            cleanup_policy: q.cleanup_policy,
+            full_decode_verify: q.full_decode_verify,
+            created_at: existing.as_ref().map(|p| p.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+
+        self.scheduler.db.save_profile(&profile)?;
+        q.profile_id = Some(profile.id.clone());
+        q.profile_name = Some(profile.name.clone());
+        self.scheduler.db.upsert_queue(&q)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(profile)
+    }
+
+    pub fn delete_profile(&self, profile_id: &str) -> Result<(), String> {
+        self.scheduler.db.delete_profile(profile_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn check_queue_preflight(
+        &self,
+        queue_id: &str,
+        output_config_override: Option<OutputConfig>,
+        destination_root_override: Option<String>,
+    ) -> Result<QueuePreflightReport, String> {
+        check_queue_preflight_in_db(
+            &self.scheduler.db,
+            queue_id,
+            output_config_override,
+            destination_root_override,
+        )
+    }
+
+    pub fn get_staged_output_info(&self, job_id: &str) -> Result<StagedOutputInfo, String> {
+        build_staged_output_info(&self.scheduler.db, job_id)
+    }
+
+    pub fn resolve_staged_publish(
+        &self,
+        job_id: &str,
+        action: &str,
+        target_path: Option<&str>,
+        keep_original_backup: bool,
+    ) -> Result<JobRecord, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let job = execute_single_job_resolution(
+            &self.scheduler,
+            job_id,
+            action,
+            target_path,
+            keep_original_backup,
+        )?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(job)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_resolve_staged_publish(
+        &self,
+        job_ids: &[String],
+        action: &str,
+        target_dir: Option<&str>,
+        path_template: Option<&str>,
+        regex_find: Option<&str>,
+        regex_replace: Option<&str>,
+        keep_original_backup: bool,
+    ) -> Result<BatchResolveResult, String> {
+        batch_resolve_staged_publish_in_scheduler(
+            &self.scheduler,
+            job_ids,
+            action,
+            target_dir,
+            path_template,
+            regex_find,
+            regex_replace,
+            keep_original_backup,
+        )
+    }
+
+    pub fn replace_original_with_completed_output(&self, job_id: &str) -> Result<JobRecord, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let job = replace_original_with_completed_output_in_db(&self.scheduler.db, job_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(job)
+    }
+
+    pub fn trash_selected_originals(
+        &self,
+        job_ids: &[String],
+        allow_permanent_delete: bool,
+    ) -> Result<Vec<(String, Result<String, String>)>, String> {
+        trash_selected_originals_in_scheduler(&self.scheduler, job_ids, allow_permanent_delete)
+    }
+
+    pub fn revert_jobs_to_original(
+        &self,
+        job_ids: &[String],
+    ) -> Result<Vec<(String, Result<String, String>)>, String> {
+        revert_jobs_to_original_in_scheduler(&self.scheduler, job_ids)
+    }
+
+    pub fn get_cleanup_candidates(&self, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {
+        build_cleanup_candidates(&self.scheduler.db, queue_id)
+    }
+
+    pub fn locate_ffmpeg_tools(
+        &self,
+        ffmpeg_path: Option<&str>,
+        ffprobe_path: Option<&str>,
+        tools_dir: Option<&str>,
+    ) -> Result<ToolStatus, String> {
+        if let Some(ff) = ffmpeg_path {
+            self.scheduler.db.set_setting("ffmpeg_path", &ff)?;
+        }
+        if let Some(fp) = ffprobe_path {
+            self.scheduler.db.set_setting("ffprobe_path", &fp)?;
+        }
+        if let Some(dir) = tools_dir {
+            self.scheduler.db.set_setting("tools_dir", &dir)?;
+        }
+        let ts = self.scheduler.refresh_tools(true);
+        self.scheduler.emit_snapshot_changed();
+        Ok(ts)
+    }
+
+    pub fn set_volume_reserve(
+        &self,
+        volume_id: &str,
+        mount_hint: &str,
+        reserve_bytes: u64,
+    ) -> Result<(), String> {
+        self.scheduler
+            .db
+            .set_volume_reserve(volume_id, mount_hint, reserve_bytes)?;
+        self.scheduler.recheck_volumes_and_resume();
+        Ok(())
+    }
+
+    pub fn recheck_volumes(&self) {
+        self.scheduler.recheck_volumes_and_resume();
+    }
+
+    pub fn reveal_output(&self, path: &str) -> Result<(), String> {
+        reveal_in_file_manager(Path::new(path))
+    }
+
+    pub fn reveal_folder(&self, path: &str) -> Result<(), String> {
+        let p = Path::new(path);
+        let target = if p.is_file() {
+            p.parent().unwrap_or(p)
+        } else {
+            p
+        };
+        reveal_in_file_manager(target)
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<(), String> {
+        open_github_url(url)
+    }
+
+    pub fn clear_hash_cache(&self) -> Result<usize, String> {
+        self.scheduler.db.clear_hash_cache()
+    }
+
+    // =========================================================================
+    // Phase 2: Sample Preview, Live Comparison & Storyboard Frames
+    // =========================================================================
+
+    pub fn request_sample_preview(
+        &self,
+        job_id: &str,
+        start_secs: Option<f64>,
+    ) -> Result<SamplePreviewState, String> {
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| "Job not found".to_string())?;
+        let active = self
+            .scheduler
+            .active_cancel_flag
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(id, _)| id.clone()));
+        let waiting_reason =
+            active.map(|_| "Waiting for current encode to finish (shares single encoder)".to_string());
+        let pending_state = SamplePreviewState {
+            job_id: job.id.clone(),
+            start_secs: start_secs.unwrap_or(0.0),
+            duration_secs: 15.0,
+            status: if waiting_reason.is_some() {
+                "queued".to_string()
+            } else {
+                "encoding".to_string()
+            },
+            progress_pct: 0.0,
+            measured_bytes: None,
+            elapsed_secs: None,
+            projected_bytes: None,
+            projected_secs: None,
+            stale: false,
+            original_sample_path: None,
+            encoded_sample_path: None,
+            recipe_snapshot: job.recipe.clone(),
+            error: None,
+            waiting_reason,
+        };
+        if let Ok(mut st) = self.scheduler.previews.sample_state.lock() {
+            *st = Some(pending_state.clone());
+        }
+        if let Ok(mut ps) = self.scheduler.pending_sample.lock() {
+            *ps = Some(PendingSampleRequest {
+                job_id: job_id.to_string(),
+                start_secs,
+            });
+        }
+        self.scheduler.wake_scheduler();
+        self.scheduler.emit_snapshot_changed();
+        Ok(pending_state)
+    }
+
+    pub fn get_sample_preview_state(&self) -> Option<SamplePreviewState> {
+        self.scheduler
+            .previews
+            .sample_state
+            .lock()
+            .ok()
+            .and_then(|s| s.clone())
+    }
+
+    pub fn start_live_preview(&self, job_id: &str) -> Result<LivePreviewInfo, String> {
+        let (ffmpeg_opt, _) = self.tool_paths();
+        let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
+        let cur_time = self
+            .scheduler
+            .active_progress
+            .lock()
+            .ok()
+            .and_then(|ap| ap.as_ref().map(|p| p.out_time_secs))
+            .unwrap_or(0.0);
+        self.scheduler
+            .previews
+            .start_live_preview(ffmpeg_path, job_id.to_string(), cur_time);
+        self.scheduler
+            .previews
+            .live_info
+            .lock()
+            .ok()
+            .and_then(|l| l.clone())
+            .ok_or_else(|| "Unable to start live preview".to_string())
+    }
+
+    pub fn stop_live_preview(&self) {
+        self.scheduler.previews.stop_live_preview();
+    }
+
+    pub fn seek_live_preview(&self, job_id: &str, ts_secs: f64) -> Result<DecodedComparisonFrames, String> {
+        let (ffmpeg_opt, _) = self.tool_paths();
+        let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
+        let b = self.scheduler.previews.seek_live_preview(
+            ffmpeg_path,
+            job_id.to_string(),
+            Some(ts_secs),
+            false,
+            4.0,
+        )?;
+        Ok(DecodedComparisonFrames {
+            info: b.info,
+            matched_ts_secs: b.matched_ts_secs,
+            orig_image: b.orig_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            enc_image: b.enc_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            delta_image: b.delta_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            mae_pct: b.mae_pct,
+            psnr_db: b.psnr_db,
+        })
+    }
+
+    pub fn get_live_comparison_bundle(
+        &self,
+        include_delta: bool,
+        delta_gain: f64,
+    ) -> DecodedComparisonFrames {
+        let b = self
+            .scheduler
+            .previews
+            .get_live_comparison_bundle(include_delta, delta_gain);
+        DecodedComparisonFrames {
+            info: b.info,
+            matched_ts_secs: b.matched_ts_secs,
+            orig_image: b.orig_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            enc_image: b.enc_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            delta_image: b.delta_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            mae_pct: b.mae_pct,
+            psnr_db: b.psnr_db,
+        }
+    }
+
+    pub fn get_sample_comparison_pair(
+        &self,
+        source_path: &str,
+        encoded_path: &str,
+        orig_ts: f64,
+        enc_ts: f64,
+        full_resolution: bool,
+        include_delta: bool,
+        delta_gain: f64,
+    ) -> Result<DecodedComparisonFrames, String> {
+        let (ffmpeg_opt, _) = self.tool_paths();
+        let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg is not configured".to_string())?;
+        let orig_bytes = self.scheduler.previews.decode_comparison_frame(
+            &ffmpeg_path,
+            Path::new(source_path),
+            orig_ts,
+            full_resolution,
+        )?;
+        let enc_bytes = self.scheduler.previews.decode_comparison_frame(
+            &ffmpeg_path,
+            Path::new(encoded_path),
+            enc_ts,
+            full_resolution,
+        )?;
+        let (delta_image, mae_pct, psnr_db) = if include_delta {
+            match compute_frame_delta_jpeg(&orig_bytes, &enc_bytes, delta_gain) {
+                Ok((dj, mae, psnr)) => (
+                    decode_image_bytes_to_render_image(&dj),
+                    Some(mae),
+                    Some(psnr),
+                ),
+                Err(_) => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+        Ok(DecodedComparisonFrames {
+            info: None,
+            matched_ts_secs: Some(orig_ts),
+            orig_image: decode_image_bytes_to_render_image(&orig_bytes),
+            enc_image: decode_image_bytes_to_render_image(&enc_bytes),
+            delta_image,
+            mae_pct,
+            psnr_db,
+        })
+    }
+
+    /// Extracts 6 cached storyboard thumbnails for `source_path` across its duration.
+    pub fn extract_storyboard_frames(
+        &self,
+        source_path: &str,
+        duration_secs: f64,
+    ) -> Result<Vec<(f64, PathBuf)>, String> {
+        if source_path.starts_with("mock://") {
+            return Err("Mock media has no frames on disk.".to_string());
+        }
+        let dur = duration_secs.max(1.0);
+        let mut out = Vec::with_capacity(6);
+        for i in 0..6 {
+            let ts = (dur * ((i as f64) + 0.5) / 6.0).min((dur - 0.1).max(0.0));
+            let path = self.extract_inline_preview_frame(source_path, ts)?;
+            out.push((ts, path));
+        }
+        Ok(out)
+    }
+
+    // =========================================================================
+    // Phase 3: Repair & Archival Integrity
+    // =========================================================================
+
+    pub fn get_tab_repair_items(&self) -> HashMap<String, TabRepairItemState> {
+        self.scheduler
+            .db
+            .get_workspace_json("ws_tab_repair_items")
+            .unwrap_or_default()
+    }
+
+    pub fn update_repair_tab_meta(
+        &self,
+        queue_id: &str,
+        refs: Vec<String>,
+        video_only: bool,
+        deep_scan: bool,
+        timeout_secs: u64,
+    ) -> Result<(), String> {
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> =
+            self.scheduler.db.get_workspace_json("ws_tab_meta")?;
+        let entry = meta_map.entry(queue_id.to_string()).or_default();
+        entry.repair_refs = refs;
+        entry.repair_video_only = video_only;
+        entry.repair_deep_scan = deep_scan;
+        entry.repair_timeout_secs = timeout_secs.max(30);
+        self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn run_tab_repair_diagnosis(
+        &self,
+        queue_id: &str,
+        job_id: &str,
+    ) -> Result<TabRepairItemState, String> {
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| "Resource not found".to_string())?;
+        if job.source_path.starts_with("mock://") {
+            return Err("Cannot diagnose synthetic mock clip; add real local files.".to_string());
+        }
+        let mut repair_map: HashMap<String, TabRepairItemState> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_repair_items")?;
+        let res = recovery::diagnose_file(Path::new(&job.source_path), None);
+        let rec = match res {
+            Ok(diag) => TabRepairItemState {
+                job_id: job_id.to_string(),
+                queue_id: queue_id.to_string(),
+                status: "diagnosed".to_string(),
+                diagnosis: Some(diag),
+                report: None,
+                error: None,
+                output_path: None,
+                output_bytes: None,
+                preview_sheet_filename: None,
+                updated_at: Utc::now().timestamp(),
+            },
+            Err(e) => TabRepairItemState {
+                job_id: job_id.to_string(),
+                queue_id: queue_id.to_string(),
+                status: "failed".to_string(),
+                diagnosis: None,
+                report: None,
+                error: Some(e),
+                output_path: None,
+                output_bytes: None,
+                preview_sheet_filename: None,
+                updated_at: Utc::now().timestamp(),
+            },
+        };
+        repair_map.insert(job_id.to_string(), rec.clone());
+        self.scheduler
+            .db
+            .set_workspace_json("ws_tab_repair_items", &repair_map)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(rec)
+    }
+
+    pub fn run_tab_repair_execute(
+        &self,
+        queue_id: &str,
+        job_ids: &[String],
+    ) -> Result<usize, String> {
+        let ts = self.scheduler.refresh_tools(false);
+        let caps = ts
+            .capabilities
+            .ok_or_else(|| "FFmpeg and ffprobe are required before running recovery.".to_string())?;
+        let ffmpeg = PathBuf::from(&caps.ffmpeg_path);
+        let ffprobe = PathBuf::from(&caps.ffprobe_path);
+        let meta_map: HashMap<String, TabWorkspaceMeta> =
+            self.scheduler.db.get_workspace_json("ws_tab_meta")?;
+        let tab_meta = meta_map.get(queue_id).cloned().unwrap_or_default();
+
+        let mut repair_map: HashMap<String, TabRepairItemState> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_repair_items")?;
+        let mut recovered = 0usize;
+        for jid in job_ids {
+            let Some(job) = self.scheduler.db.get_job(jid)? else {
+                continue;
+            };
+            if job.source_path.starts_with("mock://") {
+                continue;
+            }
+            let in_p = PathBuf::from(&job.source_path);
+            let stem = in_p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("recovered");
+            let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
+            let out_p = parent.join(format!("{stem}_recovered.mp4"));
+            let opts = RecoveryOptions {
+                input_path: in_p,
+                reference_paths: tab_meta.repair_refs.iter().map(PathBuf::from).collect(),
+                output_path: out_p,
+                video_only: tab_meta.repair_video_only,
+                deep_scan: tab_meta.repair_deep_scan,
+                timeout_secs: tab_meta.repair_timeout_secs.max(30),
+                generate_contact_sheet: true,
+            };
+            let cur = repair_map
+                .entry(jid.clone())
+                .or_insert_with(|| TabRepairItemState {
+                    job_id: jid.clone(),
+                    queue_id: queue_id.to_string(),
+                    status: "recovering".to_string(),
+                    diagnosis: None,
+                    report: None,
+                    error: None,
+                    output_path: None,
+                    output_bytes: None,
+                    preview_sheet_filename: None,
+                    updated_at: Utc::now().timestamp(),
+                });
+            match recovery::recover_file(&opts, &ffmpeg, &ffprobe, None) {
+                Ok(report) => {
+                    cur.diagnosis = Some(report.diagnosis.clone());
+                    cur.status = if report.overall_status == "unrecoverable" {
+                        "failed".to_string()
+                    } else {
+                        recovered += 1;
+                        report.overall_status.clone()
+                    };
+                    if let Some(ref sheet) = report.contact_sheet_path {
+                        let preview_fname = format!("repair_{}.jpg", job.id);
+                        let _ = std::fs::create_dir_all(&self.scheduler.previews.preview_dir);
+                        let dst = self.scheduler.previews.preview_dir.join(&preview_fname);
+                        if std::fs::copy(sheet, &dst).is_ok() {
+                            cur.preview_sheet_filename = Some(preview_fname);
+                        }
+                    }
+                    if let Some(ref out_file) = report.output_path {
+                        cur.output_path = Some(out_file.clone());
+                        cur.output_bytes = std::fs::metadata(out_file).ok().map(|m| m.len());
+                    }
+                    cur.report = Some(report);
+                    cur.error = None;
+                }
+                Err(e) => {
+                    cur.status = "failed".to_string();
+                    cur.error = Some(e);
+                }
+            }
+            cur.updated_at = Utc::now().timestamp();
+        }
+        self.scheduler
+            .db
+            .set_workspace_json("ws_tab_repair_items", &repair_map)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(recovered)
+    }
+
+    pub fn export_tab_repair_report(
+        &self,
+        job_id: &str,
+        dest_path: &str,
+        format: &str,
+    ) -> Result<(), String> {
+        let rmap: HashMap<String, TabRepairItemState> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_repair_items")?;
+        let rec = rmap
+            .get(job_id)
+            .ok_or_else(|| "No repair record found for this item.".to_string())?;
+        let report = rec
+            .report
+            .as_ref()
+            .ok_or_else(|| "Run repair before exporting a recovery report.".to_string())?;
+        let content = if format == "json" {
+            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
+        } else {
+            recovery::format_recovery_human(report)
+        };
+        std::fs::write(dest_path, content).map_err(|e| format!("Failed writing report: {e}"))
+    }
+
+    pub fn verify_file_integrity(
+        &self,
+        file_key: &str,
+        full_decode: bool,
+    ) -> Result<IntegrityCheckRecord, String> {
+        let (ff, fp) = self.tool_paths();
+        verify_file_integrity(
+            &self.scheduler.db,
+            ff.as_deref(),
+            fp.as_deref(),
+            file_key,
+            full_decode,
+        )
+    }
+
+    pub fn export_checksum_manifest(
+        &self,
+        dest_path: &str,
+        format: &str,
+        file_keys: Option<&[String]>,
+    ) -> Result<usize, String> {
+        export_checksum_manifest_file(&self.scheduler.db, Path::new(dest_path), format, file_keys)
+    }
+
+    pub fn list_integrity_history(&self, limit: usize) -> Result<Vec<IntegrityCheckRecord>, String> {
+        list_integrity_history(&self.scheduler.db, limit)
+    }
+
+    pub fn create_par2_parity(&self, target_path: &str, redundancy_pct: u32) -> Result<String, String> {
+        create_par2_parity_if_available(Path::new(target_path), redundancy_pct)
+    }
+
+    // =========================================================================
+    // Phase 4: Dedupe/Trash, Organize, Catalog, Intelligence, Tasks & Updates
+    // =========================================================================
+
+    pub fn run_tab_dedupe_scan(
+        &self,
+        queue_id: &str,
+        also_sha256: bool,
+        include_perceptual: bool,
+        min_similarity_pct: Option<f64>,
+    ) -> Result<Vec<TabDedupeGroup>, String> {
+        let threshold_pct = match min_similarity_pct {
+            Some(pct) => set_perceptual_match_threshold(&self.scheduler.db, pct)?,
+            None => get_perceptual_match_threshold(&self.scheduler.db).unwrap_or(88.0),
+        };
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let (ffmpeg_opt, _) = self.tool_paths();
+
+        let mut by_hash: HashMap<String, Vec<JobRecord>> = HashMap::new();
+        let mut cached_perceptual: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+
+        for j in &jobs {
+            let p = Path::new(&j.source_path);
+            if j.source_path.starts_with("mock://") {
+                if let Some(b3) = j.source_fingerprint.as_ref().and_then(|fp| fp.full_blake3.clone()) {
+                    by_hash.entry(b3).or_default().push(j.clone());
+                }
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let fp_opt = capture_file_identity(p).ok();
+            let (size_b, mtime_ns) = fp_opt
+                .as_ref()
+                .map(|f| (f.size_bytes, f.mtime_ns))
+                .unwrap_or((j.input_bytes, 0));
+            let mut b3_val: Option<String> = None;
+            if let Ok(Some((b3, sha_opt, perc_opt))) =
+                self.scheduler.db.get_cached_file_hash(&j.source_path, size_b, mtime_ns)
+            {
+                if !also_sha256 || sha_opt.is_some() {
+                    b3_val = Some(b3);
+                }
+                if let Some(pj) = perc_opt {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<(u64, u64)>>(&pj) {
+                        if !parsed.is_empty() {
+                            cached_perceptual.insert(j.id.clone(), parsed);
+                        }
+                    }
+                }
+            }
+            let final_b3 = if let Some(b) = b3_val {
+                b
+            } else if let Ok((b3, sha_opt)) = compute_file_hashes(p, also_sha256) {
+                let _ = self.scheduler.db.upsert_cached_file_hash(
+                    &j.source_path,
+                    size_b,
+                    mtime_ns,
+                    &b3,
+                    sha_opt.as_deref(),
+                    None,
+                );
+                b3
+            } else {
+                continue;
+            };
+            by_hash.entry(final_b3).or_default().push(j.clone());
+        }
+
+        let mut out_groups: Vec<TabDedupeGroup> = Vec::new();
+        let mut grouped_ids: HashSet<String> = HashSet::new();
+
+        for (hash, mut members) in by_hash {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by(|a, b| a.position.cmp(&b.position));
+            let items = members
+                .iter()
+                .enumerate()
+                .map(|(i, j)| {
+                    grouped_ids.insert(j.id.clone());
+                    make_tab_dedupe_item(j, if i == 0 { "keep" } else { "trash" })
+                })
+                .collect();
+            out_groups.push(TabDedupeGroup {
+                id: format!("dg-exact-{}", &hash[..hash.len().min(12)]),
+                match_type: if also_sha256 {
+                    "Exact Match · BLAKE3 + SHA-256 identical (cached)".to_string()
+                } else {
+                    "Exact Match · Byte-identical (cached)".to_string()
+                },
+                similarity: 100.0,
+                items,
+            });
+        }
+
+        if include_perceptual {
+            let mut sigs: Vec<(JobRecord, Vec<(u64, u64)>)> = Vec::new();
+            for j in jobs
+                .into_iter()
+                .filter(|j| !grouped_ids.contains(&j.id) && !j.source_path.starts_with("mock://") && Path::new(&j.source_path).is_file())
+            {
+                if let Some(cached_sig) = cached_perceptual.remove(&j.id) {
+                    sigs.push((j, cached_sig));
+                    continue;
+                }
+                let p = Path::new(&j.source_path);
+                let mut hashes = Vec::new();
+                if media_shack_core::catalog::classify_media_type(p) == "image" {
+                    if let Ok(img) = image::open(p) {
+                        hashes.push(compute_frame_phash_dhash(&img));
+                    }
+                } else if let Some(ref ff) = ffmpeg_opt {
+                    let dur = j.probe.as_ref().and_then(|pr| pr.format.duration_secs).unwrap_or(10.0).max(1.0);
+                    for frac in [0.15, 0.35, 0.55, 0.75, 0.9] {
+                        let ts = (dur * frac).min((dur - 0.1).max(0.0));
+                        if let Ok(bytes) = self.scheduler.previews.decode_comparison_frame(ff, p, ts, false) {
+                            if let Ok(img) = image::load_from_memory(&bytes) {
+                                hashes.push(compute_frame_phash_dhash(&img));
+                            }
+                        }
+                    }
+                }
+                if !hashes.is_empty() {
+                    if let Ok(fp) = capture_file_identity(p) {
+                        if let Ok(pj) = serde_json::to_string(&hashes) {
+                            let _ = self.scheduler.db.upsert_cached_file_hash(
+                                &j.source_path,
+                                fp.size_bytes,
+                                fp.mtime_ns,
+                                &fp.head_hash,
+                                None,
+                                Some(&pj),
+                            );
+                        }
+                    }
+                    sigs.push((j, hashes));
+                }
+            }
+            let mut used = vec![false; sigs.len()];
+            for i in 0..sigs.len() {
+                if used[i] {
+                    continue;
+                }
+                let mut cluster = vec![sigs[i].0.clone()];
+                let mut best_sim = 0.0f64;
+                for k in (i + 1)..sigs.len() {
+                    if used[k] {
+                        continue;
+                    }
+                    let pairs = sigs[i].1.len().min(sigs[k].1.len());
+                    if pairs == 0 {
+                        continue;
+                    }
+                    let mut total_dist = 0u32;
+                    for idx in 0..pairs {
+                        let d_p = (sigs[i].1[idx].0 ^ sigs[k].1[idx].0).count_ones();
+                        let d_d = (sigs[i].1[idx].1 ^ sigs[k].1[idx].1).count_ones();
+                        total_dist += d_p.min(d_d);
+                    }
+                    let avg_dist = total_dist as f64 / pairs as f64;
+                    let sim = ((64.0 - avg_dist) / 64.0) * 100.0;
+                    if sim >= threshold_pct {
+                        used[k] = true;
+                        cluster.push(sigs[k].0.clone());
+                        best_sim = best_sim.max(sim);
+                    }
+                }
+                if cluster.len() >= 2 {
+                    used[i] = true;
+                    cluster.sort_by(|a, b| b.input_bytes.cmp(&a.input_bytes));
+                    let items = cluster
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, j)| make_tab_dedupe_item(j, if ix == 0 { "keep" } else { "trash" }))
+                        .collect();
+                    out_groups.push(TabDedupeGroup {
+                        id: format!("dg-vis-{}", Uuid::new_v4().simple()),
+                        match_type: format!("Visual Match · {:.1}% similar", best_sim),
+                        similarity: best_sim,
+                        items,
+                    });
+                }
+            }
+        }
+
+        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = self
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_dedupe_groups")?;
+        all_map.insert(queue_id.to_string(), out_groups.clone());
+        self.scheduler
+            .db
+            .set_workspace_json("ws_tab_dedupe_groups", &all_map)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(out_groups)
+    }
+
+    pub fn preview_tab_trash(
+        &self,
+        queue_id: Option<&str>,
+        item_ids: &[String],
+        removal_reason: RemovalReason,
+    ) -> Result<TrashPreviewPlan, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        preview_guarded_trash(&self.scheduler.db, queue_id, item_ids, removal_reason)
+    }
+
+    pub fn execute_tab_trash_plan(&self, plan_id: &str) -> Result<TrashBatchResult, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let res = execute_guarded_trash_plan(&self.scheduler.db, plan_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(res)
+    }
+
+    pub fn tab_get_organize_overview(&self, queue_id: &str) -> Result<TabOrganizeOverview, String> {
+        tab_get_organize_overview_in_db(&self.scheduler.db, queue_id)
+    }
+
+    pub fn tab_extract_watermarks(&self, queue_id: &str) -> Result<usize, String> {
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let (ff_opt, fp_opt) = self.tool_paths();
+        let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        let mut hits = 0usize;
+        for j in jobs {
+            let p = Path::new(&j.source_path);
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
+                if let Ok(recs) = run_ocr_and_watermark_analysis(&self.scheduler.db, &ff, &fk) {
+                    hits += recs.len();
+                }
+            }
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(hits)
+    }
+
+    pub fn tab_suggest_tags(
+        &self,
+        queue_id: &str,
+        auto_index_visual: bool,
+    ) -> Result<Vec<TagSuggestionRecord>, String> {
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let (ff_opt, fp_opt) = self.tool_paths();
+        let mut fkeys = Vec::new();
+        for j in jobs.into_iter().take(120) {
+            let p = Path::new(&j.source_path);
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
+                fkeys.push(fk);
+            }
+        }
+        if fkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+        suggest_tags_from_user_history(
+            &self.scheduler.db,
+            ff_opt.as_deref(),
+            &fkeys,
+            auto_index_visual,
+            5,
+        )
+    }
+
+    pub fn tab_tag_resources(&self, job_ids: &[String], tag_names: &[String]) -> Result<usize, String> {
+        let (_, fp_opt) = self.tool_paths();
+        let mut asset_ids = Vec::new();
+        for jid in job_ids {
+            if let Some(job) = self.scheduler.db.get_job(jid)? {
+                let p = Path::new(&job.source_path);
+                if p.is_file() {
+                    if let Ok((_, aid)) =
+                        ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref())
+                    {
+                        asset_ids.push(aid);
+                    }
+                }
+            }
+        }
+        let clean_tags: Vec<String> = tag_names
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if asset_ids.is_empty() || clean_tags.is_empty() {
+            return Ok(0);
+        }
+        let n = assign_tags_bulk(&self.scheduler.db, &asset_ids, &clean_tags, "manual", 1.0)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(n)
+    }
+
+    pub fn tab_untag_resource(&self, job_id: &str, tag_name: &str) -> Result<(), String> {
+        tab_untag_resource_in_db(&self.scheduler.db, job_id, tag_name)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn tab_run_face_grouping(&self, queue_id: &str) -> Result<usize, String> {
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let (ff_opt, fp_opt) = self.tool_paths();
+        let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        let _ = set_face_grouping_enabled(&self.scheduler.db, true);
+        let mut fkeys = Vec::new();
+        for j in jobs {
+            let p = Path::new(&j.source_path);
+            if p.is_file() {
+                if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
+                    fkeys.push(fk);
+                }
+            }
+        }
+        if fkeys.is_empty() {
+            return Ok(0);
+        }
+        let obs = run_face_grouping_for_files(&self.scheduler.db, &ff, &fkeys)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(obs)
+    }
+
+    pub fn tab_label_face_and_tag(
+        &self,
+        queue_id: &str,
+        group_id: &str,
+        label: &str,
+    ) -> Result<usize, String> {
+        let clean = label.trim().to_string();
+        if clean.is_empty() {
+            return Err("Person name cannot be empty.".to_string());
+        }
+        label_face_group(&self.scheduler.db, group_id, &clean)?;
+        let obs = list_face_observations(&self.scheduler.db, group_id)?;
+        let obs_paths: HashSet<String> = obs.iter().map(|o| o.path.clone()).collect();
+        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let matched_job_ids: Vec<String> = jobs
+            .into_iter()
+            .filter(|j| {
+                obs_paths.contains(&j.source_path)
+                    || obs_paths.contains(&normalize_display_path(Path::new(&j.source_path)))
+            })
+            .map(|j| j.id)
+            .collect();
+        let tag = if clean.contains(':') {
+            clean
+        } else {
+            format!("person:{clean}")
+        };
+        self.tab_tag_resources(&matched_job_ids, &[tag])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tab_move_by_tag(
+        &self,
+        queue_id: &str,
+        tag_name: &str,
+        dest_dir: &str,
+        copy_only: bool,
+        dry_run: bool,
+        preserve_subfolders: bool,
+        collision_policy: &str,
+        plan_id: Option<&str>,
+    ) -> Result<MoveByTagResult, String> {
+        if dry_run {
+            let overview = self.tab_get_organize_overview(queue_id)?;
+            return preview_tab_move_by_tag(
+                &self.scheduler.db,
+                queue_id,
+                tag_name,
+                dest_dir,
+                copy_only,
+                preserve_subfolders,
+                collision_policy,
+                &overview.job_tags,
+            );
+        }
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let pid = plan_id
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Preview plan required before moving/copying files.".to_string())?;
+        let res = execute_tab_move_by_tag_plan(&self.scheduler.db, pid)?;
+        if res.moved_count > 0 || res.retained_count > 0 {
+            self.scheduler.emit_snapshot_changed();
+        }
+        Ok(res)
+    }
+
+    // Catalog, Tags, Collections, Batch Rename/Move, Undo & Metadata Interop
+    pub fn catalog_add_root(&self, path: &str, label: Option<&str>) -> Result<LibraryRoot, String> {
+        add_library_root(
+            &self.scheduler.db,
+            Path::new(path),
+            label,
+            true,
+            Vec::new(),
+            false,
+            1,
+        )
+    }
+
+    pub fn catalog_list_roots(&self) -> Result<Vec<LibraryRoot>, String> {
+        list_library_roots(&self.scheduler.db)
+    }
+
+    pub fn catalog_remove_root(&self, root_id: &str, remove_entries: bool) -> Result<(), String> {
+        remove_library_root(&self.scheduler.db, root_id, remove_entries)
+    }
+
+    pub fn catalog_scan_root(&self, root_id: &str) -> Result<TaskRecord, String> {
+        let task = self.task_manager.enqueue_task(
+            "scan_library_root",
+            "scan",
+            vec![root_id.to_string()],
+            2,
+            "disk_io",
+            serde_json::json!({ "root_id": root_id }),
+        )?;
+        let (cancel, pause) = self.task_manager.register_control_flags(&task.id);
+        let db = self.scheduler.db.clone();
+        let tm = self.task_manager.clone();
+        let (_, ffprobe_opt) = self.tool_paths();
+        let rid = root_id.to_string();
+        let tid = task.id.clone();
+        let sched = self.scheduler.clone();
+        std::thread::spawn(move || {
+            let _ = tm.update_task_progress(&tid, "running", 5.0, Some("Scanning filesystem…"), None);
+            match scan_library_root(&db, &rid, ffprobe_opt.as_deref(), None, &cancel, Some(&pause)) {
+                Ok(rep) => {
+                    let summary = format!(
+                        "{} files ({} added, {} moved)",
+                        rep.discovered_files, rep.added_files, rep.moved_or_renamed_files
+                    );
+                    let st = if rep.canceled { "canceled" } else { "completed" };
+                    let _ = tm.update_task_progress(&tid, st, 100.0, Some(&summary), None);
+                    sched.emit_snapshot_changed();
+                }
+                Err(e) => {
+                    let _ = tm.update_task_progress(&tid, "failed", 0.0, None, Some(&e));
+                }
+            }
+        });
+        Ok(task)
+    }
+
+    pub fn catalog_refresh_volumes(&self) -> Result<Vec<VolumeRecord>, String> {
+        refresh_catalog_volumes(&self.scheduler.db)
+    }
+
+    pub fn catalog_query(&self, filter: &CatalogFilter) -> Result<CatalogPage, String> {
+        query_catalog(&self.scheduler.db, filter)
+    }
+
+    pub fn catalog_get_asset_detail(&self, file_key: &str) -> Result<AssetDetail, String> {
+        get_asset_detail(&self.scheduler.db, file_key)
+    }
+
+    pub fn catalog_get_stats(&self) -> Result<CatalogStats, String> {
+        get_catalog_stats(&self.scheduler.db)
+    }
+
+    pub fn catalog_update_asset_metadata(
+        &self,
+        asset_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        creator: Option<&str>,
+        recorded_at: Option<&str>,
+    ) -> Result<(), String> {
+        update_asset_metadata_fields(&self.scheduler.db, asset_id, title, description, creator, recorded_at)
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<TagRecord>, String> {
+        list_tags(&self.scheduler.db)
+    }
+
+    pub fn add_tag_alias(&self, tag_id: &str, alias: &str) -> Result<(), String> {
+        add_tag_alias(&self.scheduler.db, tag_id, alias)
+    }
+
+    pub fn merge_tags(&self, source_tag_id: &str, target_tag_id: &str) -> Result<usize, String> {
+        merge_tags(&self.scheduler.db, source_tag_id, target_tag_id)
+    }
+
+    pub fn assign_tags_bulk(&self, asset_ids: &[String], tags: &[String]) -> Result<usize, String> {
+        assign_tags_bulk(&self.scheduler.db, asset_ids, tags, "manual", 1.0)
+    }
+
+    pub fn collections_list(&self) -> Result<Vec<CollectionRecord>, String> {
+        list_collections(&self.scheduler.db)
+    }
+
+    pub fn collections_save(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        description: Option<&str>,
+        filter: &CatalogFilter,
+    ) -> Result<CollectionRecord, String> {
+        save_collection(&self.scheduler.db, id, name, description, filter)
+    }
+
+    pub fn collections_delete(&self, id: &str) -> Result<(), String> {
+        delete_collection(&self.scheduler.db, id)
+    }
+
+    pub fn collections_evaluate(&self, id: &str) -> Result<CatalogPage, String> {
+        evaluate_collection(&self.scheduler.db, id)
+    }
+
+    pub fn organize_preview_rename(
+        &self,
+        file_keys: &[String],
+        opts: &RenameOptions,
+    ) -> Result<FileOpPreviewResult, String> {
+        preview_batch_rename(&self.scheduler.db, file_keys, opts)
+    }
+
+    pub fn organize_preview_move_copy(
+        &self,
+        file_keys: &[String],
+        dest_root: &str,
+        folder_template: Option<&str>,
+        is_copy: bool,
+    ) -> Result<FileOpPreviewResult, String> {
+        preview_batch_move_or_copy(
+            &self.scheduler.db,
+            file_keys,
+            Path::new(dest_root),
+            folder_template,
+            is_copy,
+            None,
+        )
+    }
+
+    pub fn organize_execute_batch(&self, plan_id: &str, summary: &str) -> Result<BatchOpExecResult, String> {
+        execute_batch_plan_by_id(&self.scheduler.db, plan_id, summary)
+    }
+
+    pub fn organize_list_history(&self) -> Result<Vec<OperationHistoryRecord>, String> {
+        list_operation_history(&self.scheduler.db)
+    }
+
+    pub fn organize_undo(&self, operation_id: &str) -> Result<BatchOpExecResult, String> {
+        undo_operation(&self.scheduler.db, operation_id)
+    }
+
+    pub fn duplicates_run_scan(
+        &self,
+        also_sha256: bool,
+        include_perceptual: bool,
+    ) -> Result<DuplicateScanSummary, String> {
+        let (ff, _) = self.tool_paths();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_full_duplicate_scan_with_progress(
+            &self.scheduler.db,
+            ff.as_deref(),
+            also_sha256,
+            include_perceptual,
+            &cancel,
+            None,
+        )
+    }
+
+    pub fn duplicates_list_groups(
+        &self,
+        match_kind: Option<&str>,
+    ) -> Result<Vec<DuplicateGroup>, String> {
+        list_duplicate_groups(&self.scheduler.db, match_kind)
+    }
+
+    pub fn duplicates_dismiss_edge(&self, edge_id: &str) -> Result<(), String> {
+        dismiss_similarity_edge(&self.scheduler.db, edge_id)
+    }
+
+    pub fn duplicates_merge_tags(
+        &self,
+        from_asset_ids: &[String],
+        into_asset_id: &str,
+    ) -> Result<usize, String> {
+        merge_tags_from_copies(&self.scheduler.db, from_asset_ids, into_asset_id)
+    }
+
+    pub fn metadata_sync_os_tags(
+        &self,
+        file_keys: &[String],
+        mode: &str,
+    ) -> Result<Vec<MetadataSyncReport>, String> {
+        let mut out = Vec::with_capacity(file_keys.len());
+        for fk in file_keys {
+            out.push(sync_os_tags_for_file(
+                &self.scheduler.db,
+                fk,
+                mode,
+                ConflictPolicy::Merge,
+            )?);
+        }
+        Ok(out)
+    }
+
+    pub fn metadata_export_sidecars(&self, file_keys: &[String]) -> Result<usize, String> {
+        let mut count = 0usize;
+        for fk in file_keys {
+            if export_sidecars_for_file(&self.scheduler.db, fk, true, true).is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn transcode_enqueue_from_catalog(
+        &self,
+        queue_id: &str,
+        file_keys: &[String],
+    ) -> Result<usize, String> {
+        let q = self
+            .scheduler
+            .db
+            .get_queue(queue_id)?
+            .ok_or_else(|| "Target transcode queue not found.".to_string())?;
+        let entries = load_entries_by_file_keys(&self.scheduler.db, file_keys)?;
+        let map: HashMap<String, _> = entries
+            .into_iter()
+            .map(|e| (e.file_key.clone(), e))
+            .collect();
+        let (_, ffprobe_opt) = self.tool_paths();
+        let mut reserved: HashSet<String> = self
+            .scheduler
+            .db
+            .list_all_jobs()?
+            .into_iter()
+            .map(|j| j.destination_path.to_ascii_lowercase())
+            .collect();
+        let mut pos = self.scheduler.db.next_job_position(queue_id)?;
+        let batch_id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let mut added = 0usize;
+        for fk in file_keys {
+            let Some(entry) = map.get(fk) else {
+                continue;
+            };
+            if !entry.is_online || entry.media_type != "video" {
+                continue;
+            }
+            let src_p = Path::new(&entry.path);
+            let dest_root = q
+                .destination_root
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| src_p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+            let rel = PathBuf::from(&entry.filename);
+            let dest = resolve_destination_path_with_config(
+                src_p,
+                &rel,
+                &dest_root,
+                &q.recipe,
+                &q.output_config,
+                &mut reserved,
+            )?;
+            let dest_vol = dest
+                .parent()
+                .and_then(|p| disk_space_for_path(p).ok())
+                .map(|v| v.volume_id);
+            let (probe, plan, status, err_msg) = match ffprobe_opt.as_deref() {
+                Some(fp) => match probe_file(fp, src_p) {
+                    Ok(pr) => {
+                        let pl = build_track_plan(src_p, &pr, &q.recipe, &CompatOverrides::default());
+                        let st = if pl.is_ready {
+                            JobStatus::Listed
+                        } else {
+                            JobStatus::NeedsAttention
+                        };
+                        (Some(pr), Some(pl), st, None)
+                    }
+                    Err(e) => (None, None, JobStatus::NeedsAttention, Some(e)),
+                },
+                None => (None, None, JobStatus::Listed, None),
+            };
+            let job = JobRecord {
+                id: Uuid::new_v4().to_string(),
+                queue_id: queue_id.to_string(),
+                batch_id: batch_id.clone(),
+                position: pos,
+                source_path: entry.path.clone(),
+                source_rel_path: entry.filename.clone(),
+                source_root: Some(entry.parent_dir.clone()),
+                source_fingerprint: capture_file_identity(src_p).ok(),
+                destination_path: dest.to_string_lossy().to_string(),
+                dest_volume_id: dest_vol,
+                output_mode: q.output_config.mode,
+                replace_behavior: q.output_config.replace_behavior,
+                staged_path: None,
+                staged_bytes: None,
+                recipe: q.recipe.clone(),
+                compat_overrides: CompatOverrides::default(),
+                status,
+                status_reason: None,
+                probe,
+                plan,
+                input_bytes: entry.size_bytes,
+                output_bytes: None,
+                output_fingerprint: None,
+                error_stage: if err_msg.is_some() {
+                    Some("probe".to_string())
+                } else {
+                    None
+                },
+                error_message: err_msg,
+                diagnostics: None,
+                cleanup_policy: q.cleanup_policy,
+                cleanup_outcome: CleanupOutcome::None,
+                cleanup_error: None,
+                consent_id: None,
+                full_decode_verified: false,
+                min_savings_enabled: q.min_savings_enabled,
+                min_savings_pct: q.min_savings_pct,
+                min_savings_mb: q.min_savings_mb,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: None,
+                created_at: now,
+                updated_at: now,
+                completed_at: None,
+            };
+            self.scheduler.db.upsert_job(&job)?;
+            pos += 1;
+            added += 1;
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(added)
+    }
+
+    // OCR, Vision, Semantic, Faces, Black/Frozen, LLM
+    pub fn ocr_list_detections(&self, review_status: Option<&str>) -> Result<Vec<OcrDetectionRecord>, String> {
+        list_ocr_detections(&self.scheduler.db, review_status)
+    }
+
+    pub fn ocr_review_batch(
+        &self,
+        detection_ids: &[String],
+        approve: bool,
+        tag_prefix: Option<&str>,
+    ) -> Result<usize, String> {
+        review_ocr_detections_batch(&self.scheduler.db, detection_ids, approve, tag_prefix)
+    }
+
+    pub fn ocr_list_creator_aliases(&self) -> Result<HashMap<String, String>, String> {
+        get_creator_aliases(&self.scheduler.db)
+    }
+
+    pub fn ocr_save_creator_alias(&self, alias: &str, canonical: &str) -> Result<(), String> {
+        save_creator_alias(&self.scheduler.db, alias, canonical)
+    }
+
+    pub fn vision_get_engine_status(&self) -> Result<VisionEngineStatus, String> {
+        get_vision_engine_status(&self.scheduler.db)
+    }
+
+    pub fn vision_set_engine_mode(&self, mode: &str) -> Result<VisionEngineStatus, String> {
+        set_vision_engine_mode(&self.scheduler.db, mode)
+    }
+
+    pub fn vision_download_model(&self) -> Result<VisionEngineStatus, String> {
+        download_vision_model(&self.scheduler.db)
+    }
+
+    pub fn semantic_index_files(&self, file_keys: &[String]) -> Result<usize, String> {
+        let (ff, _) = self.tool_paths();
+        let ff = ff.ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        let mut total = 0usize;
+        for fk in file_keys {
+            if let Ok(n) = index_semantic_embeddings(&self.scheduler.db, &ff, fk) {
+                total += n;
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn semantic_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SemanticSearchHit>, String> {
+        semantic_media_search(&self.scheduler.db, query, None, limit)
+    }
+
+    pub fn dismiss_tag_suggestion(&self, asset_id: &str, tag_name: &str) -> Result<(), String> {
+        dismiss_tag_suggestion(&self.scheduler.db, asset_id, tag_name)
+    }
+
+    pub fn faces_get_engine_status(&self) -> Result<FaceEngineStatus, String> {
+        get_face_engine_status(&self.scheduler.db)
+    }
+
+    pub fn faces_set_engine_mode(&self, mode: &str) -> Result<FaceEngineStatus, String> {
+        set_face_engine_mode(&self.scheduler.db, mode)
+    }
+
+    pub fn faces_download_models(&self) -> Result<FaceEngineStatus, String> {
+        download_face_models(&self.scheduler.db, None)
+    }
+
+    pub fn faces_list_groups(&self) -> Result<Vec<FaceGroupRecord>, String> {
+        list_face_groups(&self.scheduler.db)
+    }
+
+    pub fn faces_merge_groups(&self, source_id: &str, target_id: &str) -> Result<(), String> {
+        merge_face_groups(&self.scheduler.db, source_id, target_id)
+    }
+
+    pub fn faces_purge_all_biometrics(&self) -> Result<usize, String> {
+        purge_all_biometric_data(&self.scheduler.db)
+    }
+
+    pub fn analyze_black_frozen(&self, file_key: &str) -> Result<BlackFrozenReport, String> {
+        let (ff, _) = self.tool_paths();
+        let ff = ff.ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        detect_black_and_frozen_frames(&self.scheduler.db, &ff, file_key)
+    }
+
+    pub fn llm_get_config(&self) -> Result<LlmConfig, String> {
+        get_llm_config(&self.scheduler.db)
+    }
+
+    pub fn llm_save_config(&self, cfg: &LlmConfig) -> Result<(), String> {
+        save_llm_config(&self.scheduler.db, cfg)
+    }
+
+    pub fn llm_propose_organization(
+        &self,
+        instruction: &str,
+        file_keys: &[String],
+    ) -> Result<LlmOrganizationProposal, String> {
+        generate_llm_organization_proposal(&self.scheduler.db, instruction, file_keys)
+    }
+
+    // Tasks, Budgets, Cache & Updates
+    pub fn tasks_list(&self) -> Result<Vec<TaskRecord>, String> {
+        self.task_manager.list_tasks()
+    }
+
+    pub fn tasks_pause(&self, task_id: &str) -> Result<(), String> {
+        self.task_manager.pause_task(task_id)
+    }
+
+    pub fn tasks_resume(&self, task_id: &str) -> Result<(), String> {
+        self.task_manager.resume_task(task_id)
+    }
+
+    pub fn tasks_cancel(&self, task_id: &str) -> Result<(), String> {
+        self.task_manager.cancel_task(task_id)
+    }
+
+    pub fn tasks_set_priority(&self, task_id: &str, priority: i32) -> Result<(), String> {
+        self.task_manager.set_task_priority(task_id, priority)
+    }
+
+    pub fn tasks_get_budgets(&self) -> Result<ResourceBudgets, String> {
+        self.task_manager.get_budgets()
+    }
+
+    pub fn tasks_save_budgets(&self, budgets: ResourceBudgets) -> Result<ResourceBudgets, String> {
+        self.task_manager.save_budgets(budgets)
+    }
+
+    pub fn cache_get_stats(&self) -> Result<CacheStats, String> {
+        get_cache_stats(&self.scheduler.db)
+    }
+
+    pub fn cache_evict(&self, max_bytes: u64) -> Result<u64, String> {
+        evict_cache_to_budget(&self.scheduler.db, max_bytes)
+    }
+
+    pub fn cache_clear(&self) -> Result<u64, String> {
+        clear_analysis_cache(&self.scheduler.db)
+    }
+
+    pub fn check_for_updates(&self) -> Result<UpdateCheckResult, String> {
+        check_latest_release()
+    }
+
+    pub fn download_and_install_update(
+        &self,
+        download_url: &str,
+        asset_name: &str,
+    ) -> Result<String, String> {
+        let res = prepare_and_launch_self_update(&self.app_data_dir, download_url, asset_name, |_| {})?;
+        Ok(res.message)
+    }
+}
+
+fn make_tab_dedupe_item(j: &JobRecord, role: &str) -> TabDedupeItem {
+    let vid = j
+        .probe
+        .as_ref()
+        .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video"));
+    let res = vid
+        .and_then(|v| Some(format!("{}×{}", v.width?, v.height?)))
+        .unwrap_or_else(|| "—".to_string());
+    let codec = vid
+        .map(|v| v.codec_name.to_uppercase())
+        .unwrap_or_else(|| "VIDEO".to_string());
+    let dur = j
+        .probe
+        .as_ref()
+        .and_then(|p| p.format.duration_secs)
+        .unwrap_or(0.0);
+    let mbps = j
+        .probe
+        .as_ref()
+        .and_then(|p| p.format.bit_rate)
+        .map(|b| b as f64 / 1_000_000.0)
+        .unwrap_or_else(|| {
+            if dur > 0.0 {
+                (j.input_bytes as f64 * 8.0) / (dur * 1_000_000.0)
+            } else {
+                0.0
+            }
+        });
+    TabDedupeItem {
+        job_id: j.id.clone(),
+        path: j.source_path.clone(),
+        name: Path::new(&j.source_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| j.source_rel_path.clone()),
+        rel_path: j.source_rel_path.clone(),
+        input_bytes: j.input_bytes,
+        resolution: res,
+        bitrate_mbps: (mbps * 10.0).round() / 10.0,
+        codec,
+        duration_secs: dur,
+        role: role.to_string(),
+        trashed: false,
+    }
+}
