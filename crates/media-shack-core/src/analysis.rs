@@ -167,7 +167,8 @@ pub fn extract_sampled_frames(
 ) -> Result<Vec<SampledFrame>, String> {
     let sampling_key = serde_json::to_string(mode).unwrap_or_else(|_| "default".to_string());
     let algo_key = sampling_algo_key(mode);
-    {
+    let cache_enabled = crate::cache::get_cache_preferences(db).analysis_frames;
+    if cache_enabled {
         let conn = db.lock_conn()?;
         let cached: Option<String> = conn
             .query_row(
@@ -230,7 +231,9 @@ pub fn extract_sampled_frames(
             timestamp_secs: 0.0,
             path: out_png.to_string_lossy().to_string(),
         }];
-        save_sampled_frames_cache(db, file_key, &algo_key, &sampling_key, &frames)?;
+        if cache_enabled {
+            save_sampled_frames_cache(db, file_key, &algo_key, &sampling_key, &frames)?;
+        }
         return Ok(frames);
     }
 
@@ -439,7 +442,9 @@ pub fn extract_sampled_frames(
         }
     }
 
-    save_sampled_frames_cache(db, file_key, &algo_key, &sampling_key, &frames)?;
+    if cache_enabled {
+        save_sampled_frames_cache(db, file_key, &algo_key, &sampling_key, &frames)?;
+    }
     Ok(frames)
 }
 

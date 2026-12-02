@@ -1,7 +1,7 @@
 [package]
 name = "media-shack-gpui"
-version = "0.4.0-alpha.1"
-description = "Media Shack (Alpha GPUI) — native GPU-accelerated local video archiving, triage, and repair desktop app"
+version = "0.3.94"
+description = "Media Shack (GPUI) — native GPU-accelerated local video archiving, triage, and repair desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"
 rust-version = "1.92"

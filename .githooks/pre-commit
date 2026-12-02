@@ -43,6 +43,11 @@ if command -v cargo >/dev/null 2>&1; then
       cargo clippy --release --all-targets -- -D unused-imports -D unreachable-code -D unused-mut
     fi
   )
+  echo "[lint] Checking media-shack-gpui..."
+  cargo check -p media-shack-gpui --all-targets
+  if cargo clippy --version >/dev/null 2>&1; then
+    cargo clippy -p media-shack-gpui --all-targets -- -D dead_code -D unused-imports -D unreachable-code -D unused-mut
+  fi
 else
   echo "[lint] cargo not installed locally; skipping Rust lint (CI will enforce)."
 fi

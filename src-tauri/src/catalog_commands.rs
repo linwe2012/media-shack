@@ -13,7 +13,7 @@ use crate::duplicates::{
     run_full_duplicate_scan_with_progress, DuplicateGroup, DuplicateProgressCb,
 };
 use crate::integrity::{
-    create_par2_parity_if_available, discover_par2, export_checksum_manifest_file,
+    create_par2_parity_if_available, export_checksum_manifest_file,
     list_integrity_history, verify_file_integrity, IntegrityCheckRecord,
 };
 use crate::intelligence::{
@@ -661,16 +661,8 @@ pub fn metadata_import_sidecar(
 }
 
 #[tauri::command]
-pub fn metadata_check_tools(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let et_setting: Option<String> = state.scheduler.db.get_setting("exiftool_path").ok().flatten();
-    let et = discover_exiftool(et_setting.as_deref());
-    let par2 = discover_par2();
-    let ml_worker = crate::intelligence::discover_ml_worker();
-    Ok(serde_json::json!({
-        "exiftool_path": et.map(|p| p.to_string_lossy().to_string()),
-        "par2_path": par2.map(|p| p.to_string_lossy().to_string()),
-        "ml_worker_path": ml_worker.map(|p| p.to_string_lossy().to_string()),
-    }))
+pub fn metadata_check_tools(state: State<'_, AppState>) -> Result<crate::tools::OptionalToolsInfo, String> {
+    Ok(crate::tools::discover_optional_tools(&state.scheduler.db))
 }
 
 // ============================================================================
@@ -991,6 +983,54 @@ pub fn cache_evict(state: State<'_, AppState>, max_bytes: u64) -> Result<u64, St
 #[tauri::command]
 pub fn cache_clear(state: State<'_, AppState>) -> Result<u64, String> {
     clear_analysis_cache(&state.scheduler.db)
+}
+
+#[tauri::command]
+pub async fn cache_get_overview(
+    state: State<'_, AppState>,
+) -> Result<crate::cache::CacheOverview, String> {
+    let db = state.scheduler.db.clone();
+    tokio::task::spawn_blocking(move || crate::cache::get_cache_overview(&db))
+        .await
+        .map_err(|e| format!("cache_get_overview task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn cache_save_preferences(
+    state: State<'_, AppState>,
+    preferences: crate::cache::CachePreferences,
+) -> Result<crate::cache::CacheOverview, String> {
+    crate::cache::save_cache_preferences(&state.scheduler.db, &preferences)?;
+    crate::cache::get_cache_overview(&state.scheduler.db)
+}
+
+#[tauri::command]
+pub async fn cache_clear_category(
+    state: State<'_, AppState>,
+    category_id: String,
+) -> Result<crate::cache::CacheClearResult, String> {
+    let db = state.scheduler.db.clone();
+    let sched = state.scheduler.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cache::clear_cache_category(&db, &category_id)
+    })
+    .await
+    .map_err(|e| format!("cache_clear_category task failed: {e}"))??;
+    sched.emit_snapshot_changed();
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn cache_clear_all(
+    state: State<'_, AppState>,
+) -> Result<crate::cache::CacheClearResult, String> {
+    let db = state.scheduler.db.clone();
+    let sched = state.scheduler.clone();
+    let res = tokio::task::spawn_blocking(move || crate::cache::clear_all_caches(&db))
+        .await
+        .map_err(|e| format!("cache_clear_all task failed: {e}"))??;
+    sched.emit_snapshot_changed();
+    Ok(res)
 }
 
 // ============================================================================

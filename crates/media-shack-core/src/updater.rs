@@ -177,6 +177,7 @@ fn asset_suffix_candidates() -> &'static [&'static str] {
     }
 }
 
+#[cfg(test)]
 fn select_matching_asset_with_suffixes<'a>(
     assets: &'a [GhAsset],
     suffixes: &[&str],
@@ -192,17 +193,78 @@ fn select_matching_asset_with_suffixes<'a>(
     None
 }
 
-fn select_matching_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
-    select_matching_asset_with_suffixes(assets, asset_suffix_candidates())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTargetProduct {
+    Tauri,
+    Gpui,
+}
+
+fn select_matching_asset_for_product<'a>(
+    assets: &'a [GhAsset],
+    product: UpdateTargetProduct,
+) -> Option<&'a GhAsset> {
+    match product {
+        UpdateTargetProduct::Tauri => {
+            let non_gpui: Vec<&GhAsset> = assets
+                .iter()
+                .filter(|a| !a.name.to_ascii_lowercase().contains("gpui"))
+                .collect();
+            for suffix in asset_suffix_candidates() {
+                if let Some(found) = non_gpui
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(suffix))
+                {
+                    return Some(*found);
+                }
+            }
+            None
+        }
+        UpdateTargetProduct::Gpui => {
+            let gpui_assets: Vec<&GhAsset> = assets
+                .iter()
+                .filter(|a| a.name.to_ascii_lowercase().contains("gpui"))
+                .collect();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let suffixes: &[&str] = &["macos-arm64.zip", "aarch64.dmg", "arm64.dmg", ".zip"];
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            let suffixes: &[&str] = &["macos-x64.zip", "x64.dmg", "x86_64.dmg", ".zip"];
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            let suffixes: &[&str] = &["windows-x64.zip", "x64.zip", ".exe"];
+            #[cfg(not(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "macos", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
+            )))]
+            let suffixes: &[&str] = &[];
+
+            for suffix in suffixes {
+                if let Some(found) = gpui_assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(suffix))
+                {
+                    return Some(*found);
+                }
+            }
+            None
+        }
+    }
 }
 
 /// Query GitHub Releases for the latest published release and compare against `CARGO_PKG_VERSION`.
 pub fn check_latest_release() -> Result<UpdateCheckResult, String> {
-    check_latest_release_for_version(env!("CARGO_PKG_VERSION"))
+    check_latest_release_for_product(env!("CARGO_PKG_VERSION"), UpdateTargetProduct::Tauri)
 }
 
 /// Query GitHub Releases for the latest published release and compare against an explicit `current_version`.
 pub fn check_latest_release_for_version(current_version: &str) -> Result<UpdateCheckResult, String> {
+    check_latest_release_for_product(current_version, UpdateTargetProduct::Tauri)
+}
+
+/// Query GitHub Releases for a specific frontend product (`Tauri` vs `Gpui`) and version.
+pub fn check_latest_release_for_product(
+    current_version: &str,
+    product: UpdateTargetProduct,
+) -> Result<UpdateCheckResult, String> {
     let current = current_version.to_string();
     let user_agent = format!("media-shack/{current}");
     let resp = ureq::get(GITHUB_REPO_API_LATEST)
@@ -237,7 +299,7 @@ pub fn check_latest_release_for_version(current_version: &str) -> Result<UpdateC
 
     let latest_version = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
     let update_available = is_newer_version(&rel.tag_name, &current);
-    let matched = select_matching_asset(&rel.assets);
+    let matched = select_matching_asset_for_product(&rel.assets, product);
 
     Ok(UpdateCheckResult {
         current_version: current,

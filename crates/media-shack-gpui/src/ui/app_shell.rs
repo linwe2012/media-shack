@@ -54,15 +54,6 @@ enum CodecFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BitrateFilter {
-    Any,
-    Gte10,
-    Gte20,
-    Gte30,
-    Lt8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExploreFilter {
     All,
     Unreviewed,
@@ -180,7 +171,6 @@ pub struct MediaShackApp {
     dur_lt: bool,
     cached_codec_counts: (usize, usize, usize, usize),
     cached_status_counts: (usize, usize, usize, usize, usize, usize),
-    bitrate_filter: BitrateFilter,
     explore_filter: ExploreFilter,
     sort_by: SortBy,
     forward_menu_open: bool,
@@ -188,6 +178,8 @@ pub struct MediaShackApp {
     ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
     ocr_downloading: bool,
     ocr_download_error: Option<String>,
+    cache_overview: Option<crate::cache::CacheOverview>,
+    cache_busy: bool,
     reloading_ffprobe_tab: bool,
     mpv_status: MpvStatus,
     pub(super) mpv_player: Option<MpvPlayer>,
@@ -209,6 +201,7 @@ pub struct MediaShackApp {
     pub(super) status_message: Option<String>,
     pub(super) status_is_error: bool,
     confirm_close_tab_id: Option<String>,
+    pub(super) confirm_quit_open: bool,
     // Phase 1–4 feature parity state
     pub(super) palette_open: bool,
     pub(super) palette_input: Entity<InputState>,
@@ -257,6 +250,7 @@ impl MediaShackApp {
         Palette::apply_window_appearance(window, cx);
         let optional_tools = backend.detect_optional_tools();
         let ocr_engine = backend.get_ocr_engine_status().ok();
+        let cache_overview = backend.get_cache_overview().ok();
         let initial_meta = backend.ui_meta_snapshot().ok();
         let initial_crf = initial_meta
             .as_ref()
@@ -586,7 +580,6 @@ impl MediaShackApp {
             dur_lt: false,
             cached_codec_counts: (0, 0, 0, 0),
             cached_status_counts: (0, 0, 0, 0, 0, 0),
-            bitrate_filter: BitrateFilter::Any,
             explore_filter: ExploreFilter::All,
             sort_by: SortBy::Order,
             forward_menu_open: false,
@@ -594,6 +587,8 @@ impl MediaShackApp {
             ocr_engine,
             ocr_downloading: false,
             ocr_download_error: None,
+            cache_overview,
+            cache_busy: false,
             reloading_ffprobe_tab: false,
             mpv_status,
             mpv_player,
@@ -615,6 +610,7 @@ impl MediaShackApp {
             status_message: None,
             status_is_error: false,
             confirm_close_tab_id: None,
+            confirm_quit_open: false,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
@@ -657,6 +653,20 @@ impl MediaShackApp {
         }
         app.rebuild_filtered_cache();
         app
+    }
+
+    pub fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.confirm_quit_open {
+            return true;
+        }
+        let busy = self.backend.check_close_status().unwrap_or(false);
+        if busy {
+            self.confirm_quit_open = true;
+            cx.notify();
+            false
+        } else {
+            true
+        }
     }
 
     pub(super) fn load_persisted_ui_filters(&mut self) {
@@ -1817,7 +1827,6 @@ impl MediaShackApp {
         self.bitrate_mbps = 0.0;
         self.bitrate_lt = false;
         self.bitrate_input_text.clear();
-        self.bitrate_filter = BitrateFilter::Any;
         self.res_height = 0;
         self.res_lt = false;
         self.res_input_text.clear();
@@ -2178,142 +2187,6 @@ impl MediaShackApp {
             })
     }
 
-    fn prompt_add_files(&mut self, cx: &mut Context<Self>) {
-        if cfg!(debug_assertions) && !self.ui_settings.allow_external_files {
-            self.set_error(
-                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.",
-            );
-            cx.notify();
-            return;
-        }
-        let qid = self.active_queue_id();
-        if qid.is_empty() {
-            return;
-        }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Select Videos to Load".into()),
-        });
-        let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let _ = this.update(cx, |app, cx| {
-                app.set_status(format!(
-                    "Scanning & probing {} selected file(s)…",
-                    paths.len()
-                ));
-                cx.notify();
-            });
-            let qid_bg = qid.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let report = backend.import_real_paths_to_tab(&qid_bg, &paths)?;
-                    let meta = backend.ui_meta_snapshot()?;
-                    let rows = backend.load_tab_rows(&qid_bg)?;
-                    Ok::<_, String>((report, meta, rows))
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                match res {
-                    Ok((report, meta, rows)) => {
-                        app.active_progress = meta.active_progress.clone();
-                        app.meta = Some(meta);
-                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                        app.last_from_cache = false;
-                        app.rebuild_filtered_cache();
-                        app.set_status(format!(
-                            "Loaded +{} real video(s) ({} probed, {} already in tab) in {:.0} ms.",
-                            format_thousands(report.added),
-                            format_thousands(report.probed),
-                            report.skipped_existing,
-                            report.elapsed_ms
-                        ));
-                    }
-                    Err(err) => app.set_error(err),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn prompt_add_folder(&mut self, cx: &mut Context<Self>) {
-        if cfg!(debug_assertions) && !self.ui_settings.allow_external_files {
-            self.set_error(
-                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.",
-            );
-            cx.notify();
-            return;
-        }
-        let qid = self.active_queue_id();
-        if qid.is_empty() {
-            return;
-        }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select Video Folder to Scan".into()),
-        });
-        let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let folder_label = paths[0].to_string_lossy().to_string();
-            let _ = this.update(cx, |app, cx| {
-                app.set_status(format!(
-                    "Scanning folder {folder_label} (read-only)…"
-                ));
-                cx.notify();
-            });
-            let qid_bg = qid.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let report = backend.import_real_paths_to_tab(&qid_bg, &paths)?;
-                    let meta = backend.ui_meta_snapshot()?;
-                    let rows = backend.load_tab_rows(&qid_bg)?;
-                    Ok::<_, String>((report, meta, rows))
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                match res {
-                    Ok((report, meta, rows)) => {
-                        app.active_progress = meta.active_progress.clone();
-                        app.meta = Some(meta);
-                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                        app.last_from_cache = false;
-                        app.rebuild_filtered_cache();
-                        app.set_status(format!(
-                            "Scanned {} ({} dirs) in {:.0} ms · +{} real video(s) ({} probed, {} skipped).",
-                            report.source_label,
-                            report.scanned_dirs,
-                            report.elapsed_ms,
-                            format_thousands(report.added),
-                            format_thousands(report.probed),
-                            report.skipped_existing
-                        ));
-                    }
-                    Err(err) => app.set_error(err),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab().cloned();
         let active_mode = active_tab
@@ -2462,81 +2335,83 @@ impl MediaShackApp {
                                     .child("Folder"),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("btn-load-100k")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(9.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .bg(Palette::surface_elevated())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .text_xs()
-                            .text_color(Palette::text())
-                            .hover(|s| s.border_color(Palette::accent_border()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.is_generating_stress {
-                                    return;
-                                }
-                                this.is_generating_stress = true;
-                                this.status_message = Some(
-                                    "Generating 100,000 synthetic videos in isolated mock DB…"
-                                        .to_string(),
-                                );
-                                cx.notify();
-                                let backend = this.backend.clone();
-                                cx.spawn(async move |this, cx| {
-                                    let started = Instant::now();
-                                    let res = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            let tab = backend.create_mock_stress_tab(100_000, true)?;
-                                            let meta = backend.ui_meta_snapshot()?;
-                                            let t_load = Instant::now();
-                                            let rows = backend.load_tab_rows(&tab.id)?;
-                                            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                                            Ok::<_, String>((tab.id, meta, rows, load_ms))
-                                        })
-                                        .await;
-                                    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                                    let _ = this.update(cx, |app, cx| {
-                                        app.is_generating_stress = false;
-                                        match res {
-                                            Ok((qid, meta, rows, load_ms)) => {
-                                                app.active_progress = meta.active_progress.clone();
-                                                app.meta = Some(meta);
-                                                app.tab_rows_cache.insert(qid, Arc::new(rows));
-                                                app.last_load_ms = load_ms;
-                                                app.last_from_cache = false;
-                                                app.selected_ids.clear();
-                                                app.selected_job_id = None;
-                                                app.selected_job_index = None;
-                                                app.rebuild_filtered_cache();
-                                                app.status_message = Some(format!(
-                                                    "Generated 100k videos in {:.0} ms · scalar read: {:.1} ms · filter: {:.1} ms (cached in RAM).",
-                                                    total_ms, load_ms, app.last_filter_ms
-                                                ));
+                    .when(cfg!(debug_assertions), |el| {
+                        el.child(
+                            div()
+                                .id("btn-load-100k")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::text())
+                                .hover(|s| s.border_color(Palette::accent_border()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.is_generating_stress {
+                                        return;
+                                    }
+                                    this.is_generating_stress = true;
+                                    this.status_message = Some(
+                                        "Generating 100,000 synthetic videos in isolated mock DB…"
+                                            .to_string(),
+                                    );
+                                    cx.notify();
+                                    let backend = this.backend.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let started = Instant::now();
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let tab = backend.create_mock_stress_tab(100_000, true)?;
+                                                let meta = backend.ui_meta_snapshot()?;
+                                                let t_load = Instant::now();
+                                                let rows = backend.load_tab_rows(&tab.id)?;
+                                                let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                                                Ok::<_, String>((tab.id, meta, rows, load_ms))
+                                            })
+                                            .await;
+                                        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                        let _ = this.update(cx, |app, cx| {
+                                            app.is_generating_stress = false;
+                                            match res {
+                                                Ok((qid, meta, rows, load_ms)) => {
+                                                    app.active_progress = meta.active_progress.clone();
+                                                    app.meta = Some(meta);
+                                                    app.tab_rows_cache.insert(qid, Arc::new(rows));
+                                                    app.last_load_ms = load_ms;
+                                                    app.last_from_cache = false;
+                                                    app.selected_ids.clear();
+                                                    app.selected_job_id = None;
+                                                    app.selected_job_index = None;
+                                                    app.rebuild_filtered_cache();
+                                                    app.status_message = Some(format!(
+                                                        "Generated 100k videos in {:.0} ms · scalar read: {:.1} ms · filter: {:.1} ms (cached in RAM).",
+                                                        total_ms, load_ms, app.last_filter_ms
+                                                    ));
+                                                }
+                                                Err(err) => {
+                                                    app.status_message = Some(err);
+                                                }
                                             }
-                                            Err(err) => {
-                                                app.status_message = Some(err);
-                                            }
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            }))
-                            .child(lucide_icon(IconName::Database, 13.0, Palette::accent_text()))
-                            .child(if self.is_generating_stress {
-                                "Generating 100k…"
-                            } else {
-                                "+ 100k"
-                            }),
-                    ),
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                                .child(lucide_icon(IconName::Database, 13.0, Palette::accent_text()))
+                                .child(if self.is_generating_stress {
+                                    "Generating 100k…"
+                                } else {
+                                    "+ 100k"
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2820,10 +2695,7 @@ impl MediaShackApp {
                                             if let Some(ref id) = qid_start {
                                                 let sel: Vec<String> = this.selected_ids.iter().cloned().collect();
                                                 if sel.is_empty() {
-                                                    if let Err(err) = this.backend.start_queue(id) {
-                                                        this.set_error(err);
-                                                    }
-                                                    this.reload_meta_only(cx);
+                                                    this.run_start_queue_with_consent(id, None, cx);
                                                 } else {
                                                     this.run_enqueue_with_consent(id, &sel, None, cx);
                                                 }
@@ -2897,7 +2769,7 @@ impl MediaShackApp {
             .and_then(|s| active_tab.and_then(|t| s.tab_meta.get(&t.id)));
         let source_label = meta_info
             .and_then(|m| m.resource_source.clone())
-            .unwrap_or_else(|| "mock://demo-library".to_string());
+            .unwrap_or_else(|| "No folder attached".to_string());
         let forwarded_from = meta_info.and_then(|m| m.forwarded_from.clone());
         let count_summary = if self.loading_tab_id.is_some() {
             "Loading…".to_string()
@@ -6716,10 +6588,7 @@ impl MediaShackApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Palette::accent_fg())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = this.backend.start_queue(&qid_resume) {
-                                        this.set_error(err);
-                                    }
-                                    this.reload_meta_only(cx);
+                                    this.run_start_queue_with_consent(&qid_resume, None, cx);
                                 }))
                                 .child("Resume Queue"),
                         ),
@@ -7217,10 +7086,7 @@ impl MediaShackApp {
                                         .text_color(Palette::accent_fg())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !qid_resume.is_empty() {
-                                                if let Err(err) = this.backend.start_queue(&qid_resume) {
-                                                    this.set_error(err);
-                                                }
-                                                this.reload_meta_only(cx);
+                                                this.run_start_queue_with_consent(&qid_resume, None, cx);
                                             }
                                         }))
                                         .child("Resume Queue"),
@@ -12682,8 +12548,10 @@ impl MediaShackApp {
                                                     .text_color(Palette::muted())
                                                     .child(if cfg!(target_os = "windows") {
                                                         "Window Material (Windows)"
-                                                    } else {
+                                                    } else if cfg!(target_os = "macos") {
                                                         "Window Material (macOS)"
+                                                    } else {
+                                                        "Window Material"
                                                     }),
                                             )
                                             .child(
@@ -13232,7 +13100,10 @@ impl MediaShackApp {
                                                     let res = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            crate::updater::check_latest_release()
+                                                            crate::updater::check_latest_release_for_product(
+                                                                env!("CARGO_PKG_VERSION"),
+                                                                crate::updater::UpdateTargetProduct::Gpui,
+                                                            )
                                                         })
                                                         .await;
                                                     let _ = this.update(cx, |app, cx| {
@@ -13770,20 +13641,462 @@ impl MediaShackApp {
                             .child(settings_tool_status_row(
                                 "Catalog & Scalar RAM Cache",
                                 &format!(
-                                    "com.mediashack.gpui-dev · {} rows across {} tab(s) (~{:.1} MB)",
+                                    "{} · {} rows across {} tab(s) (~{:.1} MB)",
+                                    crate::backend::APP_DATA_DIR_NAME,
                                     format_thousands(cached_rows),
                                     cached_tabs,
                                     est_ram_mb
                                 ),
-                                if s.allow_external_files {
-                                    "Dev DB · Real Files"
+                                if cfg!(debug_assertions) {
+                                    if s.allow_external_files {
+                                        "Dev DB · Real Files"
+                                    } else {
+                                        "Dev DB · Sandbox"
+                                    }
                                 } else {
-                                    "Isolated Mock DB"
+                                    "SQLite Ready"
                                 },
                                 true,
                             ))
 
                     )
+                    // 3.5. Cache Management Card
+                    .child({
+                        let total_bytes = self
+                            .cache_overview
+                            .as_ref()
+                            .map(|o| o.total_bytes)
+                            .unwrap_or(0);
+                        let total_items = self
+                            .cache_overview
+                            .as_ref()
+                            .map(|o| o.total_items)
+                            .unwrap_or(0);
+                        let categories = self
+                            .cache_overview
+                            .as_ref()
+                            .map(|o| o.categories.clone())
+                            .unwrap_or_default();
+                        let prefs_snapshot = self
+                            .cache_overview
+                            .as_ref()
+                            .map(|o| o.preferences.clone())
+                            .unwrap_or_default();
+                        let cache_busy = self.cache_busy;
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
+                                                            .child("Cache Management"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(1.5))
+                                                            .rounded_full()
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child(format_bytes(total_bytes)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Choose which media caches Media Shack keeps on disk and delete cached data at any time."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("st-cache-refresh")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(10.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.cache_busy {
+                                                            return;
+                                                        }
+                                                        this.cache_busy = true;
+                                                        cx.notify();
+                                                        let backend = this.backend.clone();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let res = cx
+                                                                .background_executor()
+                                                                .spawn(async move { backend.get_cache_overview() })
+                                                                .await;
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                app.cache_busy = false;
+                                                                match res {
+                                                                    Ok(ov) => app.cache_overview = Some(ov),
+                                                                    Err(e) => app.settings_banner = Some(e),
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::RefreshCw,
+                                                        12.0,
+                                                        Palette::muted(),
+                                                    ))
+                                                    .child(if cache_busy { "Refreshing…" } else { "Refresh" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("st-cache-clear-all")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(10.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(if total_bytes > 0 || total_items > 0 {
+                                                        Palette::danger()
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(if total_bytes > 0 || total_items > 0 {
+                                                        Palette::danger()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if this.cache_busy || (total_bytes == 0 && total_items == 0) {
+                                                            return;
+                                                        }
+                                                        this.cache_busy = true;
+                                                        cx.notify();
+                                                        let backend = this.backend.clone();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let res = cx
+                                                                .background_executor()
+                                                                .spawn(async move { backend.clear_all_caches() })
+                                                                .await;
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                app.cache_busy = false;
+                                                                match res {
+                                                                    Ok(cleared) => {
+                                                                        app.cache_overview = Some(cleared.overview);
+                                                                        app.settings_banner = Some(format!(
+                                                                            "Cleared all caches: freed {} ({} items).",
+                                                                            format_bytes(cleared.freed_bytes),
+                                                                            cleared.removed_items
+                                                                        ));
+                                                                    }
+                                                                    Err(e) => app.settings_banner = Some(e),
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::Trash,
+                                                        12.0,
+                                                        if total_bytes > 0 || total_items > 0 {
+                                                            Palette::danger()
+                                                        } else {
+                                                            Palette::muted()
+                                                        },
+                                                    ))
+                                                    .child("Clear All Caches"),
+                                            ),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .children(categories.into_iter().map(|cat| {
+                                let cat_id_toggle = cat.id.clone();
+                                let cat_id_clear = cat.id.clone();
+                                let cat_label_clear = cat.label.clone();
+                                let prefs_for_toggle = prefs_snapshot.clone();
+                                let is_empty = cat.bytes == 0 && cat.item_count == 0;
+                                let size_pill = if cat.item_unit == "entries" {
+                                    format!(
+                                        "{} {}",
+                                        cat.item_count,
+                                        if cat.item_count == 1 { "entry" } else { "entries" }
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · {} {}",
+                                        format_bytes(cat.bytes),
+                                        cat.item_count,
+                                        if cat.item_count == 1 { "file" } else { "files" }
+                                    )
+                                };
+
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .py(px(6.0))
+                                    .border_b_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child(cat.label.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(Palette::surface_elevated())
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child(size_pill),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child(cat.description.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .flex_shrink_0()
+                                            .when_some(cat.enabled, |row, enabled| {
+                                                row.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("st-cache-tog-{}", cat.id)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if this.cache_busy {
+                                                                return;
+                                                            }
+                                                            let mut next = prefs_for_toggle.clone();
+                                                            match cat_id_toggle.as_str() {
+                                                                "posters" => next.posters = !enabled,
+                                                                "inline_previews" => next.inline_previews = !enabled,
+                                                                "storyboards" => next.storyboards = !enabled,
+                                                                "analysis_frames" => next.analysis_frames = !enabled,
+                                                                "file_hashes" => next.file_hashes = !enabled,
+                                                                _ => return,
+                                                            }
+                                                            match this.backend.save_cache_preferences(&next) {
+                                                                Ok(ov) => this.cache_overview = Some(ov),
+                                                                Err(e) => this.settings_banner = Some(e),
+                                                            }
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(Palette::muted())
+                                                                .child(if enabled { "Cache" } else { "Off" }),
+                                                        )
+                                                        .child(render_toggle_pill(enabled)),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("st-cache-del-{}", cat.id)))
+                                                    .px(px(8.0))
+                                                    .py(px(3.5))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_xs()
+                                                    .text_color(if is_empty || cache_busy {
+                                                        Palette::muted()
+                                                    } else {
+                                                        Palette::text()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if this.cache_busy || is_empty {
+                                                            return;
+                                                        }
+                                                        this.cache_busy = true;
+                                                        cx.notify();
+                                                        let backend = this.backend.clone();
+                                                        let cid = cat_id_clear.clone();
+                                                        let clabel = cat_label_clear.clone();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let res = cx
+                                                                .background_executor()
+                                                                .spawn(async move {
+                                                                    backend.clear_cache_category(&cid)
+                                                                })
+                                                                .await;
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                app.cache_busy = false;
+                                                                match res {
+                                                                    Ok(cleared) => {
+                                                                        app.cache_overview = Some(cleared.overview);
+                                                                        let detail = if cleared.freed_bytes > 0 {
+                                                                            format!(
+                                                                                "{} ({} items)",
+                                                                                format_bytes(cleared.freed_bytes),
+                                                                                cleared.removed_items
+                                                                            )
+                                                                        } else {
+                                                                            format!("{} entries", cleared.removed_items)
+                                                                        };
+                                                                        app.settings_banner = Some(format!(
+                                                                            "Cleared {clabel}: removed {detail}."
+                                                                        ));
+                                                                    }
+                                                                    Err(e) => app.settings_banner = Some(e),
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }))
+                                                    .child("Delete"),
+                                            ),
+                                    )
+                            }))
+                            // In-memory GPUI scalar row cache row
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .pt(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("Tab Row RAM Cache"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.0))
+                                                            .rounded_full()
+                                                            .bg(Palette::surface_elevated())
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child(format!(
+                                                                "~{:.1} MB · {} rows ({} tab(s))",
+                                                                est_ram_mb,
+                                                                format_thousands(cached_rows),
+                                                                cached_tabs
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("In-memory scalar rows kept for instant tab switching."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("st-cache-flush-ram")
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let active_qid = this.active_queue_id();
+                                                this.tab_rows_cache.clear();
+                                                if !active_qid.is_empty() {
+                                                    this.ensure_tab_rows_loaded(&active_qid, true, cx);
+                                                }
+                                                this.settings_banner = Some(
+                                                    "Flushed inactive tabs from RAM row cache.".to_string(),
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("Flush RAM"),
+                                    ),
+                            )
+                    })
                     // 4. Privacy & Optional Intelligence Card
                     .child(
                         div()
@@ -14305,64 +14618,6 @@ fn mode_accent_color(mode: TabType) -> Rgba {
     }
 }
 
-fn preview_pane_card(title: &str, subtitle: &str, badge: &str, bg: Rgba) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .h_full()
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(Palette::border())
-        .bg(bg)
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(10.0))
-                .py(px(6.0))
-                .bg(Palette::surface())
-                .border_b_1()
-                .border_color(Palette::border())
-                .text_xs()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Palette::text())
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_color(Palette::accent_text())
-                        .child(badge.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .p(px(14.0))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(Palette::text())
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(Palette::muted())
-                        .child(subtitle.to_string()),
-                ),
-        )
-}
 
 fn mode_full_label(mode: TabType) -> &'static str {
     match mode {

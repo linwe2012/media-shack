@@ -2,9 +2,9 @@ pub mod catalog_commands;
 pub mod commands;
 
 pub use media_shack_core::{
-    analysis, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop, models,
-    organize, planner, platform, preview, recovery, repair, runner, scanner, scheduler, tasks,
-    tools, updater, verify,
+    analysis, cache, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop,
+    models, organize, planner, platform, preview, queue_ops, recovery, repair, runner, scanner,
+    scheduler, tasks, tools, updater, verify,
 };
 
 use commands::AppState;
@@ -323,6 +323,10 @@ pub fn run() {
             catalog_commands::cache_get_stats,
             catalog_commands::cache_evict,
             catalog_commands::cache_clear,
+            catalog_commands::cache_get_overview,
+            catalog_commands::cache_save_preferences,
+            catalog_commands::cache_clear_category,
+            catalog_commands::cache_clear_all,
             catalog_commands::ocr_analyze_files,
             catalog_commands::ocr_list_detections,
             catalog_commands::ocr_review_batch,
@@ -396,6 +400,9 @@ pub fn run() {
             commands::get_tab_job_rows_page,
             commands::get_job_detail,
             commands::rescan_tab_folders,
+            commands::remove_tab_source,
+            commands::get_dev_sandbox_state,
+            commands::set_dev_sandbox_enabled,
             commands::get_tab_dedupe_page,
             commands::get_tab_dedupe_recommended_ids,
         ])
@@ -528,9 +535,17 @@ fn resolve_app_data_dir(app: &tauri::App) -> PathBuf {
             }
         }
     }
-    app.path()
+    let base = app
+        .path()
         .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("media-shack"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("media-shack"));
+    #[cfg(debug_assertions)]
+    {
+        if let Some(name) = base.file_name().and_then(|n| n.to_str()) {
+            return base.with_file_name(format!("{name}-dev"));
+        }
+    }
+    base
 }
 
 fn parse_byte_range(header: &str, total_len: usize) -> Option<(usize, usize)> {

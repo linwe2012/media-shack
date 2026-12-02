@@ -289,8 +289,7 @@ pub fn enqueue_jobs_in_db(
             true,
             is_done_clone,
         )?;
-        let plan_ready = updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(ffprobe_opt.is_none());
-        if updated.status == JobStatus::Ready && plan_ready {
+        if updated.status == JobStatus::Ready && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
             staged_candidates.push((jid.clone(), updated));
         } else if let Some(reason) = updated.error_message.or_else(|| {
             updated
@@ -474,6 +473,230 @@ pub fn dequeue_jobs_in_db(db: &Database, job_ids: &[String]) -> Result<usize, St
     }
 
     Ok(removed)
+}
+
+pub fn start_queue_in_scheduler(
+    sched: &Scheduler,
+    queue_id: &str,
+    consent_confirmed: Option<bool>,
+    selected_job_ids: Option<Vec<String>>,
+) -> Result<StartQueueResponse, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let mut q = sched
+        .db
+        .get_queue(queue_id)?
+        .ok_or_else(|| "Queue not found".to_string())?;
+    let mut jobs = sched.db.list_jobs_for_queue(queue_id)?;
+
+    if let Some(sel_ids) = selected_job_ids {
+        let sel_set: HashSet<String> = sel_ids.into_iter().collect();
+        let mut changed = false;
+        let mut next_pos = sched.db.next_job_position(queue_id)?;
+        for j in &mut jobs {
+            if sel_set.contains(&j.id)
+                && matches!(
+                    j.status,
+                    JobStatus::Listed | JobStatus::Canceled | JobStatus::Failed | JobStatus::Interrupted
+                )
+                && j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
+            {
+                j.status = JobStatus::Ready;
+                j.status_reason = None;
+                j.error_stage = None;
+                j.error_message = None;
+                j.position = next_pos;
+                next_pos += 1;
+                j.updated_at = Utc::now().timestamp();
+                sched.db.upsert_job(j)?;
+                changed = true;
+            }
+        }
+        if changed {
+            sched.emit_snapshot_changed();
+        }
+        let selected_ready: Vec<JobRecord> = jobs
+            .iter()
+            .filter(|j| {
+                sel_set.contains(&j.id)
+                    && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+            })
+            .cloned()
+            .collect();
+        if selected_ready.is_empty() {
+            return Err("No checked ready files selected to encode.".to_string());
+        }
+    }
+
+    let ready_jobs: Vec<JobRecord> = jobs
+        .iter()
+        .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued))
+        .cloned()
+        .collect();
+    let ready_refs: Vec<&JobRecord> = ready_jobs.iter().collect();
+    validate_preflight_before_run(&q, &ready_refs)?;
+
+    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && !ready_jobs.is_empty() {
+        let unconsented: Vec<JobRecord> = ready_jobs
+            .iter()
+            .filter(|j| j.consent_id.is_none())
+            .cloned()
+            .collect();
+        if !unconsented.is_empty() && consent_confirmed != Some(true) {
+            let total_bytes = unconsented.iter().map(|j| j.input_bytes).sum();
+            return Ok(StartQueueResponse {
+                started: false,
+                requires_cleanup_consent: true,
+                consent_batch_id: Some(Uuid::new_v4().to_string()),
+                consent_jobs: unconsented,
+                consent_total_bytes: total_bytes,
+                destination_root: q.destination_root.clone(),
+            });
+        }
+        if !unconsented.is_empty() && consent_confirmed == Some(true) {
+            let batch_id = Uuid::new_v4().to_string();
+            let ids: Vec<String> = unconsented.iter().map(|j| j.id.clone()).collect();
+            let _ = record_batch_cleanup_consent(&sched.db, queue_id, &batch_id, &ids)?;
+        }
+    }
+
+    q.is_running = true;
+    q.is_paused = false;
+    q.pause_after_current = false;
+    q.waiting_reason = None;
+    sched.db.upsert_queue(&q)?;
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+
+    Ok(StartQueueResponse {
+        started: true,
+        requires_cleanup_consent: false,
+        consent_batch_id: None,
+        consent_jobs: Vec::new(),
+        consent_total_bytes: 0,
+        destination_root: q.destination_root,
+    })
+}
+
+pub fn check_close_status_in_scheduler(sched: &Scheduler) -> Result<bool, String> {
+    let has_active = sched
+        .active_cancel_flag
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    let any_running = sched
+        .db
+        .list_queues()?
+        .iter()
+        .any(|q| q.is_running && !q.is_paused);
+    Ok(has_active || any_running)
+}
+
+pub fn stop_all_queues_for_quit(sched: &Scheduler) -> Result<(), String> {
+    if let Ok(cf) = sched.active_cancel_flag.lock() {
+        if let Some((_, ref flag)) = *cf {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    for mut q in sched.db.list_queues()? {
+        if q.is_running {
+            q.is_running = false;
+            q.is_paused = true;
+            q.waiting_reason = Some("Stopped on quit".to_string());
+            let _ = sched.db.upsert_queue(&q);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    Ok(())
+}
+
+pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, initial_delay_ms: u64) {
+    std::thread::spawn(move || {
+        if initial_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(initial_delay_ms));
+        }
+        let Ok(mut all_jobs) = sched.db.list_all_jobs() else {
+            return;
+        };
+        let mut fp_opt = sched
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+        if fp_opt.as_ref().map(|p| !p.is_file()).unwrap_or(true) {
+            let refreshed = sched.refresh_tools(false);
+            fp_opt = refreshed
+                .capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffprobe_path));
+        }
+        let Some(fp_bin) = fp_opt.filter(|p| p.is_file()) else {
+            return;
+        };
+        let now = Utc::now().timestamp();
+        let mut any_updated = false;
+        for job in &mut all_jobs {
+            if job.source_path.starts_with("mock://") {
+                continue;
+            }
+            if job.probe.is_none()
+                && job.status == JobStatus::NeedsAttention
+                && matches!(job.error_stage.as_deref(), Some("probe" | "preflight"))
+                && job
+                    .error_message
+                    .as_deref()
+                    .map(|m| m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured"))
+                    .unwrap_or(false)
+            {
+                job.status = JobStatus::Listed;
+                job.status_reason = Some("Computing media stats…".to_string());
+                job.error_stage = None;
+                job.error_message = None;
+                job.updated_at = now;
+                let _ = sched.db.upsert_job(job);
+            }
+            if job.probe.is_none()
+                && job.error_message.is_none()
+                && matches!(
+                    job.status,
+                    JobStatus::Listed | JobStatus::Ready | JobStatus::Queued | JobStatus::Probing
+                )
+            {
+                let src = PathBuf::from(&job.source_path);
+                match probe_file(&fp_bin, &src) {
+                    Ok(pr) => {
+                        let pl = build_track_plan(&src, &pr, &job.recipe, &job.compat_overrides);
+                        if !pl.is_ready {
+                            job.status = JobStatus::NeedsAttention;
+                            job.error_stage = Some("planning".to_string());
+                            job.error_message = pl.issues.first().map(|i| i.summary.clone());
+                        } else {
+                            if !matches!(job.status, JobStatus::Queued | JobStatus::Ready) {
+                                job.status = JobStatus::Listed;
+                            }
+                            job.error_stage = None;
+                            job.error_message = None;
+                        }
+                        job.probe = Some(pr);
+                        job.plan = Some(pl);
+                        job.status_reason = None;
+                    }
+                    Err(err) => {
+                        job.status = JobStatus::NeedsAttention;
+                        job.status_reason = None;
+                        job.error_stage = Some("probe".to_string());
+                        job.error_message = Some(err);
+                    }
+                }
+                job.updated_at = Utc::now().timestamp();
+                let _ = sched.db.upsert_job(job);
+                any_updated = true;
+            }
+        }
+        if any_updated {
+            sched.emit_snapshot_changed();
+            sched.wake_scheduler();
+        }
+    });
 }
 
 /// Resumes all paused Encode queues that still have ready/interrupted jobs.

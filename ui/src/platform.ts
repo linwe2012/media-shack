@@ -28,6 +28,8 @@ import {
   updateSettingsView,
   type FaceEngineMode,
   type OcrEngineMode,
+  type SettingsCacheOverview,
+  type SettingsCachePreferences,
   type SettingsFaceEngineStatus,
   type SettingsLlmConfig,
   type SettingsOcrDetection,
@@ -1959,8 +1961,19 @@ export function startPlatform() {
     });
   }
 
+  async function refreshCacheOverview() {
+    updateSettingsView({ cacheLoading: true });
+    try {
+      const cacheOverview = await invoke<SettingsCacheOverview>("cache_get_overview");
+      updateSettingsView({ cacheOverview, cacheLoading: false });
+    } catch (err) {
+      updateSettingsView({ cacheLoading: false, cacheMessage: String(err) });
+    }
+  }
+
   async function refreshSettingsView() {
-    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases] = await Promise.all([
+    updateSettingsView({ cacheLoading: true });
+    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
@@ -1969,6 +1982,7 @@ export function startPlatform() {
       invoke<SettingsLlmConfig>("llm_get_config"),
       invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
       invoke<Record<string, string>>("ocr_list_creator_aliases"),
+      invoke<SettingsCacheOverview>("cache_get_overview").catch(() => null),
     ]);
     updateSettingsView({
       tools,
@@ -1979,6 +1993,8 @@ export function startPlatform() {
       llm,
       ocr,
       aliasCount: Object.keys(aliases).length,
+      cacheOverview,
+      cacheLoading: false,
     });
     refreshSettingsCardUpdatesOnly();
   }
@@ -2158,6 +2174,62 @@ export function startPlatform() {
     } catch (err) {
       updateSettingsView({ faceDownloading: false, faceDownloadError: String(err) });
       window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { downloading: false, error: String(err) } }));
+    }
+  });
+  window.addEventListener("ms-settings-cache-refresh", () => {
+    updateSettingsView({ cacheMessage: null });
+    void refreshCacheOverview();
+  });
+  window.addEventListener("ms-settings-cache-toggle", async (event) => {
+    const { id, enabled } = (event as CustomEvent<{ id: keyof SettingsCachePreferences; enabled: boolean }>).detail;
+    const cur = settingsRune.cacheOverview?.preferences ?? {
+      posters: true,
+      inline_previews: true,
+      storyboards: true,
+      analysis_frames: true,
+      file_hashes: true,
+    };
+    const nextPrefs: SettingsCachePreferences = { ...cur, [id]: enabled };
+    try {
+      const cacheOverview = await invoke<SettingsCacheOverview>("cache_save_preferences", { preferences: nextPrefs });
+      updateSettingsView({ cacheOverview, cacheMessage: null });
+      if (id === "posters" && !enabled) {
+        void invoke("stop_tab_poster_warm").catch(() => {});
+      }
+    } catch (err) {
+      updateSettingsView({ cacheMessage: String(err) });
+    }
+  });
+  window.addEventListener("ms-settings-cache-clear", async (event) => {
+    const { id, label } = (event as CustomEvent<{ id: string; label?: string }>).detail;
+    if (settingsRune.cacheBusyId !== null) return;
+    updateSettingsView({ cacheBusyId: id, cacheMessage: null });
+    try {
+      const res = await invoke<{ freed_bytes: number; removed_items: number; overview: SettingsCacheOverview }>("cache_clear_category", { categoryId: id });
+      const detail = res.freed_bytes > 0
+        ? `${fmtBytes(res.freed_bytes)} (${res.removed_items} ${res.removed_items === 1 ? "item" : "items"})`
+        : `${res.removed_items} ${res.removed_items === 1 ? "entry" : "entries"}`;
+      updateSettingsView({
+        cacheOverview: res.overview,
+        cacheBusyId: null,
+        cacheMessage: `Cleared ${label || id}: removed ${detail}.`,
+      });
+    } catch (err) {
+      updateSettingsView({ cacheBusyId: null, cacheMessage: String(err) });
+    }
+  });
+  window.addEventListener("ms-settings-cache-clear-all", async () => {
+    if (settingsRune.cacheBusyId !== null) return;
+    updateSettingsView({ cacheBusyId: "all", cacheMessage: null });
+    try {
+      const res = await invoke<{ freed_bytes: number; removed_items: number; overview: SettingsCacheOverview }>("cache_clear_all");
+      updateSettingsView({
+        cacheOverview: res.overview,
+        cacheBusyId: null,
+        cacheMessage: `Cleared all caches: freed ${fmtBytes(res.freed_bytes)} (${res.removed_items} items).`,
+      });
+    } catch (err) {
+      updateSettingsView({ cacheBusyId: null, cacheMessage: String(err) });
     }
   });
 

@@ -1,16 +1,15 @@
-use crate::cleanup::{
-    build_cleanup_candidates, execute_cleanup_for_job_with_options, record_batch_cleanup_consent,
-};
-use crate::db::Database;
+use crate::cleanup::{build_cleanup_candidates, execute_cleanup_for_job_with_options};
 use crate::models::*;
 use crate::planner::{
     apply_output_regex_to_stem, build_track_plan, derive_destination_root_from_job, probe_file,
     resolve_destination_path_with_config,
 };
 use crate::platform::{
-    capture_file_identity, destination_capabilities, disk_space_for_path,
-    fault_tolerant_replace_file, open_in_default_player, publish_staged_file,
-    reveal_in_file_manager, PublishOutcome,
+    capture_file_identity, disk_space_for_path, open_in_default_player, reveal_in_file_manager,
+};
+pub use crate::queue_ops::{
+    enqueue_jobs_in_db, replace_original_with_completed_output_in_db, BatchResolveItemResult,
+    BatchResolveResult, PendingJobPatch, StartQueueResponse,
 };
 use crate::scanner::scan_import_paths_with_progress;
 use crate::scheduler::{PendingSampleRequest, Scheduler};
@@ -1543,136 +1542,13 @@ pub fn commit_staged_import(
     Ok(added)
 }
 
-#[derive(Debug, serde::Deserialize)]
-pub struct PendingJobPatch {
-    pub recipe: Option<EncodeRecipe>,
-    pub compat_overrides: Option<CompatOverrides>,
-    pub destination_path: Option<String>,
-}
-
 #[tauri::command]
 pub fn update_pending_job(
     state: State<'_, AppState>,
     job_id: String,
     patch: PendingJobPatch,
 ) -> Result<JobRecord, String> {
-    let mut job = state
-        .scheduler
-        .db
-        .get_job(&job_id)?
-        .ok_or_else(|| "Job not found".to_string())?;
-    if !job.status.is_pending_editable() {
-        return Err("Only pending or needs-attention jobs can be modified.".to_string());
-    }
-
-    if let Some(mut r) = patch.recipe {
-        if r.family == PresetFamily::Archive {
-            let (min_crf, max_crf) = r.codec.crf_range();
-            r.crf = r.crf.clamp(min_crf, max_crf);
-        }
-        // Update destination extension/tag if recipe changed and user didn't pass custom destination_path
-        if patch.destination_path.is_none() && r != job.recipe {
-            let mut reserved: HashSet<String> = state
-                .scheduler
-                .db
-                .list_all_jobs()?
-                .into_iter()
-                .filter(|j| j.id != job.id)
-                .map(|j| j.destination_path.to_ascii_lowercase())
-                .collect();
-            let q_opt = state.scheduler.db.get_queue(&job.queue_id)?;
-            let out_cfg = q_opt
-                .as_ref()
-                .map(|q| q.output_config.clone())
-                .unwrap_or_default();
-            let q_root = q_opt
-                .and_then(|q| q.destination_root)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    derive_destination_root_from_job(
-                        Path::new(&job.destination_path),
-                        Path::new(&job.source_rel_path),
-                    )
-                });
-            let new_dest = resolve_destination_path_with_config(
-                Path::new(&job.source_path),
-                Path::new(&job.source_rel_path),
-                &q_root,
-                &r,
-                &out_cfg,
-                &mut reserved,
-            )?;
-            job.destination_path = new_dest.to_string_lossy().to_string();
-        }
-        job.recipe = r;
-        job.consent_id = None;
-    }
-    if let Some(ov) = patch.compat_overrides {
-        job.compat_overrides = ov;
-    }
-    if let Some(dp) = patch.destination_path {
-        let p = PathBuf::from(&dp);
-        if p == Path::new(&job.source_path) && job.output_mode != OutputMode::ReplaceOriginal {
-            return Err("Destination cannot be the same as source file unless Replace Original mode is enabled.".to_string());
-        }
-        job.destination_path = dp;
-    }
-
-    if let Some(parent) = Path::new(&job.destination_path).parent() {
-        if let Ok(vs) = disk_space_for_path(parent) {
-            job.dest_volume_id = Some(vs.volume_id);
-        }
-    }
-
-    // Re-run preflight
-    let ffprobe_opt = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
-    if let Some(fp_bin) = ffprobe_opt {
-        match probe_file(&fp_bin, Path::new(&job.source_path)) {
-            Ok(probe) => {
-                let plan = build_track_plan(
-                    Path::new(&job.source_path),
-                    &probe,
-                    &job.recipe,
-                    &job.compat_overrides,
-                );
-                let was_listed = job.status == JobStatus::Listed
-                    || (job.status == JobStatus::NeedsAttention
-                        && matches!(
-                            job.error_stage.as_deref(),
-                            Some("probe" | "planning" | "preflight") | None
-                        ));
-                job.status = if plan.is_ready {
-                    if was_listed {
-                        JobStatus::Listed
-                    } else {
-                        JobStatus::Ready
-                    }
-                } else {
-                    JobStatus::NeedsAttention
-                };
-                job.error_stage = None;
-                job.error_message = plan.issues.first().map(|i| i.summary.clone());
-                job.probe = Some(probe);
-                job.plan = Some(plan);
-            }
-            Err(e) => {
-                job.status = JobStatus::NeedsAttention;
-                job.error_stage = Some("preflight".to_string());
-                job.error_message = Some(e);
-            }
-        }
-    }
-
-    state.scheduler.previews.mark_sample_stale_if_matching(&job.id);
-    job.updated_at = Utc::now().timestamp();
-    state.scheduler.db.upsert_job(&job)?;
-    state.scheduler.emit_snapshot_changed();
-    Ok(job)
+    crate::queue_ops::update_pending_job_in_scheduler(&state.scheduler, &job_id, patch)
 }
 
 #[tauri::command]
@@ -1702,15 +1578,6 @@ pub fn remove_pending_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> 
     Ok(())
 }
 
-#[derive(Debug, serde::Serialize)]
-pub struct StartQueueResponse {
-    pub started: bool,
-    pub requires_cleanup_consent: bool,
-    pub consent_batch_id: Option<String>,
-    pub consent_jobs: Vec<JobRecord>,
-    pub consent_total_bytes: u64,
-    pub destination_root: Option<String>,
-}
 
 #[tauri::command]
 pub fn start_queue(
@@ -1718,322 +1585,15 @@ pub fn start_queue(
     queue_id: String,
     consent_confirmed: Option<bool>,
     selected_job_ids: Option<Vec<String>>,
-) -> Result<StartQueueResponse, String> {
-    let _guard = state.scheduler.cleanup_lock.lock();
-    let mut q = state
-        .scheduler
-        .db
-        .get_queue(&queue_id)?
-        .ok_or_else(|| "Queue not found".to_string())?;
-    let mut jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-
-    if let Some(sel_ids) = selected_job_ids {
-        let sel_set: HashSet<String> = sel_ids.into_iter().collect();
-        let mut changed = false;
-        let mut next_pos = state.scheduler.db.next_job_position(&queue_id)?;
-        for j in &mut jobs {
-            if sel_set.contains(&j.id)
-                && matches!(
-                    j.status,
-                    JobStatus::Listed | JobStatus::Canceled | JobStatus::Failed | JobStatus::Interrupted
-                )
-                && j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
-            {
-                j.status = JobStatus::Ready;
-                j.status_reason = None;
-                j.error_stage = None;
-                j.error_message = None;
-                j.position = next_pos;
-                next_pos += 1;
-                j.updated_at = Utc::now().timestamp();
-                state.scheduler.db.upsert_job(j)?;
-                changed = true;
-            }
-        }
-        if changed {
-            state.scheduler.emit_snapshot_changed();
-        }
-        let selected_ready: Vec<JobRecord> = jobs
-            .iter()
-            .filter(|j| {
-                sel_set.contains(&j.id)
-                    && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
-            })
-            .cloned()
-            .collect();
-        if selected_ready.is_empty() {
-            return Err("No checked ready files selected to encode.".to_string());
-        }
-    }
-
-    let ready_jobs: Vec<JobRecord> = jobs
-        .iter()
-        .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued))
-        .cloned()
-        .collect();
-    let ready_refs: Vec<&JobRecord> = ready_jobs.iter().collect();
-    validate_preflight_before_run(&q, &ready_refs)?;
-
-    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && !ready_jobs.is_empty() {
-        let unconsented: Vec<JobRecord> = ready_jobs
-            .iter()
-            .filter(|j| j.consent_id.is_none())
-            .cloned()
-            .collect();
-        if !unconsented.is_empty() && consent_confirmed != Some(true) {
-            let total_bytes = unconsented.iter().map(|j| j.input_bytes).sum();
-            return Ok(StartQueueResponse {
-                started: false,
-                requires_cleanup_consent: true,
-                consent_batch_id: Some(Uuid::new_v4().to_string()),
-                consent_jobs: unconsented,
-                consent_total_bytes: total_bytes,
-                destination_root: q.destination_root.clone(),
-            });
-        }
-        if !unconsented.is_empty() && consent_confirmed == Some(true) {
-            let batch_id = Uuid::new_v4().to_string();
-            let ids: Vec<String> = unconsented.iter().map(|j| j.id.clone()).collect();
-            let _ = record_batch_cleanup_consent(&state.scheduler.db, &queue_id, &batch_id, &ids)?;
-        }
-    }
-
-    q.is_running = true;
-    q.is_paused = false;
-    q.pause_after_current = false;
-    q.waiting_reason = None;
-    state.scheduler.db.upsert_queue(&q)?;
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
-
-    Ok(StartQueueResponse {
-        started: true,
-        requires_cleanup_consent: false,
-        consent_batch_id: None,
-        consent_jobs: Vec::new(),
-        consent_total_bytes: 0,
-        destination_root: q.destination_root,
-    })
+) -> Result<crate::queue_ops::StartQueueResponse, String> {
+    crate::queue_ops::start_queue_in_scheduler(
+        &state.scheduler,
+        &queue_id,
+        consent_confirmed,
+        selected_job_ids,
+    )
 }
 
-/// Add ONLY the explicitly selected video items from a tab's Video List to the Encode Queue,
-/// and immediately ensure the ongoing Queue processor starts running them.
-/// Unselected items stay untouched in the Video List (`JobStatus::Listed`).
-pub fn enqueue_jobs_in_db(
-    db: &Database,
-    ffprobe_opt: Option<&PathBuf>,
-    queue_id: &str,
-    job_ids: &[String],
-    consent_confirmed: Option<bool>,
-) -> Result<(StartQueueResponse, Vec<String>), String> {
-    let mut q = db
-        .get_queue(queue_id)?
-        .ok_or_else(|| "Tab not found".to_string())?;
-    let mut jobs = db.list_jobs_for_queue(queue_id)?;
-    let sel_set: HashSet<String> = job_ids.iter().cloned().collect();
-    if sel_set.is_empty() {
-        return Err("Select at least one video to add to the Queue.".to_string());
-    }
-
-    // Reject cross-tab IDs cleanly
-    for jid in job_ids {
-        if !jobs.iter().any(|j| &j.id == jid) {
-            return Err(format!("Selected item '{jid}' does not belong to this tab."));
-        }
-    }
-
-    apply_output_regex_to_stem("check", &q.output_config)?;
-    let all_jobs = db.list_all_jobs()?;
-    let mut reserved: HashSet<String> = all_jobs
-        .iter()
-        .map(|j| j.destination_path.to_ascii_lowercase())
-        .collect();
-
-    let now = Utc::now().timestamp();
-    // Always snapshot the tab's CURRENT Queue Setup settings onto each selected item as it enters the Queue.
-    // Finished items (`Completed` / `BelowSavingsTarget`) are cloned into new jobs so the previous run
-    // stays intact for size, format, and encode-time comparison.
-    let mut staged_candidates: Vec<(String, JobRecord)> = Vec::new();
-    let mut blocked_reasons: Vec<String> = Vec::new();
-    for jid in job_ids {
-        let Some(existing) = jobs.iter().find(|j| &j.id == jid) else {
-            continue;
-        };
-        let is_done_clone = matches!(
-            existing.status,
-            JobStatus::Completed | JobStatus::BelowSavingsTarget
-        );
-        if !is_done_clone
-            && !matches!(
-                existing.status,
-                JobStatus::Listed
-                    | JobStatus::Canceled
-                    | JobStatus::Failed
-                    | JobStatus::Interrupted
-                    | JobStatus::NeedsAttention
-            )
-        {
-            continue;
-        }
-        let mut updated = existing.clone();
-        if is_done_clone {
-            if !Path::new(&existing.source_path).is_file() {
-                blocked_reasons.push(format!(
-                    "Source file missing: {} (cannot re-queue without original).",
-                    existing.source_rel_path
-                ));
-                continue;
-            }
-            updated.id = Uuid::new_v4().to_string();
-            updated.compat_overrides = CompatOverrides::default();
-            updated.status = JobStatus::Listed;
-            updated.status_reason = None;
-            updated.error_stage = None;
-            updated.error_message = None;
-            updated.diagnostics = None;
-            updated.staged_path = None;
-            updated.staged_bytes = None;
-            updated.output_bytes = None;
-            updated.output_fingerprint = None;
-            updated.encode_elapsed_secs = None;
-            updated.cleanup_outcome = CleanupOutcome::None;
-            updated.cleanup_error = None;
-            updated.consent_id = None;
-            updated.full_decode_verified = false;
-            updated.current_attempt_id = None;
-            updated.created_at = now;
-            updated.completed_at = None;
-        }
-        apply_queue_config_to_job(
-            &q,
-            &mut updated,
-            &mut reserved,
-            ffprobe_opt,
-            true,
-            is_done_clone,
-        )?;
-        if updated.status == JobStatus::Ready && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
-            staged_candidates.push((jid.clone(), updated));
-        } else if let Some(reason) = updated.error_message.or_else(|| updated.plan.as_ref().and_then(|p| p.issues.first().map(|i| i.summary.clone()))) {
-            blocked_reasons.push(reason);
-        }
-    }
-
-    let candidate_ids: Vec<String> = staged_candidates.iter().map(|(_, j)| j.id.clone()).collect();
-    if candidate_ids.is_empty()
-        && !jobs
-            .iter()
-            .any(|j| sel_set.contains(&j.id) && matches!(j.status, JobStatus::Ready | JobStatus::Queued))
-    {
-        return Err(blocked_reasons.into_iter().next().unwrap_or_else(|| {
-            "No checked ready videos could be added to the Queue.".to_string()
-        }));
-    }
-
-    // Check TrashAfterEachFile batch consent BEFORE moving Listed items into the Queue so
-    // dismissing the prompt leaves them unselected in the Video List.
-    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed != Some(true) {
-        let mut unconsented: Vec<(String, JobRecord)> = staged_candidates
-            .iter()
-            .filter(|(_, j)| j.consent_id.is_none())
-            .cloned()
-            .chain(
-                jobs.iter()
-                    .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none())
-                    .map(|j| (j.id.clone(), j.clone())),
-            )
-            .collect();
-        if !unconsented.is_empty() {
-            // Preserve selection order
-            unconsented.sort_by_key(|(orig_id, _)| {
-                job_ids
-                    .iter()
-                    .position(|id| id == orig_id)
-                    .unwrap_or(usize::MAX)
-            });
-            let consent_jobs: Vec<JobRecord> = unconsented.into_iter().map(|(_, j)| j).collect();
-            let total_bytes = consent_jobs.iter().map(|j| j.input_bytes).sum();
-            return Ok((
-                StartQueueResponse {
-                    started: false,
-                    requires_cleanup_consent: true,
-                    consent_batch_id: Some(Uuid::new_v4().to_string()),
-                    consent_jobs,
-                    consent_total_bytes: total_bytes,
-                    destination_root: q.destination_root,
-                },
-                Vec::new(),
-            ));
-        }
-    }
-
-    let mut next_pos = db.next_job_position(queue_id)?;
-
-    let preflight_targets: Vec<&JobRecord> = staged_candidates
-        .iter()
-        .map(|(_, j)| j)
-        .chain(jobs.iter().filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued)))
-        .collect();
-    validate_preflight_before_run(&q, &preflight_targets)?;
-
-    // Preserve explicit selection order when appending to Queue
-    let mut updated_ids = Vec::with_capacity(staged_candidates.len());
-    for (_, mut updated) in staged_candidates {
-        updated.status = JobStatus::Ready;
-        updated.status_reason = None;
-        updated.error_stage = None;
-        updated.error_message = None;
-        updated.output_bytes = None;
-        updated.output_fingerprint = None;
-        updated.encode_elapsed_secs = None;
-        updated.consent_id = None;
-        updated.position = next_pos;
-        next_pos += 1;
-        updated.updated_at = now;
-        db.upsert_job(&updated)?;
-        updated_ids.push(updated.id.clone());
-        if let Some(slot) = jobs.iter_mut().find(|x| x.id == updated.id) {
-            *slot = updated;
-        } else {
-            jobs.push(updated);
-        }
-    }
-
-    if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true) {
-        let unconsented_ids: Vec<String> = jobs
-            .iter()
-            .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none())
-            .map(|j| j.id.clone())
-            .collect();
-        if !unconsented_ids.is_empty() {
-            let batch_id = Uuid::new_v4().to_string();
-            let _ = record_batch_cleanup_consent(
-                db,
-                queue_id,
-                &batch_id,
-                &unconsented_ids,
-            )?;
-        }
-    }
-
-    q.is_running = true;
-    q.is_paused = false;
-    q.pause_after_current = false;
-    q.waiting_reason = None;
-    db.upsert_queue(&q)?;
-
-    Ok((
-        StartQueueResponse {
-            started: true,
-            requires_cleanup_consent: false,
-            consent_batch_id: None,
-            consent_jobs: Vec::new(),
-            consent_total_bytes: 0,
-            destination_root: q.destination_root,
-        },
-        updated_ids,
-    ))
-}
 
 /// Enqueue only the explicitly checked items from the tab's Video List using the tab's active Queue Setup.
 /// Unselected items stay untouched in the Video List (`JobStatus::Listed`).
@@ -2075,64 +1635,7 @@ pub fn enqueue_jobs(
 #[tauri::command]
 pub fn dequeue_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<usize, String> {
     let _guard = state.scheduler.cleanup_lock.lock();
-    let now = Utc::now().timestamp();
-    let mut touched_queues = HashSet::new();
-    let mut removed = 0usize;
-
-    for jid in job_ids {
-        let Some(mut job) = state.scheduler.db.get_job(&jid)? else {
-            continue;
-        };
-        if matches!(
-            job.status,
-            JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-        ) {
-            return Err(format!(
-                "Cannot remove '{}' while actively processing. Cancel it first.",
-                job.source_rel_path
-            ));
-        }
-        touched_queues.insert(job.queue_id.clone());
-        let is_preflight_issue = job.status == JobStatus::NeedsAttention
-            && matches!(
-                job.error_stage.as_deref(),
-                Some("probe" | "planning" | "preflight") | None
-            );
-        if is_preflight_issue {
-            continue;
-        }
-        job.status = JobStatus::Listed;
-        job.status_reason = None;
-        job.error_stage = None;
-        job.error_message = None;
-        job.consent_id = None;
-        job.output_bytes = None;
-        job.output_fingerprint = None;
-        job.full_decode_verified = false;
-        job.cleanup_outcome = CleanupOutcome::None;
-        job.cleanup_error = None;
-        job.updated_at = now;
-        state.scheduler.db.upsert_job(&job)?;
-        removed += 1;
-    }
-
-    for qid in touched_queues {
-        if let Ok(Some(mut q)) = state.scheduler.db.get_queue(&qid) {
-            let still_ready = state
-                .scheduler
-                .db
-                .list_jobs_for_queue(&qid)?
-                .iter()
-                .any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued));
-            if !still_ready && q.is_running {
-                q.is_running = false;
-                q.pause_after_current = false;
-                q.waiting_reason = None;
-                state.scheduler.db.upsert_queue(&q)?;
-            }
-        }
-    }
-
+    let removed = crate::queue_ops::dequeue_jobs_in_db(&state.scheduler.db, &job_ids)?;
     state.scheduler.emit_snapshot_changed();
     Ok(removed)
 }
@@ -2143,102 +1646,7 @@ pub fn start_all_ready_queues(
     state: State<'_, AppState>,
     consent_confirmed: Option<bool>,
 ) -> Result<StartQueueResponse, String> {
-    let _guard = state.scheduler.cleanup_lock.lock();
-    let queues = state.scheduler.db.list_queues()?;
-
-    // Re-queue Interrupted items on paused Encode tabs first so Resume continues cleanly
-    for q in &queues {
-        if q.tab_type == TabType::Encode && q.is_paused {
-            for j in state.scheduler.db.list_jobs_for_queue(&q.id)? {
-                if j.status == JobStatus::Interrupted {
-                    let _ = state.scheduler.retry_job_with_fresh_preflight(&j.id);
-                }
-            }
-        }
-    }
-
-    let all_jobs = state.scheduler.db.list_all_jobs()?;
-
-    let mut candidate_queues: Vec<(QueueTab, Vec<JobRecord>)> = Vec::new();
-    for q in queues {
-        if q.tab_type != TabType::Encode {
-            continue;
-        }
-        let q_ready: Vec<JobRecord> = all_jobs
-            .iter()
-            .filter(|j| {
-                j.queue_id == q.id
-                    && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
-                    && j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        if !q_ready.is_empty() {
-            candidate_queues.push((q, q_ready));
-        }
-    }
-
-    if candidate_queues.is_empty() {
-        return Err("No items waiting in the Encode Queue.".to_string());
-    }
-    for (q, q_ready) in &candidate_queues {
-        let refs: Vec<&JobRecord> = q_ready.iter().collect();
-        validate_preflight_before_run(q, &refs)?;
-    }
-
-    let mut all_unconsented = Vec::new();
-    for (q, q_ready) in &candidate_queues {
-        if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile {
-            for j in q_ready {
-                if j.consent_id.is_none() {
-                    all_unconsented.push(j.clone());
-                }
-            }
-        }
-    }
-    if !all_unconsented.is_empty() && consent_confirmed != Some(true) {
-        let total_bytes = all_unconsented.iter().map(|j| j.input_bytes).sum();
-        return Ok(StartQueueResponse {
-            started: false,
-            requires_cleanup_consent: true,
-            consent_batch_id: Some(Uuid::new_v4().to_string()),
-            consent_jobs: all_unconsented,
-            consent_total_bytes: total_bytes,
-            destination_root: candidate_queues
-                .first()
-                .and_then(|(q, _)| q.destination_root.clone()),
-        });
-    }
-
-    for (mut q, q_ready) in candidate_queues {
-        if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true) {
-            let ids: Vec<String> = q_ready
-                .iter()
-                .filter(|j| j.consent_id.is_none())
-                .map(|j| j.id.clone())
-                .collect();
-            if !ids.is_empty() {
-                let batch_id = Uuid::new_v4().to_string();
-                let _ = record_batch_cleanup_consent(&state.scheduler.db, &q.id, &batch_id, &ids)?;
-            }
-        }
-        q.is_running = true;
-        q.is_paused = false;
-        q.pause_after_current = false;
-        q.waiting_reason = None;
-        state.scheduler.db.upsert_queue(&q)?;
-    }
-
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
-    Ok(StartQueueResponse {
-        started: true,
-        requires_cleanup_consent: false,
-        consent_batch_id: None,
-        consent_jobs: Vec::new(),
-        consent_total_bytes: 0,
-        destination_root: None,
-    })
+    crate::queue_ops::start_all_ready_queues_in_scheduler(&state.scheduler, consent_confirmed)
 }
 
 #[tauri::command]
@@ -2282,48 +1690,7 @@ pub fn cancel_current_file(state: State<'_, AppState>, job_id: Option<String>) -
 
 #[tauri::command]
 pub fn retry_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<usize, String> {
-    let _guard = state.scheduler.cleanup_lock.lock();
-    let mut count = 0usize;
-    let mut errors = Vec::new();
-    let mut touched_queues = HashSet::new();
-    for id in job_ids {
-        match state.scheduler.retry_job_with_fresh_preflight(&id) {
-            Ok(job) => {
-                if job.status == JobStatus::Ready {
-                    touched_queues.insert(job.queue_id);
-                }
-                count += 1;
-            }
-            Err(e) => errors.push(e),
-        }
-    }
-    for qid in touched_queues {
-        if let Ok(Some(mut q)) = state.scheduler.db.get_queue(&qid) {
-            let needs_consent = q.cleanup_policy == CleanupPolicy::TrashAfterEachFile
-                && state
-                    .scheduler
-                    .db
-                    .list_jobs_for_queue(&qid)
-                    .map(|js| {
-                        js.iter()
-                            .any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none())
-                    })
-                    .unwrap_or(false);
-            if !needs_consent {
-                q.is_running = true;
-                q.is_paused = false;
-                q.pause_after_current = false;
-                q.waiting_reason = None;
-                let _ = state.scheduler.db.upsert_queue(&q);
-            }
-        }
-    }
-    state.scheduler.wake_scheduler();
-    state.scheduler.emit_snapshot_changed();
-    if count == 0 && !errors.is_empty() {
-        return Err(errors.join("\n"));
-    }
-    Ok(count)
+    crate::queue_ops::retry_jobs_in_scheduler(&state.scheduler, &job_ids)
 }
 
 #[tauri::command]
@@ -2371,96 +1738,6 @@ pub async fn get_cleanup_candidates(
         .map_err(|e| format!("get_cleanup_candidates task failed: {e}"))?
 }
 
-/// Replace the original source file with the completed output file from `job_id`,
-/// moving the original safely to OS Trash (via `fault_tolerant_replace_file`).
-pub fn replace_original_with_completed_output_in_db(
-    db: &Database,
-    job_id: &str,
-) -> Result<JobRecord, String> {
-    let mut job = db
-        .get_job(job_id)?
-        .ok_or_else(|| "Job not found.".to_string())?;
-    if job.status != JobStatus::Completed {
-        return Err("Only completed jobs can replace the original file.".to_string());
-    }
-    let src_p = PathBuf::from(&job.source_path);
-    let cur_out_p = PathBuf::from(&job.destination_path);
-    if src_p == cur_out_p {
-        return Err("This output has already replaced the original file.".to_string());
-    }
-    if !src_p.is_file() {
-        return Err(format!("Original source file not found: {}", src_p.display()));
-    }
-    if !cur_out_p.is_file() {
-        return Err(format!(
-            "Completed output file not found: {}",
-            cur_out_p.display()
-        ));
-    }
-    if crate::cleanup::is_file_protected(db, Some(&src_p), job.source_fingerprint.as_ref())? {
-        return Err("Original source file is protected and cannot be replaced.".to_string());
-    }
-    let all_jobs = db.list_all_jobs()?;
-    if let Some(reason) = crate::cleanup::find_blocking_job_reference(
-        &all_jobs,
-        Some(&job.id),
-        None,
-        &src_p,
-        job.source_fingerprint.as_ref(),
-        false,
-        None,
-    ) {
-        return Err(reason);
-    }
-
-    let out_bytes = std::fs::metadata(&cur_out_p)
-        .map(|m| m.len())
-        .map_err(|e| format!("Failed inspecting completed output: {e}"))?;
-    let src_dir = src_p
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let src_stem = src_p
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "video".to_string());
-    let replace_dest = src_dir.join(format!("{src_stem}.{}", job.recipe.container.ext()));
-    if replace_dest != src_p && replace_dest.exists() {
-        return Err(format!(
-            "Target replacement path '{}' already exists on disk.",
-            replace_dest.display()
-        ));
-    }
-
-    let prefer_trash =
-        matches!(destination_capabilities(&replace_dest), Ok(c) if c.supports_trash);
-    let src_fp_fallback = job
-        .source_fingerprint
-        .clone()
-        .or_else(|| capture_file_identity(&src_p).ok());
-    fault_tolerant_replace_file(
-        &cur_out_p,
-        &src_p,
-        &replace_dest,
-        out_bytes,
-        src_fp_fallback.as_ref(),
-        prefer_trash,
-        false,
-    )?;
-
-    job.destination_path = replace_dest.to_string_lossy().to_string();
-    job.output_mode = OutputMode::ReplaceOriginal;
-    job.cleanup_outcome = CleanupOutcome::Trashed;
-    job.cleanup_error = None;
-    job.output_bytes = Some(out_bytes);
-    job.output_fingerprint =
-        crate::platform::capture_file_identity_with_blake3(&replace_dest).ok();
-    job.status_reason = Some(format!("Replaced original at {}", replace_dest.display()));
-    job.updated_at = Utc::now().timestamp();
-    db.upsert_job(&job)?;
-    Ok(job)
-}
 
 #[tauri::command]
 pub async fn replace_original_with_completed_output(
@@ -2654,7 +1931,8 @@ pub async fn get_comparison_frame(
         });
 
         let storyboards_dir = previews.preview_dir.join("storyboards");
-        let cache_path = if !full_resolution {
+        let cache_storyboards = crate::cache::get_cache_preferences(&db).storyboards;
+        let cache_path = if !full_resolution && cache_storyboards {
             matched_job.map(|job| {
                 let mut h = blake3::Hasher::new();
                 h.update(media_path.as_bytes());
@@ -2871,37 +2149,12 @@ pub fn get_sample_comparison_pair(
 
 #[tauri::command]
 pub fn check_close_status(state: State<'_, AppState>) -> Result<bool, String> {
-    let has_active = state
-        .scheduler
-        .active_cancel_flag
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
-    let any_running = state
-        .scheduler
-        .db
-        .list_queues()?
-        .iter()
-        .any(|q| q.is_running && !q.is_paused);
-    Ok(has_active || any_running)
+    crate::queue_ops::check_close_status_in_scheduler(&state.scheduler)
 }
 
 #[tauri::command]
 pub fn stop_and_quit(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    if let Ok(cf) = state.scheduler.active_cancel_flag.lock() {
-        if let Some((_, ref flag)) = *cf {
-            flag.store(true, Ordering::Relaxed);
-        }
-    }
-    for mut q in state.scheduler.db.list_queues()? {
-        if q.is_running {
-            q.is_running = false;
-            q.is_paused = true;
-            q.waiting_reason = Some("Stopped on quit".to_string());
-            let _ = state.scheduler.db.upsert_queue(&q);
-        }
-    }
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    crate::queue_ops::stop_all_queues_for_quit(&state.scheduler)?;
     app.exit(0);
     Ok(())
 }
@@ -3279,17 +2532,20 @@ pub async fn run_tab_dedupe_scan(
                 .map(|f| (f.size_bytes, f.mtime_ns))
                 .unwrap_or((j.input_bytes, 0));
 
+            let use_hash_cache = crate::cache::get_cache_preferences(&sched.db).file_hashes;
             let mut b3_val: Option<String> = None;
-            if let Ok(Some((b3, sha_opt, perc_opt))) =
-                sched.db.get_cached_file_hash(&j.source_path, size_b, mtime_ns)
-            {
-                if !also_sha256 || sha_opt.is_some() {
-                    b3_val = Some(b3);
-                }
-                if let Some(pj) = perc_opt {
-                    if let Ok(parsed) = serde_json::from_str::<Vec<(u64, u64)>>(&pj) {
-                        if !parsed.is_empty() {
-                            cached_perceptual.insert(j.id.clone(), parsed);
+            if use_hash_cache {
+                if let Ok(Some((b3, sha_opt, perc_opt))) =
+                    sched.db.get_cached_file_hash(&j.source_path, size_b, mtime_ns)
+                {
+                    if !also_sha256 || sha_opt.is_some() {
+                        b3_val = Some(b3);
+                    }
+                    if let Some(pj) = perc_opt {
+                        if let Ok(parsed) = serde_json::from_str::<Vec<(u64, u64)>>(&pj) {
+                            if !parsed.is_empty() {
+                                cached_perceptual.insert(j.id.clone(), parsed);
+                            }
                         }
                     }
                 }
@@ -3298,14 +2554,16 @@ pub async fn run_tab_dedupe_scan(
             let final_b3 = if let Some(b) = b3_val {
                 b
             } else if let Ok((b3, sha_opt)) = crate::duplicates::compute_file_hashes(p, also_sha256) {
-                let _ = sched.db.upsert_cached_file_hash(
-                    &j.source_path,
-                    size_b,
-                    mtime_ns,
-                    &b3,
-                    sha_opt.as_deref(),
-                    None,
-                );
+                if use_hash_cache {
+                    let _ = sched.db.upsert_cached_file_hash(
+                        &j.source_path,
+                        size_b,
+                        mtime_ns,
+                        &b3,
+                        sha_opt.as_deref(),
+                        None,
+                    );
+                }
                 b3
             } else {
                 continue;
@@ -3436,16 +2694,18 @@ pub async fn run_tab_dedupe_scan(
                     }
                 }
                 if !hashes.is_empty() {
-                    if let Ok(fp) = capture_file_identity(p) {
-                        if let Ok(pj) = serde_json::to_string(&hashes) {
-                            let _ = sched.db.upsert_cached_file_hash(
-                                &j.source_path,
-                                fp.size_bytes,
-                                fp.mtime_ns,
-                                &fp.head_hash,
-                                None,
-                                Some(&pj),
-                            );
+                    if crate::cache::get_cache_preferences(&sched.db).file_hashes {
+                        if let Ok(fp) = capture_file_identity(p) {
+                            if let Ok(pj) = serde_json::to_string(&hashes) {
+                                let _ = sched.db.upsert_cached_file_hash(
+                                    &j.source_path,
+                                    fp.size_bytes,
+                                    fp.mtime_ns,
+                                    &fp.head_hash,
+                                    None,
+                                    Some(&pj),
+                                );
+                            }
                         }
                     }
                     sigs.push((j, hashes));
@@ -3874,8 +3134,18 @@ pub fn read_local_media_preview(
     let thumb_root = crate::analysis::analysis_cache_dir(&state.scheduler.db)
         .canonicalize()
         .ok();
+    let face_crops_root = state
+        .scheduler
+        .db
+        .app_data_dir
+        .join("library")
+        .join("face_crops")
+        .canonicalize()
+        .ok();
     let in_thumb = thumb_root.map(|r| canon.starts_with(r)).unwrap_or(false);
+    let in_faces = face_crops_root.map(|r| canon.starts_with(r)).unwrap_or(false);
     let allowed = in_thumb
+        || in_faces
         || state
             .scheduler
             .db
@@ -3894,126 +3164,7 @@ pub fn tab_get_organize_overview(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<TabOrganizeOverview, String> {
-    let hash_cache = state.scheduler.db.get_hash_cache_stats().unwrap_or_default();
-    let mut job_tags: HashMap<String, Vec<String>> = HashMap::new();
-    let mut avail_set: HashSet<String> = HashSet::new();
-    let mut fkey_to_job: HashMap<String, String> = HashMap::new();
-    let mut path_to_job: HashMap<String, String> = HashMap::new();
-
-    {
-        let conn = state.scheduler.db.lock_conn()?;
-        let loc_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM file_locations WHERE is_current = 1", [], |r| r.get(0))
-            .unwrap_or(0);
-        if loc_count == 0 {
-            return Ok(TabOrganizeOverview {
-                job_tags,
-                available_tags: Vec::new(),
-                ocr_detections: Vec::new(),
-                face_groups: Vec::new(),
-                hash_cache,
-            });
-        }
-        let mut jstmt = conn
-            .prepare("SELECT id, source_path FROM jobs WHERE queue_id = ?1")
-            .map_err(|e| e.to_string())?;
-        for (jid, sp) in jstmt
-            .query_map(rusqlite::params![&queue_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?
-            .flatten()
-        {
-            if !sp.starts_with("mock://") {
-                path_to_job.insert(crate::catalog::normalize_display_path(Path::new(&sp)), jid.clone());
-            }
-            path_to_job.insert(sp, jid);
-        }
-        drop(jstmt);
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT fl.path, fl.file_key, mf.asset_id FROM file_locations fl
-                 JOIN media_files mf ON mf.file_key = fl.file_key
-                 WHERE fl.is_current = 1",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut asset_to_jobs: HashMap<String, Vec<String>> = HashMap::new();
-        for (p, fk, aid) in stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-            .map_err(|e| e.to_string())?
-            .flatten()
-        {
-            if let Some(jid) = path_to_job.get(&p) {
-                fkey_to_job.insert(fk, jid.clone());
-                asset_to_jobs.entry(aid).or_default().push(jid.clone());
-            }
-        }
-        drop(stmt);
-
-        if !asset_to_jobs.is_empty() {
-            let mut tstmt = conn
-                .prepare(
-                    "SELECT mt.asset_id, t.name FROM media_tags mt
-                     JOIN tags t ON t.id = mt.tag_id
-                     WHERE mt.status = 'active'",
-                )
-                .map_err(|e| e.to_string())?;
-            for (aid, tname) in tstmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| e.to_string())?
-                .flatten()
-            {
-                if let Some(jids) = asset_to_jobs.get(&aid) {
-                    avail_set.insert(tname.clone());
-                    for jid in jids {
-                        let list = job_tags.entry(jid.clone()).or_default();
-                        if !list.contains(&tname) {
-                            list.push(tname.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let ocr_detections: Vec<crate::intelligence::OcrDetectionRecord> =
-        crate::intelligence::list_ocr_detections(&state.scheduler.db, None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|o| fkey_to_job.contains_key(&o.file_key) || path_to_job.contains_key(&o.path))
-            .collect();
-
-    let mut face_groups = Vec::new();
-    if let Ok(all_groups) = crate::intelligence::list_face_groups(&state.scheduler.db) {
-        for g in all_groups {
-            let obs = crate::intelligence::list_face_observations(&state.scheduler.db, &g.id).unwrap_or_default();
-            let matched: Vec<String> = obs
-                .iter()
-                .filter_map(|o| fkey_to_job.get(&o.file_key).cloned().or_else(|| path_to_job.get(&o.path).cloned()))
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            if !matched.is_empty() {
-                face_groups.push(TabFaceGroupView {
-                    group_id: g.id,
-                    label: g.label,
-                    sample_crop_path: g.sample_crop_path,
-                    observation_count: obs.len(),
-                    matched_job_ids: matched,
-                });
-            }
-        }
-    }
-
-    let mut available_tags: Vec<String> = avail_set.into_iter().collect();
-    available_tags.sort();
-
-    Ok(TabOrganizeOverview {
-        job_tags,
-        available_tags,
-        ocr_detections,
-        face_groups,
-        hash_cache,
-    })
+    crate::organize::tab_get_organize_overview_in_db(&state.scheduler.db, &queue_id)
 }
 
 #[tauri::command]
@@ -4129,25 +3280,7 @@ pub fn tab_untag_resource(
     job_id: String,
     tag_name: String,
 ) -> Result<(), String> {
-    let Some(job) = state.scheduler.db.get_job(&job_id)? else {
-        return Ok(());
-    };
-    let norm = crate::catalog::normalize_display_path(Path::new(&job.source_path));
-    let conn = state.scheduler.db.lock_conn()?;
-    let asset_id: Option<String> = conn
-        .query_row(
-            "SELECT mf.asset_id FROM file_locations fl JOIN media_files mf ON mf.file_key = fl.file_key WHERE (fl.path = ?1 OR fl.path = ?2) AND fl.is_current = 1 LIMIT 1",
-            rusqlite::params![norm, job.source_path],
-            |r| r.get(0),
-        )
-        .ok();
-    let tag_id: Option<String> = conn
-        .query_row("SELECT id FROM tags WHERE LOWER(name) = LOWER(?1)", rusqlite::params![tag_name.trim()], |r| r.get(0))
-        .ok();
-    drop(conn);
-    if let (Some(aid), Some(tid)) = (asset_id, tag_id) {
-        let _ = crate::organize::remove_tags_bulk(&state.scheduler.db, &[aid], &[tid], false)?;
-    }
+    crate::organize::tab_untag_resource_in_db(&state.scheduler.db, &job_id, &tag_name)?;
     state.scheduler.emit_snapshot_changed();
     Ok(())
 }
@@ -4263,9 +3396,14 @@ pub async fn tab_move_by_tag(
 #[tauri::command]
 pub async fn check_for_updates() -> Result<crate::updater::UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION");
-    tokio::task::spawn_blocking(move || crate::updater::check_latest_release_for_version(current))
-        .await
-        .map_err(|e| format!("Update check task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        crate::updater::check_latest_release_for_product(
+            current,
+            crate::updater::UpdateTargetProduct::Tauri,
+        )
+    })
+    .await
+    .map_err(|e| format!("Update check task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4380,44 +3518,6 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     crate::updater::open_github_url(&url)
 }
 
-fn validate_preflight_before_run(q: &QueueTab, jobs: &[&JobRecord]) -> Result<(), String> {
-    apply_output_regex_to_stem("check", &q.output_config)?;
-    let mut seen_dirs: HashMap<PathBuf, DestinationCapabilities> = HashMap::new();
-    for j in jobs {
-        let src = Path::new(&j.source_path);
-        if !src.is_file() {
-            return Err(format!("Source file missing before start: {}", j.source_path));
-        }
-        let dst = Path::new(&j.destination_path);
-        if j.output_mode == OutputMode::TemplateFolder && dst == src {
-            return Err(format!(
-                "Output path aliases source for '{}'. Switch to Replace Original mode or adjust template.",
-                j.source_rel_path
-            ));
-        }
-        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-        let caps = if let Some(c) = seen_dirs.get(parent) {
-            Some(c.clone())
-        } else if let Ok(c) = destination_capabilities(parent) {
-            seen_dirs.insert(parent.to_path_buf(), c.clone());
-            Some(c)
-        } else {
-            None
-        };
-        if let Some(c) = caps {
-            if c.is_read_only || !c.is_writable {
-                return Err(format!(
-                    "Destination '{}' on {} ({}) is read-only or not writable.",
-                    parent.display(),
-                    c.mount_point,
-                    c.fs_type
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub async fn check_queue_preflight(
     state: State<'_, AppState>,
@@ -4427,208 +3527,15 @@ pub async fn check_queue_preflight(
 ) -> Result<QueuePreflightReport, String> {
     let db = state.scheduler.db.clone();
     tokio::task::spawn_blocking(move || {
-        let q = db
-            .get_queue(&queue_id)?
-            .ok_or_else(|| "Queue not found".to_string())?;
-        let cfg = output_config_override.unwrap_or_else(|| q.output_config.clone());
-        let dest_root_opt = destination_root_override.or_else(|| q.destination_root.clone());
-
-        if let Err(regex_err) = apply_output_regex_to_stem("check", &cfg) {
-            return Ok(QueuePreflightReport {
-                ok: false,
-                regex_error: Some(regex_err.clone()),
-                blocking_errors: vec![regex_err],
-                warnings: Vec::new(),
-                previews: Vec::new(),
-            });
-        }
-
-        let queue_jobs = db.list_jobs_for_queue(&queue_id)?;
-        let pending: Vec<JobRecord> = queue_jobs
-            .into_iter()
-            .filter(|j| !matches!(j.status, JobStatus::Completed | JobStatus::BelowSavingsTarget))
-            .collect();
-        let mut reserved: HashSet<String> = HashSet::new();
-        let mut blocking_errors = Vec::new();
-        let mut warnings_set: HashSet<String> = HashSet::new();
-        let mut previews = Vec::new();
-        let mut dir_caps: HashMap<PathBuf, Result<DestinationCapabilities, String>> = HashMap::new();
-
-        for (idx, j) in pending.iter().enumerate() {
-            let src_path = Path::new(&j.source_path);
-            let root = dest_root_opt
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    src_path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf()
-                });
-            let resolved_res = resolve_destination_path_with_config(
-                src_path,
-                Path::new(&j.source_rel_path),
-                &root,
-                &j.recipe,
-                &cfg,
-                &mut reserved,
-            );
-            let mut item_warnings = Vec::new();
-            let mut item_error: Option<String> = None;
-
-            let dest_path = match resolved_res {
-                Ok(p) => p,
-                Err(e) => {
-                    item_error = Some(e.clone());
-                    if !blocking_errors.contains(&e) {
-                        blocking_errors.push(e);
-                    }
-                    PathBuf::from(&j.destination_path)
-                }
-            };
-
-            let collides_with_source = cfg.mode == OutputMode::TemplateFolder && dest_path == src_path;
-            if collides_with_source {
-                let msg = "Output path matches source path in Folder/Template mode.".to_string();
-                item_error = Some(msg.clone());
-                if !blocking_errors.contains(&msg) {
-                    blocking_errors.push(msg);
-                }
-            }
-            let target_exists = dest_path.exists();
-            if target_exists && cfg.mode == OutputMode::ReplaceOriginal {
-                item_warnings.push("Original will be replaced via fault-tolerant staging".to_string());
-            } else if target_exists {
-                item_warnings.push("Target file already exists; next free suffix will be used".to_string());
-            }
-
-            let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
-            let caps_res = dir_caps
-                .entry(parent.to_path_buf())
-                .or_insert_with(|| destination_capabilities(parent));
-
-            let (fs_type, atomic_no_replace_supported, trash_supported) = match caps_res {
-                Ok(c) => {
-                    if c.is_read_only || !c.is_writable {
-                        let msg = format!(
-                            "Destination '{}' on {} ({}) is read-only or not writable.",
-                            parent.display(),
-                            c.mount_point,
-                            c.fs_type
-                        );
-                        item_error = Some(msg.clone());
-                        if !blocking_errors.contains(&msg) {
-                            blocking_errors.push(msg);
-                        }
-                    }
-                    if !c.supports_atomic_no_replace {
-                        let w = format!(
-                            "Filesystem '{}' ({}) does not support atomic no-replace rename — fault-tolerant safe publish will be used instead.",
-                            c.fs_type, c.mount_point
-                        );
-                        item_warnings.push(w.clone());
-                        warnings_set.insert(w);
-                    }
-                    if (cfg.mode == OutputMode::ReplaceOriginal
-                        || q.cleanup_policy == CleanupPolicy::TrashAfterEachFile)
-                        && !c.supports_trash
-                    {
-                        let note = c
-                            .trash_note
-                            .clone()
-                            .unwrap_or_else(|| "OS Trash unavailable on destination filesystem.".to_string());
-                        let w = format!(
-                            "{note} Replacement will keep or permanently delete original only after verification."
-                        );
-                        item_warnings.push(w.clone());
-                        warnings_set.insert(w);
-                    }
-                    (
-                        Some(c.fs_type.clone()),
-                        Some(c.supports_atomic_no_replace),
-                        Some(c.supports_trash),
-                    )
-                }
-                Err(e) => {
-                    let w = format!("Destination check warning: {e}");
-                    item_warnings.push(w.clone());
-                    warnings_set.insert(w);
-                    (None, None, None)
-                }
-            };
-
-            if idx < 25 {
-                previews.push(OutputPathPreviewItem {
-                    job_id: j.id.clone(),
-                    source_path: j.source_path.clone(),
-                    destination_path: dest_path.to_string_lossy().to_string(),
-                    collides_with_source,
-                    target_exists,
-                    fs_type,
-                    atomic_no_replace_supported,
-                    trash_supported,
-                    warnings: item_warnings,
-                    error: item_error,
-                });
-            }
-        }
-
-        let mut warnings: Vec<String> = warnings_set.into_iter().collect();
-        warnings.sort();
-
-        Ok(QueuePreflightReport {
-            ok: blocking_errors.is_empty(),
-            regex_error: None,
-            blocking_errors,
-            warnings,
-            previews,
-        })
+        crate::queue_ops::check_queue_preflight_in_db(
+            &db,
+            &queue_id,
+            output_config_override,
+            destination_root_override,
+        )
     })
     .await
     .map_err(|e| format!("check_queue_preflight task failed: {e}"))?
-}
-
-fn build_staged_output_info(
-    db: &crate::db::Database,
-    job_id: &str,
-) -> Result<StagedOutputInfo, String> {
-    let job = db
-        .get_job(job_id)?
-        .ok_or_else(|| "Job not found".to_string())?;
-    let intent = db.get_latest_publish_intent_for_job(job_id)?;
-
-    let staged_path = job
-        .staged_path
-        .clone()
-        .or_else(|| intent.as_ref().map(|i| i.staged_path.clone()));
-    let staged_exists = staged_path
-        .as_deref()
-        .map(|p| Path::new(p).is_file())
-        .unwrap_or(false);
-    let staged_bytes = staged_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-        .or(job.staged_bytes)
-        .or_else(|| intent.as_ref().map(|i| i.staged_size))
-        .unwrap_or(0);
-
-    let dest_p = Path::new(&job.destination_path);
-    let caps = destination_capabilities(dest_p.parent().unwrap_or(dest_p)).ok();
-
-    Ok(StagedOutputInfo {
-        job_id: job.id,
-        source_path: job.source_path.clone(),
-        destination_path: job.destination_path.clone(),
-        staged_path,
-        staged_exists,
-        staged_bytes,
-        target_exists: dest_p.exists(),
-        source_exists: Path::new(&job.source_path).exists(),
-        error_stage: job.error_stage,
-        error_message: job.error_message,
-        capabilities: caps,
-    })
 }
 
 #[tauri::command]
@@ -4637,7 +3544,7 @@ pub async fn get_staged_output_info(
     job_id: String,
 ) -> Result<StagedOutputInfo, String> {
     let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || build_staged_output_info(&db, &job_id))
+    tokio::task::spawn_blocking(move || crate::queue_ops::build_staged_output_info(&db, &job_id))
         .await
         .map_err(|e| format!("get_staged_output_info task failed: {e}"))?
 }
@@ -4646,7 +3553,7 @@ pub async fn get_staged_output_info(
 pub async fn reveal_staged_file(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
     let db = state.scheduler.db.clone();
     tokio::task::spawn_blocking(move || {
-        let info = build_staged_output_info(&db, &job_id)?;
+        let info = crate::queue_ops::build_staged_output_info(&db, &job_id)?;
         let Some(sp) = info.staged_path else {
             return Err("No staged output file recorded for this job.".to_string());
         };
@@ -4693,328 +3600,6 @@ pub fn reveal_folder(path: String) -> Result<(), String> {
     Err("Unsupported platform".to_string())
 }
 
-fn execute_single_job_resolution(
-    sched: &Scheduler,
-    job_id: &str,
-    action: &str,
-    target_path: Option<&str>,
-    keep_original_backup: bool,
-) -> Result<JobRecord, String> {
-    let mut job = sched
-        .db
-        .get_job(job_id)?
-        .ok_or_else(|| "Job not found".to_string())?;
-    let intent = sched.db.get_latest_publish_intent_for_job(job_id)?;
-
-    let staged_str = job
-        .staged_path
-        .clone()
-        .or_else(|| intent.as_ref().map(|i| i.staged_path.clone()));
-    let ffprobe_opt = sched
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
-    let ffmpeg_opt = sched
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)));
-
-    let final_dest = target_path
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(&job.destination_path));
-    let full_decode_verified = job.full_decode_verified;
-
-    match action {
-        "publish_no_replace" => {
-            let Some(sp_str) = staged_str else {
-                return Err("No staged output file found to move.".to_string());
-            };
-            let staged_p = Path::new(&sp_str);
-            if !staged_p.is_file() {
-                return Err(format!("Staged output file missing: {sp_str}"));
-            }
-            let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
-            match publish_staged_file(staged_p, &final_dest, true) {
-                PublishOutcome::Published => {
-                    if let Some(ref it) = intent {
-                        let _ = sched.db.update_publish_intent_state(
-                            &it.intent_id,
-                            "published",
-                            Some(&final_dest.to_string_lossy()),
-                        );
-                    }
-                    if let Some(sd) = staged_p
-                        .parent()
-                        .filter(|p| p.to_string_lossy().contains(".ffq-staging"))
-                    {
-                        let _ = std::fs::remove_dir_all(sd);
-                    }
-                    sched.complete_published_job(
-                        &mut job,
-                        ffprobe_opt.as_deref(),
-                        ffmpeg_opt.as_deref(),
-                        &final_dest,
-                        out_bytes,
-                        full_decode_verified,
-                        format!("Saved to {}", final_dest.display()),
-                        "",
-                        false,
-                    );
-                    Ok(job)
-                }
-                PublishOutcome::DestinationExists => Err(format!(
-                    "Destination already exists at {}. Choose another filename or use Fault-Tolerant Replace.",
-                    final_dest.display()
-                )),
-                PublishOutcome::Error(e) => Err(e),
-            }
-        }
-        "fault_tolerant_replace" => {
-            let Some(sp_str) = staged_str else {
-                return Err("No staged output file found to replace with.".to_string());
-            };
-            let staged_p = Path::new(&sp_str);
-            if !staged_p.is_file() {
-                return Err(format!("Staged output file missing: {sp_str}"));
-            }
-            let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
-            let prefer_trash =
-                matches!(destination_capabilities(&final_dest), Ok(c) if c.supports_trash);
-            let src_p = Path::new(&job.source_path);
-            let bak_opt = fault_tolerant_replace_file(
-                staged_p,
-                src_p,
-                &final_dest,
-                out_bytes,
-                job.source_fingerprint.as_ref(),
-                prefer_trash,
-                keep_original_backup,
-            )?;
-            if let Some(ref it) = intent {
-                let _ = sched.db.update_publish_intent_state(
-                    &it.intent_id,
-                    "published",
-                    Some(&final_dest.to_string_lossy()),
-                );
-            }
-            if let Some(sd) = staged_p
-                .parent()
-                .filter(|p| p.to_string_lossy().contains(".ffq-staging"))
-            {
-                let _ = std::fs::remove_dir_all(sd);
-            }
-            let summary = if let Some(ref bak) = bak_opt {
-                format!("Replaced output; original kept at {}", bak.display())
-            } else {
-                "Verified fault-tolerant replacement".to_string()
-            };
-            sched.complete_published_job(
-                &mut job,
-                ffprobe_opt.as_deref(),
-                ffmpeg_opt.as_deref(),
-                &final_dest,
-                out_bytes,
-                full_decode_verified,
-                summary,
-                "",
-                !keep_original_backup,
-            );
-            Ok(job)
-        }
-        "confirm_delete_original" => {
-            if !final_dest.is_file() {
-                return Err(format!(
-                    "Published output not found at {}",
-                    final_dest.display()
-                ));
-            }
-            let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
-            let src_p = Path::new(&job.source_path);
-            let mut deleted = false;
-            if src_p != final_dest && src_p.exists() {
-                let prefer_trash =
-                    matches!(destination_capabilities(src_p), Ok(c) if c.supports_trash);
-                if prefer_trash {
-                    if let Some(ref fp) = job.source_fingerprint {
-                        if crate::platform::move_to_recoverable_trash_verified(src_p, fp).is_ok() {
-                            deleted = true;
-                        }
-                    }
-                }
-                if !deleted && !keep_original_backup {
-                    std::fs::remove_file(src_p)
-                        .map_err(|e| format!("Failed removing original file: {e}"))?;
-                    deleted = true;
-                }
-            }
-            sched.complete_published_job(
-                &mut job,
-                ffprobe_opt.as_deref(),
-                ffmpeg_opt.as_deref(),
-                &final_dest,
-                out_bytes,
-                full_decode_verified,
-                if deleted {
-                    "Verified & original removed after comparison".to_string()
-                } else {
-                    "Verified & kept original".to_string()
-                },
-                "",
-                deleted,
-            );
-            Ok(job)
-        }
-        "keep_both" => {
-            if let Some(ref sp_str) = staged_str {
-                let staged_p = Path::new(sp_str);
-                if staged_p.is_file() {
-                    let out_bytes = std::fs::metadata(staged_p).map(|m| m.len()).unwrap_or(0);
-                    let mut chosen = final_dest.clone();
-                    if chosen == Path::new(&job.source_path) || chosen.exists() {
-                        let parent = chosen
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .to_path_buf();
-                        let stem = chosen
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "video".to_string());
-                        let ext = chosen
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or(job.recipe.container.ext());
-                        for n in 1u32..1000 {
-                            let cand = if n == 1 {
-                                parent.join(format!("{stem}.encoded.{ext}"))
-                            } else {
-                                parent.join(format!("{stem}.encoded ({n}).{ext}"))
-                            };
-                            if !cand.exists() && cand != Path::new(&job.source_path) {
-                                chosen = cand;
-                                break;
-                            }
-                        }
-                    }
-                    match publish_staged_file(staged_p, &chosen, true) {
-                        PublishOutcome::Published => {
-                            if let Some(ref it) = intent {
-                                let _ = sched.db.update_publish_intent_state(
-                                    &it.intent_id,
-                                    "published",
-                                    Some(&chosen.to_string_lossy()),
-                                );
-                            }
-                            if let Some(sd) = staged_p
-                                .parent()
-                                .filter(|p| p.to_string_lossy().contains(".ffq-staging"))
-                            {
-                                let _ = std::fs::remove_dir_all(sd);
-                            }
-                            sched.complete_published_job(
-                                &mut job,
-                                ffprobe_opt.as_deref(),
-                                ffmpeg_opt.as_deref(),
-                                &chosen,
-                                out_bytes,
-                                full_decode_verified,
-                                "Saved encoded copy alongside original".to_string(),
-                                "",
-                                false,
-                            );
-                            return Ok(job);
-                        }
-                        PublishOutcome::DestinationExists => {
-                            return Err(
-                                "Could not find free filename; choose location manually."
-                                    .to_string(),
-                            )
-                        }
-                        PublishOutcome::Error(e) => return Err(e),
-                    }
-                }
-            }
-            if final_dest.is_file() {
-                let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
-                sched.complete_published_job(
-                    &mut job,
-                    ffprobe_opt.as_deref(),
-                    ffmpeg_opt.as_deref(),
-                    &final_dest,
-                    out_bytes,
-                    full_decode_verified,
-                    "Completed (kept both original & encoded)".to_string(),
-                    "",
-                    false,
-                );
-                return Ok(job);
-            }
-            Err("Neither staged nor published output file was found.".to_string())
-        }
-        "mark_completed_manual" => {
-            if !final_dest.is_file() {
-                return Err(format!(
-                    "No output file found at {}. Pick its path or place it there first.",
-                    final_dest.display()
-                ));
-            }
-            let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
-            if let Some(ref it) = intent {
-                let _ = sched.db.update_publish_intent_state(
-                    &it.intent_id,
-                    "published",
-                    Some(&final_dest.to_string_lossy()),
-                );
-            }
-            sched.complete_published_job(
-                &mut job,
-                ffprobe_opt.as_deref(),
-                ffmpeg_opt.as_deref(),
-                &final_dest,
-                out_bytes,
-                full_decode_verified,
-                "Finalized manually by user".to_string(),
-                "",
-                false,
-            );
-            Ok(job)
-        }
-        "discard_staged" => {
-            if let Some(ref sp_str) = staged_str {
-                let p = Path::new(sp_str);
-                if p.is_file() {
-                    let _ = std::fs::remove_file(p);
-                }
-                if let Some(sd) = p
-                    .parent()
-                    .filter(|d| d.to_string_lossy().contains(".ffq-staging"))
-                {
-                    let _ = std::fs::remove_dir_all(sd);
-                }
-            }
-            if let Some(ref it) = intent {
-                let _ = sched
-                    .db
-                    .update_publish_intent_state(&it.intent_id, "discarded", None);
-            }
-            job.status = JobStatus::Listed;
-            job.staged_path = None;
-            job.staged_bytes = None;
-            job.output_bytes = None;
-            job.error_stage = None;
-            job.error_message = None;
-            job.status_reason = Some("Staged output discarded; ready to re-encode".to_string());
-            job.updated_at = Utc::now().timestamp();
-            sched.db.upsert_job(&job)?;
-            Ok(job)
-        }
-        other => Err(format!("Unknown resolution action: {other}")),
-    }
-}
-
 #[tauri::command]
 pub async fn resolve_staged_publish(
     state: State<'_, AppState>,
@@ -5026,7 +3611,7 @@ pub async fn resolve_staged_publish(
     let sched = state.scheduler.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = sched.cleanup_lock.lock();
-        let job = execute_single_job_resolution(
+        let job = crate::queue_ops::execute_single_job_resolution(
             &sched,
             &job_id,
             &action,
@@ -5038,22 +3623,6 @@ pub async fn resolve_staged_publish(
     })
     .await
     .map_err(|e| format!("resolve_staged_publish task failed: {e}"))?
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct BatchResolveItemResult {
-    pub job_id: String,
-    pub ok: bool,
-    pub destination_path: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct BatchResolveResult {
-    pub total: usize,
-    pub succeeded: usize,
-    pub failed: usize,
-    pub results: Vec<BatchResolveItemResult>,
 }
 
 #[tauri::command]
@@ -5222,7 +3791,7 @@ pub async fn batch_resolve_staged_publish(
                 }
             };
 
-            match execute_single_job_resolution(
+            match crate::queue_ops::execute_single_job_resolution(
                 &sched,
                 jid,
                 &action,
@@ -5694,6 +4263,16 @@ fn system_time_to_nanos(t: std::time::SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct RescanProgressPayload {
+    queue_id: String,
+    root_path: Option<String>,
+    dirs_checked: usize,
+    percent: u8,
+    current_dir: String,
+    active: bool,
+}
+
 #[tauri::command]
 pub async fn rescan_tab_folders(
     app: tauri::AppHandle,
@@ -5703,6 +4282,8 @@ pub async fn rescan_tab_folders(
 ) -> Result<RescanDeltaReport, String> {
     let db = state.scheduler.db.clone();
     let qid_clone = queue_id.clone();
+    let app_for_emit = app.clone();
+    let root_for_emit = root_path.clone();
     let report = tokio::task::spawn_blocking(move || -> Result<RescanDeltaReport, String> {
         let t0 = std::time::Instant::now();
         let queue = db
@@ -5816,8 +4397,21 @@ pub async fn rescan_tab_folders(
         let mut updated_count = 0usize;
         let mut removed_count = 0usize;
         let mut unchanged_count = 0usize;
+        let total_roots = dedup_roots.len();
+        let mut last_emit = std::time::Instant::now();
+        let _ = app_for_emit.emit(
+            "rescan_progress",
+            RescanProgressPayload {
+                queue_id: qid_clone.clone(),
+                root_path: root_for_emit.clone(),
+                dirs_checked: 0,
+                percent: 5,
+                current_dir: dedup_roots[0].to_string_lossy().to_string(),
+                active: true,
+            },
+        );
 
-        for root in &dedup_roots {
+        for (root_idx, root) in dedup_roots.iter().enumerate() {
             let root_str = root.to_string_lossy().to_string();
             let mut stack: Vec<PathBuf> = vec![root.clone()];
             while let Some(dir) = stack.pop() {
@@ -5835,6 +4429,24 @@ pub async fn rescan_tab_folders(
                     .unwrap_or(0);
                 next_dir_mtimes.insert(dir_str.clone(), dir_mtime_ns);
                 dirs_checked += 1;
+
+                if last_emit.elapsed().as_millis() >= 100 {
+                    last_emit = std::time::Instant::now();
+                    let remaining = stack.len() + total_roots.saturating_sub(root_idx + 1);
+                    let est_total = (dirs_checked + remaining).max(1);
+                    let pct = ((dirs_checked * 90) / est_total + 5).clamp(5, 95) as u8;
+                    let _ = app_for_emit.emit(
+                        "rescan_progress",
+                        RescanProgressPayload {
+                            queue_id: qid_clone.clone(),
+                            root_path: root_for_emit.clone(),
+                            dirs_checked,
+                            percent: pct,
+                            current_dir: dir_str.clone(),
+                            active: true,
+                        },
+                    );
+                }
 
                 let dir_unchanged = prev_dir_mtimes.get(&dir_str).copied() == Some(dir_mtime_ns);
                 let entries = match std::fs::read_dir(&dir) {
@@ -6012,6 +4624,17 @@ pub async fn rescan_tab_folders(
             db.delete_jobs_batch(&to_remove_ids)?;
         }
         db.replace_tab_dir_mtimes(&qid_clone, &next_dir_mtimes)?;
+        let _ = app_for_emit.emit(
+            "rescan_progress",
+            RescanProgressPayload {
+                queue_id: qid_clone.clone(),
+                root_path: root_for_emit.clone(),
+                dirs_checked,
+                percent: 100,
+                current_dir: String::new(),
+                active: false,
+            },
+        );
 
         Ok(RescanDeltaReport {
             queue_id: qid_clone,
@@ -6029,9 +4652,130 @@ pub async fn rescan_tab_folders(
     .map_err(|e| format!("rescan_tab_folders task failed: {e}"))??;
 
     if report.added_count > 0 || report.updated_count > 0 || report.removed_count > 0 {
-        let _ = app.emit("snapshot-changed", ());
+        let _ = app.emit("snapshot_changed", ());
     }
     Ok(report)
+}
+
+#[tauri::command]
+pub async fn remove_tab_source(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    queue_id: String,
+    source_path: String,
+    kind: String,
+) -> Result<usize, String> {
+    let db = state.scheduler.db.clone();
+    let qid = queue_id.clone();
+    let target = source_path.trim().to_string();
+    let is_folder = kind == "folder";
+    if target.is_empty() {
+        return Ok(0);
+    }
+    let removed = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let existing_jobs = db.list_jobs_for_queue(&qid)?;
+        let mut to_remove_ids: Vec<String> = Vec::new();
+        let mut remaining_roots: Vec<String> = Vec::new();
+        for j in &existing_jobs {
+            let matches_target = if is_folder {
+                j.source_root.as_deref().map(str::trim) == Some(target.as_str())
+            } else {
+                j.source_path == target
+            };
+            let is_busy = matches!(
+                j.status,
+                JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+            );
+            if matches_target && !is_busy {
+                to_remove_ids.push(j.id.clone());
+            } else if let Some(ref sr) = j.source_root {
+                let s = sr.trim();
+                if !s.is_empty() && !remaining_roots.iter().any(|r| r == s) {
+                    remaining_roots.push(s.to_string());
+                }
+            }
+        }
+        if to_remove_ids.is_empty() {
+            return Ok(0);
+        }
+        db.delete_jobs_batch(&to_remove_ids)?;
+        if is_folder {
+            if let Ok(prev_mtimes) = db.get_tab_dir_mtimes(&qid) {
+                let target_p = Path::new(&target);
+                let kept: HashMap<String, i64> = prev_mtimes
+                    .into_iter()
+                    .filter(|(dir_str, _)| !Path::new(dir_str).starts_with(target_p))
+                    .collect();
+                let _ = db.replace_tab_dir_mtimes(&qid, &kept);
+            }
+        }
+        if let Ok(mut meta_map) = db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta") {
+            if let Some(m) = meta_map.get_mut(&qid) {
+                if m.resource_source.as_deref().map(str::trim) == Some(target.as_str()) {
+                    m.resource_source = remaining_roots.into_iter().next();
+                    let _ = db.set_workspace_json("ws_tab_meta", &meta_map);
+                }
+            }
+        }
+        Ok(to_remove_ids.len())
+    })
+    .await
+    .map_err(|e| format!("remove_tab_source task failed: {e}"))??;
+
+    if removed > 0 {
+        let _ = app.emit("snapshot_changed", ());
+    }
+    Ok(removed)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DevSandboxState {
+    pub is_dev_build: bool,
+    pub sandbox_enabled: bool,
+}
+
+#[tauri::command]
+pub fn get_dev_sandbox_state(state: State<'_, AppState>) -> Result<DevSandboxState, String> {
+    let is_dev_build = cfg!(debug_assertions);
+    if !is_dev_build {
+        return Ok(DevSandboxState {
+            is_dev_build: false,
+            sandbox_enabled: false,
+        });
+    }
+    let allow_external = state
+        .scheduler
+        .db
+        .get_setting::<String>("dev_allow_external_files")?
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    Ok(DevSandboxState {
+        is_dev_build: true,
+        sandbox_enabled: !allow_external,
+    })
+}
+
+#[tauri::command]
+pub fn set_dev_sandbox_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<DevSandboxState, String> {
+    let is_dev_build = cfg!(debug_assertions);
+    if !is_dev_build {
+        return Ok(DevSandboxState {
+            is_dev_build: false,
+            sandbox_enabled: false,
+        });
+    }
+    let allow_val = if enabled { "0" } else { "1" }.to_string();
+    state
+        .scheduler
+        .db
+        .set_setting("dev_allow_external_files", &allow_val)?;
+    Ok(DevSandboxState {
+        is_dev_build: true,
+        sandbox_enabled: enabled,
+    })
 }
 
 #[tauri::command]
@@ -6117,14 +4861,6 @@ pub struct InlinePreviewResult {
     pub cached: bool,
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
 
 fn prune_inline_preview_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
@@ -6295,7 +5031,9 @@ pub async fn prepare_inline_video_preview(
             .map(|c| PathBuf::from(&c.ffmpeg_path))
             .ok_or_else(|| "FFmpeg is not configured.".to_string())?
     };
+    let db = state.scheduler.db.clone();
     let preview_dir = state.scheduler.previews.preview_dir.clone();
+    let cache_inline_enabled = crate::cache::get_cache_preferences(&db).inline_previews;
 
     tokio::task::spawn_blocking(move || -> Result<InlinePreviewResult, String> {
         let meta = std::fs::metadata(&source_path)
@@ -6306,32 +5044,40 @@ pub async fn prepare_inline_video_preview(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let key_input = format!(
-            "{}|{}|{}|v1_480p",
-            source_path.to_string_lossy(),
-            meta.len(),
-            mtime_secs
-        );
-        let hash = fnv1a_64(key_input.as_bytes());
+        let src_str = source_path.to_string_lossy();
+        let len_str = meta.len().to_string();
+        let mtime_str = mtime_secs.to_string();
+        let hash = crate::cache::cache_key_hex(&[&src_str, &len_str, &mtime_str, "v1_480p"]);
         let cache_dir = preview_dir.join("inline_cache");
         std::fs::create_dir_all(&cache_dir)
             .map_err(|e| format!("Cannot create inline preview cache dir: {e}"))?;
 
-        let fname = format!("preview_{hash:016x}_480p.mp4");
+        let fname = format!("preview_{hash}_480p.mp4");
         let final_path = cache_dir.join(&fname);
         let rel_path = format!("inline_cache/{fname}");
 
-        if let Ok(existing) = std::fs::metadata(&final_path) {
-            if existing.is_file() && existing.len() > 1024 {
-                return Ok(InlinePreviewResult {
-                    rel_path,
-                    size_bytes: existing.len(),
-                    cached: true,
-                });
+        if cache_inline_enabled {
+            if let Ok(existing) = std::fs::metadata(&final_path) {
+                if existing.is_file() && existing.len() > 1024 {
+                    crate::cache::register_cache_entry(
+                        &db,
+                        &hash,
+                        "inline_previews",
+                        &final_path,
+                        Some("job"),
+                        Some(&job_id),
+                        existing.len(),
+                    );
+                    return Ok(InlinePreviewResult {
+                        rel_path,
+                        size_bytes: existing.len(),
+                        cached: true,
+                    });
+                }
             }
         }
 
-        let tmp_path = cache_dir.join(format!("preview_{hash:016x}_{}.tmp.mp4", Uuid::new_v4()));
+        let tmp_path = cache_dir.join(format!("preview_{hash}_{}.tmp.mp4", Uuid::new_v4()));
         #[cfg(target_os = "macos")]
         let encode_res = run_inline_preview_ffmpeg(&ffmpeg_path, &source_path, &tmp_path, true)
             .or_else(|_| {
@@ -6356,8 +5102,20 @@ pub async fn prepare_inline_video_preview(
             return Err(format!("Failed finalizing cached preview: {e}"));
         }
 
-        // Keep inline preview cache compact (250 MiB LRU cap)
-        prune_inline_preview_cache(&cache_dir, &final_path, 250 * 1024 * 1024);
+        if cache_inline_enabled {
+            crate::cache::register_cache_entry(
+                &db,
+                &hash,
+                "inline_previews",
+                &final_path,
+                Some("job"),
+                Some(&job_id),
+                size_bytes,
+            );
+        }
+        // Keep inline preview cache compact (250 MiB LRU cap, or prune all older previews if caching is disabled)
+        let cap_bytes = if cache_inline_enabled { 250 * 1024 * 1024 } else { 0 };
+        prune_inline_preview_cache(&cache_dir, &final_path, cap_bytes);
 
         Ok(InlinePreviewResult {
             rel_path,
@@ -6452,7 +5210,7 @@ pub struct PosterWarmProgress {
 fn poster_cache_target(
     preview_dir: &Path,
     source_path: &Path,
-) -> Result<(PathBuf, PathBuf, String, u64), String> {
+) -> Result<(PathBuf, PathBuf, String, String), String> {
     let meta = std::fs::metadata(source_path)
         .map_err(|e| format!("Cannot read source metadata: {e}"))?;
     let mtime_secs = meta
@@ -6461,15 +5219,12 @@ fn poster_cache_target(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let key_input = format!(
-        "{}|{}|{}|poster_480w_v1",
-        source_path.to_string_lossy(),
-        meta.len(),
-        mtime_secs
-    );
-    let hash = fnv1a_64(key_input.as_bytes());
+    let src_str = source_path.to_string_lossy();
+    let len_str = meta.len().to_string();
+    let mtime_str = mtime_secs.to_string();
+    let hash = crate::cache::cache_key_hex(&[&src_str, &len_str, &mtime_str, "poster_480w_v1"]);
     let cache_dir = preview_dir.join("posters");
-    let fname = format!("poster_{hash:016x}.jpg");
+    let fname = format!("poster_{hash}.jpg");
     let final_path = cache_dir.join(&fname);
     let rel_path = format!("posters/{fname}");
     Ok((cache_dir, final_path, rel_path, hash))
@@ -6637,7 +5392,7 @@ fn ensure_job_poster_cached(
         0.0
     };
 
-    let tmp_path = cache_dir.join(format!("poster_{hash:016x}_{}.tmp.jpg", Uuid::new_v4()));
+    let tmp_path = cache_dir.join(format!("poster_{hash}_{}.tmp.jpg", Uuid::new_v4()));
     let res = extract_poster_jpeg_ffmpeg(ffmpeg_path, &source_path, &tmp_path, seek_secs, should_cancel)
         .or_else(|err| {
             if err == POSTER_PREEMPTED_ERR {
@@ -6687,9 +5442,12 @@ pub async fn get_job_poster_preview(
         .get_job(&job_id)?
         .ok_or_else(|| "Video job not found.".to_string())?;
     let preview_dir = state.scheduler.previews.preview_dir.clone();
+    let cache_posters_enabled = crate::cache::get_cache_preferences(&state.scheduler.db).posters;
 
-    if let Some(cached) = try_get_cached_poster(&preview_dir, &job) {
-        return Ok(cached);
+    if cache_posters_enabled {
+        if let Some(cached) = try_get_cached_poster(&preview_dir, &job) {
+            return Ok(cached);
+        }
     }
 
     let ffmpeg_path = {
@@ -6741,7 +5499,15 @@ pub async fn get_job_poster_preview(
         );
 
         let should_cancel = || PRIORITY_POSTER_GEN.load(Ordering::Relaxed) != my_gen;
-        ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, true, &should_cancel)
+        let res = ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, cache_posters_enabled, &should_cancel);
+        if !cache_posters_enabled {
+            if let Ok(ref ok_res) = res {
+                let cache_dir = preview_dir.join("posters");
+                let keep_file = preview_dir.join(&ok_res.rel_path);
+                prune_poster_cache(&cache_dir, &keep_file, 0);
+            }
+        }
+        res
     })
     .await
     .map_err(|e| format!("get_job_poster_preview task failed: {e}"))?
@@ -6763,6 +5529,9 @@ pub fn warm_tab_posters(
     state: State<'_, AppState>,
     queue_id: String,
 ) -> Result<usize, String> {
+    if !crate::cache::get_cache_preferences(&state.scheduler.db).posters {
+        return Ok(0);
+    }
     let ffmpeg_opt = {
         let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
         ts.capabilities

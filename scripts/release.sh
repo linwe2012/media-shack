@@ -96,7 +96,7 @@ bump_version_files() {
     conf.version = ver;
     fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + '\n');
 
-    for (const rel of ['src-tauri/Cargo.toml', 'crates/media-shack-core/Cargo.toml']) {
+    for (const rel of ['src-tauri/Cargo.toml', 'crates/media-shack-core/Cargo.toml', 'crates/media-shack-gpui/Cargo.toml']) {
       const cargoPath = path.join(dir, rel);
       const src = fs.readFileSync(cargoPath, 'utf8');
       const updated = src.replace(/(\[package\][\s\S]*?^version\s*=\s*\")[^\"]+(\")/m, '\$1' + ver + '\$2');
@@ -127,6 +127,47 @@ install_app_bundle() {
   fi
 }
 
+prune_cargo_artifacts() {
+  local target_dir="${CARGO_TARGET_DIR:-}"
+  local ver="${1:-}"
+  local clean_every="${CARGO_CLEAN_EVERY:-5}"
+  local max_gb="${CARGO_TARGET_MAX_GB:-12}"
+
+  [[ -n "$target_dir" && -d "$target_dir" ]] || return 0
+
+  local do_full_clean=false
+  local reason=""
+
+  # 1. Full cargo clean every Nth patch version (e.g., v0.3.95, v0.4.0, v0.4.5...)
+  if [[ -n "$ver" && "$clean_every" =~ ^[0-9]+$ ]] && (( clean_every > 0 )); then
+    local patch="${ver##*.}"
+    if [[ "$patch" =~ ^[0-9]+$ ]] && (( patch % clean_every == 0 )); then
+      do_full_clean=true
+      reason="version v${ver} (every ${clean_every} versions)"
+    fi
+  fi
+
+  # 2. Safety net: full cargo clean if target dir exceeds max_gb GiB
+  if [[ "$do_full_clean" == false && "$max_gb" =~ ^[0-9]+$ ]] && (( max_gb > 0 )); then
+    local size_mb
+    size_mb="$(du -sm "$target_dir" 2>/dev/null | awk '{print $1}')"
+    if [[ "$size_mb" =~ ^[0-9]+$ ]] && (( size_mb >= max_gb * 1024 )); then
+      do_full_clean=true
+      reason="target cache size ${size_mb} MiB >= ${max_gb} GiB"
+    fi
+  fi
+
+  if [[ "$do_full_clean" == true ]]; then
+    echo "Cleaning Cargo target cache (${reason})..."
+    cargo clean
+    return 0
+  fi
+
+  # 3. Otherwise, drop previous-version workspace artifacts & old app bundles while keeping 3rd-party deps cached
+  rm -rf "$target_dir/release/bundle" "$target_dir/release/incremental"
+  rm -rf "$target_dir/release/deps/"*media_shack* "$target_dir/release/deps/"*media-shack*
+}
+
 # Read current version from HEAD when using --files (so concurrent dirty edits in working tree
 # never distort the version), or from working tree otherwise.
 if (( ${#SCOPED_FILES[@]} > 0 )) && [[ "$LOCAL_ONLY" == false ]]; then
@@ -137,6 +178,7 @@ fi
 
 if [[ "$LOCAL_ONLY" == true ]]; then
   echo "Building and installing Media Shack v${CURRENT_VERSION} locally..."
+  prune_cargo_artifacts ""
   npm run check
   npm run build
   cargo tauri build --bundles app
@@ -151,6 +193,7 @@ if [[ -z "$NEW_VERSION" ]]; then
 fi
 TAG="v${NEW_VERSION}"
 echo "Releasing Media Shack: ${CURRENT_VERSION} -> ${NEW_VERSION} (${TAG})"
+prune_cargo_artifacts "$NEW_VERSION"
 
 # ============================================================================
 # Scoped isolated-worktree release (--files ...):

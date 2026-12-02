@@ -1626,28 +1626,33 @@ impl Scheduler {
             self.db.get_workspace_json("ws_tab_repair_items")?;
         let hash_cache_stats = self.db.get_hash_cache_stats().unwrap_or_default();
         let ui_filters: serde_json::Value = self.db.get_workspace_json("ws_ui_filters")?;
-        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/media-shack-perf.log")
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                f,
-                "[perf] build_snapshot active={} total_jobs={} sent_jobs={} paged={} dedupe_groups={} | summaries={:.1}ms jobs={:.1}ms volumes={:.1}ms dedupe={:.1}ms total={:.1}ms",
-                active_queue_id,
-                active_total_jobs,
-                jobs.len(),
-                jobs_paged,
-                dedupe_group_count,
-                summaries_ms,
-                jobs_ms,
-                volumes_ms,
-                dedupe_ms,
-                total_ms
-            );
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MEDIA_SHACK_PERF_LOG").is_some() {
+            let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::env::temp_dir().join("media-shack-perf.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    f,
+                    "[perf] build_snapshot active={} total_jobs={} sent_jobs={} paged={} dedupe_groups={} | summaries={:.1}ms jobs={:.1}ms volumes={:.1}ms dedupe={:.1}ms total={:.1}ms",
+                    active_queue_id,
+                    active_total_jobs,
+                    jobs.len(),
+                    jobs_paged,
+                    dedupe_group_count,
+                    summaries_ms,
+                    jobs_ms,
+                    volumes_ms,
+                    dedupe_ms,
+                    total_ms
+                );
+            }
         }
+        #[cfg(not(debug_assertions))]
+        let _ = (t_total, summaries_ms, jobs_ms, volumes_ms, dedupe_ms);
 
         Ok(AppSnapshot {
             queues,

@@ -1732,6 +1732,32 @@ export function startApp() {
 
   const lineageExpandedByQueue = new Set<string>();
   const rescanningTargets = new Set<string>();
+  const rescanProgressByKey = new Map<string, { queue_id: string; root_path: string | null; dirs_checked: number; percent: number; current_dir: string }>();
+  const removingSourceTargets = new Set<string>();
+
+  async function removeTabSource(q: QueueTab, sourcePath: string, kind: "folder" | "file") {
+    const key = `${q.id}::${sourcePath}`;
+    if (removingSourceTargets.has(key)) return;
+    removingSourceTargets.add(key);
+    renderLineageBar();
+    syncFooterTasks();
+    try {
+      const removed = await invoke<number>("remove_tab_source", { queueId: q.id, sourcePath, kind });
+      if (removed > 0) {
+        bgBuffersByQueue.delete(q.id);
+        showToast(`Removed ${removed.toLocaleString()} item${removed === 1 ? "" : "s"} from tab (files kept on disk).`, "info");
+        await refreshSnapshot();
+      } else {
+        showToast("No removable items found for this source (active encodes are skipped).", "info");
+      }
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      removingSourceTargets.delete(key);
+      renderLineageBar();
+      syncFooterTasks();
+    }
+  }
 
   async function rescanTabFolders(q: QueueTab, rootPath?: string) {
     const targetKey = rootPath ? `${q.id}::${rootPath}` : "";
@@ -1780,8 +1806,10 @@ export function startApp() {
     } finally {
       if (targetKey) {
         rescanningTargets.delete(targetKey);
+        rescanProgressByKey.delete(targetKey);
       } else {
         rescanningQueues.delete(q.id);
+        rescanProgressByKey.delete(q.id);
       }
       renderLineageBar();
       renderFooter();
@@ -1841,22 +1869,32 @@ export function startApp() {
               a.kind === b.kind ? b.bytes - a.bytes : a.kind === "folder" ? -1 : 1
             );
           })();
-    const sources = rawSources.map((item) => ({
-      path: item.path,
-      label: item.path,
-      kind: item.kind,
-      count: item.count,
-      bytes: item.bytes,
-      bytesLabel: fmtBytes(item.bytes),
-      rescanning: tabRescanning || rescanningTargets.has(`${q.id}::${item.path}`),
-      rescan: () => { void rescanTabFolders(q, item.path); },
-    }));
+    const tabRescanProg = rescanProgressByKey.get(q.id);
+    const sources = rawSources.map((item) => {
+      const itemKey = `${q.id}::${item.path}`;
+      const itemProg = rescanProgressByKey.get(itemKey);
+      const isItemRescanning = tabRescanning || rescanningTargets.has(itemKey);
+      return {
+        path: item.path,
+        label: item.path,
+        kind: item.kind,
+        count: item.count,
+        bytes: item.bytes,
+        bytesLabel: fmtBytes(item.bytes),
+        rescanning: isItemRescanning,
+        rescanPercent: itemProg ? itemProg.percent : (tabRescanning && tabRescanProg ? tabRescanProg.percent : null),
+        rescan: () => { void rescanTabFolders(q, item.path); },
+        removing: removingSourceTargets.has(itemKey),
+        remove: () => { void removeTabSource(q, item.path, item.kind); },
+      };
+    });
 
     chromeState.lineage = {
       forwardedFrom: meta.forwarded_from,
       source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
       summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,
       rescanning: tabRescanning,
+      rescanPercent: tabRescanProg ? tabRescanProg.percent : null,
       rescan: () => { void rescanTabFolders(q); },
       sources,
       expanded: lineageExpandedByQueue.has(q.id),
@@ -8505,6 +8543,18 @@ export function startApp() {
 
   function syncFooterTasks() {
     const tasks: typeof chromeState.footerTasks = [];
+    const activeProg = snapshot?.active_progress;
+    const activeEncJob = activeProg ? snapshot?.jobs?.find((j) => j.id === activeProg.job_id && j.status === "encoding") : null;
+    if (activeProg && activeEncJob) {
+      const pct = activeProg.duration_secs && activeProg.duration_secs > 0 ? Math.max(0, Math.min(100, Math.round((activeProg.out_time_secs / activeProg.duration_secs) * 100))) : null;
+      tasks.push({
+        id: `encode-${activeEncJob.id}`,
+        label: `Encoding ${jobFileName(activeEncJob)}`,
+        detail: activeProg.eta_secs ? `ETA ${fmtDuration(activeProg.eta_secs)}` : jobFileName(activeEncJob),
+        percent: pct,
+        tone: "accent",
+      });
+    }
     if (activePreviewTask?.active) {
       tasks.push({
         id: "preview-selected",
@@ -8537,6 +8587,31 @@ export function startApp() {
         tone: "accent",
       });
     }
+    for (const qid of rescanningQueues) {
+      const rp = rescanProgressByKey.get(qid);
+      tasks.push({
+        id: `rescan-${qid}`,
+        label: rp && rp.dirs_checked > 0 ? `Rescanning (${rp.dirs_checked} dirs)` : "Rescanning folders…",
+        detail: rp?.current_dir,
+        percent: rp ? rp.percent : null,
+        tone: "accent",
+      });
+    }
+    for (const key of rescanningTargets) {
+      const rp = rescanProgressByKey.get(key);
+      const pathPart = key.split("::")[1] || "";
+      const shortName = pathPart.split(/[/\\]/).filter(Boolean).pop() || "folder";
+      tasks.push({
+        id: `rescan-target-${key}`,
+        label: rp && rp.dirs_checked > 0 ? `Rescanning ${shortName} (${rp.dirs_checked} dirs)` : `Rescanning ${shortName}…`,
+        detail: rp?.current_dir || pathPart,
+        percent: rp ? rp.percent : null,
+        tone: "accent",
+      });
+    }
+    if (removingSourceTargets.size > 0) {
+      tasks.push({ id: "remove-source", label: "Removing source from tab…", percent: null, tone: "neutral" });
+    }
     for (const qid of dedupeScanningQueues) {
       const dp = tabDedupeProgressByQueue.get(qid);
       const pct = dp && typeof dp.pct === "number" ? Math.round(dp.pct) : null;
@@ -8554,21 +8629,30 @@ export function startApp() {
     if (faceScanningQueues.size > 0) {
       tasks.push({ id: "face-scan", label: "Detecting people…", percent: null, tone: "neutral" });
     }
-    if (rescanningQueues.size > 0) {
-      tasks.push({ id: "folder-rescan", label: "Rescanning folders…", percent: null, tone: "neutral" });
-    }
     const repairItems = snapshot?.tab_repair_items ? Object.values(snapshot.tab_repair_items) : [];
     const repairingCount = repairItems.filter((r) => r.status === "diagnosing" || r.status === "recovering").length;
-    if (repairingCount > 0) {
+    if (repairingCount > 0 || repairLiveProgress.size > 0) {
+      const firstLive = Array.from(repairLiveProgress.values())[0];
+      const pct = firstLive && firstLive.total_bytes > 0 ? Math.max(0, Math.min(100, Math.round((firstLive.bytes_scanned / firstLive.total_bytes) * 100))) : null;
+      const count = Math.max(repairingCount, repairLiveProgress.size);
       tasks.push({
         id: "tab-repair",
-        label: `Repairing ${repairingCount} clip${repairingCount === 1 ? "" : "s"}…`,
-        percent: null,
+        label: firstLive?.stage ? `Repairing: ${firstLive.stage}` : `Repairing ${count} clip${count === 1 ? "" : "s"}…`,
+        percent: pct,
         tone: "accent",
       });
     }
     if (settingsView.ocrDownloading) {
       tasks.push({ id: "ocr-dl", label: "Downloading OCR models…", percent: null, tone: "neutral" });
+    }
+    if (settingsView.visionDownloading) {
+      tasks.push({ id: "vision-dl", label: "Downloading Vision model…", percent: null, tone: "neutral" });
+    }
+    if (settingsView.faceDownloading) {
+      tasks.push({ id: "face-dl", label: "Downloading Face AI models…", percent: null, tone: "neutral" });
+    }
+    if (settingsView.updateChecking) {
+      tasks.push({ id: "update-chk", label: "Checking for updates…", percent: null, tone: "neutral" });
     }
     if (settingsView.updateDownloading) {
       const pct = settingsView.updateProgress?.percent ?? null;
@@ -8817,6 +8901,10 @@ export function startApp() {
   async function startImportFlow(paths: string[]) {
     const q = activeQueue();
     if (!q || !paths || paths.length === 0) return;
+    if (settingsView.isDevBuild && settingsView.devSandboxEnabled) {
+      showToast("Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.", "warn");
+      return;
+    }
     if (importScanByQueue.has(q.id)) {
       showToast(`"${q.name}" is already scanning.`, "info");
       return;
@@ -10129,10 +10217,18 @@ export function startApp() {
   });
 
   const pickFiles = async () => {
+    if (settingsView.isDevBuild && settingsView.devSandboxEnabled) {
+      showToast("Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.", "warn");
+      return;
+    }
     const res = await dialog.open({ multiple: true });
     if (res) startImportFlow(Array.isArray(res) ? res : [res]);
   };
   const pickFolder = async () => {
+    if (settingsView.isDevBuild && settingsView.devSandboxEnabled) {
+      showToast("Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files.", "warn");
+      return;
+    }
     const res = await dialog.open({ directory: true, multiple: true });
     if (res) startImportFlow(Array.isArray(res) ? res : [res]);
   };
@@ -10366,6 +10462,27 @@ export function startApp() {
     activePosterWarm = p.active && p.done < p.total ? p : null;
     syncFooterTasks();
   });
+  void invoke<{ is_dev_build: boolean; sandbox_enabled: boolean }>("get_dev_sandbox_state")
+    .then((st) => {
+      settingsView.isDevBuild = st.is_dev_build;
+      settingsView.devSandboxEnabled = st.sandbox_enabled;
+    })
+    .catch(() => {});
+  window.addEventListener("ms-settings-dev-sandbox", (ev) => {
+    const enabled = Boolean((ev as CustomEvent<{ enabled: boolean }>).detail?.enabled);
+    void invoke<{ is_dev_build: boolean; sandbox_enabled: boolean }>("set_dev_sandbox_enabled", { enabled })
+      .then((st) => {
+        settingsView.isDevBuild = st.is_dev_build;
+        settingsView.devSandboxEnabled = st.sandbox_enabled;
+        showToast(
+          st.sandbox_enabled
+            ? "Sandbox Mode enabled (Dev) — restricted to isolated dev catalog."
+            : "Sandbox Mode disabled (Dev) — external local file & folder access is now allowed.",
+          st.sandbox_enabled ? "info" : "ok",
+        );
+      })
+      .catch((err) => showToast(String(err), "warn"));
+  });
   window.addEventListener("ms-settings-show-inline-preview", (ev) => {
     const enabled = (ev as CustomEvent<{ enabled: boolean }>).detail?.enabled !== false;
     if (!enabled) {
@@ -10385,6 +10502,18 @@ export function startApp() {
     if (p.done >= p.total) statsProgressByQueue.delete(p.queue_id);
     else statsProgressByQueue.set(p.queue_id, p);
     if (activeQueue()?.id === p.queue_id) renderLineageBar();
+  });
+  event.listen<{ queue_id: string; root_path: string | null; dirs_checked: number; percent: number; current_dir: string; active: boolean }>("rescan_progress", (e) => {
+    const p = e.payload;
+    if (!p || !p.queue_id) return;
+    const key = p.root_path ? `${p.queue_id}::${p.root_path}` : p.queue_id;
+    if (!p.active) {
+      rescanProgressByKey.delete(key);
+    } else {
+      rescanProgressByKey.set(key, p);
+    }
+    if (activeQueue()?.id === p.queue_id) renderLineageBar();
+    syncFooterTasks();
   });
   event.listen<{ job: JobRecord }>("job_stats_updated", (e) => {
     const updatedJob = e.payload?.job;
@@ -10407,6 +10536,7 @@ export function startApp() {
     snapshot.active_progress = e.payload;
     recordLiveSpeedPoint(e.payload);
     updateTabProgressState(e.payload);
+    syncFooterTasks();
     const body = chromeState.modal?.body;
     if (body && "kind" in body && body.kind === "live" && body.jobId === e.payload.job_id) {
       body.progress = e.payload;

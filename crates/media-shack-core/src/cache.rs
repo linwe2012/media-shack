@@ -1,0 +1,622 @@
+use crate::analysis::{analysis_cache_dir, clear_analysis_cache};
+use crate::db::Database;
+use chrono::Utc;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const CACHE_PREFS_KEY: &str = "cache_preferences";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CachePreferences {
+    pub posters: bool,
+    pub inline_previews: bool,
+    pub storyboards: bool,
+    pub analysis_frames: bool,
+    pub file_hashes: bool,
+}
+
+impl Default for CachePreferences {
+    fn default() -> Self {
+        Self {
+            posters: true,
+            inline_previews: true,
+            storyboards: true,
+            analysis_frames: true,
+            file_hashes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheCategoryStat {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub enabled: Option<bool>,
+    pub bytes: u64,
+    pub item_count: usize,
+    pub item_unit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheOverview {
+    pub preferences: CachePreferences,
+    pub categories: Vec<CacheCategoryStat>,
+    pub total_bytes: u64,
+    pub total_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheClearResult {
+    pub category_id: String,
+    pub freed_bytes: u64,
+    pub removed_items: usize,
+    pub overview: CacheOverview,
+}
+
+/// Deterministic, cross-platform 24-hex-char BLAKE3 cache key (96 bits).
+pub fn cache_key_hex(parts: &[&str]) -> String {
+    let mut h = blake3::Hasher::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            h.update(&[0u8]);
+        }
+        h.update(part.as_bytes());
+    }
+    let hex = h.finalize().to_hex();
+    hex.as_str()[..24].to_string()
+}
+
+pub fn get_cache_preferences(db: &Database) -> CachePreferences {
+    db.get_setting::<CachePreferences>(CACHE_PREFS_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub fn save_cache_preferences(
+    db: &Database,
+    prefs: &CachePreferences,
+) -> Result<CachePreferences, String> {
+    db.set_setting(CACHE_PREFS_KEY, prefs)?;
+    Ok(prefs.clone())
+}
+
+pub fn register_cache_entry(
+    db: &Database,
+    cache_key: &str,
+    namespace: &str,
+    abs_path: &Path,
+    owner_kind: Option<&str>,
+    owner_id: Option<&str>,
+    bytes: u64,
+) {
+    let rel_path = abs_path
+        .strip_prefix(&db.app_data_dir)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| abs_path.to_string_lossy().to_string());
+    let now = Utc::now().timestamp();
+    if let Ok(conn) = db.lock_conn() {
+        let _ = conn.execute(
+            "INSERT INTO cache_entries (cache_key, namespace, rel_path, owner_kind, owner_id, bytes, last_accessed_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                 namespace = excluded.namespace,
+                 rel_path = excluded.rel_path,
+                 owner_kind = COALESCE(excluded.owner_kind, cache_entries.owner_kind),
+                 owner_id = COALESCE(excluded.owner_id, cache_entries.owner_id),
+                 bytes = excluded.bytes,
+                 last_accessed_at = excluded.last_accessed_at",
+            params![cache_key, namespace, rel_path, owner_kind, owner_id, bytes as i64, now],
+        );
+    }
+}
+
+pub fn purge_owner(db: &Database, owner_kind: &str, owner_id: &str) -> usize {
+    let rows: Vec<(String, String)> = {
+        let Ok(conn) = db.lock_conn() else {
+            return 0;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT cache_key, rel_path FROM cache_entries WHERE owner_kind = ?1 AND owner_id = ?2",
+        ) else {
+            return 0;
+        };
+        let list = stmt
+            .query_map(params![owner_kind, owner_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .ok()
+            .map(|iter| iter.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        drop(stmt);
+        let _ = conn.execute(
+            "DELETE FROM cache_entries WHERE owner_kind = ?1 AND owner_id = ?2",
+            params![owner_kind, owner_id],
+        );
+        list
+    };
+    let mut removed = 0usize;
+    for (_key, rel) in rows {
+        let p = Path::new(&rel);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            db.app_data_dir.join(p)
+        };
+        if full.starts_with(&db.app_data_dir) && full.is_file() {
+            if std::fs::remove_file(&full).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+pub fn evict_namespace_lru(
+    db: &Database,
+    namespace: &str,
+    max_bytes: u64,
+    keep_key: Option<&str>,
+) -> u64 {
+    let entries: Vec<(String, String, u64)> = {
+        let Ok(conn) = db.lock_conn() else {
+            return 0;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT cache_key, rel_path, bytes FROM cache_entries
+             WHERE namespace = ?1
+             ORDER BY last_accessed_at ASC",
+        ) else {
+            return 0;
+        };
+        let rows = stmt
+            .query_map(params![namespace], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                ))
+            })
+            .ok()
+            .map(|it| it.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        rows
+    };
+
+    let mut total: u64 = entries.iter().map(|(_, _, b)| *b).sum();
+    if total <= max_bytes {
+        return 0;
+    }
+    let mut freed = 0u64;
+    let mut deleted_keys = Vec::new();
+    for (key, rel, bytes) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if keep_key == Some(key.as_str()) {
+            continue;
+        }
+        let p = Path::new(&rel);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            db.app_data_dir.join(p)
+        };
+        if full.starts_with(&db.app_data_dir) && full.is_file() {
+            let _ = std::fs::remove_file(&full);
+        }
+        total = total.saturating_sub(bytes);
+        freed = freed.saturating_add(bytes);
+        deleted_keys.push(key);
+    }
+    if !deleted_keys.is_empty() {
+        if let Ok(conn) = db.lock_conn() {
+            for k in &deleted_keys {
+                let _ = conn.execute("DELETE FROM cache_entries WHERE cache_key = ?1", params![k]);
+            }
+        }
+    }
+    freed
+}
+
+fn clear_namespace_index(db: &Database, namespace: &str) {
+    if let Ok(conn) = db.lock_conn() {
+        let _ = conn.execute(
+            "DELETE FROM cache_entries WHERE namespace = ?1",
+            params![namespace],
+        );
+    }
+}
+
+fn walk_dir_stats(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    walk_dir_stats_inner(dir, &mut bytes, &mut files);
+    (bytes, files)
+}
+
+fn walk_dir_stats_inner(dir: &Path, bytes: &mut u64, files: &mut usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_dir_stats_inner(&path, bytes, files);
+        } else if let Ok(meta) = entry.metadata() {
+            *bytes = bytes.saturating_add(meta.len());
+            *files += 1;
+        }
+    }
+}
+
+fn clear_dir_contents(dir: &Path) -> (u64, usize) {
+    if !dir.exists() {
+        return (0, 0);
+    }
+    let (bytes, files) = walk_dir_stats(dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    (bytes, files)
+}
+
+fn legacy_gpui_preview_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("media_shack_gpui_preview")
+}
+
+fn previews_root(db: &Database) -> PathBuf {
+    db.app_data_dir.join("previews")
+}
+
+pub fn posters_dir(db: &Database) -> PathBuf {
+    previews_root(db).join("posters")
+}
+
+pub fn inline_previews_dir(db: &Database) -> PathBuf {
+    previews_root(db).join("inline_cache")
+}
+
+fn updates_dir(db: &Database) -> PathBuf {
+    db.app_data_dir.join("updates")
+}
+
+fn storyboard_and_sample_stats(db: &Database) -> (u64, usize) {
+    let root = previews_root(db);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return (0, 0);
+    };
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "posters" || name_str == "inline_cache" {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            let (b, f) = walk_dir_stats(&p);
+            bytes = bytes.saturating_add(b);
+            files += f;
+        } else if let Ok(m) = entry.metadata() {
+            bytes = bytes.saturating_add(m.len());
+            files += 1;
+        }
+    }
+    (bytes, files)
+}
+
+fn clear_storyboard_and_samples(db: &Database) -> (u64, usize) {
+    let root = previews_root(db);
+    let (bytes, files) = storyboard_and_sample_stats(db);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "posters" || name_str == "inline_cache" {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    (bytes, files)
+}
+
+pub fn get_cache_overview(db: &Database) -> Result<CacheOverview, String> {
+    let prefs = get_cache_preferences(db);
+
+    let (p1_b, p1_f) = walk_dir_stats(&posters_dir(db));
+    let (p2_b, p2_f) = walk_dir_stats(&legacy_gpui_preview_cache_dir());
+    let poster_bytes = p1_b.saturating_add(p2_b);
+    let poster_files = p1_f + p2_f;
+
+    let (inline_bytes, inline_files) = walk_dir_stats(&inline_previews_dir(db));
+    let (sb_bytes, sb_files) = storyboard_and_sample_stats(db);
+    let (analysis_bytes, analysis_files) = walk_dir_stats(&analysis_cache_dir(db));
+    let hash_stats = db.get_hash_cache_stats().unwrap_or_default();
+    let (updates_bytes, updates_files) = walk_dir_stats(&updates_dir(db));
+
+    let categories = vec![
+        CacheCategoryStat {
+            id: "posters".to_string(),
+            label: "Video Poster Thumbnails".to_string(),
+            description: "Compact JPEG poster frames for inline preview and background warming."
+                .to_string(),
+            enabled: Some(prefs.posters),
+            bytes: poster_bytes,
+            item_count: poster_files,
+            item_unit: "files".to_string(),
+        },
+        CacheCategoryStat {
+            id: "inline_previews".to_string(),
+            label: "Inline Video Previews".to_string(),
+            description: "Transcoded 480p web-playable MP4 previews for MKV, WMV, and non-native codecs."
+                .to_string(),
+            enabled: Some(prefs.inline_previews),
+            bytes: inline_bytes,
+            item_count: inline_files,
+            item_unit: "files".to_string(),
+        },
+        CacheCategoryStat {
+            id: "storyboards".to_string(),
+            label: "Comparison & Sample Previews".to_string(),
+            description: "Storyboard strips, frame-comparison JPEGs, repair contact sheets, and 15s sample clips."
+                .to_string(),
+            enabled: Some(prefs.storyboards),
+            bytes: sb_bytes,
+            item_count: sb_files,
+            item_unit: "files".to_string(),
+        },
+        CacheCategoryStat {
+            id: "analysis_frames".to_string(),
+            label: "Analysis Frames".to_string(),
+            description: "Sampled frames used by library thumbnails, OCR, and semantic search (saved face crops are kept separately)."
+                .to_string(),
+            enabled: Some(prefs.analysis_frames),
+            bytes: analysis_bytes,
+            item_count: analysis_files,
+            item_unit: "files".to_string(),
+        },
+        CacheCategoryStat {
+            id: "file_hashes".to_string(),
+            label: "File & Perceptual Hash Cache".to_string(),
+            description: "Cached BLAKE3, SHA-256, and perceptual frame hashes in SQLite for faster duplicate scans."
+                .to_string(),
+            enabled: Some(prefs.file_hashes),
+            bytes: hash_stats.cache_bytes_estimate,
+            item_count: hash_stats.entry_count,
+            item_unit: "entries".to_string(),
+        },
+        CacheCategoryStat {
+            id: "updates".to_string(),
+            label: "Downloaded Updates".to_string(),
+            description: "Downloaded desktop release installers stored locally after update checks."
+                .to_string(),
+            enabled: None,
+            bytes: updates_bytes,
+            item_count: updates_files,
+            item_unit: "files".to_string(),
+        },
+    ];
+
+    let total_bytes = categories.iter().map(|c| c.bytes).sum();
+    let total_items = categories.iter().map(|c| c.item_count).sum();
+
+    Ok(CacheOverview {
+        preferences: prefs,
+        categories,
+        total_bytes,
+        total_items,
+    })
+}
+
+pub fn clear_cache_category(db: &Database, category_id: &str) -> Result<CacheClearResult, String> {
+    let (freed_bytes, removed_items) = match category_id {
+        "posters" => {
+            clear_namespace_index(db, "posters");
+            let (b1, f1) = clear_dir_contents(&posters_dir(db));
+            let (b2, f2) = clear_dir_contents(&legacy_gpui_preview_cache_dir());
+            (b1.saturating_add(b2), f1 + f2)
+        }
+        "inline_previews" => {
+            clear_namespace_index(db, "inline_previews");
+            clear_dir_contents(&inline_previews_dir(db))
+        }
+        "storyboards" => {
+            clear_namespace_index(db, "storyboards");
+            clear_storyboard_and_samples(db)
+        }
+        "analysis_frames" => {
+            clear_namespace_index(db, "analysis_frames");
+            let (_, files) = walk_dir_stats(&analysis_cache_dir(db));
+            let freed = clear_analysis_cache(db)?;
+            (freed, files)
+        }
+        "file_hashes" => {
+            let removed = db.clear_hash_cache()?;
+            (0, removed)
+        }
+        "updates" => {
+            clear_namespace_index(db, "updates");
+            clear_dir_contents(&updates_dir(db))
+        }
+        other => return Err(format!("Unknown cache category: {other}")),
+    };
+
+    let overview = get_cache_overview(db)?;
+    Ok(CacheClearResult {
+        category_id: category_id.to_string(),
+        freed_bytes,
+        removed_items,
+        overview,
+    })
+}
+
+pub fn clear_all_caches(db: &Database) -> Result<CacheClearResult, String> {
+    let mut total_freed = 0u64;
+    let mut total_removed = 0usize;
+    for cat in [
+        "posters",
+        "inline_previews",
+        "storyboards",
+        "analysis_frames",
+        "file_hashes",
+        "updates",
+    ] {
+        let res = clear_cache_category(db, cat)?;
+        total_freed = total_freed.saturating_add(res.freed_bytes);
+        total_removed += res.removed_items;
+    }
+    let overview = get_cache_overview(db)?;
+    Ok(CacheClearResult {
+        category_id: "all".to_string(),
+        freed_bytes: total_freed,
+        removed_items: total_removed,
+        overview,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn temp_db() -> (Database, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("media_shack_cache_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        (db, dir)
+    }
+
+    #[test]
+    fn preferences_default_and_roundtrip() {
+        let (db, dir) = temp_db();
+        let def = get_cache_preferences(&db);
+        assert!(
+            def.posters
+                && def.inline_previews
+                && def.storyboards
+                && def.analysis_frames
+                && def.file_hashes
+        );
+
+        let updated = CachePreferences {
+            posters: false,
+            inline_previews: true,
+            storyboards: false,
+            analysis_frames: true,
+            file_hashes: false,
+        };
+        save_cache_preferences(&db, &updated).unwrap();
+        assert_eq!(get_cache_preferences(&db), updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overview_and_category_clear() {
+        let (db, dir) = temp_db();
+        let p_dir = posters_dir(&db);
+        let i_dir = inline_previews_dir(&db);
+        let s_dir = previews_root(&db).join("storyboards");
+        let u_dir = updates_dir(&db);
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::create_dir_all(&i_dir).unwrap();
+        std::fs::create_dir_all(&s_dir).unwrap();
+        std::fs::create_dir_all(&u_dir).unwrap();
+
+        std::fs::write(p_dir.join("p1.jpg"), vec![1u8; 100]).unwrap();
+        std::fs::write(i_dir.join("v1.mp4"), vec![2u8; 250]).unwrap();
+        std::fs::write(s_dir.join("s1.jpg"), vec![3u8; 150]).unwrap();
+        std::fs::write(u_dir.join("app.dmg"), vec![4u8; 400]).unwrap();
+        db.upsert_cached_file_hash("/tmp/a.mp4", 10, 20, "abc", None, None)
+            .unwrap();
+
+        let ov = get_cache_overview(&db).unwrap();
+        let inline_cat = ov
+            .categories
+            .iter()
+            .find(|c| c.id == "inline_previews")
+            .unwrap();
+        assert_eq!(inline_cat.bytes, 250);
+        assert_eq!(inline_cat.item_count, 1);
+
+        let cleared = clear_cache_category(&db, "inline_previews").unwrap();
+        assert_eq!(cleared.freed_bytes, 250);
+        assert_eq!(cleared.removed_items, 1);
+        assert_eq!(
+            cleared
+                .overview
+                .categories
+                .iter()
+                .find(|c| c.id == "inline_previews")
+                .unwrap()
+                .bytes,
+            0
+        );
+
+        let all = clear_all_caches(&db).unwrap();
+        assert!(all.freed_bytes >= 100 + 150 + 400);
+        assert_eq!(
+            all.overview
+                .categories
+                .iter()
+                .find(|c| c.id == "file_hashes")
+                .unwrap()
+                .item_count,
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blake3_keys_and_owner_purge_work() {
+        let (db, dir) = temp_db();
+        let k1 = cache_key_hex(&["/movies/a.mp4", "1024", "v1"]);
+        let k2 = cache_key_hex(&["/movies/a.mp4", "1024", "v1"]);
+        let k3 = cache_key_hex(&["/movies/b.mp4", "1024", "v1"]);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_eq!(k1.len(), 24);
+
+        let p_dir = posters_dir(&db);
+        std::fs::create_dir_all(&p_dir).unwrap();
+        let f1 = p_dir.join(format!("poster_{k1}.jpg"));
+        let f2 = p_dir.join(format!("poster_{k3}.jpg"));
+        std::fs::write(&f1, vec![7u8; 120]).unwrap();
+        std::fs::write(&f2, vec![8u8; 200]).unwrap();
+
+        register_cache_entry(&db, &k1, "posters", &f1, Some("job"), Some("job-1"), 120);
+        register_cache_entry(&db, &k3, "posters", &f2, Some("job"), Some("job-2"), 200);
+
+        let removed = purge_owner(&db, "job", "job-1");
+        assert_eq!(removed, 1);
+        assert!(!f1.exists());
+        assert!(f2.exists());
+
+        let freed = evict_namespace_lru(&db, "posters", 100, None);
+        assert_eq!(freed, 200);
+        assert!(!f2.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -106,7 +106,10 @@ export interface LineageSourceItem {
   bytes: number;
   bytesLabel: string;
   rescanning: boolean;
+  rescanPercent: number | null;
   rescan: () => void;
+  removing: boolean;
+  remove: () => void;
 }
 
 interface LineageView {
@@ -114,6 +117,7 @@ interface LineageView {
   source: string;
   summary: string;
   rescanning: boolean;
+  rescanPercent: number | null;
   rescan: () => void;
   sources: LineageSourceItem[];
   expanded: boolean;

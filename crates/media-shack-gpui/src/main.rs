@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub mod backend;
 pub mod backend_ext;
 pub mod mpv_player;
@@ -8,9 +6,9 @@ pub mod ui;
 // Re-export shared core modules at the crate root so backend/ui files keep
 // `crate::db`, `crate::models`, `crate::planner`, etc. cleanly.
 pub use media_shack_core::{
-    analysis, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop, models,
-    organize, planner, platform, preview, queue_ops, recovery, repair, runner, scanner, scheduler,
-    tasks, tools, updater, verify,
+    analysis, cache, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop,
+    models, organize, planner, platform, preview, queue_ops, recovery, repair, runner, scanner,
+    scheduler, tasks, tools, updater, verify,
 };
 
 use crate::backend::Backend;
@@ -174,6 +172,10 @@ fn main() {
             let backend_for_window = backend.clone();
             cx.open_window(options, move |window, cx| {
                 let view = cx.new(|cx| MediaShackApp::new(backend_for_window, window, cx));
+                let view_for_close = view.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    view_for_close.update(cx, |app, cx| app.handle_window_should_close(cx))
+                });
                 println!("[media-shack-gpui] window ready");
                 cx.new(|cx| Root::new(view, window, cx))
             })

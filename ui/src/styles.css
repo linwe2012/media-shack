@@ -2015,6 +2015,8 @@ body {
 }
 
 .lineage-rescan-btn {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2033,14 +2035,50 @@ body {
   transition: background 120ms ease, border-color 120ms ease;
 }
 
+.lineage-rescan-btn.is-rescanning {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  cursor: progress;
+  opacity: 0.95;
+}
+
+.lineage-rescan-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--accent-solid, #3b82f6) 28%, transparent);
+  pointer-events: none;
+  transition: width 140ms ease;
+}
+
+.lineage-rescan-btn > svg,
+.lineage-rescan-label {
+  position: relative;
+  z-index: 1;
+}
+
 .lineage-rescan-btn:hover:not(:disabled) {
   background: var(--surface-3);
   border-color: var(--border-strong);
 }
 
-.lineage-rescan-btn:disabled {
+.lineage-rescan-btn:disabled:not(.is-rescanning) {
   opacity: 0.55;
   cursor: default;
+}
+
+.lineage-remove-btn {
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.lineage-remove-btn:hover:not(:disabled) {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
+  background: color-mix(in srgb, var(--err) 10%, var(--surface-2));
 }
 
 .lineage-sources-list {
@@ -7892,4 +7930,25 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
 .transcode-table .tc-path,
 .transcode-table .badge {
   font-size: var(--table-sub-font-size, 10px);
+}
+
+/* Dev Sandbox Mode indicators (visible in debug builds only) */
+.status-bar-dot.accent {
+  background: var(--accent-solid);
+}
+
+.status-bar-dot.warn {
+  background: var(--warn);
+}
+
+.status-bar-btn.sandbox-warn {
+  color: var(--warn);
+}
+
+.settings-sandbox-card.sandbox-on {
+  border-color: var(--accent-border);
+}
+
+.settings-sandbox-card.sandbox-off {
+  border-color: var(--warn);
 }

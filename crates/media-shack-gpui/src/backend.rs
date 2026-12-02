@@ -104,7 +104,7 @@ impl Default for AppUiSettings {
             preview_player: "internal_mpv".to_string(),
             table_font_size: 11,
             auto_update_check: true,
-            allow_external_files: false,
+            allow_external_files: !cfg!(debug_assertions),
             faces_enabled: false,
             llm_enabled: false,
             llm_provider: "ollama".to_string(),
@@ -115,11 +115,7 @@ impl Default for AppUiSettings {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct OptionalToolsInfo {
-    pub exiftool_path: Option<String>,
-    pub par2_path: Option<String>,
-}
+pub use crate::tools::OptionalToolsInfo;
 
 /// Lightweight workspace chrome & metadata snapshot (zero `jobs` loaded!).
 /// Runs in <1 ms even with 100k+ videos in SQLite; actual tab rows are fetched
@@ -155,7 +151,7 @@ impl Backend {
         std::fs::create_dir_all(&app_data_dir)
             .map_err(|e| format!("Failed creating app data dir: {e}"))?;
 
-        let instance_lock = acquire_instance_lock(&app_data_dir).ok();
+        let instance_lock = acquire_instance_lock(&app_data_dir)?;
         let database = Database::open(&app_data_dir)?;
         let _ = crate::organize::seed_builtin_collections(&database);
 
@@ -191,31 +187,26 @@ impl Backend {
         });
 
         scheduler.start_background_loop();
+        crate::queue_ops::resume_pending_probes_in_scheduler(scheduler.clone(), 500);
 
         let backend = Arc::new(Self {
             scheduler,
             task_manager,
             app_data_dir,
             events_rx: Mutex::new(rx),
-            _instance_lock: Mutex::new(instance_lock),
+            _instance_lock: Mutex::new(Some(instance_lock)),
         });
 
-        // Seed privacy-safe synthetic mock data when running against a fresh isolated dev database
-        let _ = backend.seed_mock_workspace_if_empty();
-
-        // Automatically ensure a 100,000-video performance benchmark tab exists in the isolated DB
-        let backend_bg = backend.clone();
-        std::thread::spawn(move || {
-            let has_100k = backend_bg
-                .scheduler
-                .db
-                .list_tab_job_summaries()
-                .map(|m| m.values().any(|s| s.total_count >= 100_000))
-                .unwrap_or(false);
-            if !has_100k {
-                let _ = backend_bg.create_mock_stress_tab(100_000, false);
-            }
-        });
+        // Ensure at least one clean empty queue tab exists without seeding mock/100k data
+        if backend
+            .scheduler
+            .db
+            .list_queues()
+            .map(|q| q.is_empty())
+            .unwrap_or(false)
+        {
+            let _ = backend.create_queue_tab(Some("Queue 1".to_string()), Some(TabType::Encode));
+        }
 
         Ok(backend)
     }
@@ -337,26 +328,7 @@ impl Backend {
     }
 
     pub fn detect_optional_tools(&self) -> OptionalToolsInfo {
-        let find_bin = |name: &str| -> Option<String> {
-            let out = std::process::Command::new("which").arg(name).output().ok()?;
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(s);
-                }
-            }
-            for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-                let p = Path::new(dir).join(name);
-                if p.is_file() {
-                    return Some(p.to_string_lossy().to_string());
-                }
-            }
-            None
-        };
-        OptionalToolsInfo {
-            exiftool_path: find_bin("exiftool"),
-            par2_path: find_bin("par2"),
-        }
+        crate::tools::discover_optional_tools(&self.scheduler.db)
     }
 
     pub fn backup_catalog_snapshot(&self) -> Result<String, String> {
@@ -652,21 +624,20 @@ impl Backend {
         Ok(dest_tab)
     }
 
-    pub fn start_queue(&self, queue_id: &str) -> Result<(), String> {
-        let _guard = self.scheduler.cleanup_lock.lock();
-        let mut q = self
-            .scheduler
-            .db
-            .get_queue(queue_id)?
-            .ok_or_else(|| "Queue not found".to_string())?;
-        q.is_running = true;
-        q.is_paused = false;
-        q.pause_after_current = false;
-        q.waiting_reason = None;
-        self.scheduler.db.upsert_queue(&q)?;
-        self.scheduler.wake_scheduler();
-        self.scheduler.emit_snapshot_changed();
-        Ok(())
+    pub fn start_queue(
+        &self,
+        queue_id: &str,
+        consent_confirmed: Option<bool>,
+    ) -> Result<crate::queue_ops::StartQueueResponse, String> {
+        crate::queue_ops::start_queue_in_scheduler(&self.scheduler, queue_id, consent_confirmed, None)
+    }
+
+    pub fn check_close_status(&self) -> Result<bool, String> {
+        crate::queue_ops::check_close_status_in_scheduler(&self.scheduler)
+    }
+
+    pub fn stop_for_quit(&self) -> Result<(), String> {
+        crate::queue_ops::stop_all_queues_for_quit(&self.scheduler)
     }
 
     pub fn pause_after_current(&self, queue_id: &str) -> Result<(), String> {
@@ -1423,6 +1394,10 @@ impl Backend {
             });
         }
 
+        if !source_str.starts_with("mock://") {
+            return Err("No folder is attached to this tab to rescan.".to_string());
+        }
+
         // Isolated mock:// tab delta rescan (verifies all existing rows and ingests 3 new synthetic delta clips)
         let unchanged_files = existing_rows.len();
         let next_pos = self.scheduler.db.next_job_position(queue_id)?;
@@ -1469,270 +1444,6 @@ impl Backend {
         })
     }
 
-    fn seed_mock_workspace_if_empty(&self) -> Result<(), String> {
-        let existing_jobs = self.scheduler.db.list_all_jobs()?;
-        if !existing_jobs.is_empty() {
-            return Ok(());
-        }
-
-        let now = Utc::now().timestamp();
-        // Reuse default Queue 1 if present, otherwise create fresh synthetic tabs
-        let existing_queues = self.scheduler.db.list_queues()?;
-        let encode_tab_id = existing_queues
-            .first()
-            .map(|q| q.id.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-        let tab_encode = new_default_tab(
-            encode_tab_id.clone(),
-            "4K Archive Queue".to_string(),
-            0,
-            TabType::Encode,
-        );
-        let tab_explore = new_default_tab(
-            Uuid::new_v4().to_string(),
-            "Explore Footage".to_string(),
-            1,
-            TabType::Explore,
-        );
-        let tab_organize = new_default_tab(
-            Uuid::new_v4().to_string(),
-            "Organize & Dedupe".to_string(),
-            2,
-            TabType::Organize,
-        );
-        let tab_repair = new_default_tab(
-            Uuid::new_v4().to_string(),
-            "Repair Bay".to_string(),
-            3,
-            TabType::Repair,
-        );
-
-        for q in [&tab_encode, &tab_explore, &tab_organize, &tab_repair] {
-            self.scheduler.db.upsert_queue(q)?;
-        }
-
-        let batch_id = Uuid::new_v4().to_string();
-        let samples: [(&str, &str, u32, u32, f64, u64, JobStatus); 16] = [
-            ("2026/Studio/Master_Interview_A.mov", "prores", 3840, 2160, 612.0, 46_000_000, JobStatus::Ready),
-            ("2026/Drone/Coastline_Sunrise_4K.mp4", "h264", 3840, 2160, 285.0, 38_400_000, JobStatus::Ready),
-            ("2026/Drone/Harbor_Hyperlapse.mp4", "h264", 3840, 2160, 142.0, 31_200_000, JobStatus::Listed),
-            ("2026/Camera_B/Keynote_Full_Take.mp4", "h264", 2560, 1440, 1840.0, 21_500_000, JobStatus::Ready),
-            ("2025/Archive/Documentary_Reel_01.mkv", "hevc", 3840, 2160, 920.0, 14_800_000, JobStatus::Completed),
-            ("2025/Archive/Documentary_Reel_02.mkv", "av1", 1920, 1080, 745.0, 6_400_000, JobStatus::Completed),
-            ("2025/Field/Mountain_Trail_60fps.mp4", "h264", 3840, 2160, 410.0, 34_000_000, JobStatus::Listed),
-            ("2025/Field/Night_City_Broll.mov", "h264", 1920, 1080, 196.0, 16_200_000, JobStatus::Listed),
-            ("2025/Screen/Product_Demo_Walkthrough.mp4", "h264", 2560, 1440, 530.0, 8_900_000, JobStatus::Listed),
-            ("2024/Events/Summit_Panel_AudioFix.mkv", "h264", 1920, 1080, 2120.0, 12_400_000, JobStatus::NeedsAttention),
-            ("2024/Events/Opening_Title_Sequence.mov", "prores", 3840, 2160, 48.0, 52_000_000, JobStatus::Listed),
-            ("2024/Mobile/Workshop_Timelapse.mp4", "hevc", 1920, 1080, 95.0, 7_100_000, JobStatus::Listed),
-            ("2024/Mobile/Quick_Clip_720p.mp4", "h264", 1280, 720, 64.0, 4_100_000, JobStatus::Listed),
-            ("2026/Studio/Lighting_Test_10bit.mov", "hevc", 3840, 2160, 118.0, 24_600_000, JobStatus::Listed),
-            ("2026/Studio/Broll_Macro_Lens.mp4", "h264", 3840, 2160, 204.0, 29_800_000, JobStatus::Ready),
-            ("2026/Exports/Social_Teaser_AV1.mkv", "av1", 1920, 1080, 62.0, 5_200_000, JobStatus::Completed),
-        ];
-
-        let mut all_jobs = Vec::new();
-        let mut protected_sources = Vec::new();
-        let mut job_decisions: HashMap<String, String> = HashMap::new();
-
-        for (idx, (rel, codec, w, h, dur, br, status)) in samples.iter().enumerate() {
-            let bytes = ((*br as f64 * *dur) / 8.0) as u64;
-            let job = build_mock_job(
-                &tab_encode.id,
-                &batch_id,
-                idx,
-                rel,
-                codec,
-                *w,
-                *h,
-                *dur,
-                *br,
-                bytes,
-                *status,
-                &tab_encode.recipe,
-                now,
-            );
-            if idx == 0 || idx == 10 {
-                protected_sources.push(job.source_path.clone());
-                job_decisions.insert(job.id.clone(), "protected".to_string());
-            }
-            all_jobs.push(job);
-        }
-
-        // Seed Explore tab with triage decisions
-        for (idx, (rel, codec, w, h, dur, br, _)) in samples.iter().take(8).enumerate() {
-            let bytes = ((*br as f64 * *dur) / 8.0) as u64;
-            let job = build_mock_job(
-                &tab_explore.id,
-                &batch_id,
-                idx,
-                rel,
-                codec,
-                *w,
-                *h,
-                *dur,
-                *br,
-                bytes,
-                JobStatus::Listed,
-                &tab_explore.recipe,
-                now,
-            );
-            let dec = match idx {
-                0 => "protected",
-                1 | 2 => "compress_balanced",
-                3 => "compress_compact",
-                4 => "repair",
-                _ => "unreviewed",
-            };
-            if dec != "unreviewed" {
-                job_decisions.insert(job.id.clone(), dec.to_string());
-            }
-            all_jobs.push(job);
-        }
-
-        // Seed Organize & Dedupe tab
-        let mut org_jobs = Vec::new();
-        for (idx, (rel, codec, w, h, dur, br, _)) in samples.iter().take(6).enumerate() {
-            let bytes = ((*br as f64 * *dur) / 8.0) as u64;
-            let job = build_mock_job(
-                &tab_organize.id,
-                &batch_id,
-                idx,
-                rel,
-                codec,
-                *w,
-                *h,
-                *dur,
-                *br,
-                bytes,
-                JobStatus::Listed,
-                &tab_organize.recipe,
-                now,
-            );
-            org_jobs.push(job.clone());
-            all_jobs.push(job);
-        }
-
-        // Seed Repair tab
-        for (idx, rel) in [
-            "2026/Corrupted/Truncated_Drone_01.mp4",
-            "2026/Corrupted/Missing_Moov_CamA.mov",
-            "2026/Corrupted/PowerLoss_Recording.mp4",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let job = build_mock_job(
-                &tab_repair.id,
-                &batch_id,
-                idx,
-                rel,
-                "h264",
-                3840,
-                2160,
-                180.0,
-                24_000_000,
-                540_000_000,
-                JobStatus::NeedsAttention,
-                &tab_repair.recipe,
-                now,
-            );
-            all_jobs.push(job);
-        }
-
-        self.scheduler.db.upsert_jobs_batch(&all_jobs)?;
-
-        let mut meta_map: HashMap<String, TabWorkspaceMeta> = HashMap::new();
-        meta_map.insert(
-            tab_encode.id.clone(),
-            TabWorkspaceMeta {
-                resource_source: Some("mock://demo-library/2026 (Synthetic Test Dataset)".to_string()),
-                ..TabWorkspaceMeta::default()
-            },
-        );
-        meta_map.insert(
-            tab_explore.id.clone(),
-            TabWorkspaceMeta {
-                resource_source: Some("mock://demo-library/explore (Triage Sandbox)".to_string()),
-                ..TabWorkspaceMeta::default()
-            },
-        );
-        meta_map.insert(
-            tab_organize.id.clone(),
-            TabWorkspaceMeta {
-                resource_source: Some("mock://demo-library/organize (Synthetic Dedupe)".to_string()),
-                ..TabWorkspaceMeta::default()
-            },
-        );
-        meta_map.insert(
-            tab_repair.id.clone(),
-            TabWorkspaceMeta {
-                resource_source: Some("mock://demo-library/corrupted (Non-Destructive Repair)".to_string()),
-                ..TabWorkspaceMeta::default()
-            },
-        );
-        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
-        let _ = self
-            .scheduler
-            .db
-            .set_workspace_json("ws_job_decisions", &job_decisions);
-        let _ = self
-            .scheduler
-            .db
-            .set_workspace_json("ws_protected_sources", &protected_sources);
-
-        // Seed synthetic dedupe group for Organize tab
-        if org_jobs.len() >= 2 {
-            let mut dedupe_map: HashMap<String, Vec<TabDedupeGroup>> = HashMap::new();
-            dedupe_map.insert(
-                tab_organize.id.clone(),
-                vec![TabDedupeGroup {
-                    id: "mock-dg-1".to_string(),
-                    match_type: "Exact Match · Byte-identical (BLAKE3)".to_string(),
-                    similarity: 100.0,
-                    items: vec![
-                        TabDedupeItem {
-                            job_id: org_jobs[0].id.clone(),
-                            path: org_jobs[0].source_path.clone(),
-                            name: "Master_Interview_A.mov".to_string(),
-                            rel_path: org_jobs[0].source_rel_path.clone(),
-                            input_bytes: org_jobs[0].input_bytes,
-                            resolution: "3840×2160".to_string(),
-                            bitrate_mbps: 46.0,
-                            codec: "PRORES".to_string(),
-                            duration_secs: 612.0,
-                            role: "keep".to_string(),
-                            trashed: false,
-                        },
-                        TabDedupeItem {
-                            job_id: org_jobs[1].id.clone(),
-                            path: org_jobs[1].source_path.clone(),
-                            name: "Master_Interview_A_copy.mov".to_string(),
-                            rel_path: "2026/Backup/Master_Interview_A_copy.mov".to_string(),
-                            input_bytes: org_jobs[0].input_bytes,
-                            resolution: "3840×2160".to_string(),
-                            bitrate_mbps: 46.0,
-                            codec: "PRORES".to_string(),
-                            duration_secs: 612.0,
-                            role: "trash".to_string(),
-                            trashed: false,
-                        },
-                    ],
-                }],
-            );
-            let _ = self
-                .scheduler
-                .db
-                .set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
-        }
-
-        self.scheduler
-            .db
-            .set_setting("active_queue_id", &tab_encode.id)?;
-        Ok(())
-    }
-
     pub fn extract_inline_preview_frame(
         &self,
         source_path: &str,
@@ -1762,15 +1473,31 @@ impl Backend {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
 
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        source_path.hash(&mut h);
-        let ds = (timestamp_secs.max(0.0) * 10.0).round() as u64;
-        let cache_dir = std::env::temp_dir().join("media_shack_gpui_preview");
+        let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
+        let cache_dir = crate::cache::posters_dir(&self.scheduler.db);
         let _ = std::fs::create_dir_all(&cache_dir);
-        let out_path = cache_dir.join(format!("{:016x}_{ds}.jpg", h.finish()));
-        if out_path.is_file() && std::fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false) {
+        let ds = (timestamp_secs.max(0.0) * 10.0).round() as u64;
+        let ds_str = ds.to_string();
+        let cache_key = crate::cache::cache_key_hex(&["gpui_frame", source_path, &ds_str]);
+        let out_path = if cache_posters {
+            cache_dir.join(format!("gpui_{cache_key}.jpg"))
+        } else {
+            cache_dir.join("_live_frame.jpg")
+        };
+        if cache_posters
+            && out_path.is_file()
+            && std::fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            crate::cache::register_cache_entry(
+                &self.scheduler.db,
+                &cache_key,
+                "posters",
+                &out_path,
+                None,
+                None,
+                bytes,
+            );
             return Ok(out_path);
         }
         let out = std::process::Command::new(&ffmpeg_bin)
@@ -1800,6 +1527,18 @@ impl Backend {
             } else {
                 stderr
             });
+        }
+        if cache_posters {
+            let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            crate::cache::register_cache_entry(
+                &self.scheduler.db,
+                &cache_key,
+                "posters",
+                &out_path,
+                None,
+                None,
+                bytes,
+            );
         }
         Ok(out_path)
     }
@@ -1903,6 +1642,33 @@ impl Backend {
 
     pub fn download_ppocrv6_models(&self) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
         media_shack_core::intelligence::download_ppocrv6_models(&self.scheduler.db)
+    }
+
+    pub fn get_cache_overview(&self) -> Result<crate::cache::CacheOverview, String> {
+        crate::cache::get_cache_overview(&self.scheduler.db)
+    }
+
+    pub fn save_cache_preferences(
+        &self,
+        prefs: &crate::cache::CachePreferences,
+    ) -> Result<crate::cache::CacheOverview, String> {
+        crate::cache::save_cache_preferences(&self.scheduler.db, prefs)?;
+        crate::cache::get_cache_overview(&self.scheduler.db)
+    }
+
+    pub fn clear_cache_category(
+        &self,
+        category_id: &str,
+    ) -> Result<crate::cache::CacheClearResult, String> {
+        let res = crate::cache::clear_cache_category(&self.scheduler.db, category_id)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(res)
+    }
+
+    pub fn clear_all_caches(&self) -> Result<crate::cache::CacheClearResult, String> {
+        let res = crate::cache::clear_all_caches(&self.scheduler.db)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(res)
     }
 
     pub fn load_checked_jobs(&self, queue_id: &str) -> HashSet<String> {
@@ -2102,27 +1868,37 @@ fn resolve_app_data_dir() -> PathBuf {
             }
         }
     }
-    // Always use an isolated dev/gpui database folder (never the production Tauri database)
+    // Debug builds use an isolated dev database; release builds use the production GPUI data folder.
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
-                .join("com.mediashack.gpui-dev");
+                .join(APP_DATA_DIR_NAME);
         }
     }
     #[cfg(target_os = "windows")]
     {
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("com.mediashack.gpui-dev");
+            return PathBuf::from(appdata).join(APP_DATA_DIR_NAME);
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home)
             .join(".local")
             .join("share")
-            .join("com.mediashack.gpui-dev");
+            .join(APP_DATA_DIR_NAME);
     }
-    std::env::temp_dir().join("media-shack-gpui-dev")
+    std::env::temp_dir().join(if cfg!(debug_assertions) {
+        "media-shack-gpui-dev"
+    } else {
+        "media-shack-gpui"
+    })
 }
+
+pub const APP_DATA_DIR_NAME: &str = if cfg!(debug_assertions) {
+    "com.mediashack.gpui-dev"
+} else {
+    "com.mediashack.gpui"
+};

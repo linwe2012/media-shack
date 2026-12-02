@@ -290,6 +290,9 @@ impl MediaShackApp {
         if self.batch_resolve_open {
             overlays.push(self.render_batch_resolve_modal(cx).into_any_element());
         }
+        if self.confirm_quit_open {
+            overlays.push(self.render_confirm_quit_modal(cx).into_any_element());
+        }
         overlays
     }
 
@@ -623,6 +626,9 @@ impl MediaShackApp {
                                 let p = pending.clone();
                                 this.pending_cleanup_consent = None;
                                 match p.queue_id {
+                                    Some(qid) if p.job_ids.is_empty() => {
+                                        this.run_start_queue_with_consent(&qid, Some(true), cx)
+                                    }
                                     Some(qid) => this.run_enqueue_with_consent(&qid, &p.job_ids, Some(true), cx),
                                     None => this.run_start_all_ready_queues(Some(true), cx),
                                 }
@@ -631,6 +637,73 @@ impl MediaShackApp {
                 ),
         )
         .into_any_element()
+    }
+
+    fn render_confirm_quit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        modal_backdrop(
+            "confirm-quit-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.confirm_quit_open = false;
+                cx.notify();
+            }),
+            div()
+                .w(px(440.0))
+                .p(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::warn())
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(lucide_icon(IconName::TriangleAlert, 16.0, Palette::warn()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Active Encode in Progress"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child("An encode or queue is currently running. Stop active encodes and quit Media Shack?"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(modal_btn(
+                            "quit-keep-encoding",
+                            "Keep Encoding",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_quit_open = false;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "quit-stop-and-exit",
+                            "Stop & Quit",
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.backend.stop_for_quit();
+                                cx.quit();
+                            }),
+                        )),
+                ),
+        )
     }
 
     fn render_job_edit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {

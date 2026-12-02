@@ -2724,7 +2724,7 @@ pub fn run_face_grouping_for_files(
             (None, None)
         };
 
-    let crops_dir = db.app_data_dir.join("analysis_cache").join("face_crops");
+    let crops_dir = db.app_data_dir.join("library").join("face_crops");
     let _ = std::fs::create_dir_all(&crops_dir);
     let mut new_observations = 0usize;
     let now = Utc::now().timestamp();
@@ -3121,9 +3121,13 @@ pub fn exclude_face_observation(db: &Database, observation_id: &str) -> Result<(
 
 /// Permanently delete all locally stored face crops, embeddings, observations, and groups.
 pub fn purge_all_biometric_data(db: &Database) -> Result<usize, String> {
-    let crops_dir = db.app_data_dir.join("analysis_cache").join("face_crops");
-    if crops_dir.exists() {
-        let _ = std::fs::remove_dir_all(&crops_dir);
+    for crops_dir in [
+        db.app_data_dir.join("library").join("face_crops"),
+        db.app_data_dir.join("analysis_cache").join("face_crops"),
+    ] {
+        if crops_dir.exists() {
+            let _ = std::fs::remove_dir_all(&crops_dir);
+        }
     }
     let mut conn = db.lock_conn()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;

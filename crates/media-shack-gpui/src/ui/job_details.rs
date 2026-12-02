@@ -86,6 +86,29 @@ impl MediaShackApp {
         cx.notify();
     }
 
+    pub(super) fn run_start_queue_with_consent(
+        &mut self,
+        queue_id: &str,
+        consent_confirmed: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.backend.start_queue(queue_id, consent_confirmed) {
+            Ok(resp) => {
+                if resp.requires_cleanup_consent {
+                    self.pending_cleanup_consent = Some(PendingCleanupConsent {
+                        response: resp,
+                        queue_id: Some(queue_id.to_string()),
+                        job_ids: Vec::new(),
+                    });
+                } else {
+                    self.reload_meta_only(cx);
+                }
+            }
+            Err(err) => self.set_error(err),
+        }
+        cx.notify();
+    }
+
     pub(super) fn run_start_all_ready_queues(
         &mut self,
         consent_confirmed: Option<bool>,

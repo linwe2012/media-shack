@@ -66,7 +66,7 @@ use media_shack_core::recovery::{self, RecoveryOptions};
 use media_shack_core::scheduler::PendingSampleRequest;
 use media_shack_core::tasks::{ResourceBudgets, TaskRecord};
 use media_shack_core::updater::{
-    check_latest_release, open_github_url, prepare_and_launch_self_update, UpdateCheckResult,
+    open_github_url, prepare_and_launch_self_update, UpdateCheckResult,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1078,11 +1078,21 @@ impl Backend {
                 }
                 if cluster.len() >= 2 {
                     used[i] = true;
-                    cluster.sort_by(|a, b| b.input_bytes.cmp(&a.input_bytes));
+                    cluster.sort_by(|a, b| {
+                        let area = |j: &JobRecord| -> u64 {
+                            j.probe
+                                .as_ref()
+                                .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video"))
+                                .map(|v| v.width.unwrap_or(0) as u64 * v.height.unwrap_or(0) as u64)
+                                .unwrap_or(0)
+                        };
+                        area(b)
+                            .cmp(&area(a))
+                            .then_with(|| b.input_bytes.cmp(&a.input_bytes))
+                    });
                     let items = cluster
                         .iter()
-                        .enumerate()
-                        .map(|(ix, j)| make_tab_dedupe_item(j, if ix == 0 { "keep" } else { "trash" }))
+                        .map(|j| make_tab_dedupe_item(j, "review"))
                         .collect();
                     out_groups.push(TabDedupeGroup {
                         id: format!("dg-vis-{}", Uuid::new_v4().simple()),
@@ -1788,7 +1798,10 @@ impl Backend {
     }
 
     pub fn check_for_updates(&self) -> Result<UpdateCheckResult, String> {
-        check_latest_release()
+        crate::updater::check_latest_release_for_product(
+            env!("CARGO_PKG_VERSION"),
+            crate::updater::UpdateTargetProduct::Gpui,
+        )
     }
 
     pub fn download_and_install_update(

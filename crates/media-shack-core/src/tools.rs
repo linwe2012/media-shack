@@ -530,3 +530,22 @@ fn run_smoke_encode(ffmpeg: &Path, args: &[&str], out_file: &Path) -> SmokeOutco
         },
     }
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OptionalToolsInfo {
+    pub exiftool_path: Option<String>,
+    pub par2_path: Option<String>,
+    pub ml_worker_path: Option<String>,
+}
+
+/// Cross-platform discovery for optional helper binaries (`exiftool`, `par2`, `ml_worker`).
+pub fn discover_optional_tools(db: &Database) -> OptionalToolsInfo {
+    let et_setting: Option<String> = db.get_setting("exiftool_path").ok().flatten();
+    OptionalToolsInfo {
+        exiftool_path: crate::metadata_interop::discover_exiftool(et_setting.as_deref())
+            .map(|p| p.to_string_lossy().to_string()),
+        par2_path: crate::integrity::discover_par2().map(|p| p.to_string_lossy().to_string()),
+        ml_worker_path: crate::intelligence::discover_ml_worker()
+            .map(|p| p.to_string_lossy().to_string()),
+    }
+}

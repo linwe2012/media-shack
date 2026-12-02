@@ -783,6 +783,18 @@ impl Database {
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (op_id, item_idx)
              );
+             CREATE TABLE IF NOT EXISTS cache_entries (
+                 cache_key TEXT PRIMARY KEY,
+                 namespace TEXT NOT NULL,
+                 rel_path TEXT NOT NULL,
+                 owner_kind TEXT,
+                 owner_id TEXT,
+                 bytes INTEGER NOT NULL DEFAULT 0,
+                 last_accessed_at INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_cache_entries_ns_lru ON cache_entries(namespace, last_accessed_at);
+             CREATE INDEX IF NOT EXISTS idx_cache_entries_owner ON cache_entries(owner_kind, owner_id);
              CREATE INDEX IF NOT EXISTS idx_jobs_queue_bytes ON jobs(queue_id, input_bytes DESC);",
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;
@@ -1163,9 +1175,25 @@ impl Database {
     }
 
     pub fn delete_queue(&self, queue_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM queues WHERE id = ?1", params![queue_id])
-            .map_err(|e| e.to_string())?;
+        let job_ids: Vec<String> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT id FROM jobs WHERE queue_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let ids = stmt
+                .query_map(params![queue_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect::<Vec<_>>();
+            drop(stmt);
+            conn.execute("DELETE FROM queues WHERE id = ?1", params![queue_id])
+                .map_err(|e| e.to_string())?;
+            ids
+        };
+        let _ = crate::cache::purge_owner(self, "queue", queue_id);
+        for jid in &job_ids {
+            let _ = crate::cache::purge_owner(self, "job", jid);
+        }
         Ok(())
     }
 
@@ -1894,9 +1922,12 @@ impl Database {
     }
 
     pub fn delete_job(&self, job_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
-            .map_err(|e| e.to_string())?;
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = crate::cache::purge_owner(self, "job", job_id);
         Ok(())
     }
 
@@ -2061,17 +2092,22 @@ impl Database {
         if job_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
         {
-            let mut stmt = tx
-                .prepare("DELETE FROM jobs WHERE id = ?1")
-                .map_err(|e| e.to_string())?;
-            for job_id in job_ids {
-                stmt.execute(params![job_id]).map_err(|e| e.to_string())?;
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            {
+                let mut stmt = tx
+                    .prepare("DELETE FROM jobs WHERE id = ?1")
+                    .map_err(|e| e.to_string())?;
+                for job_id in job_ids {
+                    stmt.execute(params![job_id]).map_err(|e| e.to_string())?;
+                }
             }
+            tx.commit().map_err(|e| e.to_string())?;
         }
-        tx.commit().map_err(|e| e.to_string())?;
+        for job_id in job_ids {
+            let _ = crate::cache::purge_owner(self, "job", job_id);
+        }
         Ok(())
     }
 

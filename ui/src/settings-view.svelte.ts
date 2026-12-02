@@ -95,6 +95,31 @@ export interface TagSuggestionRecord {
   signals: string[];
 }
 
+export interface SettingsCachePreferences {
+  posters: boolean;
+  inline_previews: boolean;
+  storyboards: boolean;
+  analysis_frames: boolean;
+  file_hashes: boolean;
+}
+
+export interface SettingsCacheCategory {
+  id: string;
+  label: string;
+  description: string;
+  enabled: boolean | null;
+  bytes: number;
+  item_count: number;
+  item_unit: string;
+}
+
+export interface SettingsCacheOverview {
+  preferences: SettingsCachePreferences;
+  categories: SettingsCacheCategory[];
+  total_bytes: number;
+  total_items: number;
+}
+
 export interface SettingsViewState {
   theme: ThemeMode;
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
@@ -119,6 +144,8 @@ export interface SettingsViewState {
   showStatusBar: boolean;
   showInlinePreview: boolean;
   previewMuted: boolean;
+  isDevBuild: boolean;
+  devSandboxEnabled: boolean;
   tableFontSize: number;
   tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
   ocrEngine: SettingsOcrEngineStatus | null;
@@ -134,6 +161,10 @@ export interface SettingsViewState {
   llm: SettingsLlmConfig;
   ocr: SettingsOcrDetection[];
   aliasCount: number;
+  cacheOverview: SettingsCacheOverview | null;
+  cacheLoading: boolean;
+  cacheBusyId: string | null;
+  cacheMessage: string | null;
 }
 
 export const settingsView = $state<SettingsViewState>({
@@ -160,6 +191,8 @@ export const settingsView = $state<SettingsViewState>({
   showStatusBar: true,
   showInlinePreview: true,
   previewMuted: false,
+  isDevBuild: false,
+  devSandboxEnabled: false,
   tableFontSize: 11,
   tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
   ocrEngine: null,
@@ -175,6 +208,10 @@ export const settingsView = $state<SettingsViewState>({
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
   ocr: [],
   aliasCount: 0,
+  cacheOverview: null,
+  cacheLoading: false,
+  cacheBusyId: null,
+  cacheMessage: null,
 });
 
 export function updateSettingsView(patch: Partial<SettingsViewState>): void {

@@ -39,6 +39,27 @@
   ] as const;
 </script>
 
+{#if settingsView.isDevBuild}
+  <div class="card-panel settings-card settings-sandbox-card" class:sandbox-on={settingsView.devSandboxEnabled} class:sandbox-off={!settingsView.devSandboxEnabled}>
+    <label class="settings-toggle-row" for="st-dev-sandbox-mode" style="cursor:pointer;">
+      <div class="settings-toggle-copy">
+        <div class="inline-row" style="gap:6px;">
+          <span class="settings-card-title">Sandbox Mode</span>
+          <span class="badge" class:badge-active={settingsView.devSandboxEnabled} class:badge-warn={!settingsView.devSandboxEnabled}>Dev Only</span>
+        </div>
+        <div class="muted settings-card-sub">When enabled, blocks external local file &amp; folder access in this dev build (isolated dev DB). Turn off to load real local media into the dev DB.</div>
+      </div>
+      <input
+        id="st-dev-sandbox-mode"
+        type="checkbox"
+        class="switch-chk"
+        checked={settingsView.devSandboxEnabled}
+        onchange={(event) => emit('ms-settings-dev-sandbox', { enabled: event.currentTarget.checked })}
+      />
+    </label>
+  </div>
+{/if}
+
 <div class="card-panel settings-card">
   <div class="settings-card-intro">
     <h2 class="settings-card-title">Appearance &amp; Theme</h2>
@@ -595,6 +616,96 @@
       </div>
     </div>
   </div>
+</div>
+
+<div class="card-panel settings-card">
+  <div class="settings-card-head">
+    <div class="min-w-0">
+      <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+        <h2 class="settings-card-title">Cache Management</h2>
+        {#if settingsView.cacheOverview}
+          <span class="badge mono">{formatBytes(settingsView.cacheOverview.total_bytes)}</span>
+        {:else if settingsView.cacheLoading}
+          <span class="badge">Calculating…</span>
+        {/if}
+      </div>
+      <div class="muted settings-card-sub">Choose which media caches Media Shack keeps on disk and delete cached data at any time.</div>
+    </div>
+    <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+      <button
+        class="btn btn-secondary btn-sm"
+        type="button"
+        disabled={settingsView.cacheLoading || settingsView.cacheBusyId !== null}
+        onclick={() => emit('ms-settings-cache-refresh')}
+      >
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <polyline points="21 3 21 9 15 9" />
+        </svg>
+        <span>{settingsView.cacheLoading ? 'Refreshing…' : 'Refresh'}</span>
+      </button>
+      <button
+        class="btn btn-secondary btn-sm"
+        type="button"
+        disabled={settingsView.cacheBusyId !== null || !settingsView.cacheOverview || (settingsView.cacheOverview.total_bytes === 0 && settingsView.cacheOverview.total_items === 0)}
+        onclick={() => emit('ms-settings-cache-clear-all')}
+      >
+        <span>{settingsView.cacheBusyId === 'all' ? 'Clearing…' : 'Clear All Caches'}</span>
+      </button>
+    </div>
+  </div>
+
+  {#if settingsView.cacheMessage}
+    <div class="muted" style="font-size:12px;margin-top:8px;">{settingsView.cacheMessage}</div>
+  {/if}
+
+  <div class="hairline-h settings-divider"></div>
+
+  {#if settingsView.cacheOverview}
+    <div class="settings-status-list">
+      {#each settingsView.cacheOverview.categories as cat (cat.id)}
+        {@const isEmpty = cat.bytes === 0 && cat.item_count === 0}
+        {@const isBusy = settingsView.cacheBusyId === cat.id || settingsView.cacheBusyId === 'all'}
+        <div class="settings-status-row" style="align-items:center;">
+          <div class="min-w-0">
+            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+              <span class="check-title">{cat.label}</span>
+              <span class="badge mono" style="font-size:10.5px;">
+                {#if cat.item_unit === 'entries'}
+                  {cat.item_count} {cat.item_count === 1 ? 'entry' : 'entries'}
+                {:else}
+                  {formatBytes(cat.bytes)} · {cat.item_count} {cat.item_count === 1 ? 'file' : 'files'}
+                {/if}
+              </span>
+            </div>
+            <div class="check-sub">{cat.description}</div>
+          </div>
+          <div class="settings-status-right" style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+            {#if cat.enabled !== null}
+              <label class="inline-row" style="gap:6px;cursor:pointer;" title={`Enable or disable caching for ${cat.label}`}>
+                <span class="muted" style="font-size:11px;">{cat.enabled ? 'Cache' : 'Off'}</span>
+                <input
+                  type="checkbox"
+                  class="switch-chk"
+                  checked={cat.enabled}
+                  disabled={settingsView.cacheBusyId !== null}
+                  onchange={(event) => emit('ms-settings-cache-toggle', { id: cat.id, enabled: event.currentTarget.checked })}
+                />
+              </label>
+            {/if}
+            <button
+              class="btn btn-ghost btn-sm"
+              type="button"
+              disabled={isEmpty || isBusy}
+              onclick={() => emit('ms-settings-cache-clear', { id: cat.id, label: cat.label })}
+            >{isBusy ? 'Clearing…' : 'Delete'}</button>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <div class="settings-empty-inline">Loading cache statistics…</div>
+  {/if}
 </div>
 
 <div class="card-panel settings-card">

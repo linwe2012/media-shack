@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod cache;
 pub mod catalog;
 pub mod cleanup;
 pub mod db;
