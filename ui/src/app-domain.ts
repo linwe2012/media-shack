@@ -125,6 +125,9 @@ export interface CompatOverrides {
   allow_mp4_sub_mov_text_fallback: boolean;
   omit_incompatible_tracks: boolean;
   selected_video_stream: number | null;
+  allow_deinterlace?: boolean;
+  allow_pix_fmt_convert?: boolean;
+  allow_hdr_encode?: boolean;
 }
 
 export interface ProbeResult {

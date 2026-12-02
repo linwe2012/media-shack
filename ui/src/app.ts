@@ -1303,8 +1303,8 @@ export function startApp() {
       rebuildSourceLookups();
       const jobs = activeQueueJobs();
       const activeQForSel = activeQueue();
-      if (!selectedJobId || !findJobById(selectedJobId, activeQForSel)) {
-        selectedJobId = jobs[0]?.id || null;
+      if (selectedJobId && !findJobById(selectedJobId, activeQForSel)) {
+        selectedJobId = null;
       }
       if (!didStartupProbeResume && (snapshot.jobs || []).some((j) => !j.probe && !j.error_message)) {
         didStartupProbeResume = true;
@@ -1461,8 +1461,8 @@ export function startApp() {
             updateBgLoadingIndicator();
             rebuildSourceLookups();
             const qJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
-            if (!selectedJobId || !qJobs.some((j) => j.id === selectedJobId)) {
-              selectedJobId = qJobs[0]?.id || null;
+            if (selectedJobId && !qJobs.some((j) => j.id === selectedJobId)) {
+              selectedJobId = null;
             }
             applySavedTabFilters(q.id);
             syncCheckedJobsForQueue(q.id, qJobs);
@@ -1496,8 +1496,8 @@ export function startApp() {
             updateBgLoadingIndicator();
             rebuildSourceLookups();
             const tabJobs = snapshot.jobs.filter((j) => j.queue_id === q.id);
-            if (!selectedJobId || !tabJobs.some((j) => j.id === selectedJobId)) {
-              selectedJobId = tabJobs[0]?.id || null;
+            if (selectedJobId && !tabJobs.some((j) => j.id === selectedJobId)) {
+              selectedJobId = null;
             }
             applySavedTabFilters(q.id);
             syncCheckedJobsForQueue(q.id, tabJobs);
@@ -1727,6 +1727,68 @@ export function startApp() {
     };
   }
 
+  const lineageExpandedByQueue = new Set<string>();
+  const rescanningTargets = new Set<string>();
+
+  async function rescanTabFolders(q: QueueTab, rootPath?: string) {
+    const targetKey = rootPath ? `${q.id}::${rootPath}` : "";
+    if (rescanningQueues.has(q.id) || (targetKey && rescanningTargets.has(targetKey))) return;
+    if (targetKey) {
+      rescanningTargets.add(targetKey);
+    } else {
+      rescanningQueues.add(q.id);
+    }
+    renderLineageBar();
+    renderFooter();
+    if (activeQueue()?.id === q.id && activeMode(q) === "explore") {
+      renderExploreView(q, activeQueueJobs());
+    }
+    try {
+      const rep = await invoke<{
+        roots_scanned: number;
+        dirs_checked: number;
+        dirs_skipped_unchanged: number;
+        added_count: number;
+        updated_count: number;
+        removed_count: number;
+        unchanged_count: number;
+        elapsed_ms: number;
+      }>("rescan_tab_folders", { queueId: q.id, rootPath: rootPath ?? null });
+      if (rep.roots_scanned === 0) {
+        showToast("No local folders attached to this tab to rescan.", "info");
+      } else {
+        const parts: string[] = [];
+        if (rep.added_count > 0) parts.push(`+${rep.added_count} new`);
+        if (rep.updated_count > 0) parts.push(`${rep.updated_count} updated`);
+        if (rep.removed_count > 0) parts.push(`${rep.removed_count} removed`);
+        const summary = parts.length > 0 ? parts.join(", ") : "no changes";
+        const skipped = rep.dirs_skipped_unchanged > 0 ? ` · ${rep.dirs_skipped_unchanged} unchanged folders skipped` : "";
+        showToast(`Delta rescan (${rep.elapsed_ms} ms): ${summary}${skipped}`, "ok");
+        if (rep.added_count > 0 || rep.updated_count > 0) {
+          invoke("resume_pending_probes").catch(() => {});
+        }
+        if (rep.added_count > 0 || rep.updated_count > 0 || rep.removed_count > 0) {
+          bgBuffersByQueue.delete(q.id);
+          await refreshSnapshot();
+        }
+      }
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (targetKey) {
+        rescanningTargets.delete(targetKey);
+      } else {
+        rescanningQueues.delete(q.id);
+      }
+      renderLineageBar();
+      renderFooter();
+      const aq = activeQueue();
+      if (aq && aq.id === q.id && activeMode(aq) === "explore") {
+        renderExploreView(aq, activeQueueJobs());
+      }
+    }
+  }
+
   function renderLineageBar() {
     const q = activeQueue();
     const jobs = activeQueueJobs();
@@ -1743,10 +1805,55 @@ export function startApp() {
     const totalBytes = isPaged && summary
       ? summary.total_bytes
       : jobs.reduce((sum, job) => sum + (job.input_bytes || 0), 0);
+
+    const grouped = new Map<string, { path: string; kind: "folder" | "file"; count: number; bytes: number }>();
+    for (const job of jobs) {
+      const sr = (job.source_root || "").trim();
+      const isFolder = Boolean(sr && !sr.startsWith("mock://"));
+      const key = isFolder ? sr : job.source_path;
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.count += 1;
+        existing.bytes += job.input_bytes || 0;
+      } else {
+        grouped.set(key, {
+          path: key,
+          kind: isFolder ? "folder" : "file",
+          count: 1,
+          bytes: job.input_bytes || 0,
+        });
+      }
+    }
+    const tabRescanning = rescanningQueues.has(q.id);
+    const sources = Array.from(grouped.values())
+      .sort((a, b) => (a.kind === b.kind ? b.bytes - a.bytes : a.kind === "folder" ? -1 : 1))
+      .map((item) => ({
+        path: item.path,
+        label: item.path,
+        kind: item.kind,
+        count: item.count,
+        bytes: item.bytes,
+        bytesLabel: fmtBytes(item.bytes),
+        rescanning: tabRescanning || rescanningTargets.has(`${q.id}::${item.path}`),
+        rescan: () => { void rescanTabFolders(q, item.path); },
+      }));
+
     chromeState.lineage = {
       forwardedFrom: meta.forwarded_from,
       source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
       summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,
+      rescanning: tabRescanning,
+      rescan: () => { void rescanTabFolders(q); },
+      sources,
+      expanded: lineageExpandedByQueue.has(q.id),
+      toggleExpanded: () => {
+        if (lineageExpandedByQueue.has(q.id)) {
+          lineageExpandedByQueue.delete(q.id);
+        } else {
+          lineageExpandedByQueue.add(q.id);
+        }
+        renderLineageBar();
+      },
     };
     renderStatsProgressBanner(q, jobs);
   }
@@ -1966,49 +2073,7 @@ export function startApp() {
       },
       renderStats: (container) => renderStatsGraphView(container, q, sorted.map(({ job }) => job), { mode: "explore", totalUnfiltered: jobs.length }),
       rescanning: rescanningQueues.has(q.id),
-      rescan: async () => {
-        if (rescanningQueues.has(q.id)) return;
-        rescanningQueues.add(q.id);
-        renderExploreView(q, jobs);
-        try {
-          const rep = await invoke<{
-            roots_scanned: number;
-            dirs_checked: number;
-            dirs_skipped_unchanged: number;
-            added_count: number;
-            updated_count: number;
-            removed_count: number;
-            unchanged_count: number;
-            elapsed_ms: number;
-          }>("rescan_tab_folders", { queueId: q.id });
-          if (rep.roots_scanned === 0) {
-            showToast("No local folders attached to this tab to rescan.", "info");
-          } else {
-            const parts: string[] = [];
-            if (rep.added_count > 0) parts.push(`+${rep.added_count} new`);
-            if (rep.updated_count > 0) parts.push(`${rep.updated_count} updated`);
-            if (rep.removed_count > 0) parts.push(`${rep.removed_count} removed`);
-            const summary = parts.length > 0 ? parts.join(", ") : "no changes";
-            const skipped = rep.dirs_skipped_unchanged > 0 ? ` · ${rep.dirs_skipped_unchanged} unchanged folders skipped` : "";
-            showToast(`Delta rescan (${rep.elapsed_ms} ms): ${summary}${skipped}`, "ok");
-            if (rep.added_count > 0 || rep.updated_count > 0) {
-              invoke("resume_pending_probes").catch(() => {});
-            }
-            if (rep.added_count > 0 || rep.updated_count > 0 || rep.removed_count > 0) {
-              bgBuffersByQueue.delete(q.id);
-              await refreshSnapshot();
-            }
-          }
-        } catch (err) {
-          showToast(String(err), "warn");
-        } finally {
-          rescanningQueues.delete(q.id);
-          const aq = activeQueue();
-          if (aq && aq.id === q.id && activeMode(aq) === "explore") {
-            renderExploreView(aq, activeQueueJobs());
-          }
-        }
-      },
+      rescan: () => rescanTabFolders(q),
     };
     chromeState.forwardReady = exploreViewMode === "list" && (compress.length || repair.length) ? {
       compress: compress.length,
@@ -4837,11 +4902,17 @@ export function startApp() {
         const message = issueDetails && !baseMsg.includes(issueDetails)
           ? `${baseMsg} — ${issueDetails}`
           : baseMsg;
+        const gatedMsg = `${baseMsg} ${issueDetails || ""}`.toLowerCase();
+        const hasGatedIssue = Boolean(job.plan?.issues?.some((issue) => issue.kind === "unsupported_video_feature")) || gatedMsg.includes("gated video format");
         error = {
           message,
           isFailed: job.status === "failed",
           recoverable,
           canMkv: Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)),
+          canRemux: Boolean(job.plan?.issues?.some((issue) => issue.can_remux)) || hasGatedIssue,
+          canDeinterlace: hasGatedIssue && gatedMsg.includes("interlaced"),
+          canConvertPixFmt: hasGatedIssue && (gatedMsg.includes("pixel format") || gatedMsg.includes("unknown pixel")),
+          canEncodeHdr: hasGatedIssue && (gatedMsg.includes("hdr") || gatedMsg.includes("wide-gamut")),
           sameCount,
           diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
           command: job.plan?.printable_command || null,
@@ -4994,6 +5065,10 @@ export function startApp() {
             if (action === "resolve") { openResolveStagedModal(id); return; }
             if (action === "repair") { openForwardModal([id] as never, "repair", "file needing repair", false); return; }
             if (action === "fix-mkv") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, container: "mkv" } } }); return; }
+            if (action === "fix-remux") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, family: "remux" } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+            if (action === "fix-deinterlace") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_deinterlace: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+            if (action === "fix-pix-fmt") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+            if (action === "fix-hdr") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_hdr_encode: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
             if (action === "open-staged") { invoke("reveal_staged_file", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
             if (action === "resolve-same") {
               const ids = renderedEncodeAllJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).map((candidate) => candidate.id);

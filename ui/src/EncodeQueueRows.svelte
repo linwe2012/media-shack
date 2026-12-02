@@ -370,7 +370,14 @@
             <div class="inline-row tc-compact-error-actions" style="gap:6px;">
               {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
               {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" data-row-action="open-staged">Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" data-row-action="resolve-same">Resolve All {row.error.sameCount} Same…</button>{/if}
-              {:else}<button type="button" class="btn btn-sm btn-secondary" data-row-action="repair">Send to Repair</button>{#if row.error.canMkv}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-mkv">Use MKV</button>{/if}{/if}
+              {:else}
+                {#if row.error.canDeinterlace}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-deinterlace" title="Apply bwdif deinterlacing and unlock for encoding">Deinterlace &amp; Encode</button>{/if}
+                {#if row.error.canConvertPixFmt}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-pix-fmt" title="Convert pixel format to 4:2:0 and unlock for encoding">Convert 4:2:0 &amp; Encode</button>{/if}
+                {#if row.error.canEncodeHdr}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-hdr" title="Encode in 10-bit preserving HDR metadata">Encode HDR (10-bit)</button>{/if}
+                {#if row.error.canRemux}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-remux" title="Switch this file to lossless Remux (stream copy)">Remux (Copy)</button>{/if}
+                {#if row.error.canMkv}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-mkv">Use MKV</button>{/if}
+                <button type="button" class="btn btn-sm btn-secondary" data-row-action="repair">Send to Repair</button>
+              {/if}
             </div>
           </div>
           {#if logOpen && (row.error.diagnostics || row.error.command)}

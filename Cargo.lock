@@ -5254,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "blake3",
  "chrono",
@@ -5283,7 +5283,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-core"
-version = "0.3.90"
+version = "0.3.91"
 dependencies = [
  "blake3",
  "chrono",

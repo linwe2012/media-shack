@@ -744,6 +744,12 @@ pub struct CompatOverrides {
     pub allow_mp4_sub_mov_text_fallback: bool,
     pub omit_incompatible_tracks: bool,
     pub selected_video_stream: Option<usize>,
+    #[serde(default)]
+    pub allow_deinterlace: bool,
+    #[serde(default)]
+    pub allow_pix_fmt_convert: bool,
+    #[serde(default)]
+    pub allow_hdr_encode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

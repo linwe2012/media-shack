@@ -475,26 +475,40 @@ pub fn build_track_plan(
                 continue;
             }
 
-            // Certify progressive SDR 8/10-bit 4:2:0
+            // Certify progressive SDR 8/10-bit 4:2:0 (with explicit opt-in overrides)
             let mut unsupported_reasons: Vec<String> = Vec::new();
+            let mut is_interlaced = false;
+            let mut is_hdr = false;
             if let Some(fo) = s.field_order.as_deref() {
                 if matches!(fo, "tt" | "bb" | "tb" | "bt") {
-                    unsupported_reasons.push(format!("Interlaced video (field_order={fo})"));
+                    is_interlaced = true;
+                    if !overrides.allow_deinterlace {
+                        unsupported_reasons.push(format!("Interlaced video (field_order={fo})"));
+                    }
                 }
             }
             if let Some(tr) = s.color_transfer.as_deref() {
                 if matches!(tr, "smpte2084" | "arib-std-b67") {
-                    unsupported_reasons.push(format!("HDR transfer ({tr})"));
+                    is_hdr = true;
+                    if !overrides.allow_hdr_encode {
+                        unsupported_reasons.push(format!("HDR transfer ({tr})"));
+                    }
                 }
             }
             if let Some(cp) = s.color_primaries.as_deref() {
                 if cp == "bt2020" {
-                    unsupported_reasons.push(format!("HDR/wide-gamut primaries ({cp})"));
+                    is_hdr = true;
+                    if !overrides.allow_hdr_encode {
+                        unsupported_reasons.push(format!("HDR/wide-gamut primaries ({cp})"));
+                    }
                 }
             }
             if let Some(cs) = s.color_space.as_deref() {
                 if matches!(cs, "bt2020nc" | "bt2020c") {
-                    unsupported_reasons.push(format!("HDR/wide-gamut colorspace ({cs})"));
+                    is_hdr = true;
+                    if !overrides.allow_hdr_encode {
+                        unsupported_reasons.push(format!("HDR/wide-gamut colorspace ({cs})"));
+                    }
                 }
             }
             for sd in &s.side_data_types {
@@ -505,24 +519,35 @@ pub fn build_track_plan(
                     || sdl.contains("hdr")
                     || sdl.contains("2094")
                 {
-                    unsupported_reasons.push(format!("HDR/dynamic metadata ({sd})"));
+                    is_hdr = true;
+                    if !overrides.allow_hdr_encode {
+                        unsupported_reasons.push(format!("HDR/dynamic metadata ({sd})"));
+                    }
                 }
             }
             let pf = s.pix_fmt.as_deref().unwrap_or("");
             let certified_pix = match pf {
                 "yuv420p" | "yuvj420p" => Some("yuv420p".to_string()),
                 "yuv420p10le" | "yuv420p10be" | "p010le" => Some("yuv420p10le".to_string()),
-                "" => None,
+                "" => {
+                    if overrides.allow_pix_fmt_convert {
+                        Some(if recipe.ten_bit { "yuv420p10le" } else { "yuv420p" }.to_string())
+                    } else {
+                        unsupported_reasons.push("Unknown pixel format".to_string());
+                        None
+                    }
+                }
                 other => {
-                    unsupported_reasons.push(format!(
-                        "Unsupported pixel format '{other}' (certified: 8/10-bit SDR 4:2:0)"
-                    ));
-                    None
+                    if overrides.allow_pix_fmt_convert {
+                        Some(if recipe.ten_bit { "yuv420p10le" } else { "yuv420p" }.to_string())
+                    } else {
+                        unsupported_reasons.push(format!(
+                            "Unsupported pixel format '{other}' (certified: 8/10-bit SDR 4:2:0)"
+                        ));
+                        None
+                    }
                 }
             };
-            if pf.is_empty() {
-                unsupported_reasons.push("Unknown pixel format".to_string());
-            }
 
             if !unsupported_reasons.is_empty() {
                 issues.push(CompatIssue {
@@ -530,21 +555,22 @@ pub fn build_track_plan(
                     stream_index: Some(s.index),
                     summary: format!("Gated video format: {}", unsupported_reasons.join("; ")),
                     details: format!(
-                        "{}. Encoding is gated to prevent silent tone-mapping, deinterlacing, or chroma loss. You can Remux (stream copy) or keep the original.",
+                        "{}. Choose an explicit encode option (deinterlace, 4:2:0 conversion, or 10-bit HDR) or Remux (stream copy).",
                         unsupported_reasons.join("; ")
                     ),
                     can_use_mkv: false,
                     can_remux: true,
-                    can_opt_in_fallback: false,
-                    fallback_description: None,
+                    can_opt_in_fallback: true,
+                    fallback_description: Some("Opt in to explicit deinterlace / pixel-format / HDR encoding".to_string()),
                 });
             }
 
-            target_pix_fmt = if recipe.family == PresetFamily::Archive && recipe.ten_bit && certified_pix.is_some() {
+            target_pix_fmt = if recipe.family == PresetFamily::Archive && (recipe.ten_bit || is_hdr) && certified_pix.is_some() {
                 Some("yuv420p10le".to_string())
             } else {
                 certified_pix
             };
+            let _ = is_interlaced;
             if s.rotation.unwrap_or(0) != 0 {
                 preserve_rotation = true;
             }
@@ -853,6 +879,12 @@ pub fn build_track_plan(
         .iter()
         .any(|t| matches!(t.action, TrackAction::TranscodeAudioAac | TrackAction::ConvertSubMovText));
 
+    let apply_deinterlace = overrides.allow_deinterlace
+        && encoded_video_source_stream
+            .and_then(|s| s.field_order.as_deref())
+            .map(|fo| matches!(fo, "tt" | "bb" | "tb" | "bt"))
+            .unwrap_or(false);
+
     let muxer = recipe.container.muxer().to_string();
     let argv = assemble_ffmpeg_argv(
         input_path,
@@ -862,6 +894,7 @@ pub fn build_track_plan(
         &mapped_streams,
         target_pix_fmt.as_deref(),
         preserve_rotation,
+        apply_deinterlace,
         encoded_video_source_stream,
     );
     let printable_command = format!("ffmpeg {}", shell_join_preview(&argv));
@@ -888,6 +921,7 @@ fn assemble_ffmpeg_argv(
     mapped_streams: &[(usize, TrackAction, Option<String>)],
     target_pix_fmt: Option<&str>,
     preserve_rotation: bool,
+    apply_deinterlace: bool,
     encoded_video: Option<&StreamInfo>,
 ) -> Vec<String> {
     let mut args = vec![
@@ -976,6 +1010,10 @@ fn assemble_ffmpeg_argv(
             }
         }
 
+        if apply_deinterlace {
+            args.push(format!("-filter:{v_spec}"));
+            args.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
+        }
         if let Some(pf) = target_pix_fmt {
             args.push(format!("-pix_fmt:{v_spec}"));
             args.push(pf.to_string());

@@ -5699,6 +5699,7 @@ pub async fn rescan_tab_folders(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     queue_id: String,
+    root_path: Option<String>,
 ) -> Result<RescanDeltaReport, String> {
     let db = state.scheduler.db.clone();
     let qid_clone = queue_id.clone();
@@ -5710,35 +5711,51 @@ pub async fn rescan_tab_folders(
         let existing_jobs = db.list_jobs_for_queue(&qid_clone)?;
         let prev_dir_mtimes = db.get_tab_dir_mtimes(&qid_clone)?;
 
-        // Collect unique real filesystem roots attached to this tab.
-        let mut root_set: HashSet<PathBuf> = HashSet::new();
-        for j in &existing_jobs {
-            if let Some(ref sr) = j.source_root {
-                if sr.starts_with("mock://") || sr.trim().is_empty() {
-                    continue;
-                }
-                let p = PathBuf::from(sr);
-                if p.is_dir() {
-                    root_set.insert(p);
-                    continue;
+        let scoped_root = root_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("mock://"));
+
+        let mut dedup_roots: Vec<PathBuf> = Vec::new();
+        if let Some(rp) = scoped_root {
+            let p = PathBuf::from(rp);
+            if p.is_dir() {
+                dedup_roots.push(p);
+            } else if let Some(parent) = p.parent() {
+                if parent.is_dir() {
+                    dedup_roots.push(parent.to_path_buf());
                 }
             }
-            if !j.source_path.starts_with("mock://") {
-                if let Some(parent) = Path::new(&j.source_path).parent() {
-                    if parent.is_dir() {
-                        root_set.insert(parent.to_path_buf());
+        } else {
+            // Collect unique real filesystem roots attached to this tab.
+            let mut root_set: HashSet<PathBuf> = HashSet::new();
+            for j in &existing_jobs {
+                if let Some(ref sr) = j.source_root {
+                    if sr.starts_with("mock://") || sr.trim().is_empty() {
+                        continue;
+                    }
+                    let p = PathBuf::from(sr);
+                    if p.is_dir() {
+                        root_set.insert(p);
+                        continue;
+                    }
+                }
+                if !j.source_path.starts_with("mock://") {
+                    if let Some(parent) = Path::new(&j.source_path).parent() {
+                        if parent.is_dir() {
+                            root_set.insert(parent.to_path_buf());
+                        }
                     }
                 }
             }
-        }
 
-        // Collapse nested roots so we don't walk the same subtree twice.
-        let mut roots: Vec<PathBuf> = root_set.into_iter().collect();
-        roots.sort_by_key(|p| p.components().count());
-        let mut dedup_roots: Vec<PathBuf> = Vec::new();
-        for r in roots {
-            if !dedup_roots.iter().any(|anc| r.starts_with(anc)) {
-                dedup_roots.push(r);
+            // Collapse nested roots so we don't walk the same subtree twice.
+            let mut roots: Vec<PathBuf> = root_set.into_iter().collect();
+            roots.sort_by_key(|p| p.components().count());
+            for r in roots {
+                if !dedup_roots.iter().any(|anc| r.starts_with(anc)) {
+                    dedup_roots.push(r);
+                }
             }
         }
 
@@ -5782,6 +5799,14 @@ pub async fn rescan_tab_folders(
         let now = Utc::now().timestamp();
 
         let mut next_dir_mtimes: HashMap<String, i64> = HashMap::new();
+        if scoped_root.is_some() {
+            for (dir_str, mtime) in &prev_dir_mtimes {
+                let dir_path = Path::new(dir_str);
+                if !dedup_roots.iter().any(|r| dir_path.starts_with(r)) {
+                    next_dir_mtimes.insert(dir_str.clone(), *mtime);
+                }
+            }
+        }
         let mut visited_dirs: HashSet<String> = HashSet::new();
         let mut to_upsert: Vec<JobRecord> = Vec::new();
         let mut to_remove_ids: Vec<String> = Vec::new();

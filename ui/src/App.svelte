@@ -148,18 +148,93 @@
         <main class="ws-main">
           <!-- Resource Bundle / Pipeline Lineage Strip -->
           <div id="resource-lineage-bar" class="lineage-bar" class:hidden={!chromeState.lineage}>
-            <div class="lineage-left">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
-              <span id="resource-lineage-text" class="truncate">
-                {#if chromeState.lineage}
-                  {#if chromeState.lineage.forwardedFrom}
-                    <span class="badge" style:margin-right="6px">← Forwarded from {chromeState.lineage.forwardedFrom}</span>
-                  {/if}
-                  <span>{chromeState.lineage.source}</span>
+            <div class="lineage-bar-row">
+              <div class="lineage-left">
+                {#if chromeState.lineage && chromeState.lineage.sources.length > 0}
+                  <button
+                    id="btn-lineage-expand"
+                    type="button"
+                    class="lineage-expand-btn"
+                    aria-expanded={chromeState.lineage.expanded}
+                    title={chromeState.lineage.expanded ? "Hide added folders and files" : "Show added folders and files"}
+                    onclick={chromeState.lineage.toggleExpanded}
+                  >
+                    <svg class="lineage-chevron" class:open={chromeState.lineage.expanded} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg>
+                  </button>
                 {/if}
-              </span>
+                <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
+                <span id="resource-lineage-text" class="truncate">
+                  {#if chromeState.lineage}
+                    {#if chromeState.lineage.forwardedFrom}
+                      <span class="badge" style:margin-right="6px">← Forwarded from {chromeState.lineage.forwardedFrom}</span>
+                    {/if}
+                    <span>{chromeState.lineage.source}</span>
+                  {/if}
+                </span>
+                {#if chromeState.lineage && chromeState.lineage.sources.length > 1}
+                  <button
+                    type="button"
+                    class="lineage-count-pill"
+                    onclick={chromeState.lineage.toggleExpanded}
+                  >{chromeState.lineage.sources.length} sources</button>
+                {/if}
+              </div>
+              <div class="lineage-right">
+                <span id="resource-lineage-meta" class="tabular-nums muted">{chromeState.lineage?.summary}</span>
+                {#if chromeState.lineage}
+                  <button
+                    id="btn-lineage-rescan"
+                    type="button"
+                    class="lineage-rescan-btn"
+                    disabled={chromeState.lineage.rescanning}
+                    title="Delta-rescan all attached folders for new, changed, or removed files"
+                    onclick={chromeState.lineage.rescan}
+                  >
+                    {#if chromeState.lineage.rescanning}
+                      <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+                      <span>Rescanning…</span>
+                    {:else}
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
+                      <span>{chromeState.lineage.sources.length > 1 ? "Rescan All" : "Rescan"}</span>
+                    {/if}
+                  </button>
+                {/if}
+              </div>
             </div>
-            <span id="resource-lineage-meta" class="tabular-nums muted">{chromeState.lineage?.summary}</span>
+            {#if chromeState.lineage && chromeState.lineage.expanded && chromeState.lineage.sources.length > 0}
+              <div class="lineage-sources-list" role="list" aria-label="Added folders and files">
+                {#each chromeState.lineage.sources as src (src.path)}
+                  <div class="lineage-source-row" role="listitem">
+                    <div class="lineage-source-left">
+                      {#if src.kind === "folder"}
+                        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
+                      {:else}
+                        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z"/></svg>
+                      {/if}
+                      <span class="lineage-source-path truncate" title={src.path}>{src.label}</span>
+                    </div>
+                    <div class="lineage-source-right">
+                      <span class="tabular-nums muted">{src.count.toLocaleString()} {src.count === 1 ? "item" : "items"} · {src.bytesLabel}</span>
+                      <button
+                        type="button"
+                        class="lineage-rescan-btn"
+                        disabled={src.rescanning}
+                        title={`Rescan ${src.path}`}
+                        onclick={src.rescan}
+                      >
+                        {#if src.rescanning}
+                          <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+                          <span>Rescanning…</span>
+                        {:else}
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
+                          <span>Rescan</span>
+                        {/if}
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
           </div>
 
           <div id="import-scan-banner" class="stats-prog-banner" class:hidden={!chromeState.importScan}>

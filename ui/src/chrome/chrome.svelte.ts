@@ -98,10 +98,26 @@ interface EmptyWorkspaceView {
   select: (mode: WorkspaceMode) => void;
 }
 
+export interface LineageSourceItem {
+  path: string;
+  label: string;
+  kind: "folder" | "file";
+  count: number;
+  bytes: number;
+  bytesLabel: string;
+  rescanning: boolean;
+  rescan: () => void;
+}
+
 interface LineageView {
   forwardedFrom: string | null;
   source: string;
   summary: string;
+  rescanning: boolean;
+  rescan: () => void;
+  sources: LineageSourceItem[];
+  expanded: boolean;
+  toggleExpanded: () => void;
 }
 
 interface ProbeProgressView {

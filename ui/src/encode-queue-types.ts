@@ -28,6 +28,10 @@ export type EncodeQueueRow = {
     isFailed: boolean;
     recoverable: boolean;
     canMkv: boolean;
+    canRemux?: boolean;
+    canDeinterlace?: boolean;
+    canConvertPixFmt?: boolean;
+    canEncodeHdr?: boolean;
     sameCount: number;
     diagnostics: string | null;
     command: string | null;

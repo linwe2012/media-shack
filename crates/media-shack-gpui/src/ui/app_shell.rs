@@ -1,4 +1,7 @@
-use crate::backend::{AppUiSettings, Backend, BackendEvent, OptionalToolsInfo, UiMetaSnapshot};
+use crate::backend::{
+    AppUiSettings, Backend, BackendEvent, ImportPhase, ImportProgressSnapshot, OptionalToolsInfo,
+    UiMetaSnapshot,
+};
 use crate::db::JobRowSummary;
 use crate::models::{
     CleanupPolicy, ContainerFormat, EncodeRecipe, ErrorPolicy, JobProgressEvent, JobStatus,
@@ -14,7 +17,8 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +171,9 @@ pub struct MediaShackApp {
     preview_playback_gen: u64,
     setup_advanced_open: bool,
     setup_help_open: HashSet<&'static str>,
+    import_progress: Option<ImportProgressSnapshot>,
+    import_cancel: Option<Arc<AtomicBool>>,
+    import_poll_tick: usize,
     status_message: Option<String>,
 }
 
@@ -426,6 +433,9 @@ impl MediaShackApp {
             preview_playback_gen: 0,
             setup_advanced_open: false,
             setup_help_open: HashSet::new(),
+            import_progress: None,
+            import_cancel: None,
+            import_poll_tick: 0,
             status_message: None,
         };
         let init_qid = app.active_queue_id();
@@ -441,6 +451,471 @@ impl MediaShackApp {
         if !qid.is_empty() {
             self.backend.save_checked_jobs(&qid, &self.selected_ids);
         }
+    }
+
+    fn trigger_add_files(&mut self, cx: &mut Context<Self>) {
+        if cfg!(debug_assertions) && !self.ui_settings.allow_external_files {
+            self.status_message = Some(
+                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.import_progress.is_some() {
+            self.status_message = Some("An import is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        let qid = self.active_queue_id();
+        if qid.is_empty() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select Videos to Load".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let label = if paths.len() == 1 {
+                paths[0].to_string_lossy().to_string()
+            } else {
+                format!("{} selected file(s)", paths.len())
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.start_real_import(qid, paths, label, false, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_add_folder(&mut self, cx: &mut Context<Self>) {
+        if cfg!(debug_assertions) && !self.ui_settings.allow_external_files {
+            self.status_message = Some(
+                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.import_progress.is_some() {
+            self.status_message = Some("An import is already in progress.".to_string());
+            cx.notify();
+            return;
+        }
+        let qid = self.active_queue_id();
+        if qid.is_empty() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Video Folder to Scan".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let label = paths[0].to_string_lossy().to_string();
+            let _ = this.update(cx, |app, cx| {
+                app.start_real_import(qid, paths, label, true, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_real_import(
+        &mut self,
+        qid: String,
+        paths: Vec<std::path::PathBuf>,
+        source_label: String,
+        is_folder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = ImportProgressSnapshot {
+            queue_id: qid.clone(),
+            source_label: source_label.clone(),
+            phase: ImportPhase::ScanningFiles,
+            dirs_scanned: 0,
+            files_found: 0,
+            skipped_existing: 0,
+            probed_done: 0,
+            probed_total: 0,
+            current_item: source_label,
+            canceled: false,
+        };
+        let progress_shared = Arc::new(Mutex::new(initial.clone()));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicBool::new(true));
+
+        self.import_progress = Some(initial);
+        self.import_cancel = Some(cancel_flag.clone());
+        self.import_poll_tick = 0;
+        self.status_message = None;
+        cx.notify();
+
+        // Poll live import progress every 80ms so phase, counters, and progress bar stay smooth
+        let prog_poll = progress_shared.clone();
+        let flight_poll = in_flight.clone();
+        cx.spawn(async move |this, cx| {
+            while flight_poll.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if !flight_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+                let snap = prog_poll.lock().ok().map(|p| p.clone());
+                let res = this.update(cx, |app, cx| {
+                    if let Some(s) = snap {
+                        app.import_progress = Some(s);
+                    }
+                    app.import_poll_tick = app.import_poll_tick.wrapping_add(1);
+                    cx.notify();
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Run filesystem scan + parallel ffprobe + SQLite batch upsert off the UI thread
+        let backend = self.backend.clone();
+        let prog_bg = progress_shared;
+        let cancel_bg = cancel_flag;
+        let flight_bg = in_flight;
+        cx.spawn(async move |this, cx| {
+            let qid_bg = qid.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = backend.import_real_paths_to_tab_with_progress(
+                        &qid_bg,
+                        &paths,
+                        Some(prog_bg),
+                        Some(cancel_bg),
+                    )?;
+                    let meta = backend.ui_meta_snapshot()?;
+                    let rows = backend.load_tab_rows(&qid_bg)?;
+                    Ok::<_, String>((report, meta, rows))
+                })
+                .await;
+            flight_bg.store(false, Ordering::Relaxed);
+            let _ = this.update(cx, |app, cx| {
+                app.import_progress = None;
+                app.import_cancel = None;
+                match res {
+                    Ok((report, meta, rows)) => {
+                        app.active_progress = meta.active_progress.clone();
+                        app.meta = Some(meta);
+                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.last_from_cache = false;
+                        app.rebuild_filtered_cache();
+                        if report.canceled {
+                            app.status_message = Some(format!(
+                                "Import canceled ({} dir(s) scanned).",
+                                report.scanned_dirs
+                            ));
+                        } else if is_folder {
+                            app.status_message = Some(format!(
+                                "Scanned {} ({} dir(s)) in {:.0} ms · +{} video(s) ({} probed, {} skipped).",
+                                report.source_label,
+                                report.scanned_dirs,
+                                report.elapsed_ms,
+                                format_thousands(report.added),
+                                format_thousands(report.probed),
+                                report.skipped_existing
+                            ));
+                        } else {
+                            app.status_message = Some(format!(
+                                "Loaded +{} video(s) ({} probed, {} already in tab) in {:.0} ms.",
+                                format_thousands(report.added),
+                                format_thousands(report.probed),
+                                report.skipped_existing,
+                                report.elapsed_ms
+                            ));
+                        }
+                    }
+                    Err(err) => app.status_message = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_import_progress_card(
+        &self,
+        prog: &ImportProgressSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_canceling = self
+            .import_cancel
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false);
+
+        let (step_idx, headline, right_metric) = match prog.phase {
+            ImportPhase::ScanningFiles => (
+                0usize,
+                "Step 1 of 3 · Scanning folders for video files…".to_string(),
+                format!(
+                    "{} dir(s) · {} video(s) found",
+                    format_thousands(prog.dirs_scanned),
+                    format_thousands(prog.files_found),
+                ),
+            ),
+            ImportPhase::ProbingMetadata => {
+                let pct = if prog.probed_total > 0 {
+                    ((prog.probed_done as f64 / prog.probed_total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    100.0
+                };
+                (
+                    1usize,
+                    "Step 2 of 3 · Reading video metadata (ffprobe)…".to_string(),
+                    format!(
+                        "{} / {} ({:.0}%)",
+                        format_thousands(prog.probed_done),
+                        format_thousands(prog.probed_total),
+                        pct,
+                    ),
+                )
+            }
+            ImportPhase::SavingCatalog => (
+                2usize,
+                "Step 3 of 3 · Saving videos to catalog…".to_string(),
+                format!("{} video(s)", format_thousands(prog.files_found)),
+            ),
+        };
+
+        let progress_ratio: Option<f32> = match prog.phase {
+            ImportPhase::ScanningFiles => None,
+            ImportPhase::ProbingMetadata => {
+                if prog.probed_total > 0 {
+                    Some((prog.probed_done as f32 / prog.probed_total as f32).clamp(0.02, 1.0))
+                } else {
+                    Some(1.0)
+                }
+            }
+            ImportPhase::SavingCatalog => Some(1.0),
+        };
+
+        // Smoothly sliding indeterminate bar during directory walk
+        let indet_left = ((self.import_poll_tick % 36) as f32 / 36.0) * 0.72;
+
+        let current_prefix = match prog.phase {
+            ImportPhase::ScanningFiles => "Scanning:",
+            ImportPhase::ProbingMetadata => "Probing:",
+            ImportPhase::SavingCatalog => "Status:",
+        };
+
+        let steps = [
+            (0usize, "1. Scan Files"),
+            (1usize, "2. Read Metadata (ffprobe)"),
+            (2usize, "3. Save Catalog"),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::accent_border())
+            // Header row: phase title + metric + Cancel button
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .child(lucide_icon(
+                                match prog.phase {
+                                    ImportPhase::ScanningFiles => IconName::FolderOpen,
+                                    ImportPhase::ProbingMetadata => IconName::Activity,
+                                    ImportPhase::SavingCatalog => IconName::Database,
+                                },
+                                14.0,
+                                Palette::accent_text(),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(headline),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::accent_text())
+                                    .child(right_metric),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-cancel-import")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .hover(|s| s.border_color(Palette::danger()))
+                                    .text_xs()
+                                    .text_color(if is_canceling {
+                                        Palette::muted()
+                                    } else {
+                                        Palette::danger()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ref flag) = this.import_cancel {
+                                            flag.store(true, Ordering::Relaxed);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if is_canceling { "Canceling…" } else { "Cancel" }),
+                            ),
+                    ),
+            )
+            // 3-step pipeline pills
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(steps.into_iter().map(|(idx, label)| {
+                        let is_done = idx < step_idx;
+                        let is_active = idx == step_idx;
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .text_xs()
+                            .bg(if is_done {
+                                Palette::ok_soft()
+                            } else if is_active {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .text_color(if is_done {
+                                Palette::ok()
+                            } else if is_active {
+                                Palette::accent_text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .when(is_done, |el| {
+                                el.child(lucide_icon(IconName::Check, 10.5, Palette::ok()))
+                            })
+                            .child(label)
+                    })),
+            )
+            // Progress bar track
+            .child(
+                div()
+                    .relative()
+                    .h(px(6.0))
+                    .w_full()
+                    .rounded_full()
+                    .bg(Palette::canvas())
+                    .overflow_hidden()
+                    .map(|track| match progress_ratio {
+                        Some(r) => track.child(
+                            div()
+                                .h_full()
+                                .w(relative(r))
+                                .rounded_full()
+                                .bg(Palette::accent()),
+                        ),
+                        None => track.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(relative(indet_left))
+                                .w(relative(0.28))
+                                .rounded_full()
+                                .bg(Palette::accent()),
+                        ),
+                    }),
+            )
+            // Detail row: current item + skipped/source info
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .text_xs()
+                    .text_color(Palette::muted())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().flex_shrink_0().child(current_prefix))
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .truncate()
+                                    .child(prog.current_item.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(if prog.skipped_existing > 0 {
+                                format!(
+                                    "{} already in tab · {}",
+                                    format_thousands(prog.skipped_existing),
+                                    prog.source_label
+                                )
+                            } else {
+                                prog.source_label.clone()
+                            }),
+                    ),
+            )
     }
 
     fn has_paused_waiting_jobs(&self) -> bool {
@@ -1309,71 +1784,7 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .hover(|s| s.bg(Palette::seg_active()))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if cfg!(debug_assertions) && !this.ui_settings.allow_external_files {
-                                            this.status_message = Some(
-                                                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
-                                                    .to_string(),
-                                            );
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let qid = this.active_queue_id();
-                                        if qid.is_empty() {
-                                            return;
-                                        }
-                                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                                            files: true,
-                                            directories: false,
-                                            multiple: true,
-                                            prompt: Some("Select Videos to Load".into()),
-                                        });
-                                        let backend = this.backend.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let Ok(Ok(Some(paths))) = rx.await else {
-                                                return;
-                                            };
-                                            if paths.is_empty() {
-                                                return;
-                                            }
-                                            let _ = this.update(cx, |app, cx| {
-                                                app.status_message = Some(format!(
-                                                    "Scanning & probing {} selected file(s)…",
-                                                    paths.len()
-                                                ));
-                                                cx.notify();
-                                            });
-                                            let qid_bg = qid.clone();
-                                            let res = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    let report = backend.import_real_paths_to_tab(&qid_bg, &paths)?;
-                                                    let meta = backend.ui_meta_snapshot()?;
-                                                    let rows = backend.load_tab_rows(&qid_bg)?;
-                                                    Ok::<_, String>((report, meta, rows))
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |app, cx| {
-                                                match res {
-                                                    Ok((report, meta, rows)) => {
-                                                        app.active_progress = meta.active_progress.clone();
-                                                        app.meta = Some(meta);
-                                                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                                                        app.last_from_cache = false;
-                                                        app.rebuild_filtered_cache();
-                                                        app.status_message = Some(format!(
-                                                            "Loaded +{} real video(s) ({} probed, {} already in tab) in {:.0} ms.",
-                                                            format_thousands(report.added),
-                                                            format_thousands(report.probed),
-                                                            report.skipped_existing,
-                                                            report.elapsed_ms
-                                                        ));
-                                                    }
-                                                    Err(err) => app.status_message = Some(err),
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
+                                        this.trigger_add_files(cx);
                                     }))
                                     .child(lucide_icon(IconName::Plus, 13.0, Palette::text()))
                                     .child("Files"),
@@ -1391,73 +1802,7 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .hover(|s| s.bg(Palette::seg_active()))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if cfg!(debug_assertions) && !this.ui_settings.allow_external_files {
-                                            this.status_message = Some(
-                                                "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
-                                                    .to_string(),
-                                            );
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let qid = this.active_queue_id();
-                                        if qid.is_empty() {
-                                            return;
-                                        }
-                                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                                            files: false,
-                                            directories: true,
-                                            multiple: false,
-                                            prompt: Some("Select Video Folder to Scan".into()),
-                                        });
-                                        let backend = this.backend.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let Ok(Ok(Some(paths))) = rx.await else {
-                                                return;
-                                            };
-                                            if paths.is_empty() {
-                                                return;
-                                            }
-                                            let folder_label = paths[0].to_string_lossy().to_string();
-                                            let _ = this.update(cx, |app, cx| {
-                                                app.status_message = Some(format!(
-                                                    "Scanning folder {folder_label} (read-only)…"
-                                                ));
-                                                cx.notify();
-                                            });
-                                            let qid_bg = qid.clone();
-                                            let res = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    let report = backend.import_real_paths_to_tab(&qid_bg, &paths)?;
-                                                    let meta = backend.ui_meta_snapshot()?;
-                                                    let rows = backend.load_tab_rows(&qid_bg)?;
-                                                    Ok::<_, String>((report, meta, rows))
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |app, cx| {
-                                                match res {
-                                                    Ok((report, meta, rows)) => {
-                                                        app.active_progress = meta.active_progress.clone();
-                                                        app.meta = Some(meta);
-                                                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                                                        app.last_from_cache = false;
-                                                        app.rebuild_filtered_cache();
-                                                        app.status_message = Some(format!(
-                                                            "Scanned {} ({} dirs) in {:.0} ms · +{} real video(s) ({} probed, {} skipped).",
-                                                            report.source_label,
-                                                            report.scanned_dirs,
-                                                            report.elapsed_ms,
-                                                            format_thousands(report.added),
-                                                            format_thousands(report.probed),
-                                                            report.skipped_existing
-                                                        ));
-                                                    }
-                                                    Err(err) => app.status_message = Some(err),
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
+                                        this.trigger_add_folder(cx);
                                     }))
                                     .child(lucide_icon(
                                         IconName::FolderOpen,
@@ -1794,14 +2139,14 @@ impl MediaShackApp {
             .and_then(|m| m.resource_source.clone())
             .unwrap_or_else(|| "mock://demo-library".to_string());
         let forwarded_from = meta_info.and_then(|m| m.forwarded_from.clone());
-        let cache_tag = if self.loading_tab_id.is_some() {
-            "Loading scalar rows…".to_string()
-        } else if self.last_from_cache {
-            format!("RAM cache · {:.1} ms", self.last_filter_ms)
+        let count_summary = if self.loading_tab_id.is_some() {
+            "Loading…".to_string()
         } else {
             format!(
-                "SQLite scalar {:.0} ms · filter {:.1} ms",
-                self.last_load_ms, self.last_filter_ms
+                "{} / {} videos · {}",
+                format_thousands(self.cached_filtered_indices.len()),
+                format_thousands(self.cached_active_count),
+                format_bytes(self.cached_total_bytes),
             )
         };
 
@@ -1849,16 +2194,7 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(10.0))
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .text_color(Palette::muted())
-                            .child(format!(
-                                "{} / {} videos · {} · {cache_tag}",
-                                format_thousands(self.cached_filtered_indices.len()),
-                                format_thousands(self.cached_active_count),
-                                format_bytes(self.cached_total_bytes),
-                            )),
-                    )
+                    .child(div().text_color(Palette::muted()).child(count_summary))
                     .child(
                         div()
                             .id("btn-delta-rescan")
@@ -5179,6 +5515,10 @@ impl MediaShackApp {
             );
         }
 
+        if let Some(ref prog) = self.import_progress {
+            container = container.child(self.render_import_progress_card(prog, cx));
+        }
+
         if self.has_paused_waiting_jobs() {
             if let Some(tab) = active_tab {
                 let qid_resume = tab.id.clone();
@@ -5273,9 +5613,13 @@ impl MediaShackApp {
         }
 
         if total_count == 0 && self.loading_tab_id.is_none() {
+            if self.import_progress.is_some() {
+                return container;
+            }
             let tab_name = active_tab
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| "Queue 1".to_string());
+            let sandbox_blocked = cfg!(debug_assertions) && !self.ui_settings.allow_external_files;
             return container.child(
                 div()
                     .flex()
@@ -5287,7 +5631,7 @@ impl MediaShackApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(14.0))
                             .w(px(540.0))
                             .p(px(28.0))
                             .rounded(px(16.0))
@@ -5295,19 +5639,144 @@ impl MediaShackApp {
                             .border_1()
                             .border_color(Palette::border_strong())
                             .child(
-                                Label::new(format!("Attach videos or a folder to \"{tab_name}\""))
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text()),
+                                div()
+                                    .w(px(44.0))
+                                    .h(px(44.0))
+                                    .rounded_full()
+                                    .bg(Palette::accent_soft())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(lucide_icon(
+                                        IconName::FolderOpen,
+                                        20.0,
+                                        Palette::accent_text(),
+                                    )),
                             )
                             .child(
-                                Label::new(format!(
-                                    "Active mode: {} — Original files are preserved by default.",
-                                    mode_full_label(active_mode)
-                                ))
-                                .text_xs()
-                                .text_color(Palette::muted()),
-                            ),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        Label::new(format!(
+                                            "Attach videos or a folder to \"{tab_name}\""
+                                        ))
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text()),
+                                    )
+                                    .child(
+                                        Label::new(format!(
+                                            "Active mode: {} — Original files are preserved by default.",
+                                            mode_full_label(active_mode)
+                                        ))
+                                        .text_xs()
+                                        .text_color(Palette::muted()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .pt(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("empty-btn-add-folder")
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .px(px(14.0))
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::accent())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_fg())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_add_folder(cx);
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::FolderOpen,
+                                                13.5,
+                                                Palette::accent_fg(),
+                                            ))
+                                            .child("Add Folder"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("empty-btn-add-files")
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .px(px(14.0))
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border_strong())
+                                            .hover(|s| s.bg(Palette::seg_active()))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_add_files(cx);
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::Plus,
+                                                13.5,
+                                                Palette::text(),
+                                            ))
+                                            .child("Add Files"),
+                                    ),
+                            )
+                            .when(sandbox_blocked, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(Palette::warn_soft())
+                                        .border_1()
+                                        .border_color(Palette::warn())
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(Palette::warn())
+                                                .child("Dev Sandbox Mode is ON — local disk access is blocked."),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("empty-btn-disable-sandbox")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::surface())
+                                                .border_1()
+                                                .border_color(Palette::warn())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::warn())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ui_settings.allow_external_files = true;
+                                                    this.persist_settings();
+                                                    this.status_message = Some(
+                                                        "Sandbox Mode disabled (Dev) — you can now add local folders and files."
+                                                            .to_string(),
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Turn Off"),
+                                        ),
+                                )
+                            }),
                     ),
             );
         }
@@ -10355,29 +10824,62 @@ impl MediaShackApp {
             .as_ref()
             .map(|s| s.tools.discovered)
             .unwrap_or(false);
-        let tools_label = if tools_ok {
-            "FFmpeg ready"
+        let tools_label: String = if tools_ok {
+            let short_ver = self
+                .meta
+                .as_ref()
+                .and_then(|s| s.tools.capabilities.as_ref())
+                .and_then(|c| extract_ffmpeg_short_version(&c.ffmpeg_version));
+            match short_ver {
+                Some(ver) => format!("FFmpeg v{ver}"),
+                None => "FFmpeg ready".to_string(),
+            }
         } else {
-            "FFmpeg not found"
+            "Locate FFmpeg".to_string()
         };
         let cached_tabs = self.tab_rows_cache.len();
         let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
 
-        let mut active_tasks: Vec<&'static str> = Vec::new();
+        let mut active_tasks: Vec<String> = Vec::new();
+        if let Some(ref prog) = self.import_progress {
+            let lbl = match prog.phase {
+                ImportPhase::ScanningFiles => format!(
+                    "Scanning files · {} dir(s) · {} found",
+                    format_thousands(prog.dirs_scanned),
+                    format_thousands(prog.files_found),
+                ),
+                ImportPhase::ProbingMetadata => {
+                    let pct = if prog.probed_total > 0 {
+                        ((prog.probed_done as f64 / prog.probed_total as f64) * 100.0)
+                            .clamp(0.0, 100.0)
+                    } else {
+                        100.0
+                    };
+                    format!(
+                        "Probing metadata · {}/{} ({:.0}%)",
+                        format_thousands(prog.probed_done),
+                        format_thousands(prog.probed_total),
+                        pct,
+                    )
+                }
+                ImportPhase::SavingCatalog => "Saving catalog…".to_string(),
+            };
+            active_tasks.push(lbl);
+        }
         if self.is_generating_stress {
-            active_tasks.push("Generating 100k…");
+            active_tasks.push("Generating 100k…".to_string());
         }
         if self.is_rescanning {
-            active_tasks.push("Rescanning…");
+            active_tasks.push("Rescanning…".to_string());
         }
         if self.reloading_ffprobe_tab {
-            active_tasks.push("Reloading ffprobe…");
+            active_tasks.push("Reloading ffprobe…".to_string());
         }
         if self.ocr_downloading {
-            active_tasks.push("Downloading PP-OCRv6…");
+            active_tasks.push("Downloading PP-OCRv6…".to_string());
         }
         if self.loading_tab_id.is_some() {
-            active_tasks.push("Loading tab…");
+            active_tasks.push("Loading tab…".to_string());
         }
 
         div()
@@ -12732,21 +13234,34 @@ fn render_dist_chart_card(
 
 fn render_toggle_pill(on: bool) -> impl IntoElement {
     div()
-        .w(px(34.0))
-        .h(px(19.0))
-        .p(px(2.0))
+        .w(px(36.0))
+        .h(px(20.0))
+        .px(px(2.0))
         .rounded_full()
+        .border_1()
         .flex()
         .items_center()
         .flex_shrink_0()
-        .when(on, |s| s.justify_end().bg(Palette::accent()))
-        .when(!on, |s| s.justify_start().bg(Palette::canvas()))
+        .when(on, |s| {
+            s.justify_end()
+                .bg(Palette::accent())
+                .border_color(Palette::accent())
+        })
+        .when(!on, |s| {
+            s.justify_start()
+                .bg(Palette::surface_elevated())
+                .border_color(Palette::border_strong())
+        })
         .child(
             div()
-                .w(px(15.0))
-                .h(px(15.0))
+                .w(px(14.0))
+                .h(px(14.0))
                 .rounded_full()
-                .bg(Palette::text()),
+                .bg(if on {
+                    Palette::accent_fg()
+                } else {
+                    Palette::muted()
+                }),
         )
 }
 
@@ -12822,4 +13337,21 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{val:.2} {}", UNITS[idx])
     }
+}
+
+fn extract_ffmpeg_short_version(raw: &str) -> Option<String> {
+    for token in raw.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        if token.is_empty() || token.starts_with('.') || token.ends_with('.') {
+            continue;
+        }
+        let parts: Vec<&str> = token.split('.').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
 }
