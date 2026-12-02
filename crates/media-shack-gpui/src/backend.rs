@@ -6,7 +6,7 @@ use crate::tasks::TaskManager;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -31,6 +31,27 @@ pub struct DeltaScanReport {
     pub is_mock: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportPhase {
+    ScanningFiles,
+    ProbingMetadata,
+    SavingCatalog,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportProgressSnapshot {
+    pub queue_id: String,
+    pub source_label: String,
+    pub phase: ImportPhase,
+    pub dirs_scanned: usize,
+    pub files_found: usize,
+    pub skipped_existing: usize,
+    pub probed_done: usize,
+    pub probed_total: usize,
+    pub current_item: String,
+    pub canceled: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportRealReport {
     pub added: usize,
@@ -39,6 +60,7 @@ pub struct ImportRealReport {
     pub scanned_dirs: usize,
     pub elapsed_ms: f64,
     pub source_label: String,
+    pub canceled: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -831,7 +853,24 @@ impl Backend {
         queue_id: &str,
         paths: &[PathBuf],
     ) -> Result<ImportRealReport, String> {
+        self.import_real_paths_to_tab_with_progress(queue_id, paths, None, None)
+    }
+
+    pub fn import_real_paths_to_tab_with_progress(
+        &self,
+        queue_id: &str,
+        paths: &[PathBuf],
+        progress: Option<Arc<Mutex<ImportProgressSnapshot>>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<ImportRealReport, String> {
         use rayon::prelude::*;
+
+        let is_canceled = || {
+            cancel
+                .as_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
 
         let started = std::time::Instant::now();
         let queue = self
@@ -855,18 +894,66 @@ impl Backend {
             None
         };
 
+        let source_label = if let Some(ref dir) = single_root_dir {
+            dir.to_string_lossy().to_string()
+        } else if paths.len() == 1 {
+            paths[0].to_string_lossy().to_string()
+        } else {
+            format!("{} local files", paths.len())
+        };
+
+        if let Some(ref prog) = progress {
+            if let Ok(mut p) = prog.lock() {
+                p.queue_id = queue_id.to_string();
+                p.source_label = source_label.clone();
+                p.phase = ImportPhase::ScanningFiles;
+                p.dirs_scanned = 0;
+                p.files_found = 0;
+                p.skipped_existing = 0;
+                p.probed_done = 0;
+                p.probed_total = 0;
+                p.current_item = source_label.clone();
+                p.canceled = false;
+            }
+        }
+
         let mut dir_mtimes: Vec<(String, i64)> = Vec::new();
         let mut candidates: Vec<(PathBuf, Option<PathBuf>, u64)> = Vec::new();
         let mut skipped_existing = 0usize;
         let mut scanned_dirs = 0usize;
 
-        for input in paths {
+        'walk: for input in paths {
+            if is_canceled() {
+                break 'walk;
+            }
             if input.is_dir() {
                 let root = input.clone();
                 let mut stack = vec![root.clone()];
                 while let Some(dir) = stack.pop() {
+                    if is_canceled() {
+                        break 'walk;
+                    }
                     scanned_dirs += 1;
                     let dir_key = dir.to_string_lossy().to_string();
+                    let dir_rel = dir
+                        .strip_prefix(&root)
+                        .ok()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            dir.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&dir_key)
+                                .to_string()
+                        });
+                    if let Some(ref prog) = progress {
+                        if let Ok(mut p) = prog.lock() {
+                            p.dirs_scanned = scanned_dirs;
+                            p.files_found = candidates.len();
+                            p.skipped_existing = skipped_existing;
+                            p.current_item = dir_rel;
+                        }
+                    }
                     let dir_mtime = std::fs::metadata(&dir)
                         .ok()
                         .and_then(|m| m.modified().ok())
@@ -879,6 +966,9 @@ impl Backend {
                         continue;
                     };
                     for entry in entries.flatten() {
+                        if is_canceled() {
+                            break 'walk;
+                        }
                         let p = entry.path();
                         let Ok(meta) = std::fs::symlink_metadata(&p) else {
                             continue;
@@ -896,6 +986,14 @@ impl Backend {
                             let key = p.to_string_lossy().to_ascii_lowercase();
                             if existing_paths.insert(key) {
                                 candidates.push((p, Some(root.clone()), meta.len()));
+                                if candidates.len() % 16 == 0 {
+                                    if let Some(ref prog) = progress {
+                                        if let Ok(mut pr) = prog.lock() {
+                                            pr.files_found = candidates.len();
+                                            pr.skipped_existing = skipped_existing;
+                                        }
+                                    }
+                                }
                             } else {
                                 skipped_existing += 1;
                             }
@@ -918,7 +1016,41 @@ impl Backend {
             }
         }
 
+        if is_canceled() {
+            if let Some(ref prog) = progress {
+                if let Ok(mut p) = prog.lock() {
+                    p.canceled = true;
+                }
+            }
+            return Ok(ImportRealReport {
+                added: 0,
+                skipped_existing,
+                probed: 0,
+                scanned_dirs,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                source_label,
+                canceled: true,
+            });
+        }
+
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        let total_candidates = candidates.len();
+
+        if let Some(ref prog) = progress {
+            if let Ok(mut p) = prog.lock() {
+                p.phase = ImportPhase::ProbingMetadata;
+                p.dirs_scanned = scanned_dirs;
+                p.files_found = total_candidates;
+                p.skipped_existing = skipped_existing;
+                p.probed_done = 0;
+                p.probed_total = total_candidates;
+                p.current_item = if total_candidates > 0 {
+                    "Starting ffprobe workers…".to_string()
+                } else {
+                    "No new videos found".to_string()
+                };
+            }
+        }
 
         let ffprobe_path = self
             .scheduler
@@ -930,21 +1062,31 @@ impl Backend {
         let base_pos = self.scheduler.db.next_job_position(queue_id)?;
         let now = Utc::now().timestamp();
         let batch_id = Uuid::new_v4().to_string();
+        let probed_done_counter = Arc::new(AtomicUsize::new(0));
+        let progress_for_probe = progress.clone();
+        let cancel_for_probe = cancel.clone();
 
         let probed_results: Vec<(JobRecord, bool)> = candidates
             .par_iter()
             .enumerate()
-            .map(|(idx, (path, root_opt, size_bytes))| {
+            .filter_map(|(idx, (path, root_opt, size_bytes))| {
+                if cancel_for_probe
+                    .as_ref()
+                    .map(|c| c.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("video")
+                    .to_string();
                 let rel = root_opt
                     .as_deref()
                     .and_then(|r| path.strip_prefix(r).ok())
                     .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| {
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("video")
-                            .to_string()
-                    });
+                    .unwrap_or_else(|| fname.clone());
                 let probe = ffprobe_path
                     .as_deref()
                     .and_then(|fp| crate::planner::probe_file(fp, path).ok());
@@ -957,6 +1099,13 @@ impl Backend {
                         &CompatOverrides::default(),
                     )
                 });
+                let done = probed_done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(ref prog) = progress_for_probe {
+                    if let Ok(mut p) = prog.lock() {
+                        p.probed_done = done;
+                        p.current_item = fname;
+                    }
+                }
                 let job = JobRecord {
                     id: Uuid::new_v4().to_string(),
                     queue_id: queue_id.to_string(),
@@ -999,13 +1148,38 @@ impl Backend {
                     updated_at: now,
                     completed_at: None,
                 };
-                (job, did_probe)
+                Some((job, did_probe))
             })
             .collect();
+
+        if is_canceled() {
+            if let Some(ref prog) = progress {
+                if let Ok(mut p) = prog.lock() {
+                    p.canceled = true;
+                }
+            }
+            return Ok(ImportRealReport {
+                added: 0,
+                skipped_existing,
+                probed: 0,
+                scanned_dirs,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                source_label,
+                canceled: true,
+            });
+        }
 
         let probed_count = probed_results.iter().filter(|(_, ok)| *ok).count();
         let new_jobs: Vec<JobRecord> = probed_results.into_iter().map(|(j, _)| j).collect();
         let added_count = new_jobs.len();
+
+        if let Some(ref prog) = progress {
+            if let Ok(mut p) = prog.lock() {
+                p.phase = ImportPhase::SavingCatalog;
+                p.probed_done = total_candidates;
+                p.current_item = format!("Saving {} video(s) to catalog…", added_count);
+            }
+        }
 
         if !new_jobs.is_empty() {
             self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
@@ -1013,14 +1187,6 @@ impl Backend {
         if !dir_mtimes.is_empty() {
             let _ = self.scheduler.db.upsert_dir_scan_cache(queue_id, &dir_mtimes);
         }
-
-        let source_label = if let Some(ref dir) = single_root_dir {
-            dir.to_string_lossy().to_string()
-        } else if paths.len() == 1 {
-            paths[0].to_string_lossy().to_string()
-        } else {
-            format!("{} local files", paths.len())
-        };
 
         let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
             .scheduler
@@ -1048,6 +1214,7 @@ impl Backend {
             scanned_dirs,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             source_label,
+            canceled: false,
         })
     }
 

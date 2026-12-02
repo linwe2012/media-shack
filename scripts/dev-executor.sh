@@ -450,6 +450,7 @@ process_request_file() {
   local req_id=""
   local req_cwd=""
   local req_cmd=""
+  local req_auto_restart=0
 
   while IFS= read -r line || [[ -n "$line" ]]; do
     local trimmed
@@ -464,6 +465,13 @@ process_request_file() {
         ;;
       CMD=*)
         req_cmd="$(trim "${trimmed#CMD=}")"
+        ;;
+      AUTO_RESTART=*)
+        local ar_val
+        ar_val="$(trim "${trimmed#AUTO_RESTART=}")"
+        if [[ "$ar_val" == "1" || "$ar_val" == "true" || "$ar_val" == "yes" ]]; then
+          req_auto_restart=1
+        fi
         ;;
       *)
         if [[ -z "$req_cmd" ]]; then
@@ -683,26 +691,47 @@ for p in parts:
       echo "QUEUE=background"
       echo "COMMAND=${argv[*]}"
       echo "CWD=$resolved_cwd"
+      echo "AUTO_RESTART=$req_auto_restart"
       echo "STARTED_AT=$started_at"
       echo "--- OUTPUT ---"
     } > "$per_log"
 
-    local child_pid=""
-    set +e
-    (
-      cd "$resolved_cwd"
-      exec "${argv[@]}"
-    ) >> "$per_log" 2>&1 &
-    child_pid=$!
-    echo "$child_pid" > "$BG_PIDS_DIR/${req_id}.pid"
-    write_state_files "$req_id" "running id=$req_id pid=$child_pid" "background"
-    wait "$child_pid"
-    local status=$?
-    set -e
+    local status=0
+    while true; do
+      local child_pid=""
+      set +e
+      (
+        cd "$resolved_cwd"
+        exec "${argv[@]}"
+      ) >> "$per_log" 2>&1 &
+      child_pid=$!
+      echo "$child_pid" > "$BG_PIDS_DIR/${req_id}.pid"
+      write_state_files "$req_id" "running id=$req_id pid=$child_pid" "background"
+      wait "$child_pid"
+      status=$?
+      set -e
+
+      # If stopped or replaced by a newer task with the same ID, stop immediately
+      if [[ ! -f "$BG_PIDS_DIR/${req_id}.pid" || "$(cat "$BG_PIDS_DIR/${req_id}.pid" 2>/dev/null || true)" != "$child_pid" ]]; then
+        return 0
+      fi
+
+      # Auto-restart cleanly exited apps when AUTO_RESTART=1 (do not spin on build/crash errors)
+      if [[ "$req_auto_restart" -eq 1 && "$status" -eq 0 ]]; then
+        local restart_at
+        restart_at="$(date '+%Y-%m-%d %H:%M:%S')"
+        echo "[$restart_at] [background:$req_id] Window closed (exit 0) — auto-restarting in 1s…" | tee -a "$per_log"
+        sleep 1
+        if [[ ! -f "$BG_PIDS_DIR/${req_id}.pid" || "$(cat "$BG_PIDS_DIR/${req_id}.pid" 2>/dev/null || true)" != "$child_pid" ]]; then
+          return 0
+        fi
+        continue
+      fi
+      break
+    done
 
     local finished_at
     finished_at="$(date '+%Y-%m-%d %H:%M:%S')"
-    # Only update pid/state if we weren't already replaced by a newer task with the same ID
     if [[ -f "$BG_PIDS_DIR/${req_id}.pid" && "$(cat "$BG_PIDS_DIR/${req_id}.pid" 2>/dev/null || true)" == "$child_pid" ]]; then
       rm -f "$BG_PIDS_DIR/${req_id}.pid"
       {
@@ -853,6 +882,7 @@ printf 'idle\n' > "$STATE_FILE"
   printf 'MULTI_AGENT_QUEUE=1\n'
   printf 'READONLY_CONCURRENT_QUEUE=1\n'
   printf 'BACKGROUND_QUEUE=1\n'
+  printf 'AUTO_RESTART_SUPPORTED=1\n'
   printf 'MAX_READONLY_JOBS=%s\n' "$MAX_READONLY_JOBS"
   printf 'MAX_BG_JOBS=%s\n' "$MAX_BG_JOBS"
 } > "$CAPABILITIES_FILE"
