@@ -2059,6 +2059,18 @@ body {
   z-index: 1;
 }
 
+.lineage-rescan-btn.is-folded:not(.is-rescanning) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.lineage-rescan-btn.is-folded:not(.is-rescanning):hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
 .lineage-rescan-btn:hover:not(:disabled) {
   background: var(--surface-3);
   border-color: var(--border-strong);

@@ -189,6 +189,7 @@
                     id="btn-lineage-rescan"
                     type="button"
                     class="lineage-rescan-btn"
+                    class:is-folded={!chromeState.lineage.expanded}
                     class:is-rescanning={chromeState.lineage.rescanning}
                     disabled={chromeState.lineage.rescanning}
                     title="Delta-rescan all attached folders for new, changed, or removed files"
