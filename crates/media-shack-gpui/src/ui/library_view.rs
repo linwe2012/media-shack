@@ -29,6 +29,11 @@ pub struct LibraryUiState {
     pub history: Vec<OperationHistoryRecord>,
     pub llm_proposal: Option<LlmOrganizationProposal>,
     pub busy: bool,
+    pub page_offset: usize,
+    pub root_recursive: bool,
+    pub root_follow_symlinks: bool,
+    pub root_target_level: i32,
+    pub root_exclusions_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
     pub collection_name_input: Entity<InputState>,
     pub rename_tmpl_input: Entity<InputState>,
@@ -53,6 +58,9 @@ impl LibraryUiState {
         let llm_prompt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Ask Local LLM to propose tags/organization…")
         });
+        let root_exclusions_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Exclusions (comma-sep, e.g. .git, cache)")
+        });
         Self {
             roots: Vec::new(),
             volumes: Vec::new(),
@@ -70,6 +78,11 @@ impl LibraryUiState {
             history: Vec::new(),
             llm_proposal: None,
             busy: false,
+            page_offset: 0,
+            root_recursive: true,
+            root_follow_symlinks: false,
+            root_target_level: 1,
+            root_exclusions_input,
             search_input,
             collection_name_input,
             rename_tmpl_input,
@@ -119,6 +132,7 @@ impl MediaShackApp {
                 filter.search_text = Some(q);
             }
             filter.limit = Some(250);
+            filter.offset = Some(self.library_ui.page_offset);
             match self.backend.catalog_query(&filter) {
                 Ok(p) => self.library_ui.page = Some(p),
                 Err(e) => self.set_error(e),
@@ -147,7 +161,6 @@ impl MediaShackApp {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .bg(Palette::canvas())
             // Left column: Roots, Volumes & Smart Collections
             .child(
                 div()
@@ -234,7 +247,20 @@ impl MediaShackApp {
                                         let path_s = p.to_string_lossy().to_string();
                                         let _ = cx.update_window(win_h, |_, _, cx| {
                                             let _ = this.update(cx, |app, cx| {
-                                                match app.backend.catalog_add_root(&path_s, None) {
+                                                let excl_raw = app.library_ui.root_exclusions_input.read(cx).value().to_string();
+                                                let exclusions: Vec<String> = excl_raw
+                                                    .split(',')
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                match app.backend.catalog_add_root_with_options(
+                                                    &path_s,
+                                                    None,
+                                                    app.library_ui.root_recursive,
+                                                    exclusions,
+                                                    app.library_ui.root_follow_symlinks,
+                                                    app.library_ui.root_target_level,
+                                                ) {
                                                     Ok(root) => {
                                                         let _ = app.backend.catalog_scan_root(&root.id);
                                                         app.set_status(format!("Added root {} and started scan.", root.path));
@@ -249,6 +275,55 @@ impl MediaShackApp {
                                     .detach();
                                 }),
                             )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .p(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .child(modal_btn(
+                                        "lib-opt-rec",
+                                        if lib.root_recursive { "Recursive: On" } else { "Recursive: Off" },
+                                        lib.root_recursive,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.library_ui.root_recursive = !this.library_ui.root_recursive;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "lib-opt-sym",
+                                        if lib.root_follow_symlinks { "Symlinks: On" } else { "Symlinks: Off" },
+                                        lib.root_follow_symlinks,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.library_ui.root_follow_symlinks = !this.library_ui.root_follow_symlinks;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "lib-opt-lvl",
+                                        match lib.root_target_level {
+                                            0 => "Level 0 (Fast)",
+                                            2 => "Level 2 (Hash)",
+                                            _ => "Level 1 (Probe)",
+                                        },
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.library_ui.root_target_level = (this.library_ui.root_target_level + 1) % 3;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(Input::new(&lib.root_exclusions_input).with_size(ComponentSize::XSmall)),
                     )
                     .children(lib.roots.iter().enumerate().map(|(i, r)| {
                         let rid_scan = r.id.clone();
@@ -389,6 +464,7 @@ impl MediaShackApp {
                                 "Search",
                                 true,
                                 cx.listener(|this, _, _, cx| {
+                                    this.library_ui.page_offset = 0;
                                     this.run_library_query(cx);
                                 }),
                             ))
@@ -435,7 +511,7 @@ impl MediaShackApp {
                         let k_ren = keys_action.clone();
                         let k_mv = keys_action.clone();
                         let k_bf = keys_action.first().cloned();
-                        let k_int = keys_action.first().cloned();
+                        let k_int_batch = keys_action.clone();
                         div()
                             .flex()
                             .flex_wrap()
@@ -515,28 +591,23 @@ impl MediaShackApp {
                                     }),
                                 ))
                             })
-                            .when_some(k_int, |d, fk| {
+                            .when(!k_int_batch.is_empty(), |d| {
                                 d.child(modal_btn(
                                     "lib-verify-int",
-                                    "Verify Hash/Integrity",
+                                    "Verify Integrity (Tracked)",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        let backend = this.backend.clone();
-                                        let k = fk.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let res = cx
-                                                .background_executor()
-                                                .spawn(async move { backend.verify_file_integrity(&k, false) })
-                                                .await;
-                                            let _ = this.update(cx, |app, cx| {
-                                                match res {
-                                                    Ok(rec) => app.set_status(format!("Integrity verify: {}", rec.status)),
-                                                    Err(e) => app.set_error(e),
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
+                                        match this.backend.verify_files_integrity_batch(&k_int_batch, false) {
+                                            Ok(task) => {
+                                                this.set_status(format!(
+                                                    "Queued integrity verification for {} file(s) in Task Manager ({}).",
+                                                    k_int_batch.len(),
+                                                    task.state
+                                                ));
+                                            }
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
                                     }),
                                 ))
                             })
@@ -584,48 +655,133 @@ impl MediaShackApp {
                             .child(div().flex_1().child(Input::new(&lib.rename_tmpl_input).with_size(ComponentSize::XSmall)))
                             .child(div().flex_1().child(Input::new(&lib.move_dest_input).with_size(ComponentSize::XSmall))),
                     )
-                    .when_some(lib.batch_preview.as_ref().and_then(|p| p.plan_id.clone()), |d, pid| {
-                        let valid_cnt = lib.batch_preview.as_ref().map(|p| p.valid_count).unwrap_or(0);
+                    .when_some(lib.batch_preview.as_ref(), |d, prev| {
+                        let pid_opt = prev.plan_id.clone();
+                        let valid_cnt = prev.valid_count;
+                        let err_cnt = prev.error_count;
+                        let col_cnt = prev.collision_count;
                         d.child(
                             div()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .flex_col()
+                                .gap(px(6.0))
+                                .p(px(10.0))
                                 .rounded(px(8.0))
-                                .bg(Palette::accent_soft())
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(if col_cnt > 0 || err_cnt > 0 { Palette::warn() } else { Palette::accent_border() })
                                 .text_xs()
-                                .child(div().text_color(Palette::accent_text()).child(format!("Reviewed batch plan ready ({valid_cnt} valid)")))
                                 .child(
                                     div()
                                         .flex()
-                                        .gap(px(6.0))
-                                        .child(modal_btn(
-                                            "lib-exec-batch",
-                                            "Execute Plan",
-                                            true,
-                                            cx.listener(move |this, _, _, cx| {
-                                                match this.backend.organize_execute_batch(&pid, "Catalog batch op") {
-                                                    Ok(res) => {
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child(format!(
+                                                    "Batch Plan Preview · {valid_cnt} valid · {col_cnt} collision(s) · {err_cnt} error(s)"
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(6.0))
+                                                .when(valid_cnt > 0 && pid_opt.is_some(), |d2| {
+                                                    let pid = pid_opt.clone().unwrap_or_default();
+                                                    d2.child(modal_btn(
+                                                        "lib-exec-batch",
+                                                        "Execute Plan",
+                                                        true,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            match this.backend.organize_execute_batch(&pid, "Catalog batch op") {
+                                                                Ok(res) => {
+                                                                    this.library_ui.batch_preview = None;
+                                                                    this.set_status(format!("Executed batch op: {} succeeded, {} failed.", res.succeeded, res.failed));
+                                                                    this.refresh_library_data(cx);
+                                                                }
+                                                                Err(e) => this.set_error(e),
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .child(modal_btn(
+                                                    "lib-clr-batch",
+                                                    "Cancel",
+                                                    false,
+                                                    cx.listener(|this, _, _, cx| {
                                                         this.library_ui.batch_preview = None;
-                                                        this.set_status(format!("Executed batch op: {} succeeded.", res.succeeded));
-                                                        this.refresh_library_data(cx);
-                                                    }
-                                                    Err(e) => this.set_error(e),
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(modal_btn(
-                                            "lib-clr-batch",
-                                            "Cancel",
-                                            false,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.library_ui.batch_preview = None;
-                                                cx.notify();
-                                            }),
-                                        )),
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("lib-batch-preview-list")
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .max_h(px(160.0))
+                                        .overflow_y_scroll()
+                                        .children(prev.items.iter().enumerate().map(|(idx, it)| {
+                                            div()
+                                                .id(SharedString::from(format!("lib-bp-it-{idx}")))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(Palette::canvas())
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_color(Palette::text())
+                                                                .truncate()
+                                                                .child(format!("{} → {}", it.old_path, it.new_path)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.0))
+                                                                .flex_shrink_0()
+                                                                .when(it.cross_volume, |b| {
+                                                                    b.child(
+                                                                        div()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(Palette::warn_soft())
+                                                                            .text_color(Palette::warn())
+                                                                            .child("Cross-volume"),
+                                                                    )
+                                                                })
+                                                                .when(it.collision, |b| {
+                                                                    b.child(
+                                                                        div()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(Palette::danger_soft())
+                                                                            .text_color(Palette::danger())
+                                                                            .child("Collision"),
+                                                                    )
+                                                                }),
+                                                        ),
+                                                )
+                                                .when_some(it.validation_error.as_ref(), |b, err| {
+                                                    b.child(div().text_color(Palette::danger()).child(err.clone()))
+                                                })
+                                        })),
                                 ),
                         )
                     })
@@ -720,6 +876,50 @@ impl MediaShackApp {
                                 }))
                             }),
                     )
+                    // Pagination footer for Catalog Library
+                    .when_some(lib.page.as_ref().filter(|_| lib.semantic_hits.is_empty() && lib.active_collection_id.is_none()), |d, pg| {
+                        let total = pg.total_count;
+                        let start = if total == 0 { 0 } else { lib.page_offset + 1 };
+                        let end = (lib.page_offset + pg.items.len()).min(total);
+                        let has_prev = lib.page_offset > 0;
+                        let has_next = lib.page_offset + pg.items.len() < total;
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child(format!("Showing {start}–{end} of {total} catalog items"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(5.0))
+                                        .when(has_prev, |b| {
+                                            b.child(modal_btn(
+                                                "lib-pg-prev",
+                                                "← Prev 250",
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.library_ui.page_offset = this.library_ui.page_offset.saturating_sub(250);
+                                                    this.run_library_query(cx);
+                                                }),
+                                            ))
+                                        })
+                                        .when(has_next, |b| {
+                                            b.child(modal_btn(
+                                                "lib-pg-next",
+                                                "Next 250 →",
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.library_ui.page_offset = this.library_ui.page_offset.saturating_add(250);
+                                                    this.run_library_query(cx);
+                                                }),
+                                            ))
+                                        }),
+                                ),
+                        )
+                    })
                     // Local LLM Proposal + Operation Undo footer
                     .child(
                         div()

@@ -120,7 +120,14 @@ impl Palette {
     }
 
     pub fn is_translucent() -> bool {
-        WINDOW_MATERIAL.load(Ordering::Relaxed) != MAT_OPAQUE && !Self::is_high_contrast()
+        WINDOW_MATERIAL.load(Ordering::Relaxed) != MAT_OPAQUE
+            && !Self::is_high_contrast()
+            && (TITLEBAR_TRANSPARENCY.load(Ordering::Relaxed) > 0
+                || BG_TRANSPARENCY.load(Ordering::Relaxed) > 0)
+    }
+
+    fn is_body_translucent() -> bool {
+        Self::is_translucent() && BG_TRANSPARENCY.load(Ordering::Relaxed) > 0
     }
 
     fn glass_clear_boost() -> f32 {
@@ -133,12 +140,13 @@ impl Palette {
         }
     }
 
-    pub fn root_bg() -> Rgba {
-        if Self::is_translucent() {
-            rgba(0x00000000)
-        } else {
-            Self::canvas()
-        }
+    pub fn active_tab_bg() -> Rgba {
+        let base = match Self::mode() {
+            MODE_LIGHT => 0xFFFFFF,
+            MODE_HIGH_CONTRAST => 0x0C0C0E,
+            _ => 0x1E1E1E,
+        };
+        rgb(base)
     }
 
     pub fn tab_strip() -> Rgba {
@@ -147,9 +155,10 @@ impl Palette {
             MODE_HIGH_CONTRAST => 0x000000,
             _ => 0x101010,
         };
-        if Self::is_translucent() {
-            let t = TITLEBAR_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.0, 0.96))
+        let tb_pct = TITLEBAR_TRANSPARENCY.load(Ordering::Relaxed);
+        if Self::is_translucent() && tb_pct > 0 {
+            let t = tb_pct as f32 / 100.0;
+            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.0, 1.0))
         } else {
             rgb(base)
         }
@@ -161,9 +170,9 @@ impl Palette {
             MODE_HIGH_CONTRAST => 0x000000,
             _ => 0x151515,
         };
-        if Self::is_translucent() {
+        if Self::is_body_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.0, 0.96))
+            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.0, 1.0))
         } else {
             rgb(base)
         }
@@ -175,9 +184,9 @@ impl Palette {
             MODE_HIGH_CONTRAST => 0x0C0C0E,
             _ => 0x1E1E1E,
         };
-        if Self::is_translucent() {
+        if Self::is_body_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.06, 0.96))
+            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.06, 1.0))
         } else {
             rgb(base)
         }
@@ -189,9 +198,9 @@ impl Palette {
             MODE_HIGH_CONTRAST => 0x18181B,
             _ => 0x262626,
         };
-        if Self::is_translucent() {
+        if Self::is_body_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t + 0.12).clamp(0.12, 0.96))
+            with_alpha(base, (1.0 - t + 0.12).clamp(0.12, 1.0))
         } else {
             rgb(base)
         }
@@ -219,7 +228,7 @@ impl Palette {
             MODE_HIGH_CONTRAST => 0x09090B,
             _ => 0x121213,
         };
-        if Self::is_translucent() {
+        if Self::is_body_translucent() {
             with_alpha(base, 0.55)
         } else {
             rgb(base)

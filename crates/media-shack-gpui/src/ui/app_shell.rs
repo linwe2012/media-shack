@@ -361,9 +361,10 @@ impl MediaShackApp {
                 }
             }
         });
-        let sub_tb = cx.subscribe(
+        let sub_tb = cx.subscribe_in(
             &titlebar_alpha_slider,
-            |this, _, event: &MediaSliderEvent, cx| {
+            window,
+            |this, _, event: &MediaSliderEvent, window, cx| {
                 let MediaSliderEvent::Change(val) = *event;
                 let pct = val.round().clamp(0.0, 100.0) as u8;
                 if this.ui_settings.titlebar_alpha != pct {
@@ -373,25 +374,31 @@ impl MediaShackApp {
                         this.ui_settings.titlebar_alpha,
                         this.ui_settings.bg_alpha,
                     );
+                    Palette::apply_window_appearance(window, cx);
                     this.persist_settings();
                     cx.notify();
                 }
             },
         );
-        let sub_bg = cx.subscribe(&bg_alpha_slider, |this, _, event: &MediaSliderEvent, cx| {
-            let MediaSliderEvent::Change(val) = *event;
-            let pct = val.round().clamp(0.0, 100.0) as u8;
-            if this.ui_settings.bg_alpha != pct {
-                this.ui_settings.bg_alpha = pct;
-                Palette::set_window_material(
-                    &this.ui_settings.window_material,
-                    this.ui_settings.titlebar_alpha,
-                    this.ui_settings.bg_alpha,
-                );
-                this.persist_settings();
-                cx.notify();
-            }
-        });
+        let sub_bg = cx.subscribe_in(
+            &bg_alpha_slider,
+            window,
+            |this, _, event: &MediaSliderEvent, window, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let pct = val.round().clamp(0.0, 100.0) as u8;
+                if this.ui_settings.bg_alpha != pct {
+                    this.ui_settings.bg_alpha = pct;
+                    Palette::set_window_material(
+                        &this.ui_settings.window_material,
+                        this.ui_settings.titlebar_alpha,
+                        this.ui_settings.bg_alpha,
+                    );
+                    Palette::apply_window_appearance(window, cx);
+                    this.persist_settings();
+                    cx.notify();
+                }
+            },
+        );
         let initial_progress = initial_meta
             .as_ref()
             .and_then(|s| s.active_progress.clone());
@@ -2229,7 +2236,7 @@ impl MediaShackApp {
                             .whitespace_nowrap()
                             .cursor_pointer()
                             .bg(if is_active {
-                                Palette::surface()
+                                Palette::active_tab_bg()
                             } else {
                                 rgba(0x00000000)
                             })
@@ -6914,8 +6921,7 @@ impl MediaShackApp {
             .min_w_0()
             .h_full()
             .p(px(12.0))
-            .gap(px(8.0))
-            .bg(Palette::canvas());
+            .gap(px(8.0));
 
         if let Some(ref msg) = self.status_message {
             let is_err = self.status_is_error;
@@ -12949,7 +12955,6 @@ impl MediaShackApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .bg(Palette::canvas())
             .p(px(20.0))
             .child(
                 div()
@@ -13490,7 +13495,7 @@ impl MediaShackApp {
                                                 .bg(Palette::surface_elevated())
                                                 .text_xs()
                                                 .text_color(Palette::muted())
-                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.ui_settings.titlebar_alpha = 65;
                                                     this.ui_settings.bg_alpha = 25;
                                                     this.titlebar_alpha_slider.update(cx, |st, cx| {
@@ -13504,6 +13509,7 @@ impl MediaShackApp {
                                                         65,
                                                         25,
                                                     );
+                                                    Palette::apply_window_appearance(window, cx);
                                                     this.persist_settings();
                                                     cx.notify();
                                                 }))
@@ -15559,7 +15565,6 @@ impl Render for MediaShackApp {
                 };
                 this.start_real_import(qid, dropped, label, is_folder, cx);
             }))
-            .bg(Palette::root_bg())
             .text_color(Palette::text())
             .child(self.render_tab_bar(cx))
             .when(!self.settings_open && !self.library_view_active, |el| {
@@ -15571,6 +15576,7 @@ impl Render for MediaShackApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .bg(Palette::canvas())
                     .when(self.settings_open, |el| el.child(self.render_settings_view(cx)))
                     .when(!self.settings_open && self.library_view_active, |el| {
                         el.child(self.render_library_view(cx))
