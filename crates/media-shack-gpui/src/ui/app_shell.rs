@@ -266,6 +266,7 @@ impl MediaShackApp {
             ui_settings.titlebar_alpha,
             ui_settings.bg_alpha,
         );
+        Palette::set_glass_style(&ui_settings.glass_style);
         Palette::apply_window_appearance(window, cx);
         let optional_tools = backend.detect_optional_tools();
         let ocr_engine = backend.get_ocr_engine_status().ok();
@@ -1999,13 +2000,19 @@ impl MediaShackApp {
                             .flex()
                             .flex_shrink_0()
                             .items_center()
-                            .pb(px(6.0))
-                            .pr(px(8.0))
+                            .justify_center()
+                            .mb(px(6.0))
+                            .pl(px(2.0))
+                            .pr(px(6.0))
+                            .py(px(2.0))
                             .child(
-                                img("icons/film-shelter.png")
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .rounded(px(4.0)),
+                                img(if Palette::is_light() {
+                                    "icons/brand-light.png"
+                                } else {
+                                    "icons/brand-dark.png"
+                                })
+                                .w(px(25.0))
+                                .h(px(25.0)),
                             ),
                     )
                     .child(
@@ -12387,9 +12394,10 @@ impl MediaShackApp {
                                                             .when(!on, |el| {
                                                                 el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
                                                             })
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                                 this.ui_settings.theme = key.to_string();
                                                                 Palette::set_theme_mode(key, Some(cx));
+                                                                Palette::apply_window_appearance(window, cx);
                                                                 this.persist_settings();
                                                                 cx.notify();
                                                             }))
@@ -12619,8 +12627,10 @@ impl MediaShackApp {
                                                                 .when(!on, |el| {
                                                                     el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
                                                                 })
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                                     this.ui_settings.glass_style = key.to_string();
+                                                                    Palette::set_glass_style(&this.ui_settings.glass_style);
+                                                                    Palette::apply_window_appearance(window, cx);
                                                                     this.persist_settings();
                                                                     cx.notify();
                                                                 }))
@@ -14638,7 +14648,7 @@ impl Render for MediaShackApp {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_filter_key_down(ev, window, cx);
             }))
-            .bg(Palette::canvas())
+            .bg(Palette::root_bg())
             .text_color(Palette::text())
             .child(self.render_tab_bar(cx))
             .when(!self.settings_open && !self.library_view_active, |el| {

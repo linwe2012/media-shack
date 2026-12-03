@@ -81,6 +81,12 @@ struct CombinedAssets;
 
 impl AssetSource for CombinedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "icons/brand-dark.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/brand-dark.png"))));
+        }
+        if path == "icons/brand-light.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/brand-light.png"))));
+        }
         if path == "icons/film-shelter.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/icon.png"))));
         }
@@ -93,6 +99,8 @@ impl AssetSource for CombinedAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = AppLucideIcons.list(path)?;
         items.extend(Assets.list(path)?);
+        items.push("icons/brand-dark.png".into());
+        items.push("icons/brand-light.png".into());
         items.push("icons/film-shelter.png".into());
         items.sort();
         items.dedup();
@@ -150,11 +158,12 @@ fn main() {
                 initial_settings.titlebar_alpha,
                 initial_settings.bg_alpha,
             );
+            crate::ui::theme::Palette::set_glass_style(&initial_settings.glass_style);
             crate::ui::theme::Palette::sync_gpui_theme(cx);
-            let initial_bg = if initial_settings.window_material == "opaque" {
-                WindowBackgroundAppearance::Opaque
+            let initial_bg = if crate::ui::theme::Palette::is_translucent() {
+                WindowBackgroundAppearance::Transparent
             } else {
-                WindowBackgroundAppearance::Blurred
+                WindowBackgroundAppearance::Opaque
             };
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);

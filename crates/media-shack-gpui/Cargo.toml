@@ -1,6 +1,6 @@
 [package]
 name = "media-shack-gpui"
-version = "0.3.100"
+version = "0.3.101"
 description = "Media Shack (GPUI) — native GPU-accelerated local video archiving, triage, and repair desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"
@@ -17,6 +17,9 @@ chrono = { version = "0.4", features = ["serde"] }
 rayon = "1.10"
 libloading = "0.8"
 image = { version = "0.25", default-features = false }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+window-vibrancy = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
