@@ -63,6 +63,7 @@
   let virtualTotalPx = $state(untrack(() => props.virtualTotalPx ?? 0));
   let virtualTopPx = $state(untrack(() => props.virtualTopPx ?? 0));
   let virtualBottomPx = $state(untrack(() => props.virtualBottomPx ?? 0));
+  let galleryCols = $state(untrack(() => props.galleryCols ?? 0));
   let openMenuRowId = $state<string | null>(null);
   const openLogRowIds = new SvelteSet<string>();
   let masterInput: HTMLInputElement | undefined = $state();
@@ -120,6 +121,7 @@
     virtualTotalPx = next.virtualTotalPx ?? 0;
     virtualTopPx = next.virtualTopPx ?? 0;
     virtualBottomPx = next.virtualBottomPx ?? 0;
+    galleryCols = next.galleryCols ?? 0;
   }
 
   export function update(next: EncodeQueueSurfaceState): void {
@@ -245,7 +247,10 @@
         <span class="muted">Select all visible</span>
       </label>
     </div>
-    <div class="tc-gallery-grid">
+    {#if virtualTopPx > 0}
+      <div class="tc-virtual-gallery-spacer" style:height={`${virtualTopPx}px`} aria-hidden="true"></div>
+    {/if}
+    <div class="tc-gallery-grid" style:grid-template-columns={galleryCols > 0 ? `repeat(${galleryCols}, minmax(0, 1fr))` : undefined}>
       {#each rows as state (state.id)}
         {@const row = state.data}
         {@const progress = row.progress}
@@ -332,6 +337,9 @@
         {/if}
       {/each}
     </div>
+    {#if virtualBottomPx > 0}
+      <div class="tc-virtual-gallery-spacer" style:height={`${virtualBottomPx}px`} aria-hidden="true"></div>
+    {/if}
   </div>
 {:else}
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact} class:tc-virtual-table={virtualTotalPx > 0}>
@@ -414,11 +422,6 @@
               <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
               <small class="tc-compact-path mono muted truncate" title={row.relativePath}>{row.relativePath}</small>
               {#if row.shared}<span class="tc-compact-shared badge badge-warn">{row.shared}</span>{/if}
-              {#if metricBarMode !== 'off'}
-                <div class="tc-row-metric-wrap" title={row.metricLabel}>
-                  <div class="tc-row-metric-fill" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`}></div>
-                </div>
-              {/if}
             </div>
           {:else}
           <div class="inline-row" style="gap:6px;min-width:0;">
@@ -438,11 +441,6 @@
                 {#if row.shared}<span class="badge badge-warn" style="flex-shrink:0;">{row.shared}</span>{/if}
               </div>
               <div class="mono muted truncate" class:tc-compact-path={compact} style="font-size:10.5px;" title={row.relativePath}>{row.relativePath}</div>
-              {#if metricBarMode !== 'off'}
-                <div class="tc-row-metric-wrap" title={row.metricLabel}>
-                  <div class="tc-row-metric-fill" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`}></div>
-                </div>
-              {/if}
             </div>
           </div>
           {/if}

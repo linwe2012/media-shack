@@ -62,4 +62,5 @@ export type EncodeQueueSurfaceState = {
   virtualTopPx?: number;
   virtualBottomPx?: number;
   virtualOffsetPx?: number;
+  galleryCols?: number;
 };

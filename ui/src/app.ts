@@ -316,7 +316,7 @@ export function startApp() {
   const rescanningQueues = new Set<string>();
   let virtualScrollRaf: number | null = null;
   let virtualForceNext = false;
-  let lastEncodeVirtualRange: { queueId: string; start: number; end: number; total: number; topPx: number } | null = null;
+  let lastEncodeVirtualRange: { queueId: string; start: number; end: number; total: number; topPx: number; mode: 'list' | 'gallery'; cols: number } | null = null;
   let lastOrgLargestVirtualRange: { queueId: string; start: number; end: number; total: number } | null = null;
 
   function scheduleVirtualWindowRender(force = false) {
@@ -367,6 +367,12 @@ export function startApp() {
         },
         { passive: true }
       );
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver(() => {
+          if (encodeViewMode === "gallery") scheduleVirtualWindowRender(true);
+        });
+        ro.observe(queueRowsEl);
+      }
     }
   }
 
@@ -760,6 +766,12 @@ export function startApp() {
       }
       if (!buf.cancelled && buf.jobsLoadedCount >= buf.totalCount) {
         buf.jobsDone = true;
+      }
+      if (!buf.cancelled && buf.jobsDone) {
+        const aq = activeQueue();
+        if (aq && aq.id === buf.queueId && activeMode(aq) === "explore") {
+          renderExploreView(aq, activeQueueJobs());
+        }
       }
       if (!buf.cancelled && buf.jobsDone && buf.largestLoadedCount < buf.totalCount) {
         const sorted = getLoadedJobsFromBuffer(buf).sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
@@ -2147,7 +2159,9 @@ export function startApp() {
     };
   }
 
-  function renderExploreView(q: QueueTab, jobs: JobRecord[]) {
+  function renderExploreView(q: QueueTab, rawJobs: JobRecord[]) {
+    const bgBuf = snapshot?.jobs_paged && q.id === snapshot.active_queue_id ? bgBuffersByQueue.get(q.id) : null;
+    const jobs = bgBuf && bgBuf.jobsLoadedCount > rawJobs.length ? getLoadedJobsFromBuffer(bgBuf) : rawJobs;
     const counts = { all: jobs.length, unreviewed: 0, compress: 0, protected: 0, repair: 0 };
     const compress: JobRecord[] = [];
     const repair: JobRecord[] = [];
@@ -2176,6 +2190,7 @@ export function startApp() {
       display: exploreViewMode,
       filter: exploreFilterMode,
       sort: sortMode === "bitrate" ? "bitrate" : "largest",
+      showPreview: showEncodePreviewCol,
       metricBar: metricBarMode,
       counts,
       rows: exploreViewMode === "stats" ? [] : sorted.map(({ job, info }) => {
@@ -2225,6 +2240,12 @@ export function startApp() {
       changeSort: (sort) => {
         sortMode = sort;
         persistActiveTabFiltersIfChanged(q);
+        renderExploreView(q, jobs);
+      },
+      togglePreview: () => {
+        showEncodePreviewCol = !showEncodePreviewCol;
+        try { localStorage.setItem("ms_encode_preview_col", showEncodePreviewCol ? "1" : "0"); } catch {}
+        triggerBackgroundPosterWarm(q, jobs);
         renderExploreView(q, jobs);
       },
       changeMetricBar: (metric) => {
@@ -3022,6 +3043,8 @@ export function startApp() {
       prevBtn.classList.toggle("active", showEncodePreviewCol);
       prevBtn.setAttribute("aria-pressed", String(showEncodePreviewCol));
     }
+    const barWrap = $("lbl-enc-metric-bar");
+    if (barWrap) barWrap.classList.toggle("hidden", encodeViewMode !== "gallery");
     const barSel = $<HTMLSelectElement>("sel-enc-metric-bar");
     if (barSel && barSel.value !== metricBarMode) barSel.value = metricBarMode;
   }
@@ -4813,30 +4836,74 @@ export function startApp() {
     bindWorkspaceScrollTracker();
     const total = buf.totalCount;
     const viewportH = rowsEl.clientHeight || document.querySelector<HTMLElement>(".ws-main")?.clientHeight || 720;
-    const bodyViewportH = Math.max(120, viewportH - ENCODE_VIRTUAL_HEADER_H);
-    const rawTotalPx = total * ENCODE_VIRTUAL_ROW_H + ENCODE_VIRTUAL_HEADER_H;
-    const virtualTotalPx = Math.min(ENCODE_VIRTUAL_MAX_H, rawTotalPx);
-    const maxScrollTop = Math.max(0, virtualTotalPx - viewportH);
-    const rawScrollTop = Math.max(0, Math.min(maxScrollTop, rowsEl.scrollTop || 0));
-    const rawMaxScroll = Math.max(1, rawTotalPx - viewportH);
-    const virtualScrollTop = rawTotalPx > ENCODE_VIRTUAL_MAX_H && maxScrollTop > 0
-      ? (rawScrollTop / maxScrollTop) * rawMaxScroll
-      : rawScrollTop;
-    const firstVisible = Math.floor(virtualScrollTop / ENCODE_VIRTUAL_ROW_H);
-    const visibleCount = Math.ceil(bodyViewportH / ENCODE_VIRTUAL_ROW_H) + 2;
-    const maxStart = Math.max(0, total - visibleCount - ENCODE_VIRTUAL_OVERSCAN);
-    const chunkedFirst = Math.floor(firstVisible / ENCODE_VIRTUAL_CHUNK) * ENCODE_VIRTUAL_CHUNK;
-    const start = Math.max(0, Math.min(maxStart, chunkedFirst - ENCODE_VIRTUAL_OVERSCAN));
-    const end = Math.min(total, start + visibleCount + ENCODE_VIRTUAL_OVERSCAN * 2);
-    const windowPx = (end - start) * ENCODE_VIRTUAL_ROW_H;
-    const virtualTopPx = rawTotalPx > ENCODE_VIRTUAL_MAX_H
-      ? Math.max(0, Math.round(rawScrollTop - (virtualScrollTop - start * ENCODE_VIRTUAL_ROW_H)))
-      : start * ENCODE_VIRTUAL_ROW_H;
-    const virtualBottomPx = Math.max(0, virtualTotalPx - ENCODE_VIRTUAL_HEADER_H - virtualTopPx - windowPx);
-    if (!force && lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === q.id && lastEncodeVirtualRange.start === start && lastEncodeVirtualRange.end === end && lastEncodeVirtualRange.total === total && (rawTotalPx <= ENCODE_VIRTUAL_MAX_H || Math.abs(lastEncodeVirtualRange.topPx - virtualTopPx) < 4)) {
+    const isGallery = encodeViewMode === "gallery";
+    let start = 0;
+    let end = 0;
+    let rawTotalPx = 0;
+    let virtualTotalPx = 0;
+    let virtualTopPx = 0;
+    let virtualBottomPx = 0;
+    let galleryCols = 0;
+
+    if (isGallery) {
+      const gap = 12;
+      const gridW = Math.max(236, (rowsEl.clientWidth || 960) - 24);
+      galleryCols = Math.max(1, Math.floor((gridW + gap) / (236 + gap)));
+      const cardW = (gridW - (galleryCols - 1) * gap) / galleryCols;
+      const measuredCard = rowsEl.querySelector<HTMLElement>(".tc-gallery-card:not(.tc-gallery-skeleton)");
+      const cardH = measuredCard && measuredCard.offsetHeight > 120
+        ? measuredCard.offsetHeight
+        : Math.round((cardW * 9) / 16) + 102;
+      const rowH = cardH + gap;
+      const headerH = 38;
+      const totalGridRows = Math.ceil(total / galleryCols);
+      rawTotalPx = totalGridRows * rowH + headerH;
+      virtualTotalPx = Math.min(ENCODE_VIRTUAL_MAX_H, rawTotalPx);
+      const maxScrollTop = Math.max(0, virtualTotalPx - viewportH);
+      const rawScrollTop = Math.max(0, Math.min(maxScrollTop, rowsEl.scrollTop || 0));
+      const rawMaxScroll = Math.max(1, rawTotalPx - viewportH);
+      const virtualScrollTop = rawTotalPx > ENCODE_VIRTUAL_MAX_H && maxScrollTop > 0
+        ? (rawScrollTop / maxScrollTop) * rawMaxScroll
+        : rawScrollTop;
+      const firstRow = Math.floor(Math.max(0, virtualScrollTop - headerH) / rowH);
+      const visibleRows = Math.ceil(viewportH / rowH) + 2;
+      const overscanRows = 3;
+      const maxStartRow = Math.max(0, totalGridRows - visibleRows - overscanRows);
+      const startRow = Math.max(0, Math.min(maxStartRow, firstRow - overscanRows));
+      const endRow = Math.min(totalGridRows, startRow + visibleRows + overscanRows * 2);
+      start = startRow * galleryCols;
+      end = Math.min(total, endRow * galleryCols);
+      const windowPx = Math.max(0, (endRow - startRow) * rowH);
+      virtualTopPx = rawTotalPx > ENCODE_VIRTUAL_MAX_H
+        ? Math.max(0, Math.round(rawScrollTop - (virtualScrollTop - startRow * rowH)))
+        : startRow * rowH;
+      virtualBottomPx = Math.max(0, virtualTotalPx - headerH - virtualTopPx - windowPx);
+    } else {
+      const bodyViewportH = Math.max(120, viewportH - ENCODE_VIRTUAL_HEADER_H);
+      rawTotalPx = total * ENCODE_VIRTUAL_ROW_H + ENCODE_VIRTUAL_HEADER_H;
+      virtualTotalPx = Math.min(ENCODE_VIRTUAL_MAX_H, rawTotalPx);
+      const maxScrollTop = Math.max(0, virtualTotalPx - viewportH);
+      const rawScrollTop = Math.max(0, Math.min(maxScrollTop, rowsEl.scrollTop || 0));
+      const rawMaxScroll = Math.max(1, rawTotalPx - viewportH);
+      const virtualScrollTop = rawTotalPx > ENCODE_VIRTUAL_MAX_H && maxScrollTop > 0
+        ? (rawScrollTop / maxScrollTop) * rawMaxScroll
+        : rawScrollTop;
+      const firstVisible = Math.floor(virtualScrollTop / ENCODE_VIRTUAL_ROW_H);
+      const visibleCount = Math.ceil(bodyViewportH / ENCODE_VIRTUAL_ROW_H) + 2;
+      const maxStart = Math.max(0, total - visibleCount - ENCODE_VIRTUAL_OVERSCAN);
+      const chunkedFirst = Math.floor(firstVisible / ENCODE_VIRTUAL_CHUNK) * ENCODE_VIRTUAL_CHUNK;
+      start = Math.max(0, Math.min(maxStart, chunkedFirst - ENCODE_VIRTUAL_OVERSCAN));
+      end = Math.min(total, start + visibleCount + ENCODE_VIRTUAL_OVERSCAN * 2);
+      const windowPx = (end - start) * ENCODE_VIRTUAL_ROW_H;
+      virtualTopPx = rawTotalPx > ENCODE_VIRTUAL_MAX_H
+        ? Math.max(0, Math.round(rawScrollTop - (virtualScrollTop - start * ENCODE_VIRTUAL_ROW_H)))
+        : start * ENCODE_VIRTUAL_ROW_H;
+      virtualBottomPx = Math.max(0, virtualTotalPx - ENCODE_VIRTUAL_HEADER_H - virtualTopPx - windowPx);
+    }
+    if (!force && lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === q.id && lastEncodeVirtualRange.mode === encodeViewMode && lastEncodeVirtualRange.cols === galleryCols && lastEncodeVirtualRange.start === start && lastEncodeVirtualRange.end === end && lastEncodeVirtualRange.total === total && (rawTotalPx <= ENCODE_VIRTUAL_MAX_H || Math.abs(lastEncodeVirtualRange.topPx - virtualTopPx) < 4)) {
       return;
     }
-    lastEncodeVirtualRange = { queueId: q.id, start, end, total, topPx: virtualTopPx };
+    lastEncodeVirtualRange = { queueId: q.id, start, end, total, topPx: virtualTopPx, mode: encodeViewMode, cols: galleryCols };
 
     const loadedSlice: JobRecord[] = [];
     let hasMissing = false;
@@ -4858,7 +4925,7 @@ export function startApp() {
         windowRows.push(makeEncodePlaceholderRow(i));
       }
     }
-    renderEncodeRowsSurfaceVirtual(q, loadedSlice, windowRows, virtualTotalPx, virtualTopPx, virtualBottomPx);
+    renderEncodeRowsSurfaceVirtual(q, loadedSlice, windowRows, virtualTotalPx, virtualTopPx, virtualBottomPx, galleryCols);
     if (hasMissing) {
       void ensureJobsWindowLoaded(buf, start, end);
     }
@@ -5305,7 +5372,7 @@ export function startApp() {
     }
   }
 
-  function renderEncodeRowsSurfaceVirtual(q: QueueTab, loadedJobs: JobRecord[], windowRows: EncodeQueueRow[], virtualTotalPx: number, virtualTopPx: number, virtualBottomPx: number): void {
+  function renderEncodeRowsSurfaceVirtual(q: QueueTab, loadedJobs: JobRecord[], windowRows: EncodeQueueRow[], virtualTotalPx: number, virtualTopPx: number, virtualBottomPx: number, galleryCols = 0): void {
     const rowsEl = $("queue-rows");
     if (!rowsEl) return;
     renderedEncodeAllJobs = loadedJobs;
@@ -5332,6 +5399,7 @@ export function startApp() {
       virtualTotalPx,
       virtualTopPx,
       virtualBottomPx,
+      galleryCols,
     };
     if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol) {
       renderEncodeRowsSurface(q, loadedJobs, loadedJobs, false);
@@ -10477,6 +10545,9 @@ export function startApp() {
     encodeViewMode = mode;
     try { localStorage.setItem("ms_encode_view_mode", mode); } catch {}
     encodeRowsCache = null;
+    lastEncodeVirtualRange = null;
+    const rowsEl = $("queue-rows");
+    if (rowsEl) rowsEl.scrollTop = 0;
     const q = activeQueue();
     if (q) {
       triggerBackgroundPosterWarm(q, activeQueueJobs());

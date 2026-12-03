@@ -296,11 +296,17 @@
                 <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
                 <div class="enc-unified-right">
                   <div class="btn-segmented-group" role="group" aria-label="Transcode display mode">
-                    <button id="btn-enc-view-list" type="button" class="btn btn-sm btn-primary" title="Table list view">List</button>
-                    <button id="btn-enc-view-gallery" type="button" class="btn btn-sm btn-secondary" title="Thumbnail gallery view">Gallery</button>
+                    <button id="btn-enc-view-list" type="button" class="btn btn-sm btn-primary enc-icon-btn" title="List view" aria-label="List view">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+                    </button>
+                    <button id="btn-enc-view-gallery" type="button" class="btn btn-sm btn-secondary enc-icon-btn" title="Gallery view" aria-label="Gallery view">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                    </button>
                   </div>
-                  <button id="btn-enc-toggle-preview" type="button" class="btn btn-sm btn-secondary" aria-pressed="true" title="Toggle preview thumbnail column in list view">Preview</button>
-                  <label class="inline-row muted" style="font-size:11.5px;gap:4px;" title="Relative indicator bar shown below each video">
+                  <button id="btn-enc-toggle-preview" type="button" class="btn btn-sm btn-secondary enc-icon-btn" aria-pressed="true" title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                  </button>
+                  <label id="lbl-enc-metric-bar" class="inline-row muted hidden" style="font-size:11.5px;gap:4px;" title="Relative indicator bar shown below each video card">
                     <span>Bar:</span>
                     <select id="sel-enc-metric-bar" class="compact-sel" aria-label="Metric indicator bar">
                       <option value="size">Size</option>

@@ -79,23 +79,34 @@
           {/if}
         </button>
         <div class="btn-segmented-group" role="group" aria-label="Explore display mode">
-          <button type="button" data-exp-view="list" class="btn btn-sm" class:btn-primary={view.display === 'list'} class:btn-secondary={view.display !== 'list'} onclick={() => view?.changeDisplay('list')}>List</button>
-          <button type="button" data-exp-view="gallery" class="btn btn-sm" class:btn-primary={view.display === 'gallery'} class:btn-secondary={view.display !== 'gallery'} onclick={() => view?.changeDisplay('gallery')}>Gallery</button>
+          <button type="button" data-exp-view="list" class="btn btn-sm enc-icon-btn" class:btn-primary={view.display === 'list'} class:btn-secondary={view.display !== 'list'} title="List view" aria-label="List view" onclick={() => view?.changeDisplay('list')}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          </button>
+          <button type="button" data-exp-view="gallery" class="btn btn-sm enc-icon-btn" class:btn-primary={view.display === 'gallery'} class:btn-secondary={view.display !== 'gallery'} title="Gallery view" aria-label="Gallery view" onclick={() => view?.changeDisplay('gallery')}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          </button>
           <button type="button" data-exp-view="stats" class="btn btn-sm" class:btn-primary={view.display === 'stats'} class:btn-secondary={view.display !== 'stats'} onclick={() => view?.changeDisplay('stats')}>Stats &amp; Graphs</button>
         </div>
-        <label class="inline-row muted" style:font-size="12px">
-          <span>Bar:</span>
-          <select id="sel-explore-metric-bar" class="compact-sel" value={view.metricBar} onchange={(event) => {
-            const v = event.currentTarget.value;
-            const next: ExploreMetricBar = v === 'bitrate' || v === 'duration' || v === 'off' ? v : 'size';
-            view?.changeMetricBar(next);
-          }}>
-            <option value="size">Size</option>
-            <option value="bitrate">Bitrate</option>
-            <option value="duration">Duration</option>
-            <option value="off">Off</option>
-          </select>
-        </label>
+        {#if view.display === 'list'}
+          <button type="button" id="btn-exp-toggle-preview" class="btn btn-sm btn-secondary enc-icon-btn" class:active={view.showPreview} aria-pressed={view.showPreview} title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails" onclick={() => view?.togglePreview()}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+          </button>
+        {/if}
+        {#if view.display === 'gallery'}
+          <label class="inline-row muted" style:font-size="12px" title="Relative indicator bar shown below each video card">
+            <span>Bar:</span>
+            <select id="sel-explore-metric-bar" class="compact-sel" value={view.metricBar} onchange={(event) => {
+              const v = event.currentTarget.value;
+              const next: ExploreMetricBar = v === 'bitrate' || v === 'duration' || v === 'off' ? v : 'size';
+              view?.changeMetricBar(next);
+            }}>
+              <option value="size">Size</option>
+              <option value="bitrate">Bitrate</option>
+              <option value="duration">Duration</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+        {/if}
         <label class="inline-row muted" style:font-size="12px">
           <span>Sort:</span>
           <select id="sel-explore-sort" class="compact-sel" value={view.sort} onchange={(event) => {
@@ -163,18 +174,17 @@
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions (the card selects a row; the tag actions keep native button semantics) -->
           <article class={`explore-row ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
             onkeydown={(event) => { if (event.key === 'Enter') selectOutsideControls(event, row.id); }}>
-            {#if view.metricBar !== 'off'}
-              <div class="explore-size-fill" class:is-bitrate={view.metricBar === 'bitrate'} class:is-duration={view.metricBar === 'duration'} style:width={`${row.metricPercent}%`}></div>
-            {/if}
             <div class="explore-row-inner">
-              <div class="exp-thumb">
-                <div class="tc-thumb-placeholder" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+              {#if view.showPreview}
+                <div class="exp-thumb">
+                  <div class="tc-thumb-placeholder" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                  </div>
+                  {#if row.posterUrl}
+                    <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                  {/if}
                 </div>
-                {#if row.posterUrl}
-                  <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
-                {/if}
-              </div>
+              {/if}
               <div class="min-w-0" style:flex="1">
                 <div class="inline-row" style="flex-wrap:wrap;gap:6px;">
                   <strong style:font-size="13px">{row.name}</strong>
@@ -187,9 +197,6 @@
               <div class="inline-row" style:gap="10px">
                 <div style:text-align="right" class="tabular-nums">
                   <div style="font-size:13px;font-weight:700;">{formatBytes(row.bytes)}</div>
-                  {#if view.metricBar !== 'off'}
-                    <div class="muted" style:font-size="10.5px">{row.metricLabel}</div>
-                  {/if}
                 </div>
                 <div class="triage-group">
                   {#each tags as tag (tag.id)}

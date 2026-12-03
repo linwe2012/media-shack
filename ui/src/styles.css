@@ -8336,3 +8336,24 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   border-radius: 0;
 }
 
+.tc-virtual-gallery-spacer {
+  width: 100%;
+  pointer-events: none;
+}
+
+.enc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  padding-left: 7px;
+  padding-right: 7px;
+}
+
+.enc-icon-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+

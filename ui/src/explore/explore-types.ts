@@ -26,6 +26,7 @@ export interface ExploreView {
   display: ExploreDisplay;
   filter: ExploreFilter;
   sort: ExploreSort;
+  showPreview: boolean;
   metricBar: ExploreMetricBar;
   counts: Record<ExploreFilter, number>;
   rows: ExploreRow[];
@@ -35,6 +36,7 @@ export interface ExploreView {
   changeDisplay: (view: ExploreDisplay) => void;
   changeFilter: (filter: ExploreFilter) => void;
   changeSort: (sort: ExploreSort) => void;
+  togglePreview: () => void;
   changeMetricBar: (metric: ExploreMetricBar) => void;
   renderStats: (root: HTMLElement) => void;
   rescan: () => Promise<void>;
