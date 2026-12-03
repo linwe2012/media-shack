@@ -21,23 +21,6 @@ static GLASS_STYLE: AtomicU8 = AtomicU8::new(GLASS_REGULAR);
 static TITLEBAR_TRANSPARENCY: AtomicU8 = AtomicU8::new(65);
 static BG_TRANSPARENCY: AtomicU8 = AtomicU8::new(25);
 
-#[cfg(target_os = "macos")]
-fn detect_macos_major_version() -> Option<u32> {
-    use std::sync::OnceLock;
-    static MACOS_MAJOR: OnceLock<Option<u32>> = OnceLock::new();
-    *MACOS_MAJOR.get_or_init(|| {
-        let output = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let ver = String::from_utf8_lossy(&output.stdout);
-        ver.trim().split('.').next()?.parse::<u32>().ok()
-    })
-}
-
 fn with_alpha(rgb24: u32, opacity: f32) -> Rgba {
     let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
     rgba(((rgb24 & 0x00FF_FFFF) << 8) | (a & 0xFF))
@@ -120,120 +103,15 @@ impl Palette {
     }
 
     pub fn apply_window_appearance(window: &mut Window, cx: &mut App) {
-        let mat = if Self::is_high_contrast() {
-            MAT_OPAQUE
+        // Use GPUI's native WindowBackgroundAppearance::Blurred rather than adding an
+        // NSVisualEffectView/NSGlassEffectView subview onto GPUI's contentView (which would
+        // composite in front of GPUI's CAMetalLayer and hide the entire UI).
+        let appearance = if Self::is_translucent() {
+            WindowBackgroundAppearance::Blurred
         } else {
-            WINDOW_MATERIAL.load(Ordering::Relaxed)
+            WindowBackgroundAppearance::Opaque
         };
-
-        #[cfg(target_os = "macos")]
-        {
-            use window_vibrancy::{
-                apply_liquid_glass, apply_vibrancy, clear_liquid_glass, clear_vibrancy,
-                LiquidGlassOptions, NSGlassEffectViewStyle, NSVisualEffectMaterial,
-            };
-
-            let _ = clear_liquid_glass(&*window);
-            let _ = clear_vibrancy(&*window);
-
-            match mat {
-                MAT_OPAQUE => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                }
-                MAT_BLUR | MAT_MICA => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                    if apply_vibrancy(
-                        &*window,
-                        NSVisualEffectMaterial::UnderWindowBackground,
-                        None,
-                        None,
-                    )
-                    .is_err()
-                    {
-                        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-                    }
-                }
-                MAT_LIQUID_GLASS => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                    let supports_glass = detect_macos_major_version()
-                        .map(|v| v >= 26)
-                        .unwrap_or(false);
-                    let mut applied = false;
-                    if supports_glass {
-                        let style = if GLASS_STYLE.load(Ordering::Relaxed) == GLASS_CLEAR {
-                            NSGlassEffectViewStyle::Clear
-                        } else {
-                            NSGlassEffectViewStyle::Regular
-                        };
-                        let options = LiquidGlassOptions::new(style);
-                        if apply_liquid_glass(&*window, options).is_ok() {
-                            applied = true;
-                        }
-                    }
-                    if !applied
-                        && apply_vibrancy(
-                            &*window,
-                            NSVisualEffectMaterial::UnderWindowBackground,
-                            None,
-                            None,
-                        )
-                        .is_err()
-                    {
-                        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-                    }
-                }
-                _ => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                }
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            use window_vibrancy::{
-                apply_acrylic, apply_blur, apply_mica, clear_acrylic, clear_blur, clear_mica,
-                clear_tabbed,
-            };
-
-            let _ = clear_mica(&*window);
-            let _ = clear_tabbed(&*window);
-            let _ = clear_acrylic(&*window);
-            let _ = clear_blur(&*window);
-
-            match mat {
-                MAT_OPAQUE => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                }
-                MAT_MICA => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                    if apply_mica(&*window, None).is_err() {
-                        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-                    }
-                }
-                MAT_BLUR | MAT_LIQUID_GLASS => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-                    if apply_acrylic(&*window, None)
-                        .or_else(|_| apply_blur(&*window, None))
-                        .is_err()
-                    {
-                        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-                    }
-                }
-                _ => {
-                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                }
-            }
-        }
-
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            let appearance = match mat {
-                MAT_BLUR | MAT_LIQUID_GLASS | MAT_MICA => WindowBackgroundAppearance::Blurred,
-                _ => WindowBackgroundAppearance::Opaque,
-            };
-            window.set_background_appearance(appearance);
-        }
-
+        window.set_background_appearance(appearance);
         Self::sync_gpui_theme(cx);
     }
 
@@ -243,6 +121,16 @@ impl Palette {
 
     pub fn is_translucent() -> bool {
         WINDOW_MATERIAL.load(Ordering::Relaxed) != MAT_OPAQUE && !Self::is_high_contrast()
+    }
+
+    fn glass_clear_boost() -> f32 {
+        if WINDOW_MATERIAL.load(Ordering::Relaxed) == MAT_LIQUID_GLASS
+            && GLASS_STYLE.load(Ordering::Relaxed) == GLASS_CLEAR
+        {
+            1.15
+        } else {
+            1.0
+        }
     }
 
     pub fn root_bg() -> Rgba {
@@ -261,7 +149,7 @@ impl Palette {
         };
         if Self::is_translucent() {
             let t = TITLEBAR_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t).clamp(0.0, 0.96))
+            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.0, 0.96))
         } else {
             rgb(base)
         }
@@ -275,7 +163,7 @@ impl Palette {
         };
         if Self::is_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t).clamp(0.0, 0.96))
+            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.0, 0.96))
         } else {
             rgb(base)
         }
@@ -289,7 +177,7 @@ impl Palette {
         };
         if Self::is_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t).clamp(0.06, 0.96))
+            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.06, 0.96))
         } else {
             rgb(base)
         }

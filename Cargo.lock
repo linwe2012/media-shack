@@ -5297,7 +5297,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "tokio",
  "tract-onnx",
  "ureq",
  "uuid",
@@ -5319,7 +5318,6 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
- "window-vibrancy",
 ]
 
 [[package]]

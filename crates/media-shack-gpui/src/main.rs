@@ -161,7 +161,7 @@ fn main() {
             crate::ui::theme::Palette::set_glass_style(&initial_settings.glass_style);
             crate::ui::theme::Palette::sync_gpui_theme(cx);
             let initial_bg = if crate::ui::theme::Palette::is_translucent() {
-                WindowBackgroundAppearance::Transparent
+                WindowBackgroundAppearance::Blurred
             } else {
                 WindowBackgroundAppearance::Opaque
             };

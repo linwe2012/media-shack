@@ -27,15 +27,15 @@ use media_shack_core::integrity::{
 };
 use media_shack_core::intelligence::{
     dismiss_tag_suggestion, download_face_models, download_vision_model,
-    generate_llm_organization_proposal, get_creator_aliases, get_face_engine_status,
-    get_llm_config, get_vision_engine_status, index_semantic_embeddings, label_face_group,
-    list_face_groups, list_face_observations, list_ocr_detections, merge_face_groups,
-    purge_all_biometric_data, review_ocr_detections_batch, run_face_grouping_for_files,
-    run_ocr_and_watermark_analysis, save_creator_alias, save_llm_config, semantic_media_search,
-    set_face_engine_mode, set_face_grouping_enabled, set_vision_engine_mode,
-    suggest_tags_from_user_history, FaceEngineStatus, FaceGroupRecord, LlmConfig,
-    LlmOrganizationProposal, OcrDetectionRecord, SemanticSearchHit, TagSuggestionRecord,
-    VisionEngineStatus,
+    exclude_face_observation, generate_llm_organization_proposal, get_creator_aliases,
+    get_face_engine_status, get_llm_config, get_vision_engine_status, index_semantic_embeddings,
+    is_face_grouping_enabled, label_face_group, list_face_groups, list_face_observations,
+    list_ocr_detections, merge_face_groups, purge_all_biometric_data, review_ocr_detections_batch,
+    run_face_grouping_for_files, run_ocr_and_watermark_analysis, save_creator_alias,
+    save_llm_config, semantic_media_search, set_face_engine_mode, set_face_grouping_enabled,
+    set_vision_engine_mode, split_face_observation, suggest_tags_from_user_history,
+    FaceEngineStatus, FaceGroupRecord, FaceObservationRecord, LlmConfig, LlmOrganizationProposal,
+    OcrDetectionRecord, SemanticSearchHit, TagSuggestionRecord, VisionEngineStatus,
 };
 use media_shack_core::metadata_interop::{
     export_sidecars_for_file, sync_os_tags_for_file, ConflictPolicy, MetadataSyncReport,
@@ -70,7 +70,6 @@ use media_shack_core::updater::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -874,6 +873,46 @@ impl Backend {
         std::fs::write(dest_path, content).map_err(|e| format!("Failed writing report: {e}"))
     }
 
+    pub fn run_standalone_repair_diagnosis(
+        &self,
+        input_path: &str,
+    ) -> Result<recovery::DiagnosisReport, String> {
+        recovery::diagnose_file(Path::new(input_path), None)
+    }
+
+    pub fn run_standalone_repair_execute(
+        &self,
+        input_path: &str,
+        reference_paths: &[String],
+        video_only: bool,
+        deep_scan: bool,
+        timeout_secs: u64,
+    ) -> Result<recovery::RecoveryReport, String> {
+        let ts = self.scheduler.refresh_tools(false);
+        let caps = ts
+            .capabilities
+            .ok_or_else(|| "FFmpeg and ffprobe are required before running recovery.".to_string())?;
+        let ffmpeg = PathBuf::from(&caps.ffmpeg_path);
+        let ffprobe = PathBuf::from(&caps.ffprobe_path);
+        let in_p = PathBuf::from(input_path);
+        let stem = in_p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("recovered");
+        let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
+        let out_p = parent.join(format!("{stem}_recovered.mp4"));
+        let opts = RecoveryOptions {
+            input_path: in_p,
+            reference_paths: reference_paths.iter().map(PathBuf::from).collect(),
+            output_path: out_p,
+            video_only,
+            deep_scan,
+            timeout_secs: timeout_secs.max(30),
+            generate_contact_sheet: true,
+        };
+        recovery::recover_file(&opts, &ffmpeg, &ffprobe, None)
+    }
+
     pub fn verify_file_integrity(
         &self,
         file_key: &str,
@@ -887,6 +926,82 @@ impl Backend {
             file_key,
             full_decode,
         )
+    }
+
+    pub fn verify_files_integrity_batch(
+        &self,
+        file_keys: &[String],
+        full_decode: bool,
+    ) -> Result<TaskRecord, String> {
+        if file_keys.is_empty() {
+            return Err("Select at least one file to verify.".to_string());
+        }
+        let task = self.task_manager.enqueue_task(
+            "verify_integrity_batch",
+            "integrity",
+            file_keys.to_vec(),
+            3,
+            "disk_io",
+            serde_json::json!({ "count": file_keys.len(), "full_decode": full_decode }),
+        )?;
+        let (cancel, pause) = self.task_manager.register_control_flags(&task.id);
+        let db = self.scheduler.db.clone();
+        let tm = self.task_manager.clone();
+        let (ff_opt, fp_opt) = self.tool_paths();
+        let keys = file_keys.to_vec();
+        let tid = task.id.clone();
+        let attempt_gen = task.attempt_generation;
+        let sched = self.scheduler.clone();
+        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        std::thread::spawn(move || {
+            let Some(_permit) = tm.acquire_resource_permit("disk_io", Some(&cancel)) else {
+                let _ = tm.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    "canceled",
+                    0.0,
+                    Some("Canceled before start"),
+                    None,
+                );
+                sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                return;
+            };
+            let total = keys.len().max(1);
+            let mut ok_cnt = 0usize;
+            let mut fail_cnt = 0usize;
+            for (idx, fk) in keys.iter().enumerate() {
+                while pause.load(std::sync::atomic::Ordering::Relaxed)
+                    && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = tm.update_task_progress_for_attempt(
+                        &tid,
+                        attempt_gen,
+                        "canceled",
+                        (idx as f64 / total as f64) * 100.0,
+                        Some("Canceled"),
+                        None,
+                    );
+                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                    return;
+                }
+                match verify_file_integrity(&db, ff_opt.as_deref(), fp_opt.as_deref(), fk, full_decode) {
+                    Ok(rec) if rec.status == "valid" => ok_cnt += 1,
+                    _ => fail_cnt += 1,
+                }
+                let pct = ((idx + 1) as f64 / total as f64) * 100.0;
+                let label = format!("{}/{total} verified ({ok_cnt} ok, {fail_cnt} flagged)", idx + 1);
+                let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "running", pct, Some(&label), None);
+                sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+            }
+            let summary = format!("Verified {total} file(s): {ok_cnt} valid, {fail_cnt} flagged");
+            let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "completed", 100.0, Some(&summary), None);
+            sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+            sched.emit_snapshot_changed();
+        });
+        Ok(task)
     }
 
     pub fn export_checksum_manifest(
@@ -1221,10 +1336,15 @@ impl Backend {
     }
 
     pub fn tab_run_face_grouping(&self, queue_id: &str) -> Result<usize, String> {
+        if !is_face_grouping_enabled(&self.scheduler.db)? {
+            return Err(
+                "Anonymous Face Grouping is disabled. Enable opt-in Face Grouping in Settings first."
+                    .to_string(),
+            );
+        }
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
         let (ff_opt, fp_opt) = self.tool_paths();
         let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
-        let _ = set_face_grouping_enabled(&self.scheduler.db, true);
         let mut fkeys = Vec::new();
         for j in jobs {
             let p = Path::new(&j.source_path);
@@ -1310,14 +1430,26 @@ impl Backend {
 
     // Catalog, Tags, Collections, Batch Rename/Move, Undo & Metadata Interop
     pub fn catalog_add_root(&self, path: &str, label: Option<&str>) -> Result<LibraryRoot, String> {
+        self.catalog_add_root_with_options(path, label, true, Vec::new(), false, 1)
+    }
+
+    pub fn catalog_add_root_with_options(
+        &self,
+        path: &str,
+        label: Option<&str>,
+        recursive: bool,
+        exclusions: Vec<String>,
+        follow_symlinks: bool,
+        target_level: i32,
+    ) -> Result<LibraryRoot, String> {
         add_library_root(
             &self.scheduler.db,
             Path::new(path),
             label,
-            true,
-            Vec::new(),
-            false,
-            1,
+            recursive,
+            exclusions,
+            follow_symlinks,
+            target_level,
         )
     }
 
@@ -1344,9 +1476,31 @@ impl Backend {
         let (_, ffprobe_opt) = self.tool_paths();
         let rid = root_id.to_string();
         let tid = task.id.clone();
+        let attempt_gen = task.attempt_generation;
         let sched = self.scheduler.clone();
+        sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
         std::thread::spawn(move || {
-            let _ = tm.update_task_progress(&tid, "running", 5.0, Some("Scanning filesystem…"), None);
+            let Some(_permit) = tm.acquire_resource_permit("disk_io", Some(&cancel)) else {
+                let _ = tm.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    "canceled",
+                    0.0,
+                    Some("Canceled before start"),
+                    None,
+                );
+                sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+                return;
+            };
+            let _ = tm.update_task_progress_for_attempt(
+                &tid,
+                attempt_gen,
+                "running",
+                5.0,
+                Some("Scanning filesystem…"),
+                None,
+            );
+            sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
             match scan_library_root(&db, &rid, ffprobe_opt.as_deref(), None, &cancel, Some(&pause)) {
                 Ok(rep) => {
                     let summary = format!(
@@ -1354,11 +1508,13 @@ impl Backend {
                         rep.discovered_files, rep.added_files, rep.moved_or_renamed_files
                     );
                     let st = if rep.canceled { "canceled" } else { "completed" };
-                    let _ = tm.update_task_progress(&tid, st, 100.0, Some(&summary), None);
+                    let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, st, 100.0, Some(&summary), None);
+                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                     sched.emit_snapshot_changed();
                 }
                 Err(e) => {
-                    let _ = tm.update_task_progress(&tid, "failed", 0.0, None, Some(&e));
+                    let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "failed", 0.0, None, Some(&e));
+                    sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                 }
             }
         });
@@ -1473,15 +1629,75 @@ impl Backend {
         include_perceptual: bool,
     ) -> Result<DuplicateScanSummary, String> {
         let (ff, _) = self.tool_paths();
-        let cancel = Arc::new(AtomicBool::new(false));
-        run_full_duplicate_scan_with_progress(
+        let task = self.task_manager.enqueue_task(
+            "duplicate_scan",
+            "analysis",
+            Vec::new(),
+            3,
+            "cpu",
+            serde_json::json!({ "also_sha256": also_sha256, "include_perceptual": include_perceptual }),
+        )?;
+        let (cancel, _pause) = self.task_manager.register_control_flags(&task.id);
+        let attempt_gen = task.attempt_generation;
+        let tid = task.id.clone();
+        self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        let Some(_permit) = self.task_manager.acquire_resource_permit("cpu", Some(&cancel)) else {
+            let _ = self.task_manager.update_task_progress_for_attempt(
+                &tid,
+                attempt_gen,
+                "canceled",
+                0.0,
+                Some("Canceled before start"),
+                None,
+            );
+            self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+            return Err("Duplicate scan canceled.".to_string());
+        };
+        let _ = self.task_manager.update_task_progress_for_attempt(
+            &tid,
+            attempt_gen,
+            "running",
+            10.0,
+            Some("Scanning catalog for duplicates…"),
+            None,
+        );
+        self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        let res = run_full_duplicate_scan_with_progress(
             &self.scheduler.db,
             ff.as_deref(),
             also_sha256,
             include_perceptual,
             &cancel,
             None,
-        )
+        );
+        match &res {
+            Ok(sum) => {
+                let label = format!(
+                    "{} exact group(s), {} perceptual pair(s)",
+                    sum.exact_groups_found, sum.perceptual_pairs_found
+                );
+                let _ = self.task_manager.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    "completed",
+                    100.0,
+                    Some(&label),
+                    None,
+                );
+            }
+            Err(e) => {
+                let _ = self.task_manager.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    "failed",
+                    0.0,
+                    None,
+                    Some(e),
+                );
+            }
+        }
+        self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        res
     }
 
     pub fn duplicates_list_groups(
@@ -1710,6 +1926,14 @@ impl Backend {
         dismiss_tag_suggestion(&self.scheduler.db, asset_id, tag_name)
     }
 
+    pub fn faces_get_enabled(&self) -> Result<bool, String> {
+        is_face_grouping_enabled(&self.scheduler.db)
+    }
+
+    pub fn faces_set_enabled(&self, enabled: bool) -> Result<(), String> {
+        set_face_grouping_enabled(&self.scheduler.db, enabled)
+    }
+
     pub fn faces_get_engine_status(&self) -> Result<FaceEngineStatus, String> {
         get_face_engine_status(&self.scheduler.db)
     }
@@ -1726,8 +1950,20 @@ impl Backend {
         list_face_groups(&self.scheduler.db)
     }
 
+    pub fn faces_list_observations(&self, group_id: &str) -> Result<Vec<FaceObservationRecord>, String> {
+        list_face_observations(&self.scheduler.db, group_id)
+    }
+
     pub fn faces_merge_groups(&self, source_id: &str, target_id: &str) -> Result<(), String> {
         merge_face_groups(&self.scheduler.db, source_id, target_id)
+    }
+
+    pub fn faces_split_observation(&self, observation_id: &str) -> Result<String, String> {
+        split_face_observation(&self.scheduler.db, observation_id)
+    }
+
+    pub fn faces_exclude_observation(&self, observation_id: &str) -> Result<(), String> {
+        exclude_face_observation(&self.scheduler.db, observation_id)
     }
 
     pub fn faces_purge_all_biometrics(&self) -> Result<usize, String> {
@@ -2106,5 +2342,35 @@ mod tests {
         assert_eq!(j10.status, JobStatus::Ready);
         assert_eq!(j450.status, JobStatus::Ready);
         assert_eq!(j0.status, JobStatus::Listed);
+    }
+
+    #[test]
+    fn gpui_biometric_opt_in_is_not_auto_enabled_and_blocks_when_off() {
+        let tmp = TestTempDir::new();
+        let backend = Backend::new_for_test(tmp.path().to_path_buf()).expect("backend");
+        let q = make_test_queue("q-bio");
+        backend.scheduler.db.upsert_queue(&q).expect("queue");
+        assert!(!backend.faces_get_enabled().expect("get enabled"));
+        let err = backend.tab_run_face_grouping(&q.id).unwrap_err();
+        assert!(err.contains("disabled"), "expected disabled error, got: {err}");
+        assert!(
+            !backend.faces_get_enabled().expect("still disabled"),
+            "tab_run_face_grouping must never silently enable biometric consent"
+        );
+    }
+
+    #[test]
+    fn gpui_reorder_visible_swap_preserves_hidden_rows() {
+        let all: Vec<String> = ["a", "h1", "b", "h2", "c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let vis: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let up = crate::ui::app_shell::reorder_visible_swap(&all, &vis, "b", true).expect("up");
+        assert_eq!(up, vec!["b", "h1", "a", "h2", "c"]);
+        let dn = crate::ui::app_shell::reorder_visible_swap(&all, &vis, "b", false).expect("dn");
+        assert_eq!(dn, vec!["a", "h1", "c", "h2", "b"]);
+        assert!(crate::ui::app_shell::reorder_visible_swap(&all, &vis, "a", true).is_none());
+        assert!(crate::ui::app_shell::reorder_visible_swap(&all, &vis, "c", false).is_none());
     }
 }
