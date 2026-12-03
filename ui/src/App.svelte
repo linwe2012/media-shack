@@ -3,6 +3,7 @@
   import { startApp } from './app';
   import { startPlatform } from './platform';
   import ResourceTabs from './chrome/ResourceTabs.svelte';
+  import LineageSourcesDrawer from './chrome/LineageSourcesDrawer.svelte';
   import BrandIcon from './chrome/BrandIcon.svelte';
   import SettingsIcon from './chrome/SettingsIcon.svelte';
   import Overlays from './chrome/Overlays.svelte';
@@ -208,50 +209,10 @@
               </div>
             </div>
             {#if chromeState.lineage && chromeState.lineage.expanded && chromeState.lineage.sources.length > 0}
-              <div class="lineage-sources-list" role="list" aria-label="Added folders and files">
-                {#each chromeState.lineage.sources as src (src.path)}
-                  <div class="lineage-source-row" role="listitem">
-                    <div class="lineage-source-left">
-                      {#if src.kind === "folder"}
-                        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
-                      {:else}
-                        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z"/></svg>
-                      {/if}
-                      <span class="lineage-source-path truncate" title={src.path}>{src.label}</span>
-                    </div>
-                    <div class="lineage-source-right">
-                      <span class="tabular-nums muted">{src.count.toLocaleString()} {src.count === 1 ? "item" : "items"} · {src.bytesLabel}</span>
-                      <button
-                        type="button"
-                        class="lineage-rescan-btn"
-                        class:is-rescanning={src.rescanning}
-                        disabled={src.rescanning || src.removing}
-                        title={`Rescan ${src.path}`}
-                        onclick={src.rescan}
-                      >
-                        {#if src.rescanning && src.rescanPercent !== null}
-                          <span class="lineage-rescan-fill" style:width={`${Math.max(4, Math.min(100, src.rescanPercent))}%`}></span>
-                        {/if}
-                        {#if src.rescanning}
-                          <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
-                          <span class="lineage-rescan-label">{src.rescanPercent !== null ? `${src.rescanPercent}%` : "Rescanning…"}</span>
-                        {:else}
-                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
-                          <span class="lineage-rescan-label">Rescan</span>
-                        {/if}
-                      </button>
-                      <button
-                        type="button"
-                        class="lineage-rescan-btn lineage-remove-btn"
-                        disabled={src.removing || src.rescanning}
-                        title={`Remove ${src.kind} from tab (keeps files on disk)`}
-                        aria-label={`Remove ${src.label} from tab`}
-                        onclick={src.remove}
-                      >×</button>
-                    </div>
-                  </div>
-                {/each}
-              </div>
+              <LineageSourcesDrawer
+                queueId={chromeState.lineage.queueId}
+                sources={chromeState.lineage.sources}
+              />
             {/if}
           </div>
 

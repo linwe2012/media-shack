@@ -816,7 +816,7 @@ impl Database {
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;
 
-        let _ = conn.execute("ALTER TABLE background_tasks ADD COLUMN attempt_generation INTEGER NOT NULL DEFAULT 1", []);
+        let _ = conn.execute("ALTER TABLE analysis_jobs ADD COLUMN attempt_generation INTEGER NOT NULL DEFAULT 1", []);
         let _ = conn.execute("ALTER TABLE media_files ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 1", []);
         let _ = conn.execute("ALTER TABLE media_files ADD COLUMN analysis_unverified INTEGER NOT NULL DEFAULT 0", []);
 
@@ -1552,11 +1552,11 @@ impl Database {
             .prepare(
                 "SELECT queue_id,
                         CASE
-                            WHEN source_root IS NOT NULL AND TRIM(source_root) != '' AND source_root NOT LIKE 'mock://%' THEN source_root
+                            WHEN source_root IS NOT NULL AND TRIM(source_root) != '' THEN source_root
                             ELSE source_path
                         END AS src_key,
                         CASE
-                            WHEN source_root IS NOT NULL AND TRIM(source_root) != '' AND source_root NOT LIKE 'mock://%' THEN 'folder'
+                            WHEN source_root IS NOT NULL AND TRIM(source_root) != '' THEN 'folder'
                             ELSE 'file'
                         END AS src_kind,
                         COUNT(*),

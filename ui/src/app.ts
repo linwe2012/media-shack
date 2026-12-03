@@ -1905,7 +1905,7 @@ export function startApp() {
             const grouped = new Map<string, { path: string; kind: "folder" | "file"; count: number; bytes: number }>();
             for (const job of jobs) {
               const sr = (job.source_root || "").trim();
-              const isFolder = Boolean(sr && !sr.startsWith("mock://"));
+              const isFolder = Boolean(sr);
               const key = isFolder ? sr : job.source_path;
               const existing = grouped.get(key);
               if (existing) {
@@ -1945,6 +1945,7 @@ export function startApp() {
     });
 
     chromeState.lineage = {
+      queueId: q.id,
       forwardedFrom: meta.forwarded_from,
       source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
       summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,

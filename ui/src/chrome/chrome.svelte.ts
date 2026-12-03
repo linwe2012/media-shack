@@ -113,6 +113,7 @@ export interface LineageSourceItem {
 }
 
 interface LineageView {
+  queueId: string;
   forwardedFrom: string | null;
   source: string;
   summary: string;
