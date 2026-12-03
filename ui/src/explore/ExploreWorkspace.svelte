@@ -3,10 +3,12 @@
   import type { JobDecision } from '../app-domain';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import { formatBytes, formatDuration } from '../format-media';
-  import type { ExploreFilter, ExploreMetricBar } from './explore-types';
+  import type { ExploreFilter } from './explore-types';
 
   const view = $derived(chromeState.explore);
   let chart = $state<HTMLElement>();
+  let expMetricMenuOpen = $state(false);
+  const metricBarLabels: Record<string, string> = { size: 'Size', bitrate: 'Bitrate', duration: 'Duration', off: 'Off' };
   const filters: { id: ExploreFilter; label: string }[] = [
     { id: 'all', label: 'All' },
     { id: 'unreviewed', label: 'Unreviewed' },
@@ -58,6 +60,11 @@
   }
 </script>
 
+<svelte:window
+  onclick={() => { if (expMetricMenuOpen) expMetricMenuOpen = false; }}
+  onkeydown={(e) => { if (e.key === 'Escape' && expMetricMenuOpen) expMetricMenuOpen = false; }}
+/>
+
 <section id="mode-view-explore" class="mode-view hidden" aria-label="Explore Resources">
   {#if view}
     <div class="explore-filter-bar">
@@ -78,14 +85,14 @@
             <span>Rescan</span>
           {/if}
         </button>
-        <div class="btn-segmented-group" role="group" aria-label="Explore display mode">
-          <button type="button" data-exp-view="list" class="btn btn-sm enc-icon-btn" class:btn-primary={view.display === 'list'} class:btn-secondary={view.display !== 'list'} title="List view" aria-label="List view" onclick={() => view?.changeDisplay('list')}>
+        <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Explore display mode">
+          <button type="button" data-exp-view="list" class="tab-mode-btn enc-icon-btn" class:active={view.display === 'list'} aria-pressed={view.display === 'list'} title="List view" aria-label="List view" onclick={() => view?.changeDisplay('list')}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
           </button>
-          <button type="button" data-exp-view="gallery" class="btn btn-sm enc-icon-btn" class:btn-primary={view.display === 'gallery'} class:btn-secondary={view.display !== 'gallery'} title="Gallery view" aria-label="Gallery view" onclick={() => view?.changeDisplay('gallery')}>
+          <button type="button" data-exp-view="gallery" class="tab-mode-btn enc-icon-btn" class:active={view.display === 'gallery'} aria-pressed={view.display === 'gallery'} title="Gallery view" aria-label="Gallery view" onclick={() => view?.changeDisplay('gallery')}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
           </button>
-          <button type="button" data-exp-view="stats" class="btn btn-sm" class:btn-primary={view.display === 'stats'} class:btn-secondary={view.display !== 'stats'} onclick={() => view?.changeDisplay('stats')}>Stats &amp; Graphs</button>
+          <button type="button" data-exp-view="stats" class="tab-mode-btn" class:active={view.display === 'stats'} aria-pressed={view.display === 'stats'} onclick={() => view?.changeDisplay('stats')}>Stats &amp; Graphs</button>
         </div>
         {#if view.display === 'list'}
           <button type="button" id="btn-exp-toggle-preview" class="btn btn-sm btn-secondary enc-icon-btn" class:active={view.showPreview} aria-pressed={view.showPreview} title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails" onclick={() => view?.togglePreview()}>
@@ -93,19 +100,55 @@
           </button>
         {/if}
         {#if view.display === 'gallery'}
-          <label class="inline-row muted" style:font-size="12px" title="Relative indicator bar shown below each video card">
-            <span>Bar:</span>
-            <select id="sel-explore-metric-bar" class="compact-sel" value={view.metricBar} onchange={(event) => {
-              const v = event.currentTarget.value;
-              const next: ExploreMetricBar = v === 'bitrate' || v === 'duration' || v === 'off' ? v : 'size';
-              view?.changeMetricBar(next);
-            }}>
-              <option value="size">Size</option>
-              <option value="bitrate">Bitrate</option>
-              <option value="duration">Duration</option>
-              <option value="off">Off</option>
-            </select>
-          </label>
+          <div class="qp-row-menu-wrap metric-bar-menu-wrap">
+            <button
+              id="btn-exp-metric-bar"
+              type="button"
+              class="btn btn-sm btn-secondary metric-bar-trigger"
+              aria-haspopup="menu"
+              aria-expanded={expMetricMenuOpen}
+              aria-label="Progress bar target"
+              title={`Progress bar: ${metricBarLabels[view.metricBar] ?? 'Size'}`}
+              onclick={(e) => { e.stopPropagation(); expMetricMenuOpen = !expMetricMenuOpen; }}
+            >
+              <span class="metric-bar-icon-slot" aria-hidden="true">
+                {#if view.metricBar === 'bitrate'}
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                {:else if view.metricBar === 'duration'}
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                {:else if view.metricBar === 'off'}
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                {:else}
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+                {/if}
+              </span>
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            {#if expMetricMenuOpen}
+              <div class="qp-row-menu metric-bar-menu" role="menu" tabindex="-1" onkeydown={(e) => { if (e.key === 'Escape') expMetricMenuOpen = false; }}>
+                <button type="button" role="menuitemradio" aria-checked={view.metricBar === 'size'} class="qp-row-menu-item metric-bar-opt" class:active={view.metricBar === 'size'} onclick={() => { expMetricMenuOpen = false; view?.changeMetricBar('size'); }}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+                  <span>Size</span>
+                  <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                </button>
+                <button type="button" role="menuitemradio" aria-checked={view.metricBar === 'bitrate'} class="qp-row-menu-item metric-bar-opt" class:active={view.metricBar === 'bitrate'} onclick={() => { expMetricMenuOpen = false; view?.changeMetricBar('bitrate'); }}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                  <span>Bitrate</span>
+                  <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                </button>
+                <button type="button" role="menuitemradio" aria-checked={view.metricBar === 'duration'} class="qp-row-menu-item metric-bar-opt" class:active={view.metricBar === 'duration'} onclick={() => { expMetricMenuOpen = false; view?.changeMetricBar('duration'); }}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                  <span>Duration</span>
+                  <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                </button>
+                <button type="button" role="menuitemradio" aria-checked={view.metricBar === 'off'} class="qp-row-menu-item metric-bar-opt" class:active={view.metricBar === 'off'} onclick={() => { expMetricMenuOpen = false; view?.changeMetricBar('off'); }}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                  <span>Off</span>
+                  <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                </button>
+              </div>
+            {/if}
+          </div>
         {/if}
         <label class="inline-row muted" style:font-size="12px">
           <span>Sort:</span>

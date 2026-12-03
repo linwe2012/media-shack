@@ -8356,4 +8356,71 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   color: var(--accent-text);
 }
 
+.mode-switcher.mode-switcher-sm {
+  height: 28px;
+  padding: 2px;
+  border-radius: 8px;
+  gap: 2px;
+}
+
+.mode-switcher.mode-switcher-sm .tab-mode-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+.mode-switcher.mode-switcher-sm .tab-mode-btn.enc-icon-btn {
+  min-width: 26px;
+  padding: 0 6px;
+}
+
+.mode-switcher.mode-switcher-sm .tab-mode-btn.enc-icon-btn.active {
+  background: var(--surface);
+  border-color: transparent;
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.metric-bar-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 0 7px;
+  height: 28px;
+}
+
+.metric-bar-icon-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.metric-bar-menu {
+  min-width: 136px;
+}
+
+.metric-bar-opt {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.metric-bar-opt .metric-bar-chk {
+  margin-left: auto;
+  opacity: 0;
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+.metric-bar-opt.active {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.metric-bar-opt.active .metric-bar-chk {
+  opacity: 1;
+}
+
 

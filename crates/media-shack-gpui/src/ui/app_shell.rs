@@ -113,25 +113,6 @@ enum MetricBarKind {
     Off,
 }
 
-impl MetricBarKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Size => "Size",
-            Self::Bitrate => "Bitrate",
-            Self::Duration => "Duration",
-            Self::Off => "Off",
-        }
-    }
-    fn next(self) -> Self {
-        match self {
-            Self::Size => Self::Bitrate,
-            Self::Bitrate => Self::Duration,
-            Self::Duration => Self::Off,
-            Self::Off => Self::Size,
-        }
-    }
-}
-
 
 
 pub struct MediaShackApp {
@@ -161,6 +142,7 @@ pub struct MediaShackApp {
     view_display_mode: ViewDisplayMode,
     show_preview_col: bool,
     metric_bar_kind: MetricBarKind,
+    metric_bar_menu_open: bool,
     gallery_scroll_handle: UniformListScrollHandle,
     poster_cache_paths: HashMap<String, Option<std::path::PathBuf>>,
     poster_warming_tab: Option<String>,
@@ -628,6 +610,7 @@ impl MediaShackApp {
             view_display_mode: ViewDisplayMode::List,
             show_preview_col: true,
             metric_bar_kind: MetricBarKind::Size,
+            metric_bar_menu_open: false,
             gallery_scroll_handle: UniformListScrollHandle::new(),
             poster_cache_paths: HashMap::new(),
             poster_warming_tab: None,
@@ -1440,6 +1423,145 @@ impl MediaShackApp {
         .detach();
     }
 
+    fn render_metric_bar_dropdown(&self, prefix: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_icon = match self.metric_bar_kind {
+            MetricBarKind::Size => IconName::Database,
+            MetricBarKind::Bitrate => IconName::Activity,
+            MetricBarKind::Duration => IconName::Clock,
+            MetricBarKind::Off => IconName::X,
+        };
+        let opts = [
+            (MetricBarKind::Size, "Size", IconName::Database),
+            (MetricBarKind::Bitrate, "Bitrate", IconName::Activity),
+            (MetricBarKind::Duration, "Duration", IconName::Clock),
+            (MetricBarKind::Off, "Off", IconName::X),
+        ];
+        div()
+            .relative()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-metric-bar-btn")))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .px(px(7.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if self.metric_bar_menu_open {
+                        Palette::accent_border()
+                    } else {
+                        Palette::border()
+                    })
+                    .bg(if self.metric_bar_menu_open {
+                        Palette::accent_soft()
+                    } else {
+                        Palette::surface_elevated()
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.metric_bar_menu_open = !this.metric_bar_menu_open;
+                        cx.notify();
+                    }))
+                    .child(lucide_icon(
+                        current_icon,
+                        13.0,
+                        if self.metric_bar_menu_open {
+                            Palette::accent_text()
+                        } else {
+                            Palette::text()
+                        },
+                    ))
+                    .child(lucide_icon(
+                        if self.metric_bar_menu_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        10.5,
+                        Palette::muted(),
+                    )),
+            )
+            .when(self.metric_bar_menu_open, |el| {
+                el.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top(px(30.0))
+                            .right_0()
+                            .w(px(138.0))
+                            .p(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .shadow_md()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(opts.into_iter().map(|(kind, label, icon)| {
+                                let active = self.metric_bar_kind == kind;
+                                div()
+                                    .id(SharedString::from(format!("{prefix}-bar-opt-{label}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .bg(if active {
+                                        Palette::accent_soft()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if active {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .when(!active, |b| b.hover(|s| s.bg(Palette::hover_bg())))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.metric_bar_kind = kind;
+                                        this.metric_bar_menu_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(lucide_icon(
+                                                icon,
+                                                12.5,
+                                                if active {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            ))
+                                            .child(label),
+                                    )
+                                    .when(active, |b| {
+                                        b.child(lucide_icon(
+                                            IconName::Check,
+                                            11.5,
+                                            Palette::accent_text(),
+                                        ))
+                                    })
+                            })),
+                    )
+                    .with_priority(1),
+                )
+            })
+    }
+
     fn metric_bar_ratio_and_color(&self, job: &JobRowSummary) -> Option<(f32, Rgba)> {
         match self.metric_bar_kind {
             MetricBarKind::Off => None,
@@ -1970,6 +2092,10 @@ impl MediaShackApp {
                     }
                     if self.enc_actions_menu_open {
                         self.enc_actions_menu_open = false;
+                        changed = true;
+                    }
+                    if self.metric_bar_menu_open {
+                        self.metric_bar_menu_open = false;
                         changed = true;
                     }
                     if self.filters_drawer_open {
@@ -3363,11 +3489,12 @@ impl MediaShackApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .rounded(px(7.0))
+                                    .gap(px(2.0))
+                                    .p(px(2.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::seg_track())
                                     .border_1()
                                     .border_color(Palette::border())
-                                    .bg(Palette::surface_elevated())
-                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .id("enc-view-list")
@@ -3375,12 +3502,16 @@ impl MediaShackApp {
                                             .items_center()
                                             .justify_center()
                                             .px(px(7.0))
-                                            .py(px(4.5))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
                                             .cursor_pointer()
                                             .bg(if self.view_display_mode == ViewDisplayMode::List {
-                                                Palette::accent()
+                                                Palette::seg_active()
                                             } else {
                                                 rgba(0x00000000)
+                                            })
+                                            .when(self.view_display_mode != ViewDisplayMode::List, |el| {
+                                                el.hover(|s| s.bg(Palette::hover_bg()))
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.view_display_mode = ViewDisplayMode::List;
@@ -3391,7 +3522,7 @@ impl MediaShackApp {
                                                 IconName::List,
                                                 13.0,
                                                 if self.view_display_mode == ViewDisplayMode::List {
-                                                    Palette::accent_fg()
+                                                    Palette::text()
                                                 } else {
                                                     Palette::muted()
                                                 },
@@ -3404,12 +3535,16 @@ impl MediaShackApp {
                                             .items_center()
                                             .justify_center()
                                             .px(px(7.0))
-                                            .py(px(4.5))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
                                             .cursor_pointer()
                                             .bg(if self.view_display_mode == ViewDisplayMode::Gallery {
-                                                Palette::accent()
+                                                Palette::seg_active()
                                             } else {
                                                 rgba(0x00000000)
+                                            })
+                                            .when(self.view_display_mode != ViewDisplayMode::Gallery, |el| {
+                                                el.hover(|s| s.bg(Palette::hover_bg()))
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.view_display_mode = ViewDisplayMode::Gallery;
@@ -3420,7 +3555,7 @@ impl MediaShackApp {
                                                 IconName::LayoutGrid,
                                                 13.0,
                                                 if self.view_display_mode == ViewDisplayMode::Gallery {
-                                                    Palette::accent_fg()
+                                                    Palette::text()
                                                 } else {
                                                     Palette::muted()
                                                 },
@@ -3468,24 +3603,7 @@ impl MediaShackApp {
                                 )
                             })
                             .when(self.view_display_mode == ViewDisplayMode::Gallery, |el| {
-                                el.child(
-                                    div()
-                                        .id("enc-metric-bar-cycle")
-                                        .px(px(8.0))
-                                        .py(px(3.5))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .bg(Palette::surface_elevated())
-                                        .text_xs()
-                                        .text_color(Palette::text())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.metric_bar_kind = this.metric_bar_kind.next();
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Bar: {}", self.metric_bar_kind.label())),
-                                )
+                                el.child(self.render_metric_bar_dropdown("enc", cx))
                             })
                             .when(sel_count > 0, |el| {
                                 el.child(
@@ -5000,11 +5118,12 @@ impl MediaShackApp {
                         div()
                             .flex()
                             .items_center()
-                            .rounded(px(7.0))
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::seg_track())
                             .border_1()
                             .border_color(Palette::border())
-                            .bg(Palette::surface_elevated())
-                            .overflow_hidden()
                             .child(
                                 div()
                                     .id("exp-view-list")
@@ -5012,12 +5131,16 @@ impl MediaShackApp {
                                     .items_center()
                                     .justify_center()
                                     .px(px(7.0))
-                                    .py(px(4.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List {
-                                        Palette::accent()
+                                        Palette::seg_active()
                                     } else {
                                         rgba(0x00000000)
+                                    })
+                                    .when(self.stats_view_active || self.view_display_mode != ViewDisplayMode::List, |el| {
+                                        el.hover(|s| s.bg(Palette::hover_bg()))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stats_view_active = false;
@@ -5029,7 +5152,7 @@ impl MediaShackApp {
                                         IconName::List,
                                         13.0,
                                         if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List {
-                                            Palette::accent_fg()
+                                            Palette::text()
                                         } else {
                                             Palette::muted()
                                         },
@@ -5042,12 +5165,16 @@ impl MediaShackApp {
                                     .items_center()
                                     .justify_center()
                                     .px(px(7.0))
-                                    .py(px(4.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery {
-                                        Palette::accent()
+                                        Palette::seg_active()
                                     } else {
                                         rgba(0x00000000)
+                                    })
+                                    .when(self.stats_view_active || self.view_display_mode != ViewDisplayMode::Gallery, |el| {
+                                        el.hover(|s| s.bg(Palette::hover_bg()))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stats_view_active = false;
@@ -5059,7 +5186,7 @@ impl MediaShackApp {
                                         IconName::LayoutGrid,
                                         13.0,
                                         if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery {
-                                            Palette::accent_fg()
+                                            Palette::text()
                                         } else {
                                             Palette::muted()
                                         },
@@ -5073,17 +5200,26 @@ impl MediaShackApp {
                                     .gap(px(4.0))
                                     .px(px(8.0))
                                     .py(px(3.0))
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .text_xs()
+                                    .font_weight(if self.stats_view_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
                                     .bg(if self.stats_view_active {
-                                        Palette::accent()
+                                        Palette::seg_active()
                                     } else {
                                         rgba(0x00000000)
                                     })
                                     .text_color(if self.stats_view_active {
-                                        Palette::accent_fg()
+                                        Palette::text()
                                     } else {
                                         Palette::muted()
+                                    })
+                                    .when(!self.stats_view_active, |el| {
+                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stats_view_active = true;
@@ -5093,7 +5229,7 @@ impl MediaShackApp {
                                         IconName::ChartColumn,
                                         12.0,
                                         if self.stats_view_active {
-                                            Palette::accent_fg()
+                                            Palette::text()
                                         } else {
                                             Palette::muted()
                                         },
@@ -5142,24 +5278,7 @@ impl MediaShackApp {
                         )
                     })
                     .when(!self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery, |el| {
-                        el.child(
-                            div()
-                                .id("exp-metric-bar-cycle")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .bg(Palette::surface_elevated())
-                                .border_1()
-                                .border_color(Palette::border())
-                                .text_xs()
-                                .text_color(Palette::text())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.metric_bar_kind = this.metric_bar_kind.next();
-                                    cx.notify();
-                                }))
-                                .child(format!("Bar: {}", self.metric_bar_kind.label())),
-                        )
+                        el.child(self.render_metric_bar_dropdown("exp", cx))
                     })
                     .child(
                         div()
@@ -8240,7 +8359,54 @@ impl MediaShackApp {
             }
         }
 
-        self.load_inline_preview_frame(job.id, job.source_path, 0.0, cx);
+        self.load_inline_poster_preview(job.id, job.source_path, job.duration_secs, cx);
+    }
+
+    fn load_inline_poster_preview(
+        &mut self,
+        job_id: String,
+        source_path: String,
+        duration_secs: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_frame_loading = true;
+        self.preview_frame_error = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let sp = source_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if sp.starts_with("mock://") {
+                        return Err(
+                            "Synthetic mock video (virtual filesystem — no disk media to play)."
+                                .to_string(),
+                        );
+                    }
+                    backend
+                        .warm_poster_for_source(&sp, duration_secs)
+                        .ok_or_else(|| "Unable to extract video poster preview.".to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.preview_job_id.as_deref() != Some(job_id.as_str()) {
+                    return;
+                }
+                app.preview_frame_loading = false;
+                match res {
+                    Ok(path) => {
+                        app.poster_cache_paths.insert(job_id.clone(), Some(path.clone()));
+                        app.preview_frame_path = Some(path);
+                        app.preview_frame_error = None;
+                    }
+                    Err(err) => {
+                        app.preview_frame_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_inline_preview_frame(

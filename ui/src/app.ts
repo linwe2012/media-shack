@@ -3032,10 +3032,10 @@ export function startApp() {
     const listBtn = $("btn-enc-view-list");
     const galBtn = $("btn-enc-view-gallery");
     if (listBtn && galBtn) {
-      listBtn.classList.toggle("btn-primary", encodeViewMode === "list");
-      listBtn.classList.toggle("btn-secondary", encodeViewMode !== "list");
-      galBtn.classList.toggle("btn-primary", encodeViewMode === "gallery");
-      galBtn.classList.toggle("btn-secondary", encodeViewMode !== "gallery");
+      listBtn.classList.toggle("active", encodeViewMode === "list");
+      listBtn.setAttribute("aria-pressed", String(encodeViewMode === "list"));
+      galBtn.classList.toggle("active", encodeViewMode === "gallery");
+      galBtn.setAttribute("aria-pressed", String(encodeViewMode === "gallery"));
     }
     const prevBtn = $("btn-enc-toggle-preview");
     if (prevBtn) {
@@ -3044,9 +3044,20 @@ export function startApp() {
       prevBtn.setAttribute("aria-pressed", String(showEncodePreviewCol));
     }
     const barWrap = $("lbl-enc-metric-bar");
-    if (barWrap) barWrap.classList.toggle("hidden", encodeViewMode !== "gallery");
-    const barSel = $<HTMLSelectElement>("sel-enc-metric-bar");
-    if (barSel && barSel.value !== metricBarMode) barSel.value = metricBarMode;
+    if (barWrap) {
+      barWrap.classList.toggle("hidden", encodeViewMode !== "gallery");
+      const barLabels: Record<string, string> = { size: "Size", bitrate: "Bitrate", duration: "Duration", off: "Off" };
+      const barTrigger = $("btn-enc-metric-bar");
+      if (barTrigger) barTrigger.title = `Progress bar: ${barLabels[metricBarMode] ?? "Size"}`;
+      barWrap.querySelectorAll<SVGElement>("[data-bar-icon]").forEach((svg) => {
+        svg.classList.toggle("hidden", svg.getAttribute("data-bar-icon") !== metricBarMode);
+      });
+      barWrap.querySelectorAll<HTMLButtonElement>("[data-enc-metric-bar]").forEach((btn) => {
+        const on = btn.getAttribute("data-enc-metric-bar") === metricBarMode;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-checked", String(on));
+      });
+    }
   }
 
   function renderFilterRulesDrawer(allJobs = activeQueueJobs(), matchedJobs = null) {
@@ -10566,13 +10577,15 @@ export function startApp() {
       renderQueueList(q, activeQueueJobs());
     }
   });
-  $<HTMLSelectElement>("sel-enc-metric-bar")?.addEventListener("change", (e) => {
-    const v = (e.currentTarget as HTMLSelectElement).value;
-    metricBarMode = v === "bitrate" || v === "duration" || v === "off" ? v : "size";
-    try { localStorage.setItem("ms_metric_bar_mode", metricBarMode); } catch {}
-    encodeRowsCache = null;
-    const q = activeQueue();
-    if (q) renderQueueList(q, activeQueueJobs());
+  document.querySelectorAll<HTMLButtonElement>("#lbl-enc-metric-bar [data-enc-metric-bar]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const v = btn.getAttribute("data-enc-metric-bar");
+      metricBarMode = v === "bitrate" || v === "duration" || v === "off" ? v : "size";
+      try { localStorage.setItem("ms_metric_bar_mode", metricBarMode); } catch {}
+      encodeRowsCache = null;
+      const q = activeQueue();
+      if (q) renderQueueList(q, activeQueueJobs());
+    });
   });
   document.addEventListener("click", (e) => {
     if (activeColPopover && !activeColPopover.contains(asElement(e.target)) && !asElement(e.target)?.closest("[data-col-flt]") && !asElement(e.target)?.closest("[data-edit-chip]")) {

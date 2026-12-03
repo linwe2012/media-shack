@@ -18,6 +18,7 @@
   const actions = $derived(chromeState.actions);
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
   let encActionsMenuOpen = $state(false);
+  let encMetricMenuOpen = $state(false);
 
   function openSettingsTab(): void {
     window.dispatchEvent(new CustomEvent('ms-open-settings-tab'));
@@ -31,8 +32,16 @@
 </script>
 
 <svelte:window
-  onclick={() => { if (encActionsMenuOpen) encActionsMenuOpen = false; }}
-  onkeydown={(e) => { if (e.key === 'Escape' && encActionsMenuOpen) encActionsMenuOpen = false; }}
+  onclick={() => {
+    if (encActionsMenuOpen) encActionsMenuOpen = false;
+    if (encMetricMenuOpen) encMetricMenuOpen = false;
+  }}
+  onkeydown={(e) => {
+    if (e.key === 'Escape') {
+      if (encActionsMenuOpen) encActionsMenuOpen = false;
+      if (encMetricMenuOpen) encMetricMenuOpen = false;
+    }
+  }}
 />
 
 
@@ -295,26 +304,66 @@
                 </div>
                 <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
                 <div class="enc-unified-right">
-                  <div class="btn-segmented-group" role="group" aria-label="Transcode display mode">
-                    <button id="btn-enc-view-list" type="button" class="btn btn-sm btn-primary enc-icon-btn" title="List view" aria-label="List view">
+                  <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Transcode display mode">
+                    <button id="btn-enc-view-list" type="button" class="tab-mode-btn enc-icon-btn active" aria-pressed="true" title="List view" aria-label="List view">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
                     </button>
-                    <button id="btn-enc-view-gallery" type="button" class="btn btn-sm btn-secondary enc-icon-btn" title="Gallery view" aria-label="Gallery view">
+                    <button id="btn-enc-view-gallery" type="button" class="tab-mode-btn enc-icon-btn" aria-pressed="false" title="Gallery view" aria-label="Gallery view">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
                     </button>
                   </div>
                   <button id="btn-enc-toggle-preview" type="button" class="btn btn-sm btn-secondary enc-icon-btn" aria-pressed="true" title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
                   </button>
-                  <label id="lbl-enc-metric-bar" class="inline-row muted hidden" style="font-size:11.5px;gap:4px;" title="Relative indicator bar shown below each video card">
-                    <span>Bar:</span>
-                    <select id="sel-enc-metric-bar" class="compact-sel" aria-label="Metric indicator bar">
-                      <option value="size">Size</option>
-                      <option value="bitrate">Bitrate</option>
-                      <option value="duration">Duration</option>
-                      <option value="off">Off</option>
-                    </select>
-                  </label>
+                  <div id="lbl-enc-metric-bar" class="qp-row-menu-wrap metric-bar-menu-wrap hidden">
+                    <button
+                      id="btn-enc-metric-bar"
+                      type="button"
+                      class="btn btn-sm btn-secondary metric-bar-trigger"
+                      aria-haspopup="menu"
+                      aria-expanded={encMetricMenuOpen}
+                      aria-label="Progress bar target"
+                      title="Progress bar: Size"
+                      onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = false; encMetricMenuOpen = !encMetricMenuOpen; }}
+                    >
+                      <span id="enc-metric-bar-icon" class="metric-bar-icon-slot" aria-hidden="true">
+                        <svg data-bar-icon="size" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+                        <svg data-bar-icon="bitrate" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                        <svg data-bar-icon="duration" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                        <svg data-bar-icon="off" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                      </span>
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                    <div
+                      class="qp-row-menu metric-bar-menu"
+                      class:hidden={!encMetricMenuOpen}
+                      role="menu"
+                      tabindex="-1"
+                      onclick={() => { encMetricMenuOpen = false; }}
+                      onkeydown={(e) => { if (e.key === 'Escape') encMetricMenuOpen = false; }}
+                    >
+                      <button type="button" role="menuitemradio" aria-checked="true" class="qp-row-menu-item metric-bar-opt active" data-enc-metric-bar="size">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+                        <span>Size</span>
+                        <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                      </button>
+                      <button type="button" role="menuitemradio" aria-checked="false" class="qp-row-menu-item metric-bar-opt" data-enc-metric-bar="bitrate">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                        <span>Bitrate</span>
+                        <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                      </button>
+                      <button type="button" role="menuitemradio" aria-checked="false" class="qp-row-menu-item metric-bar-opt" data-enc-metric-bar="duration">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                        <span>Duration</span>
+                        <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                      </button>
+                      <button type="button" role="menuitemradio" aria-checked="false" class="qp-row-menu-item metric-bar-opt" data-enc-metric-bar="off">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                        <span>Off</span>
+                        <span class="metric-bar-chk" aria-hidden="true">✓</span>
+                      </button>
+                    </div>
+                  </div>
                   <span id="lbl-encode-sel-pill" class="counts-pill hidden">0 selected</span>
                   <div class="qp-row-menu-wrap enc-actions-menu-wrap">
                     <button
