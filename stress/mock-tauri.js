@@ -1,5 +1,7 @@
 (() => {
-  const size = new URLSearchParams(location.search).get("size") || "smoke";
+  const params = new URLSearchParams(location.search);
+  const size = params.get("size") || "smoke";
+  const paged = params.get("paged") === "1" || params.get("paged") === "true";
   const N = { smoke: 1000, "10k": 10000, "50k": 50000 }[size] || 1000;
   const TOTAL_BYTES = 1_000_000_000_000;
   const recipe = {
@@ -78,7 +80,7 @@
         ],
         format: { duration_secs: 720, bit_rate: 12000000 },
       },
-      plan: null,
+      plan: { is_ready: true, warnings: [], blockers: [] },
       input_bytes: base + (i < remainder ? 1 : 0),
       output_bytes: null,
       output_fingerprint: null,
@@ -108,10 +110,29 @@
       position: i,
       destination_path: `/mock/output/queue-shared/${jobs[i].source_rel_path}`,
     });
+  const mainJobs = jobs.filter((j) => j.queue_id === "queue-main");
+  const sharedJobs = jobs.filter((j) => j.queue_id === "queue-shared");
+  const buildTabSummary = (queueId, list) => ({
+    queue_id: queueId,
+    total_count: list.length,
+    queued_count: list.filter((j) => j.status === "queued").length,
+    listed_count: list.filter((j) => j.status === "listed").length,
+    completed_count: list.filter((j) => j.status === "completed").length,
+    failed_count: list.filter((j) => j.status === "failed").length,
+    needs_attention_count: list.filter((j) => j.status === "needs_attention").length,
+    total_input_bytes: list.reduce((s, j) => s + (j.input_bytes || 0), 0),
+  });
   const snapshot = {
     queues,
     active_queue_id: "queue-main",
-    jobs,
+    jobs: paged ? mainJobs.slice(0, 200).concat(sharedJobs) : jobs,
+    jobs_paged: paged,
+    tab_job_summaries: paged
+      ? {
+          "queue-main": buildTabSummary("queue-main", mainJobs),
+          "queue-shared": buildTabSummary("queue-shared", sharedJobs),
+        }
+      : undefined,
     repair_sessions: [],
     tab_meta: { "queue-main": {}, "queue-shared": {} },
     job_decisions: {},
@@ -206,6 +227,7 @@
     });
   let churnTimer = null,
     churnTick = 0;
+  const enqueuedCalls = [];
   const physicalFiles = jobs.slice(0, N);
   const logicalBytes = physicalFiles.reduce(
     (sum, job) => sum + job.input_bytes,
@@ -297,6 +319,40 @@
       snapshot.job_decisions[job.id] = args.decision;
       fire("snapshot_changed");
       return true;
+    }
+    if (command === "get_tab_job_rows_page") {
+      const list = jobs.filter((j) => j.queue_id === args.queueId);
+      const offset = Number(args.offset || 0);
+      const limit = Number(args.limit || 200);
+      const slice = list.slice(offset, offset + limit).map((j) => ({
+        ...j,
+        // Simulate lightweight paged row payload where full plan is omitted
+        plan: null,
+      }));
+      return {
+        queue_id: args.queueId,
+        offset,
+        limit,
+        total_count: list.length,
+        rows: slice,
+      };
+    }
+    if (command === "enqueue_jobs") {
+      const ids = Array.isArray(args.jobIds) ? args.jobIds : [];
+      enqueuedCalls.push({ queueId: args.queueId, jobIds: ids.slice() });
+      const idSet = new Set(ids);
+      for (const j of jobs) {
+        if (j.queue_id === args.queueId && idSet.has(j.id)) {
+          j.status = "queued";
+        }
+      }
+      const q = queues.find((x) => x.id === args.queueId);
+      if (q) q.is_running = true;
+      if (paged && snapshot.tab_job_summaries) {
+        snapshot.tab_job_summaries["queue-main"] = buildTabSummary("queue-main", mainJobs);
+      }
+      fire("snapshot_changed");
+      return { started: true, needs_consent: false, enqueued_count: ids.length };
     }
     if (command === "start_queue" || command === "resume_queue") {
       const q = queues.find((x) => x.id === args.queueId);
@@ -470,6 +526,8 @@
       if (churnTimer) clearInterval(churnTimer);
       churnTimer = null;
     },
+    paged,
+    enqueuedCalls,
     data: { queues, jobs, snapshot },
   };
 })();

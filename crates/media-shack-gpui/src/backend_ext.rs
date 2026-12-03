@@ -1810,6 +1810,12 @@ impl Backend {
         asset_name: &str,
     ) -> Result<String, String> {
         let res = prepare_and_launch_self_update(&self.app_data_dir, download_url, asset_name, |_| {})?;
+        if !res.downloaded_path.trim().is_empty() {
+            let _ = self
+                .scheduler
+                .db
+                .set_setting("pending_update_installer_path", &res.downloaded_path);
+        }
         Ok(res.message)
     }
 }
@@ -1857,5 +1863,248 @@ fn make_tab_dedupe_item(j: &JobRecord, role: &str) -> TabDedupeItem {
         duration_secs: dur,
         role: role.to_string(),
         trashed: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media_shack_core::db::Database;
+    use media_shack_core::scheduler::Scheduler;
+
+    struct TestTempDir(PathBuf);
+    impl TestTempDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("ms-gpui-test-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&p).expect("create test tempdir");
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_test_queue(id: &str) -> QueueTab {
+        QueueTab {
+            id: id.to_string(),
+            name: "GPUI Test Queue".to_string(),
+            tab_order: 0,
+            tab_type: TabType::Encode,
+            profile_id: None,
+            profile_name: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            priority: ProcessPriority::Background,
+            recursive_import: true,
+            destination_root: None,
+            output_config: OutputConfig::default(),
+            keep_awake: false,
+            error_policy: ErrorPolicy::Continue,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            full_decode_verify: false,
+            is_running: false,
+            is_paused: false,
+            pause_after_current: false,
+            waiting_reason: None,
+        }
+    }
+
+    fn make_test_job(
+        id: &str,
+        queue_id: &str,
+        position: i64,
+        src: &Path,
+        dst: &Path,
+        status: JobStatus,
+    ) -> JobRecord {
+        let now = Utc::now().timestamp();
+        JobRecord {
+            id: id.to_string(),
+            queue_id: queue_id.to_string(),
+            batch_id: "b1".to_string(),
+            position,
+            source_path: src.to_string_lossy().to_string(),
+            source_rel_path: src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            source_root: src.parent().map(|p| p.to_string_lossy().to_string()),
+            source_fingerprint: capture_file_identity(src).ok(),
+            destination_path: dst.to_string_lossy().to_string(),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status,
+            status_reason: None,
+            probe: Some(ProbeResult {
+                format: FormatInfo {
+                    format_name: "mov,mp4,m4a".to_string(),
+                    format_long_name: None,
+                    duration_secs: Some(10.0),
+                    size_bytes: Some(1024),
+                    bit_rate: Some(1_000_000),
+                    tags: HashMap::new(),
+                },
+                streams: vec![StreamInfo {
+                    index: 0,
+                    codec_type: "video".to_string(),
+                    codec_name: "h264".to_string(),
+                    codec_long_name: None,
+                    profile: None,
+                    width: Some(1920),
+                    height: Some(1080),
+                    sample_aspect_ratio: None,
+                    display_aspect_ratio: None,
+                    pix_fmt: Some("yuv420p".to_string()),
+                    bit_depth: Some(8),
+                    color_range: None,
+                    color_space: None,
+                    color_transfer: None,
+                    color_primaries: None,
+                    field_order: None,
+                    r_frame_rate: Some("30/1".to_string()),
+                    avg_frame_rate: Some("30/1".to_string()),
+                    is_vfr: false,
+                    time_base: None,
+                    duration_secs: Some(10.0),
+                    bit_rate: Some(1_000_000),
+                    channels: None,
+                    channel_layout: None,
+                    sample_rate: None,
+                    nb_frames: None,
+                    language: None,
+                    title: None,
+                    rotation: None,
+                    side_data_types: Vec::new(),
+                    disposition: DispositionInfo::default(),
+                    tags: HashMap::new(),
+                }],
+                chapters: Vec::new(),
+            }),
+            plan: Some(TrackPlan {
+                tracks: Vec::new(),
+                issues: Vec::new(),
+                is_ready: true,
+                has_omitted_tracks: false,
+                has_approved_conversions: false,
+                argv: Vec::new(),
+                printable_command: String::new(),
+                target_pix_fmt: None,
+                preserve_rotation: false,
+                muxer: "mp4".to_string(),
+            }),
+            input_bytes: std::fs::metadata(src).map(|m| m.len()).unwrap_or(1024),
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn gpui_adapter_revert_refuses_modified_output_and_reverts_verified_output() {
+        let tmp = TestTempDir::new();
+        let db = Database::open(tmp.path()).expect("db");
+        let sched = Arc::new(Scheduler::new(db.clone()));
+        let q = make_test_queue("q-gpui-revert");
+        db.upsert_queue(&q).expect("queue");
+
+        let src = tmp.path().join("orig.mp4");
+        let dst = tmp.path().join("encoded.mp4");
+        std::fs::write(&src, b"original-source-bytes").expect("write src");
+        std::fs::write(&dst, b"encoded-output-bytes").expect("write dst");
+
+        let mut job = make_test_job("j-rev", &q.id, 0, &src, &dst, JobStatus::Completed);
+        job.output_bytes = Some(20);
+        job.output_fingerprint = capture_file_identity(&dst).ok();
+        db.upsert_job(&job).expect("upsert job");
+
+        // Modify destination after completion -> GPUI revert path must refuse to delete it
+        std::fs::write(&dst, b"user-replaced-output-file!!").expect("modify dst");
+        let res_modified = revert_jobs_to_original_in_scheduler(&sched, &[job.id.clone()])
+            .expect("revert call");
+        assert_eq!(res_modified.len(), 1);
+        assert!(
+            res_modified[0].1.is_err(),
+            "GPUI revert must refuse modified output"
+        );
+        assert!(dst.is_file(), "Modified output must stay on disk");
+
+        // Restore matching output fingerprint -> revert must succeed and remove output
+        std::fs::write(&dst, b"encoded-output-bytes").expect("restore dst");
+        job.output_fingerprint = capture_file_identity(&dst).ok();
+        db.upsert_job(&job).expect("update fp");
+        let res_ok = revert_jobs_to_original_in_scheduler(&sched, &[job.id.clone()])
+            .expect("revert call ok");
+        assert!(res_ok[0].1.is_ok(), "Verified revert should succeed: {:?}", res_ok);
+        assert!(!dst.exists(), "Verified output should be deleted on revert");
+        assert!(src.is_file(), "Original source must remain intact");
+    }
+
+    #[test]
+    fn gpui_adapter_enqueue_jobs_handles_cross_page_selection_in_600_row_queue() {
+        let tmp = TestTempDir::new();
+        let db = Database::open(tmp.path()).expect("db");
+        let mut q = make_test_queue("q-gpui-paged");
+        q.destination_root = Some(tmp.path().join("out").to_string_lossy().to_string());
+        std::fs::create_dir_all(tmp.path().join("out")).expect("create out dir");
+        db.upsert_queue(&q).expect("queue");
+
+        let dummy_src = tmp.path().join("dummy.mp4");
+        std::fs::write(&dummy_src, b"video-bytes").expect("write dummy");
+
+        let mut jobs = Vec::with_capacity(600);
+        for i in 0..600 {
+            let dst = tmp.path().join("out").join(format!("out_{i:04}.mkv"));
+            jobs.push(make_test_job(
+                &format!("job-{i:04}"),
+                &q.id,
+                i as i64,
+                &dummy_src,
+                &dst,
+                JobStatus::Listed,
+            ));
+        }
+        db.upsert_jobs_batch(&jobs).expect("batch insert 600 jobs");
+
+        // Select row 10 (page 1) and row 450 (page 3) across pages
+        let selected = vec!["job-0010".to_string(), "job-0450".to_string()];
+        let (resp, updated) =
+            enqueue_jobs_in_db(&db, None, &q.id, &selected, Some(true)).expect("enqueue");
+        assert!(resp.started);
+        assert_eq!(updated.len(), 2);
+
+        let j10 = db.get_job("job-0010").unwrap().unwrap();
+        let j450 = db.get_job("job-0450").unwrap().unwrap();
+        let j0 = db.get_job("job-0000").unwrap().unwrap();
+        assert_eq!(j10.status, JobStatus::Ready);
+        assert_eq!(j450.status, JobStatus::Ready);
+        assert_eq!(j0.status, JobStatus::Listed);
     }
 }

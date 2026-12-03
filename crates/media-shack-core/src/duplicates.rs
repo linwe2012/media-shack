@@ -36,6 +36,10 @@ pub struct DuplicateScanSummary {
     pub partial_overlaps_found: usize,
     pub bytes_hashed: u64,
     pub elapsed_ms: u128,
+    #[serde(default)]
+    pub canceled: bool,
+    #[serde(default)]
+    pub reduced_coverage_buckets: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -747,6 +751,16 @@ pub fn detect_perceptual_similarities_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, usize), String> {
+    let (perc, part, _) = detect_perceptual_similarities_detailed(db, ffmpeg_path, cancel_flag, progress_cb)?;
+    Ok((perc, part))
+}
+
+pub fn detect_perceptual_similarities_detailed(
+    db: &Database,
+    ffmpeg_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    progress_cb: Option<&DuplicateProgressCb>,
+) -> Result<(usize, usize, usize), String> {
     let min_conf = (get_perceptual_match_threshold(db).unwrap_or(DEFAULT_PERCEPTUAL_MATCH_PCT) / 100.0).clamp(0.50, 0.99);
     let entries = load_all_online_entries_paged(db, None)?;
 
@@ -785,6 +799,7 @@ pub fn detect_perceptual_similarities_with_progress(
     }
 
     const MAX_PERCEPTUAL_BUCKET_ITEMS: usize = 256;
+    let mut reduced_coverage_buckets = 0usize;
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
     for bucket in lsh_index.values() {
         if bucket.len() < 2 {
@@ -795,6 +810,9 @@ pub fn detect_perceptual_similarities_with_progress(
         uniq.dedup();
         if uniq.len() < 2 {
             continue;
+        }
+        if uniq.len() > MAX_PERCEPTUAL_BUCKET_ITEMS {
+            reduced_coverage_buckets += 1;
         }
         let capped = &uniq[..uniq.len().min(MAX_PERCEPTUAL_BUCKET_ITEMS)];
         for i in 0..capped.len() {
@@ -857,8 +875,10 @@ pub fn detect_perceptual_similarities_with_progress(
                 "perceptual"
             };
             let details = serde_json::json!({
+                "algo_version": PERCEPTUAL_ALGO_VERSION,
                 "overlap_duration_secs": (ea_t - sa).max(0.0),
                 "is_partial": align.is_partial,
+                "reduced_coverage": reduced_coverage_buckets > 0,
             })
             .to_string();
 
@@ -897,7 +917,7 @@ pub fn detect_perceptual_similarities_with_progress(
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok((perceptual_count, partial_count))
+    Ok((perceptual_count, partial_count, reduced_coverage_buckets))
 }
 
 pub fn run_full_duplicate_scan(
@@ -930,6 +950,7 @@ pub fn run_full_duplicate_scan_with_progress(
     let mut equivalent_pairs_found = 0usize;
     let mut perceptual_pairs_found = 0usize;
     let mut partial_overlaps_found = 0usize;
+    let mut reduced_coverage_buckets = 0usize;
 
     if let Some(ff) = ffmpeg_path {
         if !cancel_flag.load(Ordering::Relaxed) {
@@ -937,14 +958,18 @@ pub fn run_full_duplicate_scan_with_progress(
                 detect_equivalent_encoded_media_with_progress(db, ff, cancel_flag, progress_cb)?;
         }
         if include_perceptual && !cancel_flag.load(Ordering::Relaxed) {
-            let (perc, part) =
-                detect_perceptual_similarities_with_progress(db, ff, cancel_flag, progress_cb)?;
+            let (perc, part, reduced) =
+                detect_perceptual_similarities_detailed(db, ff, cancel_flag, progress_cb)?;
             perceptual_pairs_found = perc;
             partial_overlaps_found = part;
+            reduced_coverage_buckets = reduced;
         }
     }
-    if let Some(cb) = progress_cb {
-        cb("Finalizing", 99.0, 1, 1, "");
+    let canceled = cancel_flag.load(Ordering::Relaxed);
+    if !canceled {
+        if let Some(cb) = progress_cb {
+            cb("Finalizing", 99.0, 1, 1, "");
+        }
     }
 
     Ok(DuplicateScanSummary {
@@ -954,6 +979,8 @@ pub fn run_full_duplicate_scan_with_progress(
         partial_overlaps_found,
         bytes_hashed,
         elapsed_ms: started.elapsed().as_millis(),
+        canceled,
+        reduced_coverage_buckets,
     })
 }
 
@@ -1030,55 +1057,10 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
         map
     };
 
-    // Union-Find connected components
-    let mut adj: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, e) in filtered_edges.iter().enumerate() {
-        adj.entry(e.file_key_a.clone()).or_default().push(idx);
-        adj.entry(e.file_key_b.clone()).or_default().push(idx);
-    }
-
-    let mut visited_keys: HashSet<String> = HashSet::new();
-    let mut groups = Vec::new();
-    let all_keys: Vec<String> = adj.keys().cloned().collect();
-
-    for start in all_keys {
-        if visited_keys.contains(&start) {
-            continue;
+    let build_group = |mut comp_entries: Vec<CatalogEntry>, comp_edges: Vec<DuplicateEdgeInfo>| -> Option<DuplicateGroup> {
+        if comp_entries.len() < 2 || comp_edges.is_empty() {
+            return None;
         }
-        let mut stack = vec![start.clone()];
-        let mut comp_keys = Vec::new();
-        let mut comp_edge_idxs = HashSet::new();
-        while let Some(cur) = stack.pop() {
-            if !visited_keys.insert(cur.clone()) {
-                continue;
-            }
-            comp_keys.push(cur.clone());
-            if let Some(eidxs) = adj.get(&cur) {
-                for &ei in eidxs {
-                    comp_edge_idxs.insert(ei);
-                    let e = &filtered_edges[ei];
-                    if !visited_keys.contains(&e.file_key_a) {
-                        stack.push(e.file_key_a.clone());
-                    }
-                    if !visited_keys.contains(&e.file_key_b) {
-                        stack.push(e.file_key_b.clone());
-                    }
-                }
-            }
-        }
-
-        let mut comp_entries: Vec<CatalogEntry> = comp_keys
-            .iter()
-            .filter_map(|k| entry_map.get(k).cloned())
-            .collect();
-        if comp_entries.len() < 2 {
-            continue;
-        }
-        let comp_edges: Vec<DuplicateEdgeInfo> = comp_edge_idxs
-            .into_iter()
-            .map(|i| filtered_edges[i].clone())
-            .collect();
-
         // Balanced retention suggestion:
         // Prefer verified integrity + online + longest duration + non-derivative original + richer tag count,
         // without blindly assuming largest/HEVC/newest is always better.
@@ -1088,7 +1070,7 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
                 if e.is_online { s += 1000; }
                 if e.integrity_status == "valid" { s += 500; }
                 if e.integrity_status == "corrupted" { s -= 1000; }
-                if !rel_notes.contains_key(&e.file_key) { s += 200; } // Original asset preferred unless verified derivative
+                if !rel_notes.contains_key(&e.file_key) { s += 200; }
                 s += (e.duration_secs.unwrap_or(0.0) * 10.0) as i64;
                 s += (e.tags.len() as i64) * 20;
                 s
@@ -1096,18 +1078,23 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
             score(b).cmp(&score(a))
         });
 
+        let group_kind = comp_edges[0].match_kind.clone();
+        let is_exact_like = matches!(group_kind.as_str(), "exact" | "equivalent_stream");
         let keep_key = comp_entries[0].file_key.clone();
         let total_size: u64 = comp_entries.iter().map(|e| e.size_bytes).sum();
         let keep_size = comp_entries[0].size_bytes;
-        let savings = total_size.saturating_sub(keep_size);
-
-        let group_kind = comp_edges[0].match_kind.clone();
+        let savings = if is_exact_like {
+            total_size.saturating_sub(keep_size)
+        } else {
+            0
+        };
         let avg_conf = comp_edges.iter().map(|e| e.confidence).sum::<f64>() / comp_edges.len() as f64;
 
         let members = comp_entries
             .into_iter()
             .map(|e| {
-                let is_keep = e.file_key == keep_key;
+                // Perceptual & partial matches always require manual review (no auto-trash recommendation)
+                let is_keep = is_exact_like && e.file_key == keep_key;
                 let rel = rel_notes.get(&e.file_key).cloned();
                 let reason = if is_keep {
                     if rel.is_none() {
@@ -1131,14 +1118,78 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
             })
             .collect();
 
-        groups.push(DuplicateGroup {
+        Some(DuplicateGroup {
             group_id: format!("dup-{}", comp_edges[0].id),
             match_kind: group_kind,
             confidence: avg_conf,
             estimated_savings_bytes: savings,
             members,
             edges: comp_edges,
-        });
+        })
+    };
+
+    let mut groups = Vec::new();
+
+    // 1. Exact & equivalent_stream edges are transitive equivalences -> group by connected components
+    let mut transitive_adj: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut pairwise_edge_idxs: Vec<usize> = Vec::new();
+    for (idx, e) in filtered_edges.iter().enumerate() {
+        if matches!(e.match_kind.as_str(), "exact" | "equivalent_stream") {
+            transitive_adj.entry(e.file_key_a.clone()).or_default().push(idx);
+            transitive_adj.entry(e.file_key_b.clone()).or_default().push(idx);
+        } else {
+            pairwise_edge_idxs.push(idx);
+        }
+    }
+
+    let mut visited_keys: HashSet<String> = HashSet::new();
+    let all_keys: Vec<String> = transitive_adj.keys().cloned().collect();
+    for start in all_keys {
+        if visited_keys.contains(&start) {
+            continue;
+        }
+        let mut stack = vec![start.clone()];
+        let mut comp_keys = Vec::new();
+        let mut comp_edge_idxs = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited_keys.insert(cur.clone()) {
+                continue;
+            }
+            comp_keys.push(cur.clone());
+            if let Some(eidxs) = transitive_adj.get(&cur) {
+                for &ei in eidxs {
+                    comp_edge_idxs.insert(ei);
+                    let e = &filtered_edges[ei];
+                    if !visited_keys.contains(&e.file_key_a) {
+                        stack.push(e.file_key_a.clone());
+                    }
+                    if !visited_keys.contains(&e.file_key_b) {
+                        stack.push(e.file_key_b.clone());
+                    }
+                }
+            }
+        }
+        let comp_entries: Vec<CatalogEntry> = comp_keys
+            .iter()
+            .filter_map(|k| entry_map.get(k).cloned())
+            .collect();
+        let comp_edges: Vec<DuplicateEdgeInfo> = comp_edge_idxs
+            .into_iter()
+            .map(|i| filtered_edges[i].clone())
+            .collect();
+        if let Some(g) = build_group(comp_entries, comp_edges) {
+            groups.push(g);
+        }
+    }
+
+    // 2. Perceptual & partial_overlap edges stay strictly pairwise (A~B and B~C must NOT imply A~C)
+    for idx in pairwise_edge_idxs {
+        let edge = filtered_edges[idx].clone();
+        if let (Some(ea), Some(eb)) = (entry_map.get(&edge.file_key_a), entry_map.get(&edge.file_key_b)) {
+            if let Some(g) = build_group(vec![ea.clone(), eb.clone()], vec![edge]) {
+                groups.push(g);
+            }
+        }
     }
 
     groups.sort_by(|a, b| b.estimated_savings_bytes.cmp(&a.estimated_savings_bytes));
@@ -1187,4 +1238,50 @@ pub fn merge_tags_from_copies(
         }
     }
     assign_tags_bulk(db, &[into_asset_id.to_string()], &tag_names, "manual", 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perceptual_similarity_chain_stays_pairwise_not_transitive() {
+        let dir = std::env::temp_dir().join(format!("ms_dup_pairwise_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let mut keys = Vec::new();
+        for (idx, name) in ["a.mp4", "b.mp4", "c.mp4"].iter().enumerate() {
+            let p = media_dir.join(name);
+            std::fs::write(&p, vec![(idx as u8) + 1; 2048]).unwrap();
+            let (fk, _) = crate::catalog::ensure_path_in_catalog(&db, &p, None).unwrap();
+            keys.push(fk);
+        }
+
+        // Seed A ~ B and B ~ C perceptual similarity edges
+        let now = Utc::now().timestamp();
+        {
+            let conn = db.lock_conn().unwrap();
+            for (x, y) in [(&keys[0], &keys[1]), (&keys[1], &keys[2])] {
+                let (k1, k2) = ordered_pair(x, y);
+                conn.execute(
+                    "INSERT INTO similarity_edges (id, file_key_a, file_key_b, match_kind, confidence, details_json, review_status, created_at)
+                     VALUES (?1, ?2, ?3, 'perceptual', 0.92, '{\"algo_version\":\"phash_dhash_v1\"}', 'pending', ?4)",
+                    params![Uuid::new_v4().to_string(), k1, k2, now],
+                )
+                .unwrap();
+            }
+        }
+
+        let groups = list_duplicate_groups(&db, Some("perceptual")).unwrap();
+        assert_eq!(groups.len(), 2, "A~B and B~C must remain 2 separate pairwise groups, not 1 transitive cluster");
+        for g in &groups {
+            assert_eq!(g.members.len(), 2);
+            assert!(g.members.iter().all(|m| !m.suggested_keep), "perceptual pairs must require manual review");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

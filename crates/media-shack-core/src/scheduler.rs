@@ -1793,4 +1793,130 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn publish_intent_write_failure_preserves_stage_and_source_and_allows_retry() {
+        let dir = temp_sched_dir("publish_intent_fail");
+        let db = Database::open(&dir).unwrap();
+        let q = db.list_queues().unwrap().remove(0);
+
+        // Inject a failure into publish_intents inserts (simulating disk/DB write error)
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_publish_intent BEFORE INSERT ON publish_intents
+                 BEGIN SELECT RAISE(ABORT, 'injected intent failure'); END;",
+            )
+            .unwrap();
+        }
+
+        // Test both ordinary publication and replacement-in-place
+        for (idx, mode) in [OutputMode::TemplateFolder, OutputMode::ReplaceOriginal].iter().enumerate() {
+            let src = dir.join(format!("orig_{idx}.mp4"));
+            let dst = if *mode == OutputMode::ReplaceOriginal {
+                src.clone()
+            } else {
+                dir.join(format!("out_{idx}.mp4"))
+            };
+            let stage_dir = dir.join(format!(".ffq-staging/att_{idx}"));
+            std::fs::create_dir_all(&stage_dir).unwrap();
+            let stage = stage_dir.join(format!("part_{idx}.mp4"));
+            let orig_bytes = format!("original bytes {idx}").into_bytes();
+            let stage_bytes = format!("verified stage bytes {idx}").into_bytes();
+            std::fs::write(&src, &orig_bytes).unwrap();
+            std::fs::write(&stage, &stage_bytes).unwrap();
+
+            let job_id = format!("job-intent-{idx}");
+            let mut job = JobRecord {
+                id: job_id.clone(),
+                queue_id: q.id.clone(),
+                batch_id: "b1".to_string(),
+                position: idx as i64,
+                source_path: src.to_string_lossy().to_string(),
+                source_rel_path: format!("orig_{idx}.mp4"),
+                source_root: Some(dir.to_string_lossy().to_string()),
+                source_fingerprint: capture_file_identity(&src).ok(),
+                destination_path: dst.to_string_lossy().to_string(),
+                dest_volume_id: None,
+                output_mode: *mode,
+                replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+                staged_path: None,
+                staged_bytes: None,
+                recipe: EncodeRecipe::archive_balanced_default(),
+                compat_overrides: CompatOverrides::default(),
+                status: JobStatus::Verifying,
+                status_reason: None,
+                probe: None,
+                plan: None,
+                input_bytes: orig_bytes.len() as u64,
+                output_bytes: None,
+                output_fingerprint: None,
+                error_stage: None,
+                error_message: None,
+                diagnostics: None,
+                cleanup_policy: CleanupPolicy::KeepOriginals,
+                cleanup_outcome: CleanupOutcome::None,
+                cleanup_error: None,
+                consent_id: None,
+                full_decode_verified: false,
+                min_savings_enabled: false,
+                min_savings_pct: 0.0,
+                min_savings_mb: 0.0,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: None,
+                created_at: 0,
+                updated_at: 0,
+                completed_at: None,
+            };
+            db.upsert_job(&job).unwrap();
+
+            let staged_fp = capture_file_identity(&stage).unwrap();
+            let intent_err = db.save_publish_intent(
+                &format!("intent-{idx}"),
+                &job.id,
+                &format!("att-{idx}"),
+                &stage.to_string_lossy(),
+                &staged_fp.volume_id,
+                &staged_fp.file_id,
+                stage_bytes.len() as u64,
+                &dst.to_string_lossy(),
+            );
+            assert!(intent_err.is_err(), "injected intent insert failure must error");
+
+            // Original and staged bytes must remain completely untouched
+            assert_eq!(std::fs::read(&src).unwrap(), orig_bytes);
+            assert_eq!(std::fs::read(&stage).unwrap(), stage_bytes);
+            if *mode == OutputMode::TemplateFolder {
+                assert!(!dst.exists(), "ordinary final destination must remain untouched");
+            }
+            job.staged_path = Some(stage.to_string_lossy().to_string());
+            job.status = JobStatus::NeedsAttention;
+            db.upsert_job(&job).unwrap();
+        }
+
+        // Remove injected failure and verify retry saves intent & publishes once cleanly
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_publish_intent;").unwrap();
+        }
+        let stage0 = dir.join(".ffq-staging/att_0/part_0.mp4");
+        let dst0 = dir.join("out_0.mp4");
+        let staged_fp0 = capture_file_identity(&stage0).unwrap();
+        db.save_publish_intent(
+            "intent-retry-0",
+            "job-intent-0",
+            "att-0",
+            &stage0.to_string_lossy(),
+            &staged_fp0.volume_id,
+            &staged_fp0.file_id,
+            staged_fp0.size_bytes,
+            &dst0.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(publish_staged_file(&stage0, &dst0, true), PublishOutcome::Published);
+        assert_eq!(std::fs::read(&dst0).unwrap(), b"verified stage bytes 0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

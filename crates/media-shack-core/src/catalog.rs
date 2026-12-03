@@ -1022,11 +1022,22 @@ pub fn scan_library_root(
                                 _ => false,
                             };
                             let s2 = s2_opt.clone().unwrap_or_default();
+                            let content_diverged = prior_b3_baseline
+                                .as_deref()
+                                .map(|prev| prev != b3.as_str())
+                                .unwrap_or(false);
                             let conn = db.lock_conn()?;
-                            let _ = conn.execute(
-                                "UPDATE media_files SET blake3_hash = ?1, sha256_hash = ?2, analysis_level = MAX(analysis_level, 3) WHERE file_key = ?3",
-                                params![&b3, &s2_opt, file_key],
-                            );
+                            if content_diverged {
+                                let _ = conn.execute(
+                                    "UPDATE media_files SET blake3_hash = ?1, sha256_hash = ?2, analysis_level = MAX(analysis_level, 3), content_revision = COALESCE(content_revision, 1) + 1, analysis_unverified = 0 WHERE file_key = ?3",
+                                    params![&b3, &s2_opt, file_key],
+                                );
+                            } else {
+                                let _ = conn.execute(
+                                    "UPDATE media_files SET blake3_hash = ?1, sha256_hash = ?2, analysis_level = MAX(analysis_level, 3), analysis_unverified = 0 WHERE file_key = ?3",
+                                    params![&b3, &s2_opt, file_key],
+                                );
+                            }
                             if unchanged_during_read {
                                 single_pass_hashes = Some((b3, s2));
                             }
@@ -1248,9 +1259,10 @@ fn upsert_scanned_file(
         }
 
         if old_fid == fp.file_id && old_size as u64 == fp.size_bytes && old_head == fp.head_hash {
-            // Metadata-only change (mtime touched, same file_id & content head/tail): keep analysis cache!
+            // Unchanged size + changed mtime + matching head/tail 64 KiB: could be a metadata touch OR interior edit.
+            // Mark derived analysis unverified until a fresh full digest confirms byte identity.
             tx.execute(
-                "UPDATE media_files SET mtime_ns = ?1, link_count = ?2, is_online = 1, last_seen_at = ?3, updated_at = ?3 WHERE file_key = ?4",
+                "UPDATE media_files SET mtime_ns = ?1, link_count = ?2, analysis_unverified = 1, is_online = 1, last_seen_at = ?3, updated_at = ?3 WHERE file_key = ?4",
                 params![fp.mtime_ns, fp.link_count as i64, now, fkey],
             )
             .map_err(|e| e.to_string())?;
@@ -1265,7 +1277,8 @@ fn upsert_scanned_file(
         }
 
         if old_fid == fp.file_id {
-            // In-place content change: invalidate derived hashes/analysis
+            // Confirmed in-place content change: advance content_revision and invalidate byte-derived artifacts
+            // while preserving user tags, manual face groups, and metadata sync history.
             tx.execute("DELETE FROM fingerprints WHERE file_key = ?1", params![fkey])
                 .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM analysis_results WHERE file_key = ?1", params![fkey])
@@ -1275,8 +1288,17 @@ fn upsert_scanned_file(
             tx.execute("DELETE FROM ocr_detections WHERE file_key = ?1", params![fkey])
                 .map_err(|e| e.to_string())?;
             tx.execute(
+                "DELETE FROM similarity_edges WHERE file_key_a = ?1 OR file_key_b = ?1",
+                params![fkey],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM face_observations WHERE file_key = ?1", params![fkey])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
                 "UPDATE media_files SET size_bytes = ?1, mtime_ns = ?2, head_hash = ?3,
                         blake3_hash = NULL, sha256_hash = NULL, analysis_level = 0,
+                        content_revision = COALESCE(content_revision, 1) + 1,
+                        analysis_unverified = 0,
                         integrity_status = 'unverified', is_online = 1, last_seen_at = ?4, updated_at = ?4
                  WHERE file_key = ?5",
                 params![fp.size_bytes as i64, fp.mtime_ns, fp.head_hash, now, fkey],
@@ -2456,4 +2478,136 @@ pub fn update_asset_metadata_fields(
     .map_err(|e| e.to_string())?;
     drop(conn);
     refresh_fts_for_asset(db, asset_id)
+}
+
+/// Read a file's current `(content_revision, analysis_unverified)` state.
+pub fn get_file_content_revision(db: &Database, file_key: &str) -> Result<Option<(i64, bool)>, String> {
+    let conn = db.lock_conn()?;
+    conn.query_row(
+        "SELECT COALESCE(content_revision, 1), COALESCE(analysis_unverified, 0) FROM media_files WHERE file_key = ?1",
+        params![file_key],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Revision-guarded background analysis write: applies ONLY if `media_files.content_revision` still
+/// matches `expected_revision`, preventing stale analysis workers from overwriting replaced content.
+pub fn write_analysis_result_if_revision_matches(
+    db: &Database,
+    file_key: &str,
+    expected_revision: i64,
+    analysis_type: &str,
+    algo_version: &str,
+    result_json: &str,
+) -> Result<bool, String> {
+    let mut conn = db.lock_conn()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let cur_rev: Option<i64> = tx
+        .query_row(
+            "SELECT COALESCE(content_revision, 1) FROM media_files WHERE file_key = ?1",
+            params![file_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if cur_rev != Some(expected_revision) {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO analysis_results (id, file_key, analysis_type, algo_version, result_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(file_key, analysis_type, algo_version) DO UPDATE SET
+            result_json = excluded.result_json,
+            created_at = excluded.created_at",
+        params![
+            Uuid::new_v4().to_string(),
+            file_key,
+            analysis_type,
+            algo_version,
+            result_json,
+            Utc::now().timestamp()
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_catalog_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ms_catalog_{tag}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn metadata_touch_marks_unverified_and_content_change_bumps_revision_rejecting_stale_worker() {
+        let dir = temp_catalog_dir("rev");
+        let db = Database::open(&dir).unwrap();
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let clip = media_dir.join("BeachSunset.mp4");
+        std::fs::write(&clip, vec![0x11u8; 4096]).unwrap();
+
+        let root = add_library_root(&db, &media_dir, Some("Test"), true, vec![], false, 0).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r1 = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        assert_eq!(r1.added_files, 1);
+
+        let page = query_catalog(
+            &db,
+            &CatalogFilter {
+                search_text: Some("sunset".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 1, "substring search must match BeachSunset.mp4");
+        let entry = &page.items[0];
+        let fkey = entry.file_key.clone();
+        let asset_id = entry.asset_id.clone();
+
+        // Assign a user tag and seed a similarity edge
+        crate::organize::assign_tags_bulk(&db, std::slice::from_ref(&asset_id), &["vacation".to_string()], "manual", 1.0).unwrap();
+        let (rev0, unv0) = get_file_content_revision(&db, &fkey).unwrap().unwrap();
+        assert_eq!(rev0, 1);
+        assert!(!unv0);
+
+        // 1. Metadata-only touch (same size, same head/tail, different mtime) -> marks analysis_unverified = true
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute("UPDATE media_files SET mtime_ns = mtime_ns - 5000000000 WHERE file_key = ?1", params![&fkey]).unwrap();
+        }
+        let r2 = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        assert_eq!(r2.metadata_only_updated, 1);
+        let (rev_after_touch, unv_after_touch) = get_file_content_revision(&db, &fkey).unwrap().unwrap();
+        assert_eq!(rev_after_touch, 1);
+        assert!(unv_after_touch, "same-size mtime touch must mark derived analysis unverified");
+
+        // 2. Confirmed in-place content change (different head bytes) -> bumps content_revision, preserves tags
+        std::fs::write(&clip, vec![0x99u8; 4096]).unwrap();
+        let r3 = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
+        assert_eq!(r3.content_changed_files, 1);
+        let (rev_after_edit, unv_after_edit) = get_file_content_revision(&db, &fkey).unwrap().unwrap();
+        assert_eq!(rev_after_edit, 2);
+        assert!(!unv_after_edit);
+
+        // 3. Stale background worker holding old revision 1 MUST be rejected
+        let stale_ok = write_analysis_result_if_revision_matches(&db, &fkey, 1, "ocr", "v1", "{}").unwrap();
+        assert!(!stale_ok, "stale worker write for superseded revision must be rejected");
+        let fresh_ok = write_analysis_result_if_revision_matches(&db, &fkey, 2, "ocr", "v1", "{}").unwrap();
+        assert!(fresh_ok, "fresh worker write for current revision must succeed");
+
+        // User tags must survive content invalidation
+        let after_tags = query_catalog(&db, &CatalogFilter { file_keys: Some(vec![fkey]), ..Default::default() }).unwrap();
+        assert_eq!(after_tags.items[0].tags.len(), 1);
+        assert_eq!(after_tags.items[0].tags[0].name, "vacation");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

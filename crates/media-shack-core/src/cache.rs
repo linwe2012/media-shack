@@ -336,6 +336,13 @@ fn is_pinned_updater_file(name: &str, pinned_paths: &[String]) -> bool {
     if lower.contains("rollback")
         || lower.contains("pending")
         || lower.contains("staging")
+        || lower.starts_with("staged")
+        || lower.starts_with("backup-")
+        || lower.starts_with("apply-update")
+        || lower.starts_with("apply-portable-update")
+        || lower.starts_with("admin-swap")
+        || lower.starts_with("mnt-")
+        || lower == "self-update.log"
         || lower.ends_with(".lock")
         || lower.ends_with(".part")
         || lower.ends_with(".backup")
@@ -760,9 +767,19 @@ mod tests {
         let old_installer = u_dir.join("MediaShack-0.3.10.dmg");
         let rollback_file = u_dir.join("MediaShack-rollback.dmg");
         let pinned_file = u_dir.join("MediaShack-0.3.97.dmg");
+        let part_file = u_dir.join("MediaShack-0.3.98.dmg.part");
+        let staged_dir = u_dir.join("staged-app");
+        let backup_app = u_dir.join("backup-12345.app");
+        let apply_script = u_dir.join("apply-update-12345.sh");
+        let admin_script = u_dir.join("admin-swap-12345.sh");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        std::fs::create_dir_all(&backup_app).unwrap();
         std::fs::write(&old_installer, vec![1u8; 300]).unwrap();
         std::fs::write(&rollback_file, vec![2u8; 500]).unwrap();
         std::fs::write(&pinned_file, vec![3u8; 700]).unwrap();
+        std::fs::write(&part_file, vec![4u8; 100]).unwrap();
+        std::fs::write(&apply_script, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&admin_script, b"#!/bin/sh\n").unwrap();
         db.set_setting(
             "pending_update_installer_path",
             &pinned_file.to_string_lossy().to_string(),
@@ -775,6 +792,17 @@ mod tests {
         assert!(!old_installer.exists());
         assert!(rollback_file.exists());
         assert!(pinned_file.exists());
+        assert!(part_file.exists());
+        assert!(staged_dir.exists());
+        assert!(backup_app.exists());
+        assert!(apply_script.exists());
+        assert!(admin_script.exists());
+
+        // Clear All Caches must also keep all pinned updater files intact
+        let _ = clear_all_caches(&db).unwrap();
+        assert!(pinned_file.exists());
+        assert!(backup_app.exists());
+        assert!(apply_script.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -32,6 +32,10 @@ impl Default for ResourceBudgets {
     }
 }
 
+fn default_attempt_generation() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
@@ -39,11 +43,13 @@ pub struct TaskRecord {
     pub category: String,
     pub target_file_keys: Vec<String>,
     pub priority: i32,
-    pub state: String, // queued | running | paused | completed | failed | canceled
+    pub state: String, // queued | running | paused | interrupted | completed | failed | canceled
     pub progress_pct: f64,
     pub throughput_label: Option<String>,
     pub retry_count: i32,
     pub max_retries: i32,
+    #[serde(default = "default_attempt_generation")]
+    pub attempt_generation: i64,
     pub resource_kind: String,
     pub payload_json: String,
     pub error_message: Option<String>,
@@ -52,12 +58,33 @@ pub struct TaskRecord {
     pub completed_at: Option<i64>,
 }
 
+/// RAII resource permit guard that always releases its slot and wakes waiting workers on Drop.
+pub struct ResourcePermitGuard {
+    kind: String,
+    active_permits: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    wake_cond: Arc<(Mutex<()>, Condvar)>,
+}
+
+impl Drop for ResourcePermitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.active_permits.lock() {
+            if let Some(count) = map.get_mut(&self.kind) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        let (lock, cvar) = &*self.wake_cond;
+        let _g = lock.lock();
+        cvar.notify_all();
+    }
+}
+
 #[derive(Clone)]
 pub struct TaskManager {
     pub db: Database,
     pub cancel_flags: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
     pub pause_flags: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
     pub active_hdd_volumes: Arc<Mutex<HashSet<String>>>,
+    active_permits: Arc<Mutex<std::collections::HashMap<String, usize>>>,
     cached_budgets: Arc<RwLock<Option<ResourceBudgets>>>,
     wake_cond: Arc<(Mutex<()>, Condvar)>,
 }
@@ -69,6 +96,7 @@ impl TaskManager {
             cancel_flags: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pause_flags: Arc::new(Mutex::new(std::collections::HashMap::new())),
             active_hdd_volumes: Arc::new(Mutex::new(HashSet::new())),
+            active_permits: Arc::new(Mutex::new(std::collections::HashMap::new())),
             cached_budgets: Arc::new(RwLock::new(None)),
             wake_cond: Arc::new((Mutex::new(()), Condvar::new())),
         }
@@ -130,8 +158,8 @@ impl TaskManager {
         conn.execute(
             "INSERT INTO analysis_jobs (
                 id, task_type, category, target_file_keys_json, priority, state,
-                progress_pct, retry_count, max_retries, resource_kind, payload_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 0.0, 0, 2, ?6, ?7, ?8, ?8)",
+                progress_pct, retry_count, max_retries, attempt_generation, resource_kind, payload_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 0.0, 0, 2, 1, ?6, ?7, ?8, ?8)",
             params![id, task_type, category, targets_json, priority, resource_kind, payload_json, now],
         )
         .map_err(|e| e.to_string())?;
@@ -147,6 +175,7 @@ impl TaskManager {
             throughput_label: None,
             retry_count: 0,
             max_retries: 2,
+            attempt_generation: 1,
             resource_kind: resource_kind.to_string(),
             payload_json,
             error_message: None,
@@ -154,6 +183,89 @@ impl TaskManager {
             updated_at: now,
             completed_at: None,
         })
+    }
+
+    /// Start a new attempt generation for a failed, canceled, or interrupted task.
+    /// Any delayed updates from older generations are rejected by `update_task_progress_for_attempt`.
+    pub fn retry_task(&self, task_id: &str) -> Result<TaskRecord, String> {
+        let now = Utc::now().timestamp();
+        {
+            let conn = self.db.lock_conn()?;
+            let changed = conn
+                .execute(
+                    "UPDATE analysis_jobs SET
+                        state = 'queued',
+                        attempt_generation = COALESCE(attempt_generation, 1) + 1,
+                        retry_count = retry_count + 1,
+                        progress_pct = 0.0,
+                        throughput_label = NULL,
+                        error_message = NULL,
+                        completed_at = NULL,
+                        updated_at = ?1
+                     WHERE id = ?2
+                       AND state IN ('failed', 'canceled', 'interrupted')",
+                    params![now, task_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("Task is not in a retryable state (failed, canceled, or interrupted).".to_string());
+            }
+        }
+        self.notify_waiters();
+        self.get_task(task_id)?
+            .ok_or_else(|| "Task not found after retry".to_string())
+    }
+
+    /// Applies progress or completion ONLY if `attempt_generation` matches and the task is not terminal.
+    /// Returns `Ok(true)` if the transition was applied, `Ok(false)` if rejected as stale.
+    pub fn update_task_progress_for_attempt(
+        &self,
+        task_id: &str,
+        expected_generation: i64,
+        state: &str,
+        progress_pct: f64,
+        throughput_label: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<bool, String> {
+        let now = Utc::now().timestamp();
+        let is_terminal = matches!(state, "completed" | "failed" | "canceled");
+        let completed_at = if is_terminal { Some(now) } else { None };
+        let changed = {
+            let conn = self.db.lock_conn()?;
+            conn.execute(
+                "UPDATE analysis_jobs SET
+                    state = ?1,
+                    progress_pct = ?2,
+                    throughput_label = COALESCE(?3, throughput_label),
+                    error_message = ?4,
+                    updated_at = ?5,
+                    completed_at = COALESCE(?6, completed_at)
+                 WHERE id = ?7
+                   AND COALESCE(attempt_generation, 1) = ?8
+                   AND state NOT IN ('completed', 'failed', 'canceled')",
+                params![
+                    state,
+                    progress_pct.clamp(0.0, 100.0),
+                    throughput_label,
+                    error_message,
+                    now,
+                    completed_at,
+                    task_id,
+                    expected_generation
+                ],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed > 0 && is_terminal {
+            if let Ok(mut cf) = self.cancel_flags.lock() {
+                cf.remove(task_id);
+            }
+            if let Ok(mut pf) = self.pause_flags.lock() {
+                pf.remove(task_id);
+            }
+            self.notify_waiters();
+        }
+        Ok(changed > 0)
     }
 
     pub fn update_task_progress(
@@ -194,43 +306,73 @@ impl TaskManager {
         Ok(())
     }
 
-    pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, String> {
+    fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
+        let tjson: String = r.get(3)?;
+        Ok(TaskRecord {
+            id: r.get(0)?,
+            task_type: r.get(1)?,
+            category: r.get(2)?,
+            target_file_keys: serde_json::from_str(&tjson).unwrap_or_default(),
+            priority: r.get(4)?,
+            state: r.get(5)?,
+            progress_pct: r.get(6)?,
+            throughput_label: r.get(7)?,
+            retry_count: r.get(8)?,
+            max_retries: r.get(9)?,
+            attempt_generation: r.get::<_, Option<i64>>(16)?.unwrap_or(1),
+            resource_kind: r.get(10)?,
+            payload_json: r.get(11)?,
+            error_message: r.get(12)?,
+            created_at: r.get(13)?,
+            updated_at: r.get(14)?,
+            completed_at: r.get(15)?,
+        })
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, String> {
+        use rusqlite::OptionalExtension;
         let conn = self.db.lock_conn()?;
+        conn.query_row(
+            "SELECT id, task_type, category, target_file_keys_json, priority, state,
+                    progress_pct, throughput_label, retry_count, max_retries, resource_kind,
+                    payload_json, error_message, created_at, updated_at, completed_at,
+                    COALESCE(attempt_generation, 1)
+             FROM analysis_jobs WHERE id = ?1",
+            params![task_id],
+            Self::row_to_task,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, String> {
+        Ok(self.list_tasks_paged(0, 200)?.0)
+    }
+
+    pub fn list_tasks_paged(&self, offset: usize, limit: usize) -> Result<(Vec<TaskRecord>, usize), String> {
+        let conn = self.db.lock_conn()?;
+        let total: usize = conn
+            .query_row("SELECT COUNT(*) FROM analysis_jobs", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .max(0) as usize;
+        let lim = limit.clamp(1, 1000) as i64;
         let mut stmt = conn
             .prepare(
                 "SELECT id, task_type, category, target_file_keys_json, priority, state,
                         progress_pct, throughput_label, retry_count, max_retries, resource_kind,
-                        payload_json, error_message, created_at, updated_at, completed_at
+                        payload_json, error_message, created_at, updated_at, completed_at,
+                        COALESCE(attempt_generation, 1)
                  FROM analysis_jobs
                  ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
-                          priority ASC, created_at DESC
-                 LIMIT 200",
+                          priority ASC, created_at DESC, id ASC
+                 LIMIT ?1 OFFSET ?2",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| {
-                let tjson: String = r.get(3)?;
-                Ok(TaskRecord {
-                    id: r.get(0)?,
-                    task_type: r.get(1)?,
-                    category: r.get(2)?,
-                    target_file_keys: serde_json::from_str(&tjson).unwrap_or_default(),
-                    priority: r.get(4)?,
-                    state: r.get(5)?,
-                    progress_pct: r.get(6)?,
-                    throughput_label: r.get(7)?,
-                    retry_count: r.get(8)?,
-                    max_retries: r.get(9)?,
-                    resource_kind: r.get(10)?,
-                    payload_json: r.get(11)?,
-                    error_message: r.get(12)?,
-                    created_at: r.get(13)?,
-                    updated_at: r.get(14)?,
-                    completed_at: r.get(15)?,
-                })
-            })
+            .query_map(params![lim, offset as i64], Self::row_to_task)
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        Ok((items, total))
     }
 
     pub fn register_control_flags(&self, task_id: &str) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
@@ -383,6 +525,55 @@ impl TaskManager {
             .map(|b| b.throttle_analysis_while_transcoding)
             .unwrap_or(true)
     }
+
+    fn budget_limit_for_kind(&self, kind: &str) -> usize {
+        let b = self.get_budgets().unwrap_or_default();
+        match kind {
+            "ffmpeg" => b.max_ffmpeg_processes.clamp(1, 8),
+            "gpu" => b.gpu_concurrency.clamp(1, 8),
+            "disk_io" => b.disk_io_concurrency.clamp(1, 8),
+            _ => b.cpu_workers.clamp(1, 32),
+        }
+    }
+
+    /// Acquire a bounded concurrency permit for `kind` (`"ffmpeg"`, `"cpu"`, `"gpu"`, `"disk_io"`).
+    /// Blocks on `wake_cond` until capacity is available or `cancel_flag` is signaled.
+    /// The returned guard releases the permit automatically on Drop (including errors/panics).
+    pub fn acquire_resource_permit(
+        &self,
+        kind: &str,
+        cancel_flag: Option<&Arc<AtomicBool>>,
+    ) -> Option<ResourcePermitGuard> {
+        let (lock, cvar) = &*self.wake_cond;
+        loop {
+            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                return None;
+            }
+            let limit = self.budget_limit_for_kind(kind);
+            if let Ok(mut map) = self.active_permits.lock() {
+                let count = map.entry(kind.to_string()).or_insert(0);
+                if *count < limit {
+                    *count += 1;
+                    return Some(ResourcePermitGuard {
+                        kind: kind.to_string(),
+                        active_permits: self.active_permits.clone(),
+                        wake_cond: self.wake_cond.clone(),
+                    });
+                }
+            }
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout(guard, std::time::Duration::from_millis(80));
+            }
+        }
+    }
+
+    pub fn active_permit_count(&self, kind: &str) -> usize {
+        self.active_permits
+            .lock()
+            .ok()
+            .and_then(|m| m.get(kind).copied())
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -465,6 +656,97 @@ mod tests {
             assert_eq!(rec.state, "interrupted");
             assert!(rec.error_message.as_deref().unwrap_or("").contains("Interrupted"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delayed_attempt_a_updates_rejected_after_retry_as_attempt_b() {
+        let (tm, dir) = temp_manager();
+        let attempt_a = tm
+            .enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(attempt_a.attempt_generation, 1);
+        assert!(tm
+            .update_task_progress_for_attempt(&attempt_a.id, 1, "running", 35.0, Some("10/s"), None)
+            .unwrap());
+        tm.cancel_task(&attempt_a.id).unwrap();
+
+        // Retry starts generation 2 (attempt B)
+        let attempt_b = tm.retry_task(&attempt_a.id).unwrap();
+        assert_eq!(attempt_b.attempt_generation, 2);
+        assert_eq!(attempt_b.state, "queued");
+        assert!(tm
+            .update_task_progress_for_attempt(&attempt_b.id, 2, "running", 12.0, Some("attempt B"), None)
+            .unwrap());
+
+        // Stale delayed progress and completion from attempt A (generation 1) MUST be rejected
+        assert!(!tm
+            .update_task_progress_for_attempt(&attempt_a.id, 1, "running", 95.0, Some("stale A"), None)
+            .unwrap());
+        assert!(!tm
+            .update_task_progress_for_attempt(&attempt_a.id, 1, "completed", 100.0, Some("stale A done"), None)
+            .unwrap());
+
+        let cur = tm.get_task(&attempt_a.id).unwrap().unwrap();
+        assert_eq!(cur.state, "running");
+        assert_eq!(cur.attempt_generation, 2);
+        assert!((cur.progress_pct - 12.0).abs() < 0.01);
+        assert_eq!(cur.throughput_label.as_deref(), Some("attempt B"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_tasks_paged_paginates_beyond_200_rows() {
+        let (tm, dir) = temp_manager();
+        for i in 0..215 {
+            tm.enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({ "i": i }))
+                .unwrap();
+        }
+        let (page1, total1) = tm.list_tasks_paged(0, 100).unwrap();
+        let (page2, total2) = tm.list_tasks_paged(100, 100).unwrap();
+        let (page3, total3) = tm.list_tasks_paged(200, 100).unwrap();
+        assert_eq!(total1, 215);
+        assert_eq!(total2, 215);
+        assert_eq!(total3, 215);
+        assert_eq!(page1.len(), 100);
+        assert_eq!(page2.len(), 100);
+        assert_eq!(page3.len(), 15);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffmpeg_resource_permit_limits_concurrency_and_releases_on_cancel_and_error() {
+        let (tm, dir) = temp_manager();
+        let mut budgets = tm.get_budgets().unwrap();
+        budgets.max_ffmpeg_processes = 1;
+        tm.save_budgets(budgets).unwrap();
+
+        let p1 = tm.acquire_resource_permit("ffmpeg", None).expect("first permit");
+        assert_eq!(tm.active_permit_count("ffmpeg"), 1);
+
+        // Competing waiter cancels while waiting -> returns None and does not leak
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tm_clone = tm.clone();
+        let cancel_clone = cancel.clone();
+        let waiter = std::thread::spawn(move || tm_clone.acquire_resource_permit("ffmpeg", Some(&cancel_clone)).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!waiter.join().unwrap());
+        assert_eq!(tm.active_permit_count("ffmpeg"), 1);
+
+        // Dropping p1 (e.g. error/finish) releases permit and wakes next waiter
+        let tm_clone2 = tm.clone();
+        let waiter2 = std::thread::spawn(move || {
+            let g = tm_clone2.acquire_resource_permit("ffmpeg", None).expect("second permit");
+            assert_eq!(tm_clone2.active_permit_count("ffmpeg"), 1);
+            drop(g);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        drop(p1);
+        waiter2.join().unwrap();
+        assert_eq!(tm.active_permit_count("ffmpeg"), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

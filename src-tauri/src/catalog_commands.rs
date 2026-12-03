@@ -418,11 +418,31 @@ pub fn duplicates_run_scan(
     let tm = state.task_manager.clone();
     let (ffmpeg_opt, _) = tool_paths(&state);
     let tid = task.id.clone();
+    let tgen = task.attempt_generation;
     let sha = also_sha256.unwrap_or(false);
     let perc = include_perceptual.unwrap_or(true);
 
     std::thread::spawn(move || {
-        let _ = tm.update_task_progress(&tid, "running", 2.0, Some("Starting duplicate scan…"), None);
+        let _permit = tm.acquire_resource_permit("cpu", Some(&cancel));
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tm.update_task_progress_for_attempt(&tid, tgen, "canceled", 0.0, Some("Canceled"), None);
+            let _ = app.emit(
+                "catalog_dup_progress",
+                serde_json::json!({
+                    "task_id": tid,
+                    "state": "canceled",
+                    "pct": 0.0,
+                    "phase": "Canceled",
+                    "done": 0,
+                    "total": 0,
+                    "current_file": "",
+                    "label": "Duplicate scan canceled"
+                }),
+            );
+            let _ = app.emit("tasks_changed", ());
+            return;
+        }
+        let _ = tm.update_task_progress_for_attempt(&tid, tgen, "running", 2.0, Some("Starting duplicate scan…"), None);
         let _ = app.emit(
             "catalog_dup_progress",
             serde_json::json!({
@@ -460,24 +480,44 @@ pub fn duplicates_run_scan(
             } else {
                 phase.to_string()
             };
-            let _ = tm_ev.update_task_progress(&tid_ev, "running", pct, Some(&lbl), None);
-            let _ = app_ev.emit(
-                "catalog_dup_progress",
-                serde_json::json!({
-                    "task_id": tid_ev,
-                    "state": "running",
-                    "pct": pct,
-                    "phase": phase,
-                    "done": done,
-                    "total": total,
-                    "current_file": current_file,
-                    "label": lbl
-                }),
-            );
-            let _ = app_ev.emit("tasks_changed", ());
+            if tm_ev
+                .update_task_progress_for_attempt(&tid_ev, tgen, "running", pct, Some(&lbl), None)
+                .unwrap_or(false)
+            {
+                let _ = app_ev.emit(
+                    "catalog_dup_progress",
+                    serde_json::json!({
+                        "task_id": tid_ev,
+                        "state": "running",
+                        "pct": pct,
+                        "phase": phase,
+                        "done": done,
+                        "total": total,
+                        "current_file": current_file,
+                        "label": lbl
+                    }),
+                );
+                let _ = app_ev.emit("tasks_changed", ());
+            }
         });
 
         match run_full_duplicate_scan_with_progress(&db, ffmpeg_opt.as_deref(), sha, perc, &cancel, Some(&cb)) {
+            Ok(sum) if sum.canceled || cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                let _ = tm.update_task_progress_for_attempt(&tid, tgen, "canceled", 0.0, Some("Canceled by user"), None);
+                let _ = app.emit(
+                    "catalog_dup_progress",
+                    serde_json::json!({
+                        "task_id": tid,
+                        "state": "canceled",
+                        "pct": 0.0,
+                        "phase": "Canceled",
+                        "done": 0,
+                        "total": 0,
+                        "current_file": "",
+                        "label": "Duplicate scan canceled"
+                    }),
+                );
+            }
             Ok(sum) => {
                 let mb_s = if sum.elapsed_ms > 0 {
                     ((sum.bytes_hashed as f64) / (1024.0 * 1024.0))
@@ -485,45 +525,65 @@ pub fn duplicates_run_scan(
                 } else {
                     0.0
                 };
-                let label = format!(
-                    "{:.1} MB/s · {} exact, {} equiv, {} perc, {} partial",
-                    mb_s,
-                    sum.exact_groups_found,
-                    sum.equivalent_pairs_found,
-                    sum.perceptual_pairs_found,
-                    sum.partial_overlaps_found
-                );
-                let _ = tm.update_task_progress(&tid, "completed", 100.0, Some(&label), None);
-                let _ = app.emit(
-                    "catalog_dup_progress",
-                    serde_json::json!({
-                        "task_id": tid,
-                        "state": "completed",
-                        "pct": 100.0,
-                        "phase": "Completed",
-                        "done": 1,
-                        "total": 1,
-                        "current_file": "",
-                        "label": label
-                    }),
-                );
-                let _ = app.emit("duplicates_changed", sum);
+                let label = if sum.reduced_coverage_buckets > 0 {
+                    format!(
+                        "{:.1} MB/s · {} exact, {} equiv, {} perc, {} partial ({} dense buckets capped)",
+                        mb_s,
+                        sum.exact_groups_found,
+                        sum.equivalent_pairs_found,
+                        sum.perceptual_pairs_found,
+                        sum.partial_overlaps_found,
+                        sum.reduced_coverage_buckets
+                    )
+                } else {
+                    format!(
+                        "{:.1} MB/s · {} exact, {} equiv, {} perc, {} partial",
+                        mb_s,
+                        sum.exact_groups_found,
+                        sum.equivalent_pairs_found,
+                        sum.perceptual_pairs_found,
+                        sum.partial_overlaps_found
+                    )
+                };
+                if tm
+                    .update_task_progress_for_attempt(&tid, tgen, "completed", 100.0, Some(&label), None)
+                    .unwrap_or(false)
+                {
+                    let _ = app.emit(
+                        "catalog_dup_progress",
+                        serde_json::json!({
+                            "task_id": tid,
+                            "state": "completed",
+                            "pct": 100.0,
+                            "phase": "Completed",
+                            "done": 1,
+                            "total": 1,
+                            "current_file": "",
+                            "label": label
+                        }),
+                    );
+                    let _ = app.emit("duplicates_changed", sum);
+                }
             }
             Err(e) => {
-                let _ = tm.update_task_progress(&tid, "failed", 0.0, None, Some(&e));
-                let _ = app.emit(
-                    "catalog_dup_progress",
-                    serde_json::json!({
-                        "task_id": tid,
-                        "state": "failed",
-                        "pct": 0.0,
-                        "phase": "Failed",
-                        "done": 0,
-                        "total": 0,
-                        "current_file": "",
-                        "label": e
-                    }),
-                );
+                if tm
+                    .update_task_progress_for_attempt(&tid, tgen, "failed", 0.0, None, Some(&e))
+                    .unwrap_or(false)
+                {
+                    let _ = app.emit(
+                        "catalog_dup_progress",
+                        serde_json::json!({
+                            "task_id": tid,
+                            "state": "failed",
+                            "pct": 0.0,
+                            "phase": "Failed",
+                            "done": 0,
+                            "total": 0,
+                            "current_file": "",
+                            "label": e
+                        }),
+                    );
+                }
             }
         }
         let _ = app.emit("tasks_changed", ());

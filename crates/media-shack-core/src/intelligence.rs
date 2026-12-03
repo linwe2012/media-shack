@@ -3344,9 +3344,53 @@ fn bytes_to_f32_slice(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// Drop cached in-process ONNX/OCR/vision/face models when they are not actively
+/// running inference (`try_lock` avoids blocking in-flight workers).
+/// Returns the number of loaded model singletons that were unloaded.
+pub fn unload_idle_ml_models() -> usize {
+    let mut unloaded = 0usize;
+    if let Some(lock) = RUST_OCR_ENGINE.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.take().is_some() {
+                unloaded += 1;
+            }
+        }
+    }
+    if let Some(lock) = RUST_VISION_MODEL.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.take().is_some() {
+                unloaded += 1;
+            }
+        }
+    }
+    if let Some(lock) = RUST_YUNET_MODEL.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.take().is_some() {
+                unloaded += 1;
+            }
+        }
+    }
+    if let Some(lock) = RUST_FACE_REC_MODEL.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.take().is_some() {
+                unloaded += 1;
+            }
+        }
+    }
+    unloaded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unload_idle_ml_models_is_safe_when_empty_or_locked() {
+        assert_eq!(unload_idle_ml_models(), 0);
+        let lock = RUST_VISION_MODEL.get_or_init(|| Mutex::new(None));
+        let _active_guard = lock.lock().unwrap();
+        assert_eq!(unload_idle_ml_models(), 0);
+    }
 
     #[test]
     fn strips_html_and_ass_subtitle_markup() {

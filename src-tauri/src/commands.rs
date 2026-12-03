@@ -1932,23 +1932,33 @@ pub async fn get_comparison_frame(
 
         let storyboards_dir = previews.preview_dir.join("storyboards");
         let cache_storyboards = crate::cache::get_cache_preferences(&db).storyboards;
-        let cache_path = if !full_resolution && cache_storyboards {
+        let cache_target = if !full_resolution && cache_storyboards {
             matched_job.map(|job| {
                 let mut h = blake3::Hasher::new();
                 h.update(media_path.as_bytes());
                 h.update(&job.input_bytes.to_le_bytes());
                 let ts_cs = (timestamp_secs * 100.0).round() as i64;
                 h.update(&ts_cs.to_le_bytes());
-                storyboards_dir.join(format!("{}.jpg", h.finalize().to_hex()))
+                let key = h.finalize().to_hex().to_string();
+                (key.clone(), job.id.clone(), storyboards_dir.join(format!("{key}.jpg")))
             })
         } else {
             None
         };
 
-        if let Some(ref cp) = cache_path {
+        if let Some((ref key, ref jid, ref cp)) = cache_target {
             if cp.is_file() {
                 if let Ok(cached) = std::fs::read(cp) {
                     if !cached.is_empty() {
+                        crate::cache::register_cache_entry(
+                            &db,
+                            key,
+                            "storyboards",
+                            cp,
+                            Some("job"),
+                            Some(jid),
+                            cached.len() as u64,
+                        );
                         return Ok(cached);
                     }
                 }
@@ -1972,10 +1982,20 @@ pub async fn get_comparison_frame(
             timestamp_secs,
             full_resolution,
         )?;
-        if let Some(ref cp) = cache_path {
+        if let Some((ref key, ref jid, ref cp)) = cache_target {
             if !decoded.is_empty() {
                 let _ = std::fs::create_dir_all(&storyboards_dir);
-                let _ = std::fs::write(cp, &decoded);
+                if std::fs::write(cp, &decoded).is_ok() {
+                    crate::cache::register_cache_entry(
+                        &db,
+                        key,
+                        "storyboards",
+                        cp,
+                        Some("job"),
+                        Some(jid),
+                        decoded.len() as u64,
+                    );
+                }
             }
         }
         Ok(decoded)
@@ -3501,6 +3521,13 @@ pub async fn download_and_install_update(
     })
     .await
     .map_err(|e| format!("Update download task failed: {e}"))??;
+
+    if !res.downloaded_path.trim().is_empty() {
+        let _ = state
+            .scheduler
+            .db
+            .set_setting("pending_update_installer_path", &res.downloaded_path);
+    }
 
     if res.requires_restart {
         let app_exit = app.clone();
