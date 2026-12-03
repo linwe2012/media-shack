@@ -199,7 +199,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::CombinedAssets;
-    use gpui_kit::assets::{AssetSource, IconName};
+    use gpui_kit::assets::IconName;
+    use gpui_kit::AssetSource;
 
     #[test]
     fn combined_assets_embeds_display_toggle_icons() {

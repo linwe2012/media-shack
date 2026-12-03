@@ -211,6 +211,23 @@ impl Backend {
         Ok(backend)
     }
 
+    #[cfg(test)]
+    pub fn new_for_test(app_data_dir: PathBuf) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&app_data_dir)
+            .map_err(|e| format!("Failed creating test app data dir: {e}"))?;
+        let database = Database::open(&app_data_dir)?;
+        let task_manager = Arc::new(TaskManager::new(database.clone()));
+        let scheduler = Arc::new(Scheduler::new(database));
+        let (_tx, rx): (Sender<BackendEvent>, Receiver<BackendEvent>) = mpsc::channel();
+        Ok(Arc::new(Self {
+            scheduler,
+            task_manager,
+            app_data_dir,
+            events_rx: Mutex::new(rx),
+            _instance_lock: Mutex::new(None),
+        }))
+    }
+
     pub fn drain_events(&self) -> Vec<BackendEvent> {
         let mut out = Vec::new();
         if let Ok(rx) = self.events_rx.lock() {
