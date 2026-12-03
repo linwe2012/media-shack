@@ -11,3 +11,4 @@ Thumbs.db
 .dev-executor/
 .agent-loop/
 .cargo/config.toml
+crates/media-shack-gpui/vendor/

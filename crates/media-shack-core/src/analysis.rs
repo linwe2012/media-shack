@@ -396,20 +396,41 @@ pub fn extract_sampled_frames(
         }
     }
 
-    if let Some(first) = frames.first() {
-        let thumb_path = cache_subdir.join("thumb.jpg");
-        if !thumb_path.exists() {
-            if let Ok(img) = image::open(&first.path) {
+    if !frames.is_empty() {
+        let best_frame = select_best_sampled_frame(&frames, |p| {
+            crate::preview::score_image_file(p)
+                .map(|s| s.composite)
+                .unwrap_or(-1.0)
+        });
+
+        if let Some(best) = best_frame {
+            let thumb_path = cache_subdir.join("thumb.jpg");
+            if let Ok(img) = image::open(&best.path) {
                 let _ = img.thumbnail(320, 180).save(&thumb_path);
+                // Also populate the shared poster cache through the single atomic publisher
+                if media_type == "video" && crate::cache::get_cache_preferences(db).posters {
+                    let preview_dir = db.app_data_dir.join("previews");
+                    if let Ok(info) = crate::preview::publish_poster_image(&preview_dir, &src, &img, false) {
+                        crate::cache::register_cache_entry(
+                            db,
+                            &info.cache_key,
+                            "posters",
+                            &info.abs_path,
+                            Some("file"),
+                            Some(file_key),
+                            info.size_bytes,
+                        );
+                    }
+                }
             }
-        }
-        if thumb_path.exists() {
-            let conn = db.lock_conn()?;
-            conn.execute(
-                "UPDATE media_files SET thumbnail_path = ?1, analysis_level = MAX(analysis_level, 2) WHERE file_key = ?2",
-                params![thumb_path.to_string_lossy().to_string(), file_key],
-            )
-            .map_err(|e| e.to_string())?;
+            if thumb_path.exists() {
+                let conn = db.lock_conn()?;
+                conn.execute(
+                    "UPDATE media_files SET thumbnail_path = ?1, analysis_level = MAX(analysis_level, 2) WHERE file_key = ?2",
+                    params![thumb_path.to_string_lossy().to_string(), file_key],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
     }
 
@@ -475,6 +496,22 @@ fn save_sampled_frames_cache(
         ],
     )
     .map_err(|e| e.to_string())?;
+    drop(conn);
+    for f in frames {
+        let p = Path::new(&f.path);
+        if let Ok(meta) = std::fs::metadata(p) {
+            let cache_key = format!("analysis_frame:{file_key}:{algo_key}:{}", f.index);
+            crate::cache::register_cache_entry(
+                db,
+                &cache_key,
+                "analysis_frames",
+                p,
+                Some("file"),
+                Some(file_key),
+                meta.len(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -599,7 +636,51 @@ pub fn apply_no_window(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Score each sampled frame once and return the highest-scoring frame (falling back to the first).
+fn select_best_sampled_frame<'a>(
+    frames: &'a [SampledFrame],
+    mut score_fn: impl FnMut(&Path) -> f64,
+) -> Option<&'a SampledFrame> {
+    let mut best: Option<(&'a SampledFrame, f64)> = None;
+    for frame in frames {
+        let score = score_fn(Path::new(&frame.path));
+        match best {
+            Some((_, best_score)) if score.total_cmp(&best_score).is_le() => {}
+            _ => best = Some((frame, score)),
+        }
+    }
+    best.map(|(f, _)| f).or_else(|| frames.first())
+}
+
 /// Utility to get image dimensions cleanly
 pub fn image_dimensions(img: &DynamicImage) -> (u32, u32) {
     img.dimensions()
+}
+
+#[cfg(test)]
+mod analysis_tests {
+    use super::*;
+
+    #[test]
+    fn select_best_sampled_frame_scores_each_frame_once() {
+        let frames = vec![
+            SampledFrame { index: 0, timestamp_secs: 1.0, path: "f0.png".into() },
+            SampledFrame { index: 1, timestamp_secs: 2.0, path: "f1.png".into() },
+            SampledFrame { index: 2, timestamp_secs: 3.0, path: "f2.png".into() },
+            SampledFrame { index: 3, timestamp_secs: 4.0, path: "f3.png".into() },
+        ];
+        let mut call_count = 0usize;
+        let best = select_best_sampled_frame(&frames, |p| {
+            call_count += 1;
+            match p.to_str().unwrap_or_default() {
+                "f0.png" => 10.0,
+                "f1.png" => 42.5,
+                "f2.png" => 20.0,
+                "f3.png" => 42.5,
+                _ => -1.0,
+            }
+        });
+        assert_eq!(call_count, frames.len());
+        assert_eq!(best.map(|f| f.index), Some(1));
+    }
 }

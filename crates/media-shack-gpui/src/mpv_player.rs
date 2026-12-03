@@ -62,6 +62,11 @@ pub fn candidate_libmpv_paths() -> Vec<PathBuf> {
                 paths.push(dir.join("libmpv-2.dll"));
                 paths.push(dir.join("mpv-2.dll"));
             }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                paths.push(dir.join("libmpv.so.2"));
+                paths.push(dir.join("../lib/libmpv.so.2"));
+            }
         }
     }
     #[cfg(target_os = "macos")]

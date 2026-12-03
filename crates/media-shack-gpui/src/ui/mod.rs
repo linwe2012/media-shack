@@ -5,7 +5,6 @@ pub mod organize_view;
 pub mod palette;
 pub mod preview_modal;
 pub mod repair_view;
-pub mod segmented;
 pub mod slider;
 pub mod tasks_view;
 pub mod theme;

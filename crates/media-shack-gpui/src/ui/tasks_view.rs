@@ -101,6 +101,12 @@ impl MediaShackApp {
                 .child({
                     let b_cpu_dec = budgets.clone();
                     let b_cpu_inc = budgets.clone();
+                    let b_gpu_dec = budgets.clone();
+                    let b_gpu_inc = budgets.clone();
+                    let b_mem_dec = budgets.clone();
+                    let b_mem_inc = budgets.clone();
+                    let b_ff_dec = budgets.clone();
+                    let b_ff_inc = budgets.clone();
                     let b_io_dec = budgets.clone();
                     let b_io_inc = budgets.clone();
                     let b_cache_dec = budgets.clone();
@@ -108,9 +114,7 @@ impl MediaShackApp {
                     let b_thr = budgets.clone();
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
+                        .flex_col()
                         .gap(px(8.0))
                         .p(px(10.0))
                         .rounded(px(8.0))
@@ -122,9 +126,12 @@ impl MediaShackApp {
                             div()
                                 .text_color(Palette::text())
                                 .child(format!(
-                                    "CPU Workers: {} · Disk I/O: {} · Cache Budget: {} MB",
+                                    "CPU: {} · GPU: {} · RAM: {} MB · Disk I/O: {} · FFmpeg: {} · Cache: {} MB",
                                     budgets.cpu_workers,
+                                    budgets.gpu_concurrency,
+                                    budgets.memory_limit_mb,
                                     budgets.disk_io_concurrency,
+                                    budgets.max_ffmpeg_processes,
                                     budgets.cache_max_mb
                                 )),
                         )
@@ -163,6 +170,90 @@ impl MediaShackApp {
                                     }),
                                 ))
                                 .child(modal_btn(
+                                    "tm-gpu-dec",
+                                    "− GPU",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_gpu_dec.clone();
+                                        next.gpu_concurrency = next.gpu_concurrency.saturating_sub(1).max(1);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-gpu-inc",
+                                    "+ GPU",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_gpu_inc.clone();
+                                        next.gpu_concurrency = (next.gpu_concurrency + 1).min(8);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-mem-dec",
+                                    "−512M RAM",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_mem_dec.clone();
+                                        next.memory_limit_mb = next.memory_limit_mb.saturating_sub(512).max(512);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-mem-inc",
+                                    "+512M RAM",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_mem_inc.clone();
+                                        next.memory_limit_mb = (next.memory_limit_mb + 512).min(65_536);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-ff-dec",
+                                    "− FFmpeg",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_ff_dec.clone();
+                                        next.max_ffmpeg_processes = next.max_ffmpeg_processes.saturating_sub(1).max(1);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "tm-ff-inc",
+                                    "+ FFmpeg",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let mut next = b_ff_inc.clone();
+                                        next.max_ffmpeg_processes = (next.max_ffmpeg_processes + 1).min(8);
+                                        match this.backend.tasks_save_budgets(next) {
+                                            Ok(saved) => this.tasks_ui.budgets = Some(saved),
+                                            Err(e) => this.set_error(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
                                     "tm-io-dec",
                                     "− I/O",
                                     false,
@@ -192,7 +283,7 @@ impl MediaShackApp {
                                 ))
                                 .child(modal_btn(
                                     "tm-cache-dec",
-                                    "−256 MB",
+                                    "−256M Cache",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
                                         let mut next = b_cache_dec.clone();
@@ -206,7 +297,7 @@ impl MediaShackApp {
                                 ))
                                 .child(modal_btn(
                                     "tm-cache-inc",
-                                    "+256 MB",
+                                    "+256M Cache",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
                                         let mut next = b_cache_inc.clone();

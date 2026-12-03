@@ -295,10 +295,12 @@ impl Scheduler {
         let sched = self.clone();
         std::thread::spawn(move || {
             let mut rr_cursor: usize = 0;
+            let mut idle_ticks: u32 = 0;
             loop {
                 // First handle any queued 15-second sample preview in the single-encoder budget
                 let sample_req = sched.pending_sample.lock().ok().and_then(|mut g| g.take());
                 if let Some(req) = sample_req {
+                    idle_ticks = 0;
                     sched.execute_sample_request(req);
                     continue;
                 }
@@ -306,10 +308,15 @@ impl Scheduler {
                 // Pick next runnable job across started, non-paused queues (round-robin one file per queue)
                 match sched.pick_next_job(&mut rr_cursor) {
                     Some((queue, job)) => {
+                        idle_ticks = 0;
                         sched.execute_job(queue, job);
                     }
                     None => {
                         sched.release_power_assertion();
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        if idle_ticks == 30 {
+                            let _ = crate::intelligence::unload_idle_ml_models();
+                        }
                         let (lock, cv) = &*sched.notify_pair;
                         if let Ok(mut signaled) = lock.lock() {
                             if !*signaled {
@@ -346,6 +353,26 @@ impl Scheduler {
             .run_sample_encode(&ffmpeg_path, &job, req.start_secs);
         if let Ok(mut br) = self.busy_reason.lock() {
             *br = None;
+        }
+        for (tag, opt_path) in [
+            ("orig", state.original_sample_path.as_deref()),
+            ("enc", state.encoded_sample_path.as_deref()),
+        ] {
+            if let Some(p_str) = opt_path {
+                let p = std::path::Path::new(p_str);
+                if let Ok(meta) = std::fs::metadata(p) {
+                    let cache_key = format!("sample:{}:{}", job.id, tag);
+                    crate::cache::register_cache_entry(
+                        &self.db,
+                        &cache_key,
+                        "sample_previews",
+                        p,
+                        Some("job"),
+                        Some(&job.id),
+                        meta.len(),
+                    );
+                }
+            }
         }
         self.emit_event(
             "sample_preview_updated",

@@ -132,9 +132,29 @@ pub fn catalog_scan_root(
     let tm = state.task_manager.clone();
     let (_, ffprobe_opt) = tool_paths(&state);
     let tid = task.id.clone();
+    let attempt_gen = task.attempt_generation;
 
     std::thread::spawn(move || {
-        let _ = tm.update_task_progress(&tid, "running", 5.0, Some("Scanning filesystem…"), None);
+        let Some(_permit) = tm.acquire_resource_permit("disk_io", Some(&cancel)) else {
+            let _ = tm.update_task_progress_for_attempt(
+                &tid,
+                attempt_gen,
+                "canceled",
+                0.0,
+                Some("Canceled before start"),
+                None,
+            );
+            let _ = app.emit("tasks_changed", ());
+            return;
+        };
+        let _ = tm.update_task_progress_for_attempt(
+            &tid,
+            attempt_gen,
+            "running",
+            5.0,
+            Some("Scanning filesystem…"),
+            None,
+        );
         let _ = app.emit("tasks_changed", ());
         match scan_library_root(&db, &root_id, ffprobe_opt.as_deref(), target_level, &cancel, Some(&pause)) {
             Ok(rep) => {
@@ -150,11 +170,11 @@ pub fn catalog_scan_root(
                     format!("{} files", rep.discovered_files)
                 };
                 let state_str = if rep.canceled { "canceled" } else { "completed" };
-                let _ = tm.update_task_progress(&tid, state_str, 100.0, Some(&speed), None);
+                let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, state_str, 100.0, Some(&speed), None);
                 let _ = app.emit("catalog_changed", rep);
             }
             Err(e) => {
-                let _ = tm.update_task_progress(&tid, "failed", 0.0, None, Some(&e));
+                let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "failed", 0.0, None, Some(&e));
             }
         }
         let _ = app.emit("tasks_changed", ());

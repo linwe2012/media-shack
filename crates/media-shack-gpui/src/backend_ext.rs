@@ -559,19 +559,33 @@ impl Backend {
             .ok_or_else(|| "Unable to start live preview".to_string())
     }
 
+    pub fn current_live_session_id(&self) -> u64 {
+        self.scheduler.previews.current_live_session_id()
+    }
+
+    pub fn stop_live_preview_if_session(&self, session_id: u64) -> bool {
+        self.scheduler.previews.stop_live_preview_if_session(session_id)
+    }
+
     pub fn stop_live_preview(&self) {
         self.scheduler.previews.stop_live_preview();
     }
 
-    pub fn seek_live_preview(&self, job_id: &str, ts_secs: f64) -> Result<DecodedComparisonFrames, String> {
+    pub fn seek_live_preview(
+        &self,
+        job_id: &str,
+        ts_secs: Option<f64>,
+        include_delta: bool,
+        delta_gain: f64,
+    ) -> Result<DecodedComparisonFrames, String> {
         let (ffmpeg_opt, _) = self.tool_paths();
         let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
         let b = self.scheduler.previews.seek_live_preview(
             ffmpeg_path,
             job_id.to_string(),
-            Some(ts_secs),
-            false,
-            4.0,
+            ts_secs,
+            include_delta,
+            delta_gain,
         )?;
         Ok(DecodedComparisonFrames {
             info: b.info,

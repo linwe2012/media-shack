@@ -2041,20 +2041,11 @@ export function startApp() {
       lastWarmedPosterTabSig = "";
       return;
     }
-    const toolsReady = Boolean(snapshot?.tools?.discovered);
-    if (!q || jobs.length === 0 || !toolsReady) return;
-    const sig = `${q.id}:${jobs.length}:${toolsReady ? 1 : 0}`;
+    if (!q || jobs.length === 0) return;
+    const sig = `${q.id}:${jobs.length}`;
     if (sig === lastWarmedPosterTabSig) return;
     lastWarmedPosterTabSig = sig;
-    void invoke<number>("warm_tab_posters", { queueId: q.id })
-      .then((count) => {
-        if (count === 0 && lastWarmedPosterTabSig === sig) {
-          lastWarmedPosterTabSig = "";
-        }
-      })
-      .catch(() => {
-        if (lastWarmedPosterTabSig === sig) lastWarmedPosterTabSig = "";
-      });
+    void invoke("warm_tab_posters", { queueId: q.id }).catch(() => {});
   }
 
   function renderWorkspace() {
@@ -2195,16 +2186,15 @@ export function startApp() {
       ? (a, b) => b.info.br - a.info.br
       : (a, b) => b.job.input_bytes - a.job.input_bytes);
 
-    chromeState.explore = {
-      display: exploreViewMode,
-      filter: exploreFilterMode,
-      sort: sortMode === "bitrate" ? "bitrate" : "largest",
-      showPreview: showEncodePreviewCol,
-      metricBar: metricBarMode,
-      counts,
-      rows: exploreViewMode === "stats" ? [] : sorted.map(({ job, info }) => {
+    const buildSlice = (start: number, end: number) => {
+      if (exploreViewMode === "stats") return [];
+      const lo = Math.max(0, Math.min(sorted.length, start));
+      const hi = Math.max(lo, Math.min(sorted.length, end));
+      const out = [];
+      for (let i = lo; i < hi; i++) {
+        const { job, info } = sorted[i];
         const m = computeMetricBar(job.input_bytes || 0, info.br || 0, info.mbps || 0, info.dur || 0, maxBytes, maxBr, maxDur);
-        return {
+        out.push({
           id: job.id,
           name: jobFileName(job),
           source: job.source_rel_path,
@@ -2219,8 +2209,21 @@ export function startApp() {
           metricPercent: m.percent,
           metricLabel: m.label,
           selected: selectedJobId === job.id,
-        };
-      }),
+        });
+      }
+      return out;
+    };
+
+    chromeState.explore = {
+      display: exploreViewMode,
+      filter: exploreFilterMode,
+      sort: sortMode === "bitrate" ? "bitrate" : "largest",
+      showPreview: showEncodePreviewCol,
+      metricBar: metricBarMode,
+      counts,
+      totalCount: sorted.length,
+      selectedId: selectedJobId,
+      buildSlice,
       select: (id) => {
         selectedJobId = id;
         sidebarMode = "job";
@@ -8809,14 +8812,6 @@ export function startApp() {
         tone: "accent",
       });
     }
-    if (storyboardInflight.size > 0) {
-      tasks.push({
-        id: "storyboard-inflight",
-        label: `Loading storyboard (${storyboardInflight.size})…`,
-        percent: null,
-        tone: "accent",
-      });
-    }
     if (activePosterWarm?.active && activePosterWarm.total > 0) {
       const pct = Math.min(99, Math.round((activePosterWarm.done / activePosterWarm.total) * 100));
       tasks.push({
@@ -10751,7 +10746,7 @@ export function startApp() {
     activePosterWarm = p.active && p.done < p.total ? p : null;
     syncFooterTasks();
     const q = activeQueue();
-    if (q && q.id === p.queue_id && (!p.active || p.done >= p.total || p.done <= 4 || p.done % 4 === 0)) {
+    if (q && q.id === p.queue_id && (!p.active || p.done >= p.total || p.done % 8 === 0)) {
       posterRev += 1;
       encodeRowsCache = null;
       if (activeMode(q) === "encode" && activeEncodeSubView(q) === "list") {

@@ -8356,27 +8356,6 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   color: var(--accent-text);
 }
 
-.mode-switcher.mode-switcher-fill {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
-  width: 100%;
-  padding: 3px;
-  border-radius: 10px;
-  gap: 3px;
-}
-
-.mode-switcher.mode-switcher-fill .tab-mode-btn {
-  justify-content: center;
-  padding: 6px 6px;
-  border-radius: 7px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
 .mode-switcher.mode-switcher-sm {
   height: 28px;
   padding: 2px;
@@ -8391,9 +8370,16 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   font-size: 11.5px;
 }
 
-.mode-switcher.mode-switcher-sm .tab-mode-btn.mode-icon-btn {
+.mode-switcher.mode-switcher-sm .tab-mode-btn.enc-icon-btn {
   min-width: 26px;
   padding: 0 6px;
+}
+
+.mode-switcher.mode-switcher-sm .tab-mode-btn.enc-icon-btn.active {
+  background: var(--surface);
+  border-color: transparent;
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
 }
 
 .metric-bar-trigger {

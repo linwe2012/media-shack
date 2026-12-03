@@ -29,7 +29,9 @@ export interface ExploreView {
   showPreview: boolean;
   metricBar: ExploreMetricBar;
   counts: Record<ExploreFilter, number>;
-  rows: ExploreRow[];
+  totalCount: number;
+  selectedId: string | null;
+  buildSlice: (start: number, end: number) => ExploreRow[];
   select: (id: string) => void;
   tag: (id: string, decision: JobDecision) => Promise<void>;
   detach: (id: string) => Promise<void>;

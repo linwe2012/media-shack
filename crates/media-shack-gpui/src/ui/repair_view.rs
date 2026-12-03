@@ -15,12 +15,15 @@ pub struct RepairUiState {
     pub items: HashMap<String, TabRepairItemState>,
     pub busy_job_id: Option<String>,
     pub integrity_history: Vec<IntegrityCheckRecord>,
+    pub standalone_path: Option<String>,
+    pub standalone_diagnosis: Option<media_shack_core::recovery::DiagnosisReport>,
+    pub standalone_report: Option<media_shack_core::recovery::RecoveryReport>,
 }
 
 impl MediaShackApp {
     pub(super) fn refresh_repair_ui_state(&mut self) {
         self.repair_ui.items = self.backend.get_tab_repair_items();
-        if let Ok(hist) = self.backend.list_integrity_history(12) {
+        if let Ok(hist) = self.backend.list_integrity_history(50) {
             self.repair_ui.integrity_history = hist;
         }
     }
@@ -301,6 +304,131 @@ impl MediaShackApp {
                     ))
                 }),
         )
+        // Standalone Arbitrary File Diagnosis & Repair Card
+        .child({
+            let standalone_path = self.repair_ui.standalone_path.clone();
+            let tab_meta_sa = self
+                .meta
+                .as_ref()
+                .and_then(|m| m.tab_meta.get(&qid))
+                .cloned()
+                .unwrap_or_default();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Standalone File Repair"),
+                        )
+                        .child(modal_btn(
+                            "rep-pick-standalone",
+                            "Pick Damaged File…",
+                            false,
+                            cx.listener(|_this, _, _, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: true,
+                                    directories: false,
+                                    multiple: false,
+                                    prompt: Some("Select Damaged Video File to Diagnose/Repair".into()),
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    let Ok(Ok(Some(paths))) = rx.await else { return };
+                                    let Some(p) = paths.first() else { return };
+                                    let s = p.to_string_lossy().to_string();
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.repair_ui.standalone_path = Some(s.clone());
+                                        app.repair_ui.standalone_report = None;
+                                        match app.backend.run_standalone_repair_diagnosis(&s) {
+                                            Ok(diag) => {
+                                                app.set_status(format!("Diagnosed {} ({} atoms).", s, diag.atoms.len()));
+                                                app.repair_ui.standalone_diagnosis = Some(diag);
+                                            }
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        )),
+                )
+                .when_some(standalone_path, |d, sp| {
+                    let sp_run = sp.clone();
+                    let meta_run = tab_meta_sa.clone();
+                    d.child(div().text_xs().text_color(Palette::muted()).truncate().child(sp))
+                        .when_some(self.repair_ui.standalone_diagnosis.as_ref(), |d2, diag| {
+                            d2.child(div().text_xs().text_color(Palette::text()).child(format!(
+                                "{:?} · {} · ftyp={} moov={} mdat={} · {} anomaly(ies)",
+                                diag.container_kind,
+                                format_bytes_pub(diag.file_size),
+                                diag.has_ftyp,
+                                diag.has_moov,
+                                diag.has_mdat,
+                                diag.anomalies.len()
+                            )))
+                        })
+                        .child(modal_btn(
+                            "rep-run-standalone",
+                            if self.repair_ui.busy_job_id.as_deref() == Some("standalone") {
+                                "Recovering…"
+                            } else {
+                                "Recover Standalone File"
+                            },
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.repair_ui.busy_job_id.is_some() {
+                                    return;
+                                }
+                                this.repair_ui.busy_job_id = Some("standalone".to_string());
+                                this.set_status("Running standalone non-destructive recovery…");
+                                cx.notify();
+                                let backend = this.backend.clone();
+                                let p = sp_run.clone();
+                                let refs = meta_run.repair_refs.clone();
+                                let vo = meta_run.repair_video_only;
+                                let ds = meta_run.repair_deep_scan;
+                                let ts = meta_run.repair_timeout_secs;
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            backend.run_standalone_repair_execute(&p, &refs, vo, ds, ts)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.repair_ui.busy_job_id = None;
+                                        match res {
+                                            Ok(rep) => {
+                                                app.set_status(rep.honest_summary.clone());
+                                                app.repair_ui.standalone_report = Some(rep);
+                                            }
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                        .when_some(self.repair_ui.standalone_report.as_ref(), |d2, rep| {
+                            d2.child(div().text_xs().text_color(Palette::ok()).child(rep.honest_summary.clone()))
+                        })
+                })
+        })
         // Archival Integrity & Checksum Manifest Card
         .child(
             div()
@@ -330,7 +458,7 @@ impl MediaShackApp {
                         .gap(px(5.0))
                         .child(modal_btn(
                             "int-export-json",
-                            "Export Checksum Manifest…",
+                            "Export JSON Manifest…",
                             false,
                             cx.listener(|this, _, _, cx| {
                                 let rx = cx.prompt_for_new_path(
@@ -345,7 +473,33 @@ impl MediaShackApp {
                                             "json",
                                             None,
                                         ) {
-                                            Ok(n) => app.set_status(format!("Exported checksum manifest ({n} entries).")),
+                                            Ok(n) => app.set_status(format!("Exported JSON checksum manifest ({n} entries).")),
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "int-export-sha256",
+                            "Export SHA-256…",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                let rx = cx.prompt_for_new_path(
+                                    &this.backend.app_data_dir,
+                                    Some("checksums.sha256"),
+                                );
+                                cx.spawn(async move |this, cx| {
+                                    let Ok(Ok(Some(dest))) = rx.await else { return };
+                                    let _ = this.update(cx, |app, cx| {
+                                        match app.backend.export_checksum_manifest(
+                                            &dest.to_string_lossy(),
+                                            "sha256",
+                                            None,
+                                        ) {
+                                            Ok(n) => app.set_status(format!("Exported SHA-256 manifest ({n} entries).")),
                                             Err(e) => app.set_error(e),
                                         }
                                         cx.notify();
@@ -390,10 +544,13 @@ impl MediaShackApp {
                 .when(!self.repair_ui.integrity_history.is_empty(), |d| {
                     d.child(
                         div()
+                            .id("int-history-scroll")
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
-                            .children(self.repair_ui.integrity_history.iter().take(4).map(|rec| {
+                            .max_h(px(180.0))
+                            .overflow_y_scroll()
+                            .children(self.repair_ui.integrity_history.iter().map(|rec| {
                                 div()
                                     .flex()
                                     .items_center()

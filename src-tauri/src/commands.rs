@@ -5119,67 +5119,14 @@ pub async fn prepare_inline_video_preview(
 
 static ACTIVE_POSTER_WARM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn is_image_source_path(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "heic" | "heif")
-    )
-}
-
-fn prune_poster_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u64) {
-    let Ok(entries) = std::fs::read_dir(cache_dir) else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total: u64 = 0;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        if name.ends_with(".tmp.jpg") {
-            if now.duration_since(modified).map(|d| d.as_secs() > 300).unwrap_or(false) {
-                let _ = std::fs::remove_file(&path);
-            }
-            continue;
-        }
-        if !name.ends_with(".jpg") {
-            continue;
-        }
-        let len = meta.len();
-        total = total.saturating_add(len);
-        files.push((path, len, modified));
-    }
-
-    if total <= max_total_bytes {
-        return;
-    }
-    files.sort_by_key(|(_, _, m)| *m);
-    for (path, len, _) in files {
-        if total <= max_total_bytes {
-            break;
-        }
-        if path == keep_file {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(len);
-        }
-    }
-}
+use crate::preview::{
+    ensure_smart_poster_cached, is_image_source_path, poster_cache_target, prune_poster_cache,
+    try_get_cached_poster_for_path, POSTER_PREEMPTED_ERR,
+};
 
 static PRIORITY_POSTER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PRIORITY_POSTER_ACTIVE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-const POSTER_PREEMPTED_ERR: &str = "__POSTER_PREEMPTED__";
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PreviewTaskStatus {
@@ -5197,47 +5144,16 @@ pub struct PosterWarmProgress {
     pub active: bool,
 }
 
-fn poster_cache_target(
-    preview_dir: &Path,
-    source_path: &Path,
-) -> Result<(PathBuf, PathBuf, String, String), String> {
-    let meta = std::fs::metadata(source_path)
-        .map_err(|e| format!("Cannot read source metadata: {e}"))?;
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let src_str = source_path.to_string_lossy();
-    let len_str = meta.len().to_string();
-    let mtime_str = mtime_secs.to_string();
-    let hash = crate::cache::cache_key_hex(&[&src_str, &len_str, &mtime_str, "poster_480w_v1"]);
-    let cache_dir = preview_dir.join("posters");
-    let fname = format!("poster_{hash}.jpg");
-    let final_path = cache_dir.join(&fname);
-    let rel_path = format!("posters/{fname}");
-    Ok((cache_dir, final_path, rel_path, hash))
-}
-
 fn try_get_cached_poster(preview_dir: &Path, job: &JobRecord) -> Option<InlinePreviewResult> {
     if job.source_path.starts_with("mock://") {
         return None;
     }
-    let source_path = PathBuf::from(&job.source_path);
-    if !source_path.is_file() || is_image_source_path(&source_path) {
-        return None;
-    }
-    let (_, final_path, rel_path, _) = poster_cache_target(preview_dir, &source_path).ok()?;
-    let existing = std::fs::metadata(&final_path).ok()?;
-    if existing.is_file() && existing.len() >= 256 {
-        return Some(InlinePreviewResult {
-            rel_path,
-            size_bytes: existing.len(),
-            cached: true,
-        });
-    }
-    None
+    let info = try_get_cached_poster_for_path(preview_dir, Path::new(&job.source_path))?;
+    Some(InlinePreviewResult {
+        rel_path: info.rel_path,
+        size_bytes: info.size_bytes,
+        cached: info.cached,
+    })
 }
 
 pub(crate) fn resolve_job_poster_path(
@@ -5264,99 +5180,6 @@ pub(crate) fn resolve_job_poster_path(
     None
 }
 
-fn extract_poster_jpeg_ffmpeg(
-    ffmpeg_path: &Path,
-    source_path: &Path,
-    out_path: &Path,
-    seek_secs: f64,
-    should_cancel: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    if should_cancel() {
-        return Err(POSTER_PREEMPTED_ERR.to_string());
-    }
-    let mut args: Vec<String> = vec![
-        "-hide_banner".into(),
-        "-v".into(),
-        "error".into(),
-        "-y".into(),
-    ];
-    if seek_secs > 0.05 {
-        args.push("-ss".into());
-        args.push(format!("{seek_secs:.2}"));
-    }
-    args.extend([
-        "-i".into(),
-        source_path.to_string_lossy().to_string(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        "scale='min(480,iw)':-2,format=yuvj420p".into(),
-        "-q:v".into(),
-        "5".into(),
-        out_path.to_string_lossy().to_string(),
-    ]);
-
-    let mut cmd = std::process::Command::new(ffmpeg_path);
-    cmd.args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed launching FFmpeg for poster: {e}"))?;
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if should_cancel() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(POSTER_PREEMPTED_ERR.to_string());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed waiting for FFmpeg poster: {e}"));
-            }
-        }
-    };
-
-    if !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            use std::io::Read;
-            let _ = se.read_to_string(&mut stderr_buf);
-        }
-        let tail = stderr_buf
-            .lines()
-            .rev()
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join(" | ");
-        return Err(if tail.is_empty() {
-            "FFmpeg poster extraction failed.".to_string()
-        } else {
-            tail
-        });
-    }
-    let len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    if len < 256 {
-        return Err("Extracted poster image was empty.".to_string());
-    }
-    Ok(())
-}
-
 fn ensure_job_poster_cached(
     ffmpeg_path: &Path,
     preview_dir: &Path,
@@ -5367,77 +5190,19 @@ fn ensure_job_poster_cached(
     if job.source_path.starts_with("mock://") {
         return Err("Mock media has no poster image.".to_string());
     }
-    let source_path = PathBuf::from(&job.source_path);
-    if !source_path.is_file() {
-        return Err("Source media file does not exist on disk.".to_string());
-    }
-    if is_image_source_path(&source_path) {
-        return Err("Source file is already an image.".to_string());
-    }
-
-    let (cache_dir, final_path, rel_path, hash) = poster_cache_target(preview_dir, &source_path)?;
-    std::fs::create_dir_all(&cache_dir)
-        .map_err(|e| format!("Cannot create poster cache dir: {e}"))?;
-
-    if let Ok(existing) = std::fs::metadata(&final_path) {
-        if existing.is_file() && existing.len() >= 256 {
-            return Ok(InlinePreviewResult {
-                rel_path,
-                size_bytes: existing.len(),
-                cached: true,
-            });
-        }
-    }
-
-    if should_cancel() {
-        return Err(POSTER_PREEMPTED_ERR.to_string());
-    }
-
-    let duration = job
-        .probe
-        .as_ref()
-        .and_then(|p| p.format.duration_secs)
-        .unwrap_or(0.0);
-    let seek_secs = if duration > 10.0 {
-        (duration * 0.15).min(30.0)
-    } else if duration > 2.0 {
-        duration * 0.25
-    } else {
-        0.0
-    };
-
-    let tmp_path = cache_dir.join(format!("poster_{hash}_{}.tmp.jpg", Uuid::new_v4()));
-    let res = extract_poster_jpeg_ffmpeg(ffmpeg_path, &source_path, &tmp_path, seek_secs, should_cancel)
-        .or_else(|err| {
-            if err == POSTER_PREEMPTED_ERR {
-                return Err(err);
-            }
-            if seek_secs > 0.05 {
-                let _ = std::fs::remove_file(&tmp_path);
-                extract_poster_jpeg_ffmpeg(ffmpeg_path, &source_path, &tmp_path, 0.0, should_cancel)
-            } else {
-                Err(err)
-            }
-        });
-    if let Err(err) = res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    let size_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
-    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed finalizing poster image: {e}"));
-    }
-
-    if prune_cache {
-        prune_poster_cache(&cache_dir, &final_path, 150 * 1024 * 1024);
-    }
-
+    let duration = job.probe.as_ref().and_then(|p| p.format.duration_secs);
+    let info = ensure_smart_poster_cached(
+        ffmpeg_path,
+        preview_dir,
+        Path::new(&job.source_path),
+        duration,
+        prune_cache,
+        should_cancel,
+    )?;
     Ok(InlinePreviewResult {
-        rel_path,
-        size_bytes,
-        cached: false,
+        rel_path: info.rel_path,
+        size_bytes: info.size_bytes,
+        cached: info.cached,
     })
 }
 

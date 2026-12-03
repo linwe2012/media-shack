@@ -150,6 +150,23 @@ pub struct Backend {
 }
 
 impl Backend {
+    #[cfg(test)]
+    pub fn new_for_test(app_data_dir: PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&app_data_dir)
+            .map_err(|e| format!("Failed creating test data dir: {e}"))?;
+        let database = Database::open(&app_data_dir)?;
+        let task_manager = Arc::new(TaskManager::new(database.clone()));
+        let scheduler = Arc::new(Scheduler::new(database));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        Ok(Self {
+            scheduler,
+            task_manager,
+            app_data_dir,
+            events_rx: Mutex::new(rx),
+            _instance_lock: Mutex::new(None),
+        })
+    }
+
     pub fn start() -> Result<Arc<Self>, String> {
         let app_data_dir = resolve_app_data_dir();
         std::fs::create_dir_all(&app_data_dir)
@@ -213,23 +230,6 @@ impl Backend {
         }
 
         Ok(backend)
-    }
-
-    #[cfg(test)]
-    pub fn new_for_test(app_data_dir: PathBuf) -> Result<Arc<Self>, String> {
-        std::fs::create_dir_all(&app_data_dir)
-            .map_err(|e| format!("Failed creating test app data dir: {e}"))?;
-        let database = Database::open(&app_data_dir)?;
-        let task_manager = Arc::new(TaskManager::new(database.clone()));
-        let scheduler = Arc::new(Scheduler::new(database));
-        let (_tx, rx): (Sender<BackendEvent>, Receiver<BackendEvent>) = mpsc::channel();
-        Ok(Arc::new(Self {
-            scheduler,
-            task_manager,
-            app_data_dir,
-            events_rx: Mutex::new(rx),
-            _instance_lock: Mutex::new(None),
-        }))
     }
 
     pub fn drain_events(&self) -> Vec<BackendEvent> {
@@ -1564,52 +1564,35 @@ impl Backend {
         Ok(out_path)
     }
 
-    fn poster_cache_target(&self, source_path: &str) -> Option<(String, PathBuf)> {
-        if source_path.starts_with("mock://") {
-            return None;
-        }
-        let cache_dir = crate::cache::posters_dir(&self.scheduler.db);
-        let cache_key = crate::cache::cache_key_hex(&["gpui_poster", source_path]);
-        let out_path = cache_dir.join(format!("gpui_poster_{cache_key}.jpg"));
-        Some((cache_key, out_path))
-    }
-
+    /// Look up an already-cached poster thumbnail on disk using the shared `media-shack-core`
+    /// poster cache key (`poster_480w_v2`) without spawning ffmpeg.
     pub fn cached_poster_path(&self, source_path: &str) -> Option<PathBuf> {
-        if source_path.starts_with("mock://") {
+        if source_path.is_empty() || source_path.starts_with("mock://") {
             return None;
         }
         let src = Path::new(source_path);
-        let ext = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif") {
-            return src.is_file().then(|| src.to_path_buf());
+        if media_shack_core::preview::is_image_source_path(src) && src.is_file() {
+            return Some(src.to_path_buf());
         }
-        let (_, out_path) = self.poster_cache_target(source_path)?;
-        let meta = std::fs::metadata(&out_path).ok()?;
-        (meta.is_file() && meta.len() >= 256).then_some(out_path)
+        media_shack_core::preview::try_get_cached_poster_for_path(
+            &self.scheduler.previews.preview_dir,
+            src,
+        )
+        .map(|info| info.abs_path)
     }
 
-    pub fn warm_poster_for_source(
-        &self,
-        source_path: &str,
-        duration_secs: Option<f64>,
-    ) -> Option<PathBuf> {
-        if let Some(cached) = self.cached_poster_path(source_path) {
-            return Some(cached);
-        }
-        if source_path.starts_with("mock://") {
+    /// Return cached poster or extract a smart multi-point non-black poster frame into the
+    /// shared poster cache (`previews/posters/poster_<hash>.jpg`), identical to Tauri UI.
+    pub fn warm_poster_for_source(&self, source_path: &str, duration_secs: Option<f64>) -> Option<PathBuf> {
+        if source_path.is_empty() || source_path.starts_with("mock://") {
             return None;
         }
         let src = Path::new(source_path);
-        if !src.is_file() {
-            return None;
+        if media_shack_core::preview::is_image_source_path(src) && src.is_file() {
+            return Some(src.to_path_buf());
         }
-        let (cache_key, out_path) = self.poster_cache_target(source_path)?;
-        if let Some(parent) = out_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(p) = self.cached_poster_path(source_path) {
+            return Some(p);
         }
         let ffmpeg_bin = self
             .scheduler
@@ -1619,64 +1602,30 @@ impl Backend {
             .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
-
-        let dur = duration_secs.unwrap_or(0.0);
-        let seek_secs = if dur > 10.0 {
-            (dur * 0.15).min(30.0)
-        } else if dur > 2.0 {
-            dur * 0.25
-        } else {
-            0.0
-        };
-
-        let tmp_path = out_path.with_file_name(format!("gpui_poster_{cache_key}.{}.tmp.jpg", Uuid::new_v4()));
-        let mut cmd = std::process::Command::new(&ffmpeg_bin);
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-        if seek_secs > 0.05 {
-            cmd.args(["-ss", &format!("{seek_secs:.2}")]);
-        }
-        cmd.args([
-            "-i",
-            source_path,
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale='min(480,iw)':-2,format=yuvj420p",
-            "-q:v",
-            "5",
-        ])
-        .arg(&tmp_path);
-
-        let Ok(out) = cmd.output() else {
-            let _ = std::fs::remove_file(&tmp_path);
-            return None;
-        };
-        let valid_tmp = out.status.success()
-            && std::fs::metadata(&tmp_path)
-                .map(|m| m.is_file() && m.len() >= 256)
-                .unwrap_or(false);
-        if !valid_tmp {
-            let _ = std::fs::remove_file(&tmp_path);
-            return None;
-        }
-        if std::fs::rename(&tmp_path, &out_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-            self.cached_poster_path(source_path)?;
-        }
-        if crate::cache::get_cache_preferences(&self.scheduler.db).posters {
-            let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
+        let info = media_shack_core::preview::ensure_smart_poster_cached(
+            &ffmpeg_bin,
+            &self.scheduler.previews.preview_dir,
+            src,
+            duration_secs,
+            cache_posters,
+            &|| false,
+        )
+        .ok()?;
+        if cache_posters {
             crate::cache::register_cache_entry(
                 &self.scheduler.db,
-                &cache_key,
+                &info.cache_key,
                 "posters",
-                &out_path,
+                &info.abs_path,
                 None,
                 None,
-                bytes,
+                info.size_bytes,
             );
         }
-        Some(out_path)
+        Some(info.abs_path)
     }
+
 
     pub fn open_in_default_player(&self, source_path: &str) -> Result<(), String> {
         if source_path.starts_with("mock://") {

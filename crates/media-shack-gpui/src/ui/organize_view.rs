@@ -1,6 +1,7 @@
 use super::app_shell::{format_bytes_pub, lucide_icon, MediaShackApp};
 use crate::db::JobRowSummary;
-use crate::intelligence::TagSuggestionRecord;
+use crate::duplicates::DuplicateGroup;
+use crate::intelligence::{FaceObservationRecord, TagSuggestionRecord};
 use crate::models::{
     MoveByTagResult, QueueTab, RemovalReason, TabOrganizeOverview, TrashPreviewPlan,
 };
@@ -25,6 +26,13 @@ pub struct OrganizeUiState {
     pub move_copy_only: bool,
     pub move_preserve_subfolders: bool,
     pub move_preview: Option<MoveByTagResult>,
+    pub confirm_purge_biometrics: bool,
+    pub expanded_face_group_id: Option<String>,
+    pub expanded_face_observations: Vec<FaceObservationRecord>,
+    pub merge_face_source_id: Option<String>,
+    pub catalog_dup_filter: &'static str,
+    pub catalog_dup_groups: Vec<DuplicateGroup>,
+    pub catalog_dup_keeper_by_group: std::collections::HashMap<String, String>,
     pub tag_input: Entity<InputState>,
     pub face_label_input: Entity<InputState>,
     pub move_tag_input: Entity<InputState>,
@@ -53,6 +61,13 @@ impl OrganizeUiState {
             move_copy_only: false,
             move_preserve_subfolders: true,
             move_preview: None,
+            confirm_purge_biometrics: false,
+            expanded_face_group_id: None,
+            expanded_face_observations: Vec::new(),
+            merge_face_source_id: None,
+            catalog_dup_filter: "all",
+            catalog_dup_groups: Vec::new(),
+            catalog_dup_keeper_by_group: std::collections::HashMap::new(),
             tag_input,
             face_label_input,
             move_tag_input,
@@ -207,6 +222,52 @@ impl MediaShackApp {
                                     .detach();
                                 }),
                             ))
+                            .child(modal_btn(
+                                "org-catalog-dedupe",
+                                "Catalog-Wide Scan",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.organize_ui.busy_scan {
+                                        return;
+                                    }
+                                    this.organize_ui.busy_scan = true;
+                                    this.set_status("Running catalog-wide duplicate scan…");
+                                    cx.notify();
+                                    let backend = this.backend.clone();
+                                    let sha = this.organize_ui.also_sha256;
+                                    let perc = this.organize_ui.include_perceptual;
+                                    let kind_opt = match this.organize_ui.catalog_dup_filter {
+                                        "exact" => Some("exact".to_string()),
+                                        "perceptual" => Some("perceptual".to_string()),
+                                        _ => None,
+                                    };
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let sum = backend.duplicates_run_scan(sha, perc)?;
+                                                let gs = backend.duplicates_list_groups(kind_opt.as_deref())?;
+                                                Ok::<_, String>((sum, gs))
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |app, cx| {
+                                            app.organize_ui.busy_scan = false;
+                                            match res {
+                                                Ok((sum, gs)) => {
+                                                    app.set_status(format!(
+                                                        "Catalog duplicates: {} exact group(s), {} perceptual pair(s).",
+                                                        sum.exact_groups_found, sum.perceptual_pairs_found
+                                                    ));
+                                                    app.organize_ui.catalog_dup_groups = gs;
+                                                }
+                                                Err(e) => app.set_error(e),
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ))
                             .when(!trash_candidates.is_empty(), |d| {
                                 let t_ids = trash_candidates.clone();
                                 d.child(modal_btn(
@@ -292,6 +353,195 @@ impl MediaShackApp {
                                                 cx.notify();
                                             }),
                                         )),
+                                ),
+                        )
+                    })
+                    .when(!org.catalog_dup_groups.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .p(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(Palette::canvas())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child(format!("Catalog Duplicate Groups ({})", org.catalog_dup_groups.len())),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(4.0))
+                                                .children([("all", "All"), ("exact", "Exact"), ("perceptual", "Perceptual")].into_iter().map(|(k, lbl)| {
+                                                    let on = org.catalog_dup_filter == k;
+                                                    modal_btn(
+                                                        SharedString::from(format!("org-cdup-flt-{k}")),
+                                                        lbl,
+                                                        on,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.organize_ui.catalog_dup_filter = k;
+                                                            let kind = if k == "all" { None } else { Some(k) };
+                                                            if let Ok(gs) = this.backend.duplicates_list_groups(kind) {
+                                                                this.organize_ui.catalog_dup_groups = gs;
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("org-cdup-scroll")
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .max_h(px(240.0))
+                                        .overflow_y_scroll()
+                                        .children(org.catalog_dup_groups.iter().enumerate().map(|(gi, grp)| {
+                                            let selected_keeper: Option<String> = org
+                                                .catalog_dup_keeper_by_group
+                                                .get(&grp.group_id)
+                                                .filter(|cid| grp.members.iter().any(|m| &m.entry.asset_id == *cid))
+                                                .cloned()
+                                                .or_else(|| grp.members.iter().find(|m| m.suggested_keep).map(|m| m.entry.asset_id.clone()))
+                                                .or_else(|| grp.members.first().map(|m| m.entry.asset_id.clone()));
+                                            let other_ids: Vec<String> = grp
+                                                .members
+                                                .iter()
+                                                .filter(|m| selected_keeper.as_deref() != Some(m.entry.asset_id.as_str()))
+                                                .map(|m| m.entry.asset_id.clone())
+                                                .collect();
+                                            let merge_target = if other_ids.is_empty() { None } else { selected_keeper.clone() };
+                                            let group_id_for_pick = grp.group_id.clone();
+                                            div()
+                                                .id(SharedString::from(format!("org-cdup-g-{gi}")))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .p(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(Palette::surface_elevated())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Palette::text())
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "{} · {:.0}% · {} files",
+                                                                    grp.match_kind,
+                                                                    grp.confidence * 100.0,
+                                                                    grp.members.len()
+                                                                )),
+                                                        )
+                                                        .when_some(merge_target, |b, keeper| {
+                                                            let others = other_ids.clone();
+                                                            b.child(modal_btn(
+                                                                SharedString::from(format!("org-cdup-mtag-{gi}")),
+                                                                "Merge Tags → Selected Keeper",
+                                                                false,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    match this.backend.duplicates_merge_tags(&others, &keeper) {
+                                                                        Ok(n) => this.set_status(format!("Merged {n} tag(s) into selected keeper.")),
+                                                                        Err(e) => this.set_error(e),
+                                                                    }
+                                                                    cx.notify();
+                                                                }),
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .children(grp.members.iter().enumerate().map(|(mi, m)| {
+                                                            let is_keeper = selected_keeper.as_deref() == Some(m.entry.asset_id.as_str());
+                                                            let gid = group_id_for_pick.clone();
+                                                            let aid = m.entry.asset_id.clone();
+                                                            div()
+                                                                .id(SharedString::from(format!("org-cdup-m-{gi}-{mi}")))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .px(px(6.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(4.0))
+                                                                .cursor_pointer()
+                                                                .bg(if is_keeper { Palette::accent_soft() } else { Palette::canvas() })
+                                                                .border_1()
+                                                                .border_color(if is_keeper { Palette::accent_border() } else { Palette::border() })
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.organize_ui.catalog_dup_keeper_by_group.insert(gid.clone(), aid.clone());
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(5.0))
+                                                                        .min_w_0()
+                                                                        .flex_1()
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px(px(5.0))
+                                                                                .py(px(1.0))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(if is_keeper { Palette::accent() } else { Palette::surface_elevated() })
+                                                                                .text_color(if is_keeper { Palette::canvas() } else { Palette::muted() })
+                                                                                .child(if is_keeper { "Keeper" } else { "Pick" }),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(Palette::text())
+                                                                                .truncate()
+                                                                                .child(m.entry.path.clone()),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(4.0))
+                                                                        .flex_shrink_0()
+                                                                        .text_color(Palette::muted())
+                                                                        .when(m.suggested_keep, |s| {
+                                                                            s.child(
+                                                                                div()
+                                                                                    .px(px(4.0))
+                                                                                    .py(px(1.0))
+                                                                                    .rounded(px(4.0))
+                                                                                    .bg(Palette::ok_soft())
+                                                                                    .text_color(Palette::ok())
+                                                                                    .child("Suggested"),
+                                                                            )
+                                                                        })
+                                                                        .child(format_bytes_pub(m.entry.size_bytes)),
+                                                                )
+                                                        })),
+                                                )
+                                        })),
                                 ),
                         )
                     }),
@@ -600,51 +850,165 @@ impl MediaShackApp {
                         let dst = prev.dest_dir.clone();
                         let copy_o = prev.copy_only;
                         let sub = prev.preserve_subfolders;
+                        let valid_cnt = prev.items.iter().filter(|it| it.valid).count();
+                        let col_cnt = prev.items.iter().filter(|it| it.collision).count();
+                        let xvol_cnt = prev.items.iter().filter(|it| it.cross_volume).count();
+                        let err_cnt = prev.items.iter().filter(|it| it.error.is_some()).count();
                         d.child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
-                                .p(px(8.0))
-                                .rounded(px(7.0))
+                                .gap(px(6.0))
+                                .p(px(10.0))
+                                .rounded(px(8.0))
                                 .bg(Palette::canvas())
                                 .border_1()
-                                .border_color(Palette::border())
+                                .border_color(if col_cnt > 0 || err_cnt > 0 || xvol_cnt > 0 {
+                                    Palette::warn()
+                                } else {
+                                    Palette::accent_border()
+                                })
                                 .text_xs()
-                                .child(div().text_color(Palette::text()).child(format!(
-                                    "Plan: {} item(s) for tag '{}' → {}",
-                                    prev.items.len(),
-                                    prev.tag,
-                                    prev.dest_dir
-                                )))
-                                .child(modal_btn(
-                                    "org-mv-exec",
-                                    "Execute Reviewed Move/Copy",
-                                    true,
-                                    cx.listener(move |this, _, _, cx| {
-                                        match this.backend.tab_move_by_tag(
-                                            &qid_mv_exec,
-                                            &tag,
-                                            &dst,
-                                            copy_o,
-                                            false,
-                                            sub,
-                                            "keep_existing",
-                                            pid.as_deref(),
-                                        ) {
-                                            Ok(res) => {
-                                                this.organize_ui.move_preview = None;
-                                                this.set_status(format!(
-                                                    "Executed move/copy: {} succeeded.",
-                                                    res.moved_count
-                                                ));
-                                                this.reload_meta_only(cx);
-                                            }
-                                            Err(e) => this.set_error(e),
-                                        }
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child(format!(
+                                                    "Move/Copy Plan · tag '{}' · {valid_cnt} valid · {col_cnt} collision(s) · {xvol_cnt} cross-vol",
+                                                    prev.tag
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when(valid_cnt > 0 && pid.is_some(), |b| {
+                                                    let pid_exec = pid.clone();
+                                                    let tag_exec = tag.clone();
+                                                    let dst_exec = dst.clone();
+                                                    b.child(modal_btn(
+                                                        "org-mv-exec",
+                                                        "Execute Reviewed Move/Copy",
+                                                        true,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            match this.backend.tab_move_by_tag(
+                                                                &qid_mv_exec,
+                                                                &tag_exec,
+                                                                &dst_exec,
+                                                                copy_o,
+                                                                false,
+                                                                sub,
+                                                                "keep_existing",
+                                                                pid_exec.as_deref(),
+                                                            ) {
+                                                                Ok(res) => {
+                                                                    this.organize_ui.move_preview = None;
+                                                                    this.set_status(format!(
+                                                                        "Executed move/copy: {} succeeded.",
+                                                                        res.moved_count
+                                                                    ));
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                                Err(e) => this.set_error(e),
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .child(modal_btn(
+                                                    "org-mv-cancel",
+                                                    "Cancel",
+                                                    false,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.organize_ui.move_preview = None;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("org-mv-preview-list")
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .max_h(px(180.0))
+                                        .overflow_y_scroll()
+                                        .children(prev.items.iter().enumerate().map(|(idx, it)| {
+                                            div()
+                                                .id(SharedString::from(format!("org-mv-it-{idx}")))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(Palette::surface_elevated())
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_color(Palette::text())
+                                                                .truncate()
+                                                                .child(format!("{} → {}", it.old_path, it.new_path)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.0))
+                                                                .flex_shrink_0()
+                                                                .when(it.cross_volume, |b| {
+                                                                    b.child(
+                                                                        div()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(Palette::warn_soft())
+                                                                            .text_color(Palette::warn())
+                                                                            .child("Cross-volume"),
+                                                                    )
+                                                                })
+                                                                .when(it.collision, |b| {
+                                                                    b.child(
+                                                                        div()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(Palette::danger_soft())
+                                                                            .text_color(Palette::danger())
+                                                                            .child("Collision"),
+                                                                    )
+                                                                })
+                                                                .when(!it.valid, |b| {
+                                                                    b.child(
+                                                                        div()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(Palette::danger_soft())
+                                                                            .text_color(Palette::danger())
+                                                                            .child("Invalid"),
+                                                                    )
+                                                                }),
+                                                        ),
+                                                )
+                                                .when_some(it.error.as_ref(), |b, err| {
+                                                    b.child(div().text_color(Palette::danger()).child(err.clone()))
+                                                })
+                                        })),
+                                ),
                         )
                     }),
             )
@@ -738,20 +1102,68 @@ impl MediaShackApp {
                                 )
                                 .child(modal_btn(
                                     "fg-purge-bio",
-                                    "Purge Biometrics",
+                                    "Purge Biometrics…",
                                     false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        match this.backend.faces_purge_all_biometrics() {
-                                            Ok(n) => {
-                                                this.set_status(format!("Purged {n} biometric face record(s) and crops."));
-                                                this.refresh_organize_overview(&q_purge);
-                                            }
-                                            Err(e) => this.set_error(e),
-                                        }
+                                    cx.listener(|this, _, _, cx| {
+                                        this.organize_ui.confirm_purge_biometrics = true;
                                         cx.notify();
                                     }),
                                 )),
                         )
+                        .when(self.organize_ui.confirm_purge_biometrics, |d| {
+                            let qp = q_purge.clone();
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .p(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(Palette::danger_soft())
+                                    .border_1()
+                                    .border_color(Palette::danger())
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::danger())
+                                            .child("Permanently purge all face groups, embeddings, and crops?"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(6.0))
+                                            .child(modal_btn(
+                                                "fg-purge-confirm",
+                                                "Confirm Purge",
+                                                true,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.organize_ui.confirm_purge_biometrics = false;
+                                                    this.organize_ui.expanded_face_group_id = None;
+                                                    this.organize_ui.expanded_face_observations.clear();
+                                                    this.organize_ui.merge_face_source_id = None;
+                                                    match this.backend.faces_purge_all_biometrics() {
+                                                        Ok(n) => {
+                                                            this.set_status(format!("Purged {n} biometric face record(s) and crops."));
+                                                            this.refresh_organize_overview(&qp);
+                                                        }
+                                                        Err(e) => this.set_error(e),
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(modal_btn(
+                                                "fg-purge-cancel",
+                                                "Cancel",
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.organize_ui.confirm_purge_biometrics = false;
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            )
+                        })
                         .child(Input::new(&self.organize_ui.face_label_input).with_size(ComponentSize::XSmall))
                         .child(
                             div()
@@ -759,45 +1171,188 @@ impl MediaShackApp {
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
-                                .max_h(px(220.0))
+                                .max_h(px(260.0))
                                 .overflow_y_scroll()
                                 .children(ov.face_groups.iter().enumerate().map(|(i, fg)| {
                                     let gid = fg.group_id.clone();
+                                    let gid_obs = fg.group_id.clone();
+                                    let gid_merge = fg.group_id.clone();
                                     let q2 = q_f.clone();
+                                    let q_merge = q_f.clone();
+                                    let is_expanded = self.organize_ui.expanded_face_group_id.as_deref() == Some(fg.group_id.as_str());
+                                    let merge_src = self.organize_ui.merge_face_source_id.clone();
+                                    let is_merge_src = merge_src.as_deref() == Some(fg.group_id.as_str());
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .flex_col()
+                                        .gap(px(4.0))
                                         .px(px(8.0))
-                                        .py(px(4.0))
+                                        .py(px(5.0))
                                         .rounded(px(6.0))
                                         .bg(Palette::canvas())
                                         .text_xs()
                                         .child(
                                             div()
-                                                .text_color(Palette::text())
-                                                .child(format!(
-                                                    "{} ({} clips)",
-                                                    fg.label.clone().unwrap_or_else(|| format!("Person #{}", i + 1)),
-                                                    fg.matched_job_ids.len()
-                                                )),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .text_color(Palette::text())
+                                                        .child(format!(
+                                                            "{} ({} clips)",
+                                                            fg.label.clone().unwrap_or_else(|| format!("Person #{}", i + 1)),
+                                                            fg.matched_job_ids.len()
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(modal_btn(
+                                                            SharedString::from(format!("fg-obs-{i}")),
+                                                            if is_expanded { "Hide" } else { "Faces" },
+                                                            is_expanded,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if this.organize_ui.expanded_face_group_id.as_deref() == Some(gid_obs.as_str()) {
+                                                                    this.organize_ui.expanded_face_group_id = None;
+                                                                    this.organize_ui.expanded_face_observations.clear();
+                                                                } else {
+                                                                    this.organize_ui.expanded_face_group_id = Some(gid_obs.clone());
+                                                                    this.organize_ui.expanded_face_observations = this
+                                                                        .backend
+                                                                        .faces_list_observations(&gid_obs)
+                                                                        .unwrap_or_default();
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .child(modal_btn(
+                                                            SharedString::from(format!("fg-mrg-{i}")),
+                                                            if is_merge_src {
+                                                                "Cancel Merge"
+                                                            } else if merge_src.is_some() {
+                                                                "Merge Here"
+                                                            } else {
+                                                                "Merge"
+                                                            },
+                                                            is_merge_src,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                if let Some(src) = this.organize_ui.merge_face_source_id.clone() {
+                                                                    this.organize_ui.merge_face_source_id = None;
+                                                                    if src != gid_merge {
+                                                                        match this.backend.faces_merge_groups(&src, &gid_merge) {
+                                                                            Ok(()) => {
+                                                                                this.set_status("Merged face groups.");
+                                                                                this.refresh_organize_overview(&q_merge);
+                                                                            }
+                                                                            Err(e) => this.set_error(e),
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    this.organize_ui.merge_face_source_id = Some(gid_merge.clone());
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        ))
+                                                        .child(modal_btn(
+                                                            SharedString::from(format!("fg-lbl-{i}")),
+                                                            "Label",
+                                                            false,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                let lbl = this.organize_ui.face_label_input.read(cx).value().to_string();
+                                                                match this.backend.tab_label_face_and_tag(&q2, &gid, &lbl) {
+                                                                    Ok(n) => {
+                                                                        this.set_status(format!("Labeled face and tagged {n} clip(s)."));
+                                                                        this.refresh_organize_overview(&q2);
+                                                                    }
+                                                                    Err(e) => this.set_error(e),
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )),
+                                                ),
                                         )
-                                        .child(modal_btn(
-                                            SharedString::from(format!("fg-lbl-{i}")),
-                                            "Label",
-                                            false,
-                                            cx.listener(move |this, _, _, cx| {
-                                                let lbl = this.organize_ui.face_label_input.read(cx).value().to_string();
-                                                match this.backend.tab_label_face_and_tag(&q2, &gid, &lbl) {
-                                                    Ok(n) => {
-                                                        this.set_status(format!("Labeled face and tagged {n} clip(s)."));
-                                                        this.refresh_organize_overview(&q2);
-                                                    }
-                                                    Err(e) => this.set_error(e),
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
+                                        .when(is_expanded, |b| {
+                                            let q_obs = q_f.clone();
+                                            let gid_reload = fg.group_id.clone();
+                                            b.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(3.0))
+                                                    .pl(px(8.0))
+                                                    .children(self.organize_ui.expanded_face_observations.iter().enumerate().map(|(oi, obs)| {
+                                                        let oid_sp = obs.id.clone();
+                                                        let oid_ex = obs.id.clone();
+                                                        let q_sp = q_obs.clone();
+                                                        let q_ex = q_obs.clone();
+                                                        let gr_sp = gid_reload.clone();
+                                                        let gr_ex = gid_reload.clone();
+                                                        let crop_ok = obs.crop_path.as_ref().map(std::path::PathBuf::from).filter(|p| p.is_file());
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(5.0))
+                                                            .px(px(6.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(Palette::surface_elevated())
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.0))
+                                                                    .min_w_0()
+                                                                    .when_some(crop_ok, |d2, cp| {
+                                                                        d2.child(img(cp).w(px(24.0)).h(px(24.0)).rounded(px(4.0)).object_fit(ObjectFit::Cover))
+                                                                    })
+                                                                    .child(div().text_color(Palette::muted()).truncate().child(format!("{} @ {:.1}s", obs.path, obs.timestamp_secs))),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .gap(px(4.0))
+                                                                    .flex_shrink_0()
+                                                                    .child(modal_btn(
+                                                                        SharedString::from(format!("fg-sp-{i}-{oi}")),
+                                                                        "Split",
+                                                                        false,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            match this.backend.faces_split_observation(&oid_sp) {
+                                                                                Ok(_) => {
+                                                                                    this.set_status("Split face observation into new group.");
+                                                                                    this.organize_ui.expanded_face_observations = this.backend.faces_list_observations(&gr_sp).unwrap_or_default();
+                                                                                    this.refresh_organize_overview(&q_sp);
+                                                                                }
+                                                                                Err(e) => this.set_error(e),
+                                                                            }
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(modal_btn(
+                                                                        SharedString::from(format!("fg-ex-{i}-{oi}")),
+                                                                        "Exclude",
+                                                                        false,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            match this.backend.faces_exclude_observation(&oid_ex) {
+                                                                                Ok(()) => {
+                                                                                    this.set_status("Excluded face observation.");
+                                                                                    this.organize_ui.expanded_face_observations = this.backend.faces_list_observations(&gr_ex).unwrap_or_default();
+                                                                                    this.refresh_organize_overview(&q_ex);
+                                                                                }
+                                                                                Err(e) => this.set_error(e),
+                                                                            }
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )),
+                                                            )
+                                                    })),
+                                            )
+                                        })
                                 })),
                         )
                         .into_any_element(),

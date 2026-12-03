@@ -150,7 +150,10 @@ impl MediaShackApp {
                 label: "Toggle Application Settings".to_string(),
                 category: "System",
                 shortcut: "",
-                run: |app, _w, cx| app.toggle_settings_tab(cx),
+                run: |app, _w, cx| {
+                    app.settings_open = !app.settings_open;
+                    cx.notify();
+                },
             },
             PaletteAction {
                 id: "cmd-start-all-ready",
@@ -894,15 +897,27 @@ impl MediaShackApp {
         let ids_rep = self.batch_resolve_job_ids.clone();
         let ids_rev = self.batch_resolve_job_ids.clone();
         let ids_tr = self.batch_resolve_job_ids.clone();
+        let ids_tr_perm = self.batch_resolve_job_ids.clone();
+        let candidates = &self.batch_resolve_candidates;
+        let eligible_count = candidates.iter().filter(|c| c.eligible).count();
+        let reclaim_bytes: u64 = candidates
+            .iter()
+            .filter(|c| c.eligible)
+            .map(|c| c.input_bytes)
+            .sum();
+        let any_trash_unsupported = candidates.iter().any(|c| c.eligible && !c.trash_supported);
 
         modal_backdrop(
             "batch-res-backdrop",
             cx.listener(|this, _, _, cx| {
                 this.batch_resolve_open = false;
+                this.batch_resolve_confirm_perm_delete = false;
+                this.batch_resolve_gen = this.batch_resolve_gen.wrapping_add(1);
                 cx.notify();
             }),
             div()
-                .w(px(480.0))
+                .w(px(560.0))
+                .max_h(px(620.0))
                 .p(px(18.0))
                 .flex()
                 .flex_col()
@@ -920,6 +935,204 @@ impl MediaShackApp {
                         .text_color(Palette::text())
                         .child(format!("Review & Resolve Outputs ({count} selected)")),
                 )
+                .when(self.batch_resolve_loading, |d| {
+                    d.child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child("Loading cleanup eligibility & volume trash support…"),
+                    )
+                })
+                .when_some(self.batch_resolve_error.as_ref(), |d, err| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::danger_soft())
+                            .border_1()
+                            .border_color(Palette::danger())
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_color(Palette::danger())
+                                    .child(format!("Failed to load cleanup candidates: {err}")),
+                            )
+                            .child(modal_btn(
+                                "br-retry-cands",
+                                "Retry",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_batch_resolve_candidates(cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                })
+                .when(!self.batch_resolve_loading && self.batch_resolve_error.is_none() && !candidates.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(if any_trash_unsupported {
+                                Palette::warn()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(format!(
+                                        "Original Cleanup Candidates: {eligible_count} / {} eligible · Reclaim {}",
+                                        candidates.len(),
+                                        super::app_shell::format_bytes_pub(reclaim_bytes)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("br-cleanup-list")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .max_h(px(160.0))
+                                    .overflow_y_scroll()
+                                    .children(candidates.iter().enumerate().map(|(i, c)| {
+                                        let saved = c.input_bytes.saturating_sub(c.output_bytes);
+                                        div()
+                                            .id(SharedString::from(format!("br-cand-{i}")))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(Palette::canvas())
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_color(Palette::text())
+                                                            .truncate()
+                                                            .child(c.source_path.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_color(if c.eligible {
+                                                                if c.trash_supported {
+                                                                    Palette::ok()
+                                                                } else {
+                                                                    Palette::warn()
+                                                                }
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .child(if !c.eligible {
+                                                                "Ineligible".to_string()
+                                                            } else if !c.trash_supported {
+                                                                format!(
+                                                                    "No OS Trash · −{}",
+                                                                    super::app_shell::format_bytes_pub(saved)
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "Eligible · −{}",
+                                                                    super::app_shell::format_bytes_pub(saved)
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .when_some(c.ineligibility_reason.as_ref(), |b, reason| {
+                                                b.child(div().text_color(Palette::muted()).child(reason.clone()))
+                                            })
+                                            .when_some(c.trash_note.as_ref().filter(|_| !c.trash_supported), |b, note| {
+                                                b.child(div().text_color(Palette::warn()).child(note.clone()))
+                                            })
+                                    })),
+                            ),
+                    )
+                })
+                .when(self.batch_resolve_confirm_perm_delete, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::danger_soft())
+                            .border_1()
+                            .border_color(Palette::danger())
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::danger())
+                                    .child("OS Trash Unsupported on One or More Volumes"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .child("Confirming will permanently delete originals where OS Trash is unavailable. Declining keeps all originals untouched."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(modal_btn(
+                                        "br-perm-confirm",
+                                        "Permanently Delete Originals",
+                                        true,
+                                        cx.listener(move |this, _, _, cx| {
+                                            match this.backend.trash_selected_originals(&ids_tr_perm, true) {
+                                                Ok(res) => {
+                                                    let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
+                                                    this.batch_resolve_confirm_perm_delete = false;
+                                                    this.batch_resolve_open = false;
+                                                    this.set_status(format!(
+                                                        "Cleaned {ok} / {} original(s) (permanent delete approved).",
+                                                        res.len()
+                                                    ));
+                                                    this.reload_meta_only(cx);
+                                                }
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(modal_btn(
+                                        "br-perm-decline",
+                                        "Keep All Originals",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.batch_resolve_confirm_perm_delete = false;
+                                            this.set_status("Kept all originals untouched.");
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -976,6 +1189,11 @@ impl MediaShackApp {
                             "Trash Completed Originals",
                             false,
                             cx.listener(move |this, _, _, cx| {
+                                if any_trash_unsupported {
+                                    this.batch_resolve_confirm_perm_delete = true;
+                                    cx.notify();
+                                    return;
+                                }
                                 match this.backend.trash_selected_originals(&ids_tr, false) {
                                     Ok(res) => {
                                         let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
@@ -1016,6 +1234,7 @@ impl MediaShackApp {
                             false,
                             cx.listener(|this, _, _, cx| {
                                 this.batch_resolve_open = false;
+                                this.batch_resolve_confirm_perm_delete = false;
                                 cx.notify();
                             }),
                         )),

@@ -10,7 +10,13 @@ set -euo pipefail
 #   ./scripts/bundle-libmpv-macos.sh "path/to/Media Shack.app/Contents/Frameworks"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-DEST_DIR="${1:-$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv}"
+RAW_DEST="${1:-$ROOT_DIR/crates/media-shack-gpui/vendor/libmpv}"
+RAW_DEST="${RAW_DEST%/}"
+if [[ "$RAW_DEST" == *.app ]]; then
+  DEST_DIR="$RAW_DEST/Contents/Frameworks"
+else
+  DEST_DIR="$RAW_DEST"
+fi
 
 SRC_LIB=""
 for candidate in \
@@ -60,7 +66,7 @@ copy_recursive() {
     if [[ "$dep" == @* ]]; then
       local dep_base
       dep_base="$(basename "$dep")"
-      for search_dir in "$(dirname "$real_src")" "/opt/homebrew/lib" "/usr/local/lib"; do
+      for search_dir in "$(dirname "$real_src")" "$(dirname "$src")" "/opt/homebrew/lib" "/usr/local/lib" /opt/homebrew/opt/*/lib /usr/local/opt/*/lib; do
         if [[ -f "$search_dir/$dep_base" ]]; then
           resolved="$search_dir/$dep_base"
           break
@@ -76,6 +82,11 @@ copy_recursive() {
 }
 
 copy_recursive "$SRC_LIB"
+
+if [[ ! -f "$DEST_DIR/libmpv.2.dylib" ]]; then
+  echo "Error: expected $DEST_DIR/libmpv.2.dylib after copy." >&2
+  exit 1
+fi
 
 # Rewrite install_name and all non-system dependency paths to @loader_path/<base>
 for dylib in "$DEST_DIR"/*.dylib; do

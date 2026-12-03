@@ -3,7 +3,7 @@ use crate::runner::PreviewPacketBuffer;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ pub struct PreviewManager {
     pub latest_live_jpeg: Arc<Mutex<Option<(u64, f64, Vec<u8>)>>>,
     pub latest_live_orig_jpeg: Arc<Mutex<Option<(u64, f64, Vec<u8>)>>>,
     pub live_stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub live_session_id: Arc<AtomicU64>,
     pub live_media_time: Arc<Mutex<f64>>,
     pub live_seek_target: Arc<Mutex<Option<f64>>>,
     pub active_packet_buffer: Arc<Mutex<Option<(String, PreviewPacketBuffer)>>>,
@@ -34,6 +35,7 @@ impl PreviewManager {
             latest_live_jpeg: Arc::new(Mutex::new(None)),
             latest_live_orig_jpeg: Arc::new(Mutex::new(None)),
             live_stop_flag: Arc::new(Mutex::new(None)),
+            live_session_id: Arc::new(AtomicU64::new(0)),
             live_media_time: Arc::new(Mutex::new(0.0)),
             live_seek_target: Arc::new(Mutex::new(None)),
             active_packet_buffer: Arc::new(Mutex::new(None)),
@@ -428,8 +430,13 @@ impl PreviewManager {
         Ok(out.stdout)
     }
 
+    pub fn current_live_session_id(&self) -> u64 {
+        self.live_session_id.load(Ordering::SeqCst)
+    }
+
     pub fn start_live_preview(&self, ffmpeg_path: PathBuf, job_id: String, current_media_time: f64) {
         self.stop_live_preview();
+        let _session_id = self.live_session_id.fetch_add(1, Ordering::SeqCst) + 1;
 
         let stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut sf) = self.live_stop_flag.lock() {
@@ -638,7 +645,18 @@ impl PreviewManager {
         Ok(self.get_live_comparison_bundle(include_delta, delta_gain))
     }
 
+    /// Stop the active live preview only if `session_id` still owns the current session.
+    /// Returns `true` if the session was stopped, `false` if a newer session has superseded it.
+    pub fn stop_live_preview_if_session(&self, session_id: u64) -> bool {
+        if session_id == 0 || self.live_session_id.load(Ordering::SeqCst) != session_id {
+            return false;
+        }
+        self.stop_live_preview();
+        true
+    }
+
     pub fn stop_live_preview(&self) {
+        self.live_session_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut sf) = self.live_stop_flag.lock() {
             if let Some(flag) = sf.take() {
                 flag.store(true, Ordering::Relaxed);
@@ -983,4 +1001,657 @@ pub fn compute_frame_delta_jpeg(
     };
 
     Ok((out_buf, mae_pct, psnr_db))
+}
+
+// ============================================================================
+// Consolidated Smart Video Poster & Thumbnail Selection (Tauri + GPUI + Catalog)
+// ============================================================================
+
+pub const POSTER_CACHE_VERSION: &str = "poster_480w_v2";
+pub const POSTER_PREEMPTED_ERR: &str = "__POSTER_PREEMPTED__";
+
+#[derive(Debug, Clone, Copy)]
+pub struct FrameQualityScore {
+    pub mean_luma: f64,
+    pub std_luma: f64,
+    pub edge_energy: f64,
+    pub is_usable: bool,
+    pub composite: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedPosterInfo {
+    pub abs_path: PathBuf,
+    pub rel_path: String,
+    pub cache_key: String,
+    pub size_bytes: u64,
+    pub cached: bool,
+}
+
+pub fn is_image_source_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "heic" | "heif")
+    )
+}
+
+/// Scores a candidate thumbnail frame on brightness, contrast (std-dev), and edge energy
+/// using a compact 64x36 grayscale downscale (<0.2 ms per frame).
+pub fn score_thumbnail_image(img: &image::DynamicImage) -> FrameQualityScore {
+    use image::imageops::FilterType;
+    const W: u32 = 64;
+    const H: u32 = 36;
+    let gray = img.resize_exact(W, H, FilterType::Triangle).to_luma8();
+    let raw = gray.as_raw();
+    let n = raw.len().max(1) as f64;
+
+    let mean_luma: f64 = raw.iter().map(|&b| b as f64).sum::<f64>() / n;
+    let var_luma: f64 = raw
+        .iter()
+        .map(|&b| {
+            let d = b as f64 - mean_luma;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let std_luma = var_luma.sqrt();
+
+    let mut edge_sum = 0.0f64;
+    let mut edge_cnt = 0usize;
+    let w = W as usize;
+    let h = H as usize;
+    for y in 0..(h - 1) {
+        let row = y * w;
+        let next_row = (y + 1) * w;
+        for x in 0..(w - 1) {
+            let p = raw[row + x] as f64;
+            let dx = (raw[row + x + 1] as f64 - p).abs();
+            let dy = (raw[next_row + x] as f64 - p).abs();
+            edge_sum += dx + dy;
+            edge_cnt += 1;
+        }
+    }
+    let edge_energy = if edge_cnt > 0 {
+        edge_sum / (edge_cnt as f64)
+    } else {
+        0.0
+    };
+
+    let is_usable = (26.0..=238.0).contains(&mean_luma) && std_luma >= 16.0;
+    let exposure_weight = if (40.0..=215.0).contains(&mean_luma) {
+        1.0
+    } else if mean_luma < 40.0 {
+        (mean_luma / 40.0).clamp(0.05, 1.0)
+    } else {
+        ((255.0 - mean_luma) / 40.0).clamp(0.05, 1.0)
+    };
+    let raw_score = (std_luma * 1.4 + edge_energy * 2.2) * exposure_weight;
+    let composite = if is_usable {
+        1000.0 + raw_score
+    } else {
+        raw_score
+    };
+
+    FrameQualityScore {
+        mean_luma,
+        std_luma,
+        edge_energy,
+        is_usable,
+        composite,
+    }
+}
+
+pub fn score_image_file(path: &Path) -> Option<FrameQualityScore> {
+    let img = image::open(path).ok()?;
+    Some(score_thumbnail_image(&img))
+}
+
+/// Returns up to 5 seek timestamps (seconds) spread across the video to avoid black intros,
+/// fade-ins, and end credits.
+pub fn poster_candidate_timestamps(duration_secs: Option<f64>) -> Vec<f64> {
+    match duration_secs {
+        Some(d) if d.is_finite() && d > 2.0 => {
+            let max_ts = (d - 0.15).max(0.0);
+            let mut out = Vec::with_capacity(5);
+            for frac in [0.15, 0.30, 0.50, 0.70, 0.08] {
+                let ts = (d * frac).clamp(0.0, max_ts);
+                if !out.iter().any(|&prev: &f64| (prev - ts).abs() < 0.25) {
+                    out.push(ts);
+                }
+            }
+            if out.is_empty() {
+                out.push(0.0);
+            }
+            out
+        }
+        Some(d) if d.is_finite() && d > 0.2 => {
+            let max_ts = (d - 0.05).max(0.0);
+            vec![
+                (d * 0.50).clamp(0.0, max_ts),
+                (d * 0.25).clamp(0.0, max_ts),
+                (d * 0.75).clamp(0.0, max_ts),
+                0.0,
+            ]
+        }
+        _ => vec![3.0, 8.0, 15.0, 1.0, 0.0],
+    }
+}
+
+pub fn poster_cache_target(
+    preview_dir: &Path,
+    source_path: &Path,
+) -> Result<(PathBuf, PathBuf, String, String), String> {
+    let meta = std::fs::metadata(source_path)
+        .map_err(|e| format!("Cannot read source metadata: {e}"))?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let src_str = source_path.to_string_lossy();
+    let len_str = meta.len().to_string();
+    let mtime_str = mtime_secs.to_string();
+    let hash = crate::cache::cache_key_hex(&[&src_str, &len_str, &mtime_str, POSTER_CACHE_VERSION]);
+    let cache_dir = preview_dir.join("posters");
+    let fname = format!("poster_{hash}.jpg");
+    let final_path = cache_dir.join(&fname);
+    let rel_path = format!("posters/{fname}");
+    Ok((cache_dir, final_path, rel_path, hash))
+}
+
+pub fn try_get_cached_poster_for_path(
+    preview_dir: &Path,
+    source_path: &Path,
+) -> Option<CachedPosterInfo> {
+    if !source_path.is_file() || is_image_source_path(source_path) {
+        return None;
+    }
+    let (_, final_path, rel_path, cache_key) = poster_cache_target(preview_dir, source_path).ok()?;
+    let existing = std::fs::metadata(&final_path).ok()?;
+    if existing.is_file() && existing.len() >= 256 {
+        return Some(CachedPosterInfo {
+            abs_path: final_path,
+            rel_path,
+            cache_key,
+            size_bytes: existing.len(),
+            cached: true,
+        });
+    }
+    None
+}
+
+pub fn prune_poster_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if name.ends_with(".tmp.jpg") {
+            if now
+                .duration_since(modified)
+                .map(|d| d.as_secs() > 300)
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name.ends_with(".jpg") {
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        files.push((path, len, modified));
+    }
+
+    if total <= max_total_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, m)| *m);
+    for (path, len, _) in files {
+        if total <= max_total_bytes {
+            break;
+        }
+        if path == keep_file {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn extract_poster_jpeg_ffmpeg(
+    ffmpeg_path: &Path,
+    source_path: &Path,
+    out_path: &Path,
+    seek_secs: f64,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    if should_cancel() {
+        return Err(POSTER_PREEMPTED_ERR.to_string());
+    }
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    if seek_secs > 0.05 {
+        args.push("-ss".into());
+        args.push(format!("{seek_secs:.2}"));
+    }
+    args.extend([
+        "-i".into(),
+        source_path.to_string_lossy().to_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        "scale='min(480,iw)':-2,format=yuvj420p".into(),
+        "-q:v".into(),
+        "5".into(),
+        out_path.to_string_lossy().to_string(),
+    ]);
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed launching FFmpeg for poster: {e}"))?;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if should_cancel() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(POSTER_PREEMPTED_ERR.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for FFmpeg poster: {e}"));
+            }
+        }
+    };
+
+    if !status.success() {
+        let mut stderr_buf = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut stderr_buf);
+        }
+        let tail = stderr_buf
+            .lines()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(if tail.is_empty() {
+            "FFmpeg poster extraction failed.".to_string()
+        } else {
+            tail
+        });
+    }
+    let len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    if len < 256 {
+        return Err("Extracted poster image was empty.".to_string());
+    }
+    Ok(())
+}
+
+/// Consolidated multi-point poster extractor shared by Tauri UI, GPUI, and Catalog.
+/// Seeks up to 5 keyframe timestamps, scores brightness/contrast/edge sharpness,
+/// rejects black/flat frames, and caches the winning `<=480px` JPEG under `preview_dir/posters`.
+pub fn ensure_smart_poster_cached(
+    ffmpeg_path: &Path,
+    preview_dir: &Path,
+    source_path: &Path,
+    duration_secs: Option<f64>,
+    prune_cache: bool,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<CachedPosterInfo, String> {
+    if !source_path.is_file() {
+        return Err("Source media file does not exist on disk.".to_string());
+    }
+    if is_image_source_path(source_path) {
+        return Err("Source file is already an image.".to_string());
+    }
+
+    let (cache_dir, final_path, rel_path, hash) = poster_cache_target(preview_dir, source_path)?;
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("Cannot create poster cache dir: {e}"))?;
+
+    if let Ok(existing) = std::fs::metadata(&final_path) {
+        if existing.is_file() && existing.len() >= 256 {
+            return Ok(CachedPosterInfo {
+                abs_path: final_path,
+                rel_path,
+                cache_key: hash,
+                size_bytes: existing.len(),
+                cached: true,
+            });
+        }
+    }
+
+    if should_cancel() {
+        return Err(POSTER_PREEMPTED_ERR.to_string());
+    }
+
+    let candidates = poster_candidate_timestamps(duration_secs);
+    let run_id = uuid::Uuid::new_v4();
+    let mut best: Option<(PathBuf, FrameQualityScore)> = None;
+    let mut last_err: Option<String> = None;
+
+    for (idx, ts) in candidates.iter().copied().enumerate() {
+        if should_cancel() {
+            if let Some((ref bp, _)) = best {
+                let _ = std::fs::remove_file(bp);
+            }
+            return Err(POSTER_PREEMPTED_ERR.to_string());
+        }
+        let cand_path = cache_dir.join(format!("poster_{hash}_{run_id}_c{idx}.tmp.jpg"));
+        match extract_poster_jpeg_ffmpeg(ffmpeg_path, source_path, &cand_path, ts, should_cancel) {
+            Ok(()) => {
+                let score = score_image_file(&cand_path).unwrap_or(FrameQualityScore {
+                    mean_luma: 0.0,
+                    std_luma: 0.0,
+                    edge_energy: 0.0,
+                    is_usable: false,
+                    composite: 0.0,
+                });
+                let is_better = best
+                    .as_ref()
+                    .map(|(_, prev)| score.composite > prev.composite)
+                    .unwrap_or(true);
+                if is_better {
+                    if let Some((old_p, _)) = best.replace((cand_path, score)) {
+                        let _ = std::fs::remove_file(old_p);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&cand_path);
+                }
+                // Fast-path exit when the first frame is clearly bright, high-contrast, and sharp.
+                if score.is_usable
+                    && (38.0..=220.0).contains(&score.mean_luma)
+                    && score.std_luma >= 28.0
+                    && score.edge_energy >= 9.0
+                {
+                    break;
+                }
+            }
+            Err(err) if err == POSTER_PREEMPTED_ERR => {
+                let _ = std::fs::remove_file(&cand_path);
+                if let Some((ref bp, _)) = best {
+                    let _ = std::fs::remove_file(bp);
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&cand_path);
+                last_err = Some(err);
+            }
+        }
+    }
+
+    // Final fallback at 0.0s if all seeked timestamps failed (e.g., broken index / ultra-short clip)
+    if best.is_none() {
+        let fallback_path = cache_dir.join(format!("poster_{hash}_{run_id}_fb.tmp.jpg"));
+        match extract_poster_jpeg_ffmpeg(ffmpeg_path, source_path, &fallback_path, 0.0, should_cancel) {
+            Ok(()) => {
+                let score = score_image_file(&fallback_path).unwrap_or(FrameQualityScore {
+                    mean_luma: 0.0,
+                    std_luma: 0.0,
+                    edge_energy: 0.0,
+                    is_usable: false,
+                    composite: 0.0,
+                });
+                best = Some((fallback_path, score));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&fallback_path);
+                return Err(last_err.unwrap_or(err));
+            }
+        }
+    }
+
+    let (best_path, _) = best.ok_or_else(|| {
+        last_err.unwrap_or_else(|| "Failed to extract a video poster frame.".to_string())
+    })?;
+    let size_bytes = publish_poster_from_temp_file(&best_path, &final_path, prune_cache)?;
+
+    Ok(CachedPosterInfo {
+        abs_path: final_path,
+        rel_path,
+        cache_key: hash,
+        size_bytes,
+        cached: false,
+    })
+}
+
+/// Validate a completed poster temp file (size >= 256 bytes and decodable image), atomically
+/// rename it into `final_path`, and optionally prune the poster cache directory.
+/// Shared publication path for both `preview::ensure_smart_poster_cached` and `analysis::extract_sampled_frames`.
+pub fn publish_poster_from_temp_file(
+    temp_path: &Path,
+    final_path: &Path,
+    prune_cache: bool,
+) -> Result<u64, String> {
+    let size_bytes = std::fs::metadata(temp_path).map(|m| m.len()).unwrap_or(0);
+    if size_bytes < 256 {
+        let _ = std::fs::remove_file(temp_path);
+        return Err(format!("Poster temp file too small ({size_bytes} bytes)"));
+    }
+    if let Err(e) = image::open(temp_path) {
+        let _ = std::fs::remove_file(temp_path);
+        return Err(format!("Poster temp file failed image validation: {e}"));
+    }
+    if let Some(parent) = final_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let final_size = match std::fs::rename(temp_path, final_path) {
+        Ok(()) => size_bytes,
+        Err(e) => {
+            // On Windows, renaming onto an existing file returns AlreadyExists/PermissionDenied;
+            // if a concurrent writer already published a valid poster at the same content-addressed key,
+            // keep the published file and remove our temp file.
+            let existing_size = std::fs::metadata(final_path).map(|m| m.len()).unwrap_or(0);
+            let _ = std::fs::remove_file(temp_path);
+            if existing_size >= 256 && image::open(final_path).is_ok() {
+                existing_size
+            } else {
+                return Err(format!("Failed finalizing poster image: {e}"));
+            }
+        }
+    };
+    if prune_cache {
+        if let Some(cache_dir) = final_path.parent() {
+            prune_poster_cache(cache_dir, final_path, 150 * 1024 * 1024);
+        }
+    }
+    Ok(final_size)
+}
+
+/// Encode a `DynamicImage` into a unique temp file inside the poster cache directory, validate it,
+/// and atomically publish it to the canonical poster cache path for `source_path`.
+pub fn publish_poster_image(
+    preview_dir: &Path,
+    source_path: &Path,
+    img: &image::DynamicImage,
+    prune_cache: bool,
+) -> Result<CachedPosterInfo, String> {
+    let (cache_dir, final_path, rel_path, hash) = poster_cache_target(preview_dir, source_path)?;
+    if final_path.is_file() {
+        if let Ok(meta) = std::fs::metadata(&final_path) {
+            if meta.len() >= 256 {
+                return Ok(CachedPosterInfo {
+                    abs_path: final_path,
+                    rel_path,
+                    cache_key: hash,
+                    size_bytes: meta.len(),
+                    cached: true,
+                });
+            }
+        }
+    }
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("Failed creating poster cache dir: {e}"))?;
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let temp_path = cache_dir.join(format!("poster_{hash}_{run_id}.tmp.jpg"));
+    let poster_img = img.thumbnail(480, 480);
+    if let Err(e) = poster_img.save(&temp_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("Failed writing poster temp file: {e}"));
+    }
+    let size_bytes = publish_poster_from_temp_file(&temp_path, &final_path, prune_cache)?;
+    Ok(CachedPosterInfo {
+        abs_path: final_path,
+        rel_path,
+        cache_key: hash,
+        size_bytes,
+        cached: false,
+    })
+}
+
+#[cfg(test)]
+mod poster_tests {
+    use super::*;
+    use image::{DynamicImage, Rgb, RgbImage};
+
+    #[test]
+    fn scorer_rejects_black_and_flat_frames_and_prefers_detailed_frame() {
+        let black = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 36, Rgb([2, 2, 2])));
+        let flat_gray = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 36, Rgb([128, 128, 128])));
+        let mut detailed_buf = RgbImage::new(64, 36);
+        for (x, y, px) in detailed_buf.enumerate_pixels_mut() {
+            let v = if (x / 4 + y / 4) % 2 == 0 { 210 } else { 45 };
+            *px = Rgb([v, v, v]);
+        }
+        let detailed = DynamicImage::ImageRgb8(detailed_buf);
+
+        let s_black = score_thumbnail_image(&black);
+        let s_flat = score_thumbnail_image(&flat_gray);
+        let s_detail = score_thumbnail_image(&detailed);
+
+        assert!(!s_black.is_usable);
+        assert!(!s_flat.is_usable);
+        assert!(s_detail.is_usable);
+        assert!(s_detail.composite > s_flat.composite);
+        assert!(s_detail.composite > s_black.composite);
+    }
+
+    #[test]
+    fn candidate_timestamps_avoid_zero_for_normal_and_unknown_durations() {
+        let normal = poster_candidate_timestamps(Some(100.0));
+        assert_eq!(normal.len(), 5);
+        assert!((normal[0] - 15.0).abs() < 0.01);
+        assert!(normal.iter().all(|&t| t >= 5.0 && t <= 75.0));
+
+        let unknown = poster_candidate_timestamps(None);
+        assert_eq!(unknown, vec![3.0, 8.0, 15.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn publish_poster_image_writes_atomically_and_produces_decodable_jpeg() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("clip.mp4");
+        std::fs::write(&src, b"dummy video content").expect("write source");
+
+        let mut buf = RgbImage::new(128, 72);
+        for (x, y, px) in buf.enumerate_pixels_mut() {
+            *px = Rgb([(x * 2) as u8, (y * 3) as u8, ((x + y) % 255) as u8]);
+        }
+        let img = DynamicImage::ImageRgb8(buf);
+
+        let info = publish_poster_image(dir.path(), &src, &img, false).expect("publish poster");
+        assert!(!info.cached);
+        assert!(info.abs_path.is_file());
+        assert!(info.size_bytes >= 256);
+        assert!(image::open(&info.abs_path).is_ok());
+
+        // Ensure no stray temp files remain in the posters directory.
+        let posters_dir = info.abs_path.parent().expect("posters dir");
+        let tmp_count = std::fs::read_dir(posters_dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        // Second call returns cached: true without rewriting.
+        let cached = publish_poster_image(dir.path(), &src, &img, false).expect("cached poster");
+        assert!(cached.cached);
+        assert_eq!(cached.abs_path, info.abs_path);
+    }
+
+    #[test]
+    fn publish_poster_from_temp_file_rejects_corrupt_or_tiny_file_without_publishing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let final_path = dir.path().join("posters").join("poster_test.jpg");
+
+        // Too small (< 256 bytes)
+        let tiny_tmp = dir.path().join("tiny.tmp.jpg");
+        std::fs::write(&tiny_tmp, b"short").expect("write tiny");
+        assert!(publish_poster_from_temp_file(&tiny_tmp, &final_path, false).is_err());
+        assert!(!tiny_tmp.exists());
+        assert!(!final_path.exists());
+
+        // >= 256 bytes but corrupt / undecodable JPEG
+        let corrupt_tmp = dir.path().join("corrupt.tmp.jpg");
+        std::fs::write(&corrupt_tmp, vec![0xABu8; 512]).expect("write corrupt");
+        assert!(publish_poster_from_temp_file(&corrupt_tmp, &final_path, false).is_err());
+        assert!(!corrupt_tmp.exists());
+        assert!(!final_path.exists());
+    }
+
+    #[test]
+    fn live_preview_session_ownership_prevents_stale_stop_from_killing_active_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pm = PreviewManager::new(dir.path());
+        pm.start_live_preview(PathBuf::from("ffmpeg"), "job-1".to_string(), 1.0);
+        let first_session = pm.current_live_session_id();
+        assert!(first_session > 0);
+
+        // Start a second session (simulating reopen or replacement).
+        pm.start_live_preview(PathBuf::from("ffmpeg"), "job-1".to_string(), 2.0);
+        let second_session = pm.current_live_session_id();
+        assert!(second_session > first_session);
+
+        // Stale caller trying to stop first_session must NOT stop second_session.
+        assert!(!pm.stop_live_preview_if_session(first_session));
+        assert!(pm.live_info.lock().unwrap().is_some());
+
+        // Active owner stopping second_session succeeds.
+        assert!(pm.stop_live_preview_if_session(second_session));
+        assert!(pm.live_info.lock().unwrap().is_none());
+    }
 }

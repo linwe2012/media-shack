@@ -88,13 +88,10 @@ jobs:
       - name: Install pinned Cargo Tauri CLI (2.12.6)
         run: cargo binstall tauri-cli --version 2.12.6 --no-confirm
 
-      - name: Install FFmpeg & libmpv (macOS)
+      - name: Install FFmpeg (macOS)
         if: runner.os == 'macOS'
         run: |
           brew install ffmpeg
-          if [ "${{ matrix.build_gpui }}" = "true" ]; then
-            brew install mpv
-          fi
           mkdir -p src-tauri/binaries
           if [ "${{ matrix.rust_target }}" = "aarch64-apple-darwin" ]; then MR_ARCH="arm64"; else MR_ARCH="amd64"; fi
           curl -fsSL -o /tmp/ffmpeg.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${MR_ARCH}/snapshot/ffmpeg.zip"
@@ -105,6 +102,36 @@ jobs:
           cp /tmp/ffbin/ffmpeg "src-tauri/binaries/ffmpeg-${{ matrix.rust_target }}"
           cp /tmp/ffbin/ffprobe "src-tauri/binaries/ffprobe-${{ matrix.rust_target }}"
           chmod +x "src-tauri/binaries/ffmpeg-${{ matrix.rust_target }}" "src-tauri/binaries/ffprobe-${{ matrix.rust_target }}"
+
+      - name: Install libmpv (macOS GPUI)
+        if: matrix.build_gpui && runner.os == 'macOS'
+        run: brew install mpv
+
+      - name: Download libmpv (Windows GPUI)
+        if: matrix.build_gpui && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ 'User-Agent' = 'media-shack-ci' }
+          if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-(?!v3).*\.7z$' } | Select-Object -First 1
+          }
+          if (-not $asset) { throw "Could not find mpv-dev-x86_64 .7z asset in latest shinchiro/mpv-winbuild-cmake release" }
+          $archive = "$env:RUNNER_TEMP\mpv-dev.7z"
+          Write-Host "Downloading $($asset.name) from $($asset.browser_download_url)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          $outDir = "$env:RUNNER_TEMP\libmpv"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & 7z e $archive "-o$outDir" libmpv-2.dll -y
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$outDir\libmpv-2.dll")) {
+            throw "Failed to extract libmpv-2.dll from $($asset.name)"
+          }
+          Write-Host "Extracted libmpv-2.dll ($([math]::Round((Get-Item "$outDir\libmpv-2.dll").Length / 1MB, 1)) MB)"
 
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
@@ -214,13 +241,9 @@ jobs:
           if [ -f "src-tauri/icons/icon.icns" ]; then
             cp "src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
           fi
-          if [ -x "scripts/bundle-libmpv-macos.sh" ]; then
-            ./scripts/bundle-libmpv-macos.sh "$APP_DIR/Contents/Frameworks"
-          fi
-          if [ ! -f "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" ]; then
-            echo "ERROR: libmpv.2.dylib was not bundled into $APP_DIR/Contents/Frameworks" >&2
-            exit 1
-          fi
+          chmod +x scripts/bundle-libmpv-macos.sh
+          ./scripts/bundle-libmpv-macos.sh "$APP_DIR/Contents/Frameworks"
+          test -f "$APP_DIR/Contents/Frameworks/libmpv.2.dylib"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -251,8 +274,6 @@ jobs:
 
       - name: Build and package GPUI app (Windows x64)
         if: matrix.build_gpui && runner.os == 'Windows'
-        env:
-          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -273,30 +294,19 @@ jobs:
           }
           Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
           Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
+          Copy-Item "$env:RUNNER_TEMP/libmpv/libmpv-2.dll" "$stage/libmpv-2.dll" -Force
+          if (-not (Test-Path "$stage/libmpv-2.dll")) { throw "libmpv-2.dll missing from GPUI Windows stage" }
           if (Test-Path "workers/ml_worker.py") {
             Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
           }
-
-          $mpvHeaders = @{ "User-Agent" = "media-shack-ci" }
-          if ($env:GH_TOKEN) { $mpvHeaders["Authorization"] = "Bearer $env:GH_TOKEN" }
-          $mpvRel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $mpvHeaders
-          $mpvAsset = $mpvRel.assets | Where-Object { $_.name -like "mpv-dev-x86_64-*.7z" -and $_.name -notlike "*v3*" } | Select-Object -First 1
-          if (-not $mpvAsset) { throw "Could not find mpv-dev-x86_64 release asset for libmpv-2.dll" }
-          $mpvZip = "$env:RUNNER_TEMP\mpv-dev.7z"
-          $mpvExt = "$env:RUNNER_TEMP\mpv-dev-ext"
-          if (Test-Path $mpvExt) { Remove-Item $mpvExt -Recurse -Force }
-          Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvZip
-          & 7z e $mpvZip "-o$mpvExt" "*libmpv-2.dll" -r -y | Out-Null
-          $dll = Get-ChildItem -Path $mpvExt -Filter "libmpv-2.dll" -Recurse | Select-Object -First 1
-          if (-not $dll) { throw "libmpv-2.dll not found inside $($mpvAsset.name)" }
-          Copy-Item $dll.FullName "$stage/libmpv-2.dll" -Force
 
           Set-Content -Path "$stage/GPUI_README.txt" -Value @"
           Media Shack GPUI (Alpha v$ver - Windows x64)
           =============================================
 
           - Executable: media-shack-gpui.exe
-          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe, libmpv-2.dll
+          - Bundled Libraries: libmpv-2.dll
+          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe
           "@ -Encoding UTF8
 
           $outDir = "$relDir/bundle/gpui"
