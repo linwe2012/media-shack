@@ -2,7 +2,7 @@
   import { flushSync, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { showToast } from './chrome/chrome.svelte';
-  import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
+  import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode } from './encode-queue-types';
 
   type Props = EncodeQueueSurfaceState & {
     onAction: (id: string, action: string) => void;
@@ -52,6 +52,9 @@
   let rowsById = untrack(() => new Map(rows.map((row) => [row.id, row])));
   let selectedId = initialRows.find((row) => row.selected)?.id ?? null;
   let compact = $state(untrack(() => props.compact));
+  let viewMode = $state<EncodeViewMode>(untrack(() => props.viewMode ?? 'list'));
+  let showPreviewCol = $state(untrack(() => props.showPreviewCol ?? true));
+  let metricBarMode = $state<MetricBarMode>(untrack(() => props.metricBarMode ?? 'size'));
   let sortColumn = $state(untrack(() => props.sortColumn));
   let sortDirection = $state(untrack(() => props.sortDirection));
   let activeFilters = $state(untrack(() => props.activeFilters));
@@ -62,7 +65,10 @@
   let virtualBottomPx = $state(untrack(() => props.virtualBottomPx ?? 0));
   let openMenuRowId = $state<string | null>(null);
   const openLogRowIds = new SvelteSet<string>();
-  let masterInput: HTMLInputElement;
+  let masterInput: HTMLInputElement | undefined = $state();
+  let tableElement: HTMLTableElement | undefined = $state();
+
+  let colSpan = $derived((compact ? 10 : 9) + (showPreviewCol ? 1 : 0));
 
   function toggleLogRow(id: string) {
     if (openLogRowIds.has(id)) openLogRowIds.delete(id);
@@ -78,7 +84,15 @@
       () => showToast('Failed to copy log', 'warn'),
     );
   }
-  let tableElement: HTMLTableElement;
+
+  function onThumbError(event: Event) {
+    (event.currentTarget as HTMLImageElement).classList.add('is-empty');
+  }
+
+  function onThumbLoad(event: Event) {
+    (event.currentTarget as HTMLImageElement).classList.remove('is-empty');
+  }
+
   let rowGroups = $derived.by(() => {
     const groups: QueueRowState[][] = [];
     for (let index = 0; index < rows.length; index += 200) groups.push(rows.slice(index, index + 200));
@@ -95,6 +109,9 @@
 
   function updateHeader(next: EncodeQueueSurfaceState) {
     compact = next.compact;
+    viewMode = next.viewMode ?? 'list';
+    showPreviewCol = next.showPreviewCol ?? true;
+    metricBarMode = next.metricBarMode ?? 'size';
     sortColumn = next.sortColumn;
     sortDirection = next.sortDirection;
     activeFilters = next.activeFilters;
@@ -156,7 +173,6 @@
   export function getTable(): HTMLTableElement | null {
     return tableElement || null;
   }
-
 
   export function updateMasterSelection(all: boolean, some: boolean): void {
     flushSync(() => {
@@ -221,6 +237,103 @@
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
+{#if viewMode === 'gallery'}
+  <div class="tc-gallery-wrap">
+    <div class="tc-gallery-head">
+      <label class="inline-row" style="gap:6px;cursor:pointer;font-size:12px;">
+        <input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} />
+        <span class="muted">Select all visible</span>
+      </label>
+    </div>
+    <div class="tc-gallery-grid">
+      {#each rows as state (state.id)}
+        {@const row = state.data}
+        {@const progress = row.progress}
+        {#if state.visible}
+          {#if row.placeholder}
+            <div class="tc-gallery-card tc-gallery-skeleton" aria-hidden="true">
+              <div class="tc-gallery-thumb"><span class="ms-skel-bar" style="width:100%;height:100%;"></span></div>
+              <div class="tc-gallery-body">
+                <span class="ms-skel-bar" style="width:70%;height:12px;"></span>
+                <span class="ms-skel-bar" style="width:45%;height:10px;margin-top:6px;"></span>
+              </div>
+            </div>
+          {:else}
+            {@const badgeLabel = row.selectionBadge ? (state.checked ? 'Selected' : 'Ready') : row.status}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <article
+              class="tc-gallery-card"
+              class:selected={state.selected}
+              class:tc-unchecked={row.selectable && !state.checked}
+              data-job-id={row.id}
+              onclick={(event) => {
+                const target = event.target as Element | null;
+                if (target?.closest('button, input, label')) return;
+                props.onSelect(row.id);
+              }}
+              onkeydown={(event) => {
+                if (event.key === 'Enter') props.onSelect(row.id);
+              }}
+            >
+              <div class="tc-gallery-thumb">
+                <div class="tc-thumb-placeholder" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                </div>
+                {#if row.posterUrl}
+                  <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                {/if}
+                <label class="tc-card-chk" title={row.selectable ? `Select ${row.name}` : 'Already queued'}>
+                  <input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} onchange={(event) => props.onToggleSelection(row.id, event.currentTarget.checked)} />
+                </label>
+                <span class="badge tc-card-status"
+                  class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
+                  class:badge-ok={row.statusClass === 'ok'}
+                  class:badge-warn={row.statusClass === 'warn'}
+                  class:badge-err={row.statusClass === 'err'}
+                  title={badgeLabel}
+                >{badgeLabel}</span>
+                <div class="tc-gallery-thumb-meta">
+                  <span class="tc-thumb-pill" class:is-warn={row.modernCodec}>{row.codec}</span>
+                  {#if row.resolution && row.resolution !== '—'}<span class="tc-thumb-pill">{row.resolution}</span>{/if}
+                  {#if row.duration && row.duration !== '—'}<span class="tc-thumb-pill tc-thumb-pill-right">{row.duration}</span>{/if}
+                </div>
+              </div>
+              <div class="tc-gallery-body">
+                <div class="tc-gallery-title truncate" title={row.sourcePath}>{row.name}</div>
+                <div class="tc-gallery-sub tabular-nums">
+                  <strong>{row.size}</strong>
+                  <span>·</span>
+                  <span>{row.bitrate}</span>
+                  {#if row.shared}<span class="badge badge-warn" style="margin-left:auto;">{row.shared}</span>{/if}
+                </div>
+                {#if progress}
+                  <div class="tabular-nums" style="margin-top:4px;">
+                    <div style="font-size:10.5px;font-weight:600;color:var(--accent-text);" class="truncate">{progress.summary}</div>
+                    <div class="progress-track" style="height:4px;margin-top:2px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div>
+                  </div>
+                {/if}
+                <div class="tc-gallery-actions">
+                  {#each row.actions as action (action.id)}
+                    <button type="button" class={action.className} title={action.title} aria-label={action.title} onclick={() => props.onAction(row.id, action.id)}>
+                      {#if action.id === 'reveal-source'}
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                      {:else}{action.label}{/if}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+              {#if metricBarMode !== 'off'}
+                <div class="tc-card-metric-wrap" title={row.metricLabel}>
+                  <div class="tc-card-metric-fill" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`}></div>
+                </div>
+              {/if}
+            </article>
+          {/if}
+        {/if}
+      {/each}
+    </div>
+  </div>
+{:else}
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact} class:tc-virtual-table={virtualTotalPx > 0}>
   <thead>
     <tr>
@@ -228,6 +341,9 @@
         if (event.target instanceof Element && event.target.closest('input')) return;
         if (masterInput && !masterInput.disabled) props.onToggleAll(!masterInput.checked);
       }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+      {#if showPreviewCol}
+        <th class="col-preview" style="width:84px;">Preview</th>
+      {/if}
       {#each columns.filter(([key]) => compact || key !== 'target') as [key, label] (key)}
         <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} aria-sort={sortColumn === key ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
           <span class="col-th-inner">
@@ -245,7 +361,7 @@
     </tr>
   </thead>
   {#if virtualTopPx > 0}
-    <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualTopPx}px`}><td colspan={compact ? 10 : 9}></td></tr></tbody>
+    <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualTopPx}px`}><td colspan={colSpan}></td></tr></tbody>
   {/if}
   {#each rowGroups as group, groupIndex (groupIndex)}
     <tbody class:tc-compact-group={compact} style={virtualTotalPx === 0 && compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined}>
@@ -255,6 +371,7 @@
       {#if row.placeholder}
       <tr class="tc-row tc-placeholder-row" class:tc-compact-row={compact} aria-hidden="true">
         <td class="col-chk"><span class="ms-skel-box"></span></td>
+        {#if showPreviewCol}<td data-col="preview" class="col-preview"><span class="ms-skel-bar" style="width:68px;height:38px;border-radius:5px;display:block;"></span></td>{/if}
         <td data-col="file" class="min-w-0">
           <div class="inline-row" style="gap:8px;min-width:0;">
             <span class="muted tabular-nums" style="font-size:11px;min-width:44px;">{row.name}</span>
@@ -276,6 +393,18 @@
       {:else}
       <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id} data-job-id={row.id}>
         <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
+        {#if showPreviewCol}
+          <td data-col="preview" class="col-preview">
+            <div class="tc-thumb">
+              <div class="tc-thumb-placeholder" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+              </div>
+              {#if row.posterUrl}
+                <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+              {/if}
+            </div>
+          </td>
+        {/if}
         <td data-col="file" class="min-w-0" class:tc-compact-file={compact}>
           {#if compact}
             <button type="button" class="job-chevron" class:open={row.expanded} aria-expanded={row.expanded} title="Toggle stream tracks" aria-label={row.expanded ? 'Hide stream tracks' : 'Show stream tracks'} data-row-action="details">
@@ -285,6 +414,11 @@
               <span class="job-name truncate" title={row.sourcePath}>{row.name}</span>
               <small class="tc-compact-path mono muted truncate" title={row.relativePath}>{row.relativePath}</small>
               {#if row.shared}<span class="tc-compact-shared badge badge-warn">{row.shared}</span>{/if}
+              {#if metricBarMode !== 'off'}
+                <div class="tc-row-metric-wrap" title={row.metricLabel}>
+                  <div class="tc-row-metric-fill" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`}></div>
+                </div>
+              {/if}
             </div>
           {:else}
           <div class="inline-row" style="gap:6px;min-width:0;">
@@ -304,6 +438,11 @@
                 {#if row.shared}<span class="badge badge-warn" style="flex-shrink:0;">{row.shared}</span>{/if}
               </div>
               <div class="mono muted truncate" class:tc-compact-path={compact} style="font-size:10.5px;" title={row.relativePath}>{row.relativePath}</div>
+              {#if metricBarMode !== 'off'}
+                <div class="tc-row-metric-wrap" title={row.metricLabel}>
+                  <div class="tc-row-metric-fill" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`}></div>
+                </div>
+              {/if}
             </div>
           </div>
           {/if}
@@ -370,7 +509,7 @@
       </tr>
       {#if row.error}
       {@const logOpen = openLogRowIds.has(row.id)}
-      <tr class="tc-subrow tc-compact-error" data-detail-job-id={row.id} hidden={!state.visible}><td colspan={compact ? 10 : 9}>
+      <tr class="tc-subrow tc-compact-error" data-detail-job-id={row.id} hidden={!state.visible}><td colspan={colSpan}>
           <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span class="tc-compact-error-message" style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span>
             <div class="inline-row tc-compact-error-actions" style="gap:6px;">
               {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
@@ -398,7 +537,7 @@
         </td></tr>
       {/if}
       {#if row.details}
-      <tr class="tc-subrow tc-compact-detail" hidden={!state.visible}><td colspan={compact ? 10 : 9}>
+      <tr class="tc-subrow tc-compact-detail" hidden={!state.visible}><td colspan={colSpan}>
           <div>{row.details.summary}</div>
           <table class="media-tracks-table"><thead><tr><th>#</th><th>Type</th><th>Codec</th><th>Lang</th><th>Specs</th></tr></thead><tbody>
             {#each row.details.tracks as track (`${track.index}-${track.type}`)}<tr><td>#{track.index}</td><td>{track.type}</td><td>{track.codec}</td><td>{track.language}</td><td>{track.specs}</td></tr>{/each}
@@ -410,6 +549,7 @@
     </tbody>
   {/each}
   {#if virtualBottomPx > 0}
-    <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualBottomPx}px`}><td colspan={compact ? 10 : 9}></td></tr></tbody>
+    <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualBottomPx}px`}><td colspan={colSpan}></td></tr></tbody>
   {/if}
 </table>
+{/if}

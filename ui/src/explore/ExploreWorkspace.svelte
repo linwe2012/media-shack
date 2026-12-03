@@ -3,7 +3,7 @@
   import type { JobDecision } from '../app-domain';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import { formatBytes, formatDuration } from '../format-media';
-  import type { ExploreFilter } from './explore-types';
+  import type { ExploreFilter, ExploreMetricBar } from './explore-types';
 
   const view = $derived(chromeState.explore);
   let chart = $state<HTMLElement>();
@@ -46,6 +46,16 @@
       showToast(String(error), 'warn');
     }
   }
+
+  function onThumbError(event: Event) {
+    const img = event.currentTarget as HTMLImageElement;
+    img.classList.add('is-empty');
+  }
+
+  function onThumbLoad(event: Event) {
+    const img = event.currentTarget as HTMLImageElement;
+    img.classList.remove('is-empty');
+  }
 </script>
 
 <section id="mode-view-explore" class="mode-view hidden" aria-label="Explore Resources">
@@ -70,8 +80,22 @@
         </button>
         <div class="btn-segmented-group" role="group" aria-label="Explore display mode">
           <button type="button" data-exp-view="list" class="btn btn-sm" class:btn-primary={view.display === 'list'} class:btn-secondary={view.display !== 'list'} onclick={() => view?.changeDisplay('list')}>List</button>
+          <button type="button" data-exp-view="gallery" class="btn btn-sm" class:btn-primary={view.display === 'gallery'} class:btn-secondary={view.display !== 'gallery'} onclick={() => view?.changeDisplay('gallery')}>Gallery</button>
           <button type="button" data-exp-view="stats" class="btn btn-sm" class:btn-primary={view.display === 'stats'} class:btn-secondary={view.display !== 'stats'} onclick={() => view?.changeDisplay('stats')}>Stats &amp; Graphs</button>
         </div>
+        <label class="inline-row muted" style:font-size="12px">
+          <span>Bar:</span>
+          <select id="sel-explore-metric-bar" class="compact-sel" value={view.metricBar} onchange={(event) => {
+            const v = event.currentTarget.value;
+            const next: ExploreMetricBar = v === 'bitrate' || v === 'duration' || v === 'off' ? v : 'size';
+            view?.changeMetricBar(next);
+          }}>
+            <option value="size">Size</option>
+            <option value="bitrate">Bitrate</option>
+            <option value="duration">Duration</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
         <label class="inline-row muted" style:font-size="12px">
           <span>Sort:</span>
           <select id="sel-explore-sort" class="compact-sel" value={view.sort} onchange={(event) => {
@@ -86,6 +110,52 @@
 
     {#if view.display === 'stats'}
       <div id="explore-rows-list" class="sidebar-panel-stack" bind:this={chart}></div>
+    {:else if view.display === 'gallery'}
+      <div id="explore-rows-list" class="exp-gallery-grid">
+        {#each view.rows as row (row.id)}
+          {@const decision = decisions[row.decision]}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <article class={`exp-gallery-card ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
+            onkeydown={(event) => { if (event.key === 'Enter') selectOutsideControls(event, row.id); }}>
+            <div class="tc-gallery-thumb">
+              <div class="tc-thumb-placeholder" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+              </div>
+              {#if row.posterUrl}
+                <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+              {/if}
+              <button type="button" class="tc-card-rm-btn" data-rm={row.id} title="Remove from tab" onclick={() => handle(() => view?.detach(row.id))}>×</button>
+              <div class="tc-gallery-thumb-meta">
+                <span class="tc-thumb-pill">{row.codec}</span>
+                {#if row.resolution && row.resolution !== '—'}<span class="tc-thumb-pill">{row.resolution}</span>{/if}
+                {#if row.duration > 0}<span class="tc-thumb-pill tc-thumb-pill-right">{formatDuration(row.duration)}</span>{/if}
+              </div>
+            </div>
+            <div class="tc-gallery-body">
+              <div class="tc-gallery-title truncate" title={row.source}>{row.name}</div>
+              <div class="tc-gallery-sub tabular-nums">
+                <strong>{formatBytes(row.bytes)}</strong>
+                <span>·</span>
+                <span>{row.bitrate > 0 ? `${row.bitrate} Mbps` : '—'}</span>
+                {#if row.decision !== 'unreviewed'}
+                  <span class={`badge ${decision.badge}`} style="margin-left:auto;">{decision.label}</span>
+                {/if}
+              </div>
+              <div class="triage-group exp-gallery-triage">
+                {#each tags as tag (tag.id)}
+                  <button type="button" class={`triage-btn ${row.decision === tag.id ? tag.active : ''}`} data-tag={`${row.id}:${tag.id}`} aria-pressed={row.decision === tag.id}
+                    onclick={() => handle(() => view?.tag(row.id, row.decision === tag.id ? 'unreviewed' : tag.id))}>{tag.label}</button>
+                {/each}
+              </div>
+            </div>
+            {#if view.metricBar !== 'off'}
+              <div class="tc-card-metric-wrap" title={row.metricLabel}>
+                <div class="tc-card-metric-fill" class:is-bitrate={view.metricBar === 'bitrate'} class:is-duration={view.metricBar === 'duration'} style:width={`${row.metricPercent}%`}></div>
+              </div>
+            {/if}
+          </article>
+        {/each}
+      </div>
     {:else}
       <div id="explore-rows-list" class="sidebar-panel-stack">
         {#each view.rows as row (row.id)}
@@ -93,8 +163,18 @@
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions (the card selects a row; the tag actions keep native button semantics) -->
           <article class={`explore-row ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
             onkeydown={(event) => { if (event.key === 'Enter') selectOutsideControls(event, row.id); }}>
-            <div class="explore-size-fill" style:width={`${row.percent}%`}></div>
+            {#if view.metricBar !== 'off'}
+              <div class="explore-size-fill" class:is-bitrate={view.metricBar === 'bitrate'} class:is-duration={view.metricBar === 'duration'} style:width={`${row.metricPercent}%`}></div>
+            {/if}
             <div class="explore-row-inner">
+              <div class="exp-thumb">
+                <div class="tc-thumb-placeholder" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                </div>
+                {#if row.posterUrl}
+                  <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                {/if}
+              </div>
               <div class="min-w-0" style:flex="1">
                 <div class="inline-row" style="flex-wrap:wrap;gap:6px;">
                   <strong style:font-size="13px">{row.name}</strong>
@@ -107,7 +187,9 @@
               <div class="inline-row" style:gap="10px">
                 <div style:text-align="right" class="tabular-nums">
                   <div style="font-size:13px;font-weight:700;">{formatBytes(row.bytes)}</div>
-                  <div class="muted" style:font-size="10.5px">{row.percent}% of largest</div>
+                  {#if view.metricBar !== 'off'}
+                    <div class="muted" style:font-size="10.5px">{row.metricLabel}</div>
+                  {/if}
                 </div>
                 <div class="triage-group">
                   {#each tags as tag (tag.id)}

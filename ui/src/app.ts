@@ -996,7 +996,35 @@ export function startApp() {
     }
   }
   const encodeSubViewByTab = new Map<string, "list" | "stats" | "queue">();
-  let exploreViewMode: "list" | "stats" = "list";
+  let exploreViewMode: "list" | "gallery" | "stats" = localStorage.getItem("ms_explore_view_mode") === "gallery" ? "gallery" : "list";
+  let encodeViewMode: "list" | "gallery" = localStorage.getItem("ms_encode_view_mode") === "gallery" ? "gallery" : "list";
+  let showEncodePreviewCol: boolean = localStorage.getItem("ms_encode_preview_col") !== "0";
+  let metricBarMode: "size" | "bitrate" | "duration" | "off" = (() => {
+    const raw = localStorage.getItem("ms_metric_bar_mode");
+    return raw === "bitrate" || raw === "duration" || raw === "off" ? raw : "size";
+  })();
+  let posterRev = 0;
+  let encodeRowsViewMode: "list" | "gallery" | null = null;
+  let encodeRowsShowPreview: boolean | null = null;
+  function jobPosterUrl(jobId: string): string {
+    return `preview://localhost/poster/${encodeURIComponent(jobId)}?v=${posterRev}`;
+  }
+  function computeMetricBar(bytes: number, br: number, mbps: number, dur: number, maxBytes: number, maxBr: number, maxDur: number): { percent: number; label: string } {
+    if (metricBarMode === "off") return { percent: 0, label: "" };
+    if (metricBarMode === "bitrate") {
+      if (br <= 0 || maxBr <= 0) return { percent: 0, label: "Bitrate: —" };
+      const pct = Math.max(4, Math.min(100, Math.round((100 * br) / maxBr)));
+      return { percent: pct, label: `${mbps} Mbps (${pct}% of highest)` };
+    }
+    if (metricBarMode === "duration") {
+      if (dur <= 0 || maxDur <= 0) return { percent: 0, label: "Duration: —" };
+      const pct = Math.max(4, Math.min(100, Math.round((100 * dur) / maxDur)));
+      return { percent: pct, label: `${fmtDuration(dur)} (${pct}% of longest)` };
+    }
+    if (bytes <= 0 || maxBytes <= 0) return { percent: 0, label: "Size: —" };
+    const pct = Math.max(4, Math.min(100, Math.round((100 * bytes) / maxBytes)));
+    return { percent: pct, label: `${pct}% of largest` };
+  }
   let queuePageFilter: "all" | "active" | "completed" | "failed" = "all";
   let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null } | null = null;
   let queuePageRowsMountTarget: HTMLDivElement | null = null;
@@ -1004,7 +1032,7 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, file: 240, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 220, actions: 132 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 132 };
   const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
@@ -1026,7 +1054,7 @@ export function startApp() {
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
-  let encodeColWidths = loadColWidths("ms_encode_col_widths_v4", ENCODE_COL_DEFAULTS);
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v5", ENCODE_COL_DEFAULTS);
   let queueColWidths = loadColWidths("ms_queue_col_widths_v3", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
@@ -1992,7 +2020,12 @@ export function startApp() {
   }
 
   function triggerBackgroundPosterWarm(q: QueueTab | null, jobs: JobRecord[]) {
-    if (!settingsView.showInlinePreview) {
+    const needsPosters = settingsView.showInlinePreview
+      || showEncodePreviewCol
+      || encodeViewMode === "gallery"
+      || exploreViewMode === "gallery"
+      || (q != null && activeMode(q) === "explore");
+    if (!needsPosters) {
       lastWarmedPosterTabSig = "";
       return;
     }
@@ -2120,11 +2153,16 @@ export function startApp() {
     const repair: JobRecord[] = [];
     const visible: JobRecord[] = [];
     let maxBytes = 1;
+    let maxBr = 1;
+    let maxDur = 1;
     for (const job of jobs) {
       const decision = jobDecision(job);
       const category = decision === "compress_balanced" || decision === "compress_compact" ? "compress" : decision;
       counts[category]++;
-      maxBytes = Math.max(maxBytes, job.input_bytes);
+      maxBytes = Math.max(maxBytes, job.input_bytes || 0);
+      const vi = jobVideoInfo(job);
+      maxBr = Math.max(maxBr, vi.br || 0);
+      maxDur = Math.max(maxDur, vi.dur || 0);
       if (exploreFilterMode === "all" || category === exploreFilterMode) visible.push(job);
       if (category === "compress") compress.push(job);
       else if (category === "repair") repair.push(job);
@@ -2138,20 +2176,27 @@ export function startApp() {
       display: exploreViewMode,
       filter: exploreFilterMode,
       sort: sortMode === "bitrate" ? "bitrate" : "largest",
+      metricBar: metricBarMode,
       counts,
-      rows: exploreViewMode === "stats" ? [] : sorted.map(({ job, info }) => ({
-        id: job.id,
-        name: jobFileName(job),
-        source: job.source_rel_path,
-        decision: jobDecision(job),
-        codec: info.codec,
-        resolution: info.res,
-        bitrate: info.mbps,
-        duration: info.dur,
-        bytes: job.input_bytes,
-        percent: Math.max(4, Math.round(100 * job.input_bytes / maxBytes)),
-        selected: selectedJobId === job.id,
-      })),
+      rows: exploreViewMode === "stats" ? [] : sorted.map(({ job, info }) => {
+        const m = computeMetricBar(job.input_bytes || 0, info.br || 0, info.mbps || 0, info.dur || 0, maxBytes, maxBr, maxDur);
+        return {
+          id: job.id,
+          name: jobFileName(job),
+          source: job.source_rel_path,
+          posterUrl: jobPosterUrl(job.id),
+          decision: jobDecision(job),
+          codec: info.codec,
+          resolution: info.res,
+          bitrate: info.mbps,
+          duration: info.dur,
+          bytes: job.input_bytes,
+          percent: Math.max(4, Math.round(100 * job.input_bytes / maxBytes)),
+          metricPercent: m.percent,
+          metricLabel: m.label,
+          selected: selectedJobId === job.id,
+        };
+      }),
       select: (id) => {
         selectedJobId = id;
         sidebarMode = "job";
@@ -2166,6 +2211,9 @@ export function startApp() {
       changeDisplay: (display) => {
         saveCurrentSubtabScroll();
         exploreViewMode = display;
+        if (display === "list" || display === "gallery") {
+          try { localStorage.setItem("ms_explore_view_mode", display); } catch {}
+        }
         renderExploreView(q, jobs);
         restoreSubtabScrollIfChanged(q);
       },
@@ -2179,11 +2227,16 @@ export function startApp() {
         persistActiveTabFiltersIfChanged(q);
         renderExploreView(q, jobs);
       },
+      changeMetricBar: (metric) => {
+        metricBarMode = metric;
+        try { localStorage.setItem("ms_metric_bar_mode", metric); } catch {}
+        renderExploreView(q, jobs);
+      },
       renderStats: (container) => renderStatsGraphView(container, q, sorted.map(({ job }) => job), { mode: "explore", totalUnfiltered: jobs.length }),
       rescanning: rescanningQueues.has(q.id),
       rescan: () => rescanTabFolders(q),
     };
-    chromeState.forwardReady = exploreViewMode === "list" && (compress.length || repair.length) ? {
+    chromeState.forwardReady = exploreViewMode !== "stats" && (compress.length || repair.length) ? {
       compress: compress.length,
       repair: repair.length,
       compressBytes: compress.reduce((sum, job) => sum + job.input_bytes, 0),
@@ -2955,6 +3008,22 @@ export function startApp() {
     }
     const resetSortBtn = $("btn-reset-col-sort");
     if (resetSortBtn) resetSortBtn.classList.toggle("hidden", !encodeSort.col);
+    const listBtn = $("btn-enc-view-list");
+    const galBtn = $("btn-enc-view-gallery");
+    if (listBtn && galBtn) {
+      listBtn.classList.toggle("btn-primary", encodeViewMode === "list");
+      listBtn.classList.toggle("btn-secondary", encodeViewMode !== "list");
+      galBtn.classList.toggle("btn-primary", encodeViewMode === "gallery");
+      galBtn.classList.toggle("btn-secondary", encodeViewMode !== "gallery");
+    }
+    const prevBtn = $("btn-enc-toggle-preview");
+    if (prevBtn) {
+      prevBtn.classList.toggle("hidden", encodeViewMode !== "list");
+      prevBtn.classList.toggle("active", showEncodePreviewCol);
+      prevBtn.setAttribute("aria-pressed", String(showEncodePreviewCol));
+    }
+    const barSel = $<HTMLSelectElement>("sel-enc-metric-bar");
+    if (barSel && barSel.value !== metricBarMode) barSel.value = metricBarMode;
   }
 
   function renderFilterRulesDrawer(allJobs = activeQueueJobs(), matchedJobs = null) {
@@ -3872,6 +3941,7 @@ export function startApp() {
 
     const MIN_COL_WIDTHS: Record<string, number> = {
       chk: 36,
+      preview: 84,
       rank: 54,
       file: 160,
       video: 160,
@@ -3893,7 +3963,7 @@ export function startApp() {
       const raw: Record<string, number> = {};
       let totalRaw = 0;
       for (const k of colKeys) {
-        raw[k] = k === "chk" ? 36 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
+        raw[k] = k === "chk" ? 36 : k === "preview" ? 84 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
         totalRaw += raw[k];
       }
       if (avail <= 240) {
@@ -3907,7 +3977,7 @@ export function startApp() {
 
       // Keep compact metadata columns at their full default widths so Codec, Resolution,
       // Duration, Size, and Bitrate never truncate with ellipses; let File and Status flex.
-      const fixedKeys = new Set<string>(["chk", "codec", "res", "duration", "size", "bitrate", "actions"]);
+      const fixedKeys = new Set<string>(["chk", "preview", "codec", "res", "duration", "size", "bitrate", "actions"]);
       if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
       let fixedSum = 0;
       for (const k of fixedKeys) {
@@ -4709,6 +4779,9 @@ export function startApp() {
       name: `#${(idx + 1).toLocaleString()}`,
       sourcePath: "",
       relativePath: "Loading from cache…",
+      posterUrl: "",
+      metricPercent: 0,
+      metricLabel: "",
       shared: "",
       codec: "",
       modernCodec: false,
@@ -4955,8 +5028,18 @@ export function startApp() {
 
   function buildEncodeQueueRows(q: QueueTab, allJobs: JobRecord[], orderedJobs: JobRecord[], visibleIds: Set<string>, compact: boolean): EncodeQueueRow[] {
     const activeProgress = snapshot?.active_progress;
+    let maxBytes = 1;
+    let maxBr = 1;
+    let maxDur = 1;
+    for (const j of allJobs) {
+      maxBytes = Math.max(maxBytes, j.input_bytes || 0);
+      const vi = jobVideoInfo(j);
+      maxBr = Math.max(maxBr, vi.br || 0);
+      maxDur = Math.max(maxDur, vi.dur || 0);
+    }
     return orderedJobs.map((job) => {
       const info = jobVideoInfo(job);
+      const metric = computeMetricBar(job.input_bytes || 0, info.br || 0, info.mbps || 0, info.dur || 0, maxBytes, maxBr, maxDur);
       const progressEvent = activeProgress?.job_id === job.id ? activeProgress : null;
       const durationSecs = progressEvent?.duration_secs || 1;
       const percent = progressEvent ? Math.min(100, Math.max(0, (progressEvent.out_time_secs / durationSecs) * 100)) : 0;
@@ -5081,7 +5164,9 @@ export function startApp() {
 
       return {
         id: job.id, name: jobFileName(job), sourcePath: job.source_path,
-        relativePath: job.source_rel_path || job.source_path, shared: sharedQueueName(job) || "",
+        relativePath: job.source_rel_path || job.source_path,
+        posterUrl: jobPosterUrl(job.id), metricPercent: metric.percent, metricLabel: metric.label,
+        shared: sharedQueueName(job) || "",
         codec: info.codec, modernCodec: isModernCodec(info.codec), resolution: info.res,
         iconKind: ["encoding", "verifying", "publishing"].includes(job.status) ? "running" : job.status === "completed" ? "done" : ["failed", "needs_attention"].includes(job.status) ? "failed" : ["interrupted", "canceled"].includes(job.status) ? "paused" : "waiting",
         duration: info.dur > 0 ? fmtDuration(info.dur) : "—", size: fmtBytes(job.input_bytes),
@@ -5111,7 +5196,7 @@ export function startApp() {
       target: encodeFilters.target !== "all", status: encodeFilters.status !== "all",
     };
 
-    const sortKey = `${encodeSort.col || ""}:${encodeSort.dir}:${allJobs.length}`;
+    const sortKey = `${encodeSort.col || ""}:${encodeSort.dir}:${allJobs.length}:${encodeViewMode}:${showEncodePreviewCol}:${metricBarMode}:${posterRev}`;
     const cacheMatches = encodeRowsCache?.snapshotJobs === snapshot?.jobs && encodeRowsCache.queueId === q.id && encodeRowsCache.compact === compact && encodeRowsCache.sortKey === sortKey;
     let rows: EncodeQueueRow[];
     if (cacheMatches) {
@@ -5122,14 +5207,15 @@ export function startApp() {
       encodeRowsCache = { snapshotJobs: snapshot?.jobs || null, queueId: q.id, compact, sortKey, rows };
       encodeJobsById = new Map(allJobs.map((job) => [job.id, job]));
     }
-    const surfaceState = {
-      rows, compact, sortColumn: encodeSort.col, sortDirection: encodeSort.dir,
+    const surfaceState: EncodeQueueSurfaceState = {
+      rows, compact, viewMode: encodeViewMode, showPreviewCol: showEncodePreviewCol, metricBarMode,
+      sortColumn: encodeSort.col, sortDirection: encodeSort.dir,
       activeFilters, allChecked: selectableVisible.length > 0 && checkedVisible === selectableVisible.length,
       someChecked: checkedVisible > 0 && checkedVisible < selectableVisible.length,
       virtualTotalPx: 0,
       virtualOffsetPx: 0,
     };
-    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact) {
+    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol) {
       if (encodeRowsController) unmount(encodeRowsController);
       rowsEl.replaceChildren();
       encodeRowsController = mount(EncodeQueueRows, {
@@ -5205,9 +5291,14 @@ export function startApp() {
       });
       encodeRowsQueueId = q.id;
       encodeRowsCompact = compact;
+      encodeRowsViewMode = encodeViewMode;
+      encodeRowsShowPreview = showEncodePreviewCol;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      if (table && !compact) initResizableTable(table, ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"], encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v4", (next) => { encodeColWidths = next; });
+      const encCols = showEncodePreviewCol
+        ? ["chk", "preview", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"]
+        : ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"];
+      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v5", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
@@ -5227,9 +5318,12 @@ export function startApp() {
       file: false, codec: false, res: false, duration: false,
       size: false, bitrate: false, target: false, status: false,
     };
-    const surfaceState = {
+    const surfaceState: EncodeQueueSurfaceState = {
       rows: windowRows,
       compact: false,
+      viewMode: encodeViewMode,
+      showPreviewCol: showEncodePreviewCol,
+      metricBarMode,
       sortColumn: encodeSort.col,
       sortDirection: encodeSort.dir,
       activeFilters,
@@ -5239,7 +5333,7 @@ export function startApp() {
       virtualTopPx,
       virtualBottomPx,
     };
-    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false) {
+    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol) {
       renderEncodeRowsSurface(q, loadedJobs, loadedJobs, false);
     }
     encodeRowsController?.update(surfaceState);
@@ -7919,7 +8013,14 @@ export function startApp() {
       reveal: () => { void invoke("reveal_staged_file", { jobId: job.id }).catch((error) => showToast(String(error), "warn")); },
       chooseOutput: async () => {
         const picked = await dialog.save({ defaultPath: job.destination_path });
-        if (picked) await invoke("update_pending_job", { jobId: job.id, patch: { destination_path: picked } });
+        if (picked) {
+          await invoke("update_pending_job", { jobId: job.id, patch: { destination_path: picked } });
+          await refreshSnapshot();
+        }
+      },
+      updatePendingJob: async (patch) => {
+        await invoke("update_pending_job", { jobId: job.id, patch });
+        await refreshSnapshot();
       },
     };
   }
@@ -10371,6 +10472,37 @@ export function startApp() {
     syncEncodeFilterControls();
     if (!isHidden) renderFilterRulesDrawer(activeQueueJobs());
   });
+  const setEncodeViewMode = (mode: "list" | "gallery") => {
+    if (encodeViewMode === mode) return;
+    encodeViewMode = mode;
+    try { localStorage.setItem("ms_encode_view_mode", mode); } catch {}
+    encodeRowsCache = null;
+    const q = activeQueue();
+    if (q) {
+      triggerBackgroundPosterWarm(q, activeQueueJobs());
+      renderQueueList(q, activeQueueJobs());
+    }
+  };
+  $<HTMLButtonElement>("btn-enc-view-list")?.addEventListener("click", () => setEncodeViewMode("list"));
+  $<HTMLButtonElement>("btn-enc-view-gallery")?.addEventListener("click", () => setEncodeViewMode("gallery"));
+  $<HTMLButtonElement>("btn-enc-toggle-preview")?.addEventListener("click", () => {
+    showEncodePreviewCol = !showEncodePreviewCol;
+    try { localStorage.setItem("ms_encode_preview_col", showEncodePreviewCol ? "1" : "0"); } catch {}
+    encodeRowsCache = null;
+    const q = activeQueue();
+    if (q) {
+      triggerBackgroundPosterWarm(q, activeQueueJobs());
+      renderQueueList(q, activeQueueJobs());
+    }
+  });
+  $<HTMLSelectElement>("sel-enc-metric-bar")?.addEventListener("change", (e) => {
+    const v = (e.currentTarget as HTMLSelectElement).value;
+    metricBarMode = v === "bitrate" || v === "duration" || v === "off" ? v : "size";
+    try { localStorage.setItem("ms_metric_bar_mode", metricBarMode); } catch {}
+    encodeRowsCache = null;
+    const q = activeQueue();
+    if (q) renderQueueList(q, activeQueueJobs());
+  });
   document.addEventListener("click", (e) => {
     if (activeColPopover && !activeColPopover.contains(asElement(e.target)) && !asElement(e.target)?.closest("[data-col-flt]") && !asElement(e.target)?.closest("[data-edit-chip]")) {
       closeColFilterPopover();
@@ -10517,6 +10649,16 @@ export function startApp() {
     if (!p) return;
     activePosterWarm = p.active && p.done < p.total ? p : null;
     syncFooterTasks();
+    const q = activeQueue();
+    if (q && q.id === p.queue_id && (!p.active || p.done >= p.total || p.done % 8 === 0)) {
+      posterRev += 1;
+      encodeRowsCache = null;
+      if (activeMode(q) === "encode" && activeEncodeSubView(q) === "list") {
+        renderQueueList(q, activeQueueJobs());
+      } else if (activeMode(q) === "explore" && exploreViewMode !== "stats") {
+        renderExploreView(q, activeQueueJobs());
+      }
+    }
   });
   void invoke<{ is_dev_build: boolean; sandbox_enabled: boolean }>("get_dev_sandbox_state")
     .then((st) => {

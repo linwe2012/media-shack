@@ -1,8 +1,14 @@
+export type MetricBarMode = 'size' | 'bitrate' | 'duration' | 'off';
+export type EncodeViewMode = 'list' | 'gallery';
+
 export type EncodeQueueRow = {
   id: string;
   name: string;
   sourcePath: string;
   relativePath: string;
+  posterUrl?: string;
+  metricPercent: number;
+  metricLabel: string;
   shared: string;
   codec: string;
   modernCodec: boolean;
@@ -44,6 +50,9 @@ export type EncodeQueueRow = {
 export type EncodeQueueSurfaceState = {
   rows: EncodeQueueRow[];
   compact: boolean;
+  viewMode: EncodeViewMode;
+  showPreviewCol: boolean;
+  metricBarMode: MetricBarMode;
   sortColumn: string | null;
   sortDirection: 'asc' | 'desc';
   activeFilters: Record<string, boolean>;

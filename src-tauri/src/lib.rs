@@ -30,7 +30,14 @@ pub fn run() {
             let state = ctx.app_handle().state::<AppState>();
             let raw_path = req.uri().path().trim_start_matches('/');
             let decoded = percent_decode(raw_path);
-            let target_file: Option<PathBuf> = if let Some(job_id) = decoded.strip_prefix("job/") {
+            let target_file: Option<PathBuf> = if let Some(job_id) = decoded.strip_prefix("poster/") {
+                let jid = job_id.split('/').next().unwrap_or("");
+                commands::resolve_job_poster_path(
+                    &state.scheduler.db,
+                    &state.scheduler.previews.preview_dir,
+                    jid,
+                )
+            } else if let Some(job_id) = decoded.strip_prefix("job/") {
                 let jid = job_id.split('/').next().unwrap_or("");
                 state
                     .scheduler

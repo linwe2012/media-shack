@@ -5240,6 +5240,30 @@ fn try_get_cached_poster(preview_dir: &Path, job: &JobRecord) -> Option<InlinePr
     None
 }
 
+pub(crate) fn resolve_job_poster_path(
+    db: &crate::db::Database,
+    preview_dir: &Path,
+    job_id: &str,
+) -> Option<PathBuf> {
+    let job = db.get_job(job_id).ok().flatten()?;
+    if job.source_path.starts_with("mock://") {
+        return None;
+    }
+    let source_path = PathBuf::from(&job.source_path);
+    if !source_path.is_file() {
+        return None;
+    }
+    if is_image_source_path(&source_path) {
+        return Some(source_path);
+    }
+    let (_, final_path, _, _) = poster_cache_target(preview_dir, &source_path).ok()?;
+    let existing = std::fs::metadata(&final_path).ok()?;
+    if existing.is_file() && existing.len() >= 256 {
+        return Some(final_path);
+    }
+    None
+}
+
 fn extract_poster_jpeg_ffmpeg(
     ffmpeg_path: &Path,
     source_path: &Path,

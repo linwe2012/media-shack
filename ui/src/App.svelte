@@ -295,6 +295,20 @@
                 </div>
                 <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
                 <div class="enc-unified-right">
+                  <div class="btn-segmented-group" role="group" aria-label="Transcode display mode">
+                    <button id="btn-enc-view-list" type="button" class="btn btn-sm btn-primary" title="Table list view">List</button>
+                    <button id="btn-enc-view-gallery" type="button" class="btn btn-sm btn-secondary" title="Thumbnail gallery view">Gallery</button>
+                  </div>
+                  <button id="btn-enc-toggle-preview" type="button" class="btn btn-sm btn-secondary" aria-pressed="true" title="Toggle preview thumbnail column in list view">Preview</button>
+                  <label class="inline-row muted" style="font-size:11.5px;gap:4px;" title="Relative indicator bar shown below each video">
+                    <span>Bar:</span>
+                    <select id="sel-enc-metric-bar" class="compact-sel" aria-label="Metric indicator bar">
+                      <option value="size">Size</option>
+                      <option value="bitrate">Bitrate</option>
+                      <option value="duration">Duration</option>
+                      <option value="off">Off</option>
+                    </select>
+                  </label>
                   <span id="lbl-encode-sel-pill" class="counts-pill hidden">0 selected</span>
                   <div class="qp-row-menu-wrap enc-actions-menu-wrap">
                     <button

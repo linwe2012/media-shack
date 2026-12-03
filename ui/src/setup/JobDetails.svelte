@@ -16,6 +16,55 @@
   let posterLoading = $state(false);
   let posterError = $state<string | null>(null);
   let lastPreviewKey = $state<string | null>(null);
+  let editJobOpen = $state(false);
+  let editCodec = $state('hevc');
+  let editContainer = $state('mkv');
+  let editFamily = $state('archive');
+  let editCrf = $state(20);
+  let editDestPath = $state('');
+  let editSaving = $state(false);
+
+  function openJobEditor(targetJob: Record<string, any>) {
+    if (editJobOpen) {
+      editJobOpen = false;
+      return;
+    }
+    const r = targetJob.recipe || {};
+    editCodec = String(r.codec || 'hevc');
+    editContainer = String(r.container || 'mkv');
+    editFamily = String(r.family || 'archive');
+    editCrf = Number(r.crf ?? 20);
+    editDestPath = String(targetJob.destination_path || '');
+    editJobOpen = true;
+  }
+
+  async function saveJobEditor(targetJob: Record<string, any>) {
+    if (!detail) return;
+    editSaving = true;
+    try {
+      const nextRecipe = {
+        ...(targetJob.recipe || {}),
+        codec: editCodec,
+        container: editContainer,
+        family: editFamily,
+        crf: Number(editCrf),
+      };
+      const trimmedDest = editDestPath.trim();
+      const patch: { recipe: Record<string, any>; destination_path?: string } = {
+        recipe: nextRecipe,
+      };
+      if (trimmedDest && trimmedDest !== targetJob.destination_path) {
+        patch.destination_path = trimmedDest;
+      }
+      await detail.updatePendingJob(patch);
+      editJobOpen = false;
+      showToast('Updated pending job settings.', 'ok');
+    } catch (error) {
+      showToast(String(error), 'warn');
+    } finally {
+      editSaving = false;
+    }
+  }
 
   function togglePreviewVisibility() {
     window.dispatchEvent(new CustomEvent('ms-settings-show-inline-preview', { detail: { enabled: !showPreview } }));
@@ -178,12 +227,60 @@
 
     <div class="setup-card">
       <div class="setup-card-head">
-        <span class="setup-kicker">Planned Output Path</span>
+        <span class="setup-kicker">Planned Output &amp; Pending Job Overrides</span>
         {#if editable.includes(job.status)}
-          <button type="button" id="jd-dest" class="btn-link" onclick={() => detail?.chooseOutput().catch((error) => showToast(String(error), 'warn'))}>Change</button>
+          <div class="inline-row" style="gap:8px;">
+            <button type="button" id="jd-edit-job" class="btn-link" onclick={() => openJobEditor(job)}>
+              {editJobOpen ? 'Close Editor' : 'Edit Job…'}
+            </button>
+            <button type="button" id="jd-dest" class="btn-link" onclick={() => detail?.chooseOutput().catch((error) => showToast(String(error), 'warn'))}>Change Path</button>
+          </div>
         {/if}
       </div>
       <div class="mono muted" style="font-size:11px;word-break:break-all;">{job.destination_path}</div>
+      {#if editJobOpen && editable.includes(job.status)}
+        <div class="sidebar-panel-stack" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);gap:6px;">
+          <div class="inline-row" style="gap:6px;">
+            <label style="flex:1;font-size:11px;">
+              <span class="muted">Codec</span>
+              <select class="input" bind:value={editCodec}>
+                <option value="hevc">HEVC (H.265)</option>
+                <option value="av1">AV1</option>
+              </select>
+            </label>
+            <label style="flex:1;font-size:11px;">
+              <span class="muted">Container</span>
+              <select class="input" bind:value={editContainer}>
+                <option value="mkv">MKV</option>
+                <option value="mp4">MP4</option>
+              </select>
+            </label>
+          </div>
+          <div class="inline-row" style="gap:6px;">
+            <label style="flex:1;font-size:11px;">
+              <span class="muted">Mode</span>
+              <select class="input" bind:value={editFamily}>
+                <option value="archive">Archive (Re-encode)</option>
+                <option value="remux">Remux (Copy video)</option>
+              </select>
+            </label>
+            <label style="width:84px;font-size:11px;">
+              <span class="muted">CRF</span>
+              <input class="input" type="number" min="0" max="63" bind:value={editCrf} />
+            </label>
+          </div>
+          <label style="font-size:11px;">
+            <span class="muted">Destination Path</span>
+            <input class="input mono" type="text" bind:value={editDestPath} />
+          </label>
+          <div class="inline-row" style="gap:6px;justify-content:flex-end;">
+            <button type="button" class="btn btn-sm btn-secondary" onclick={() => { editJobOpen = false; }}>Cancel</button>
+            <button type="button" id="jd-edit-save" class="btn btn-sm btn-primary" disabled={editSaving} onclick={() => saveJobEditor(job)}>
+              {editSaving ? 'Saving…' : 'Apply Job Changes'}
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
 
     {#if job.plan}
