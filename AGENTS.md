@@ -1,5 +1,7 @@
 # Media Shack — Agent & Contributor Guidelines
 
+> **Start here to save tokens:** Read [`PROJECT_MAP.md`](./PROJECT_MAP.md) for a concise architecture and file/line index instead of scanning the codebase.
+>
 > **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
 ## Architecture & Platform Targets
