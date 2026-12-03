@@ -26,6 +26,147 @@ fn with_alpha(rgb24: u32, opacity: f32) -> Rgba {
     rgba(((rgb24 & 0x00FF_FFFF) << 8) | (a & 0xFF))
 }
 
+#[cfg(target_os = "macos")]
+mod macos_backdrop {
+    use super::{GLASS_CLEAR, MAT_LIQUID_GLASS};
+    use gpui_kit::Window;
+    use objc2::msg_send;
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSAutoresizingMaskOptions,
+        NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+        NSVisualEffectView, NSWindowOrderingMode,
+    };
+    use objc2_foundation::{MainThreadMarker, NSProcessInfo};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static BACKDROP_VIEWS: RefCell<HashMap<usize, Retained<NSView>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    pub fn apply(
+        window: &Window,
+        translucent: bool,
+        material: u8,
+        glass_style: u8,
+        is_light: bool,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return false;
+        };
+
+        // SAFETY: `appkit.ns_view` comes from GPUI's live `MacWindow` on the main thread.
+        let native_view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+
+        if let Some(ns_window) = native_view.window() {
+            let appearance_name = unsafe {
+                match (translucent, is_light) {
+                    (true, true) => NSAppearanceNameVibrantLight,
+                    (true, false) => NSAppearanceNameVibrantDark,
+                    (false, true) => NSAppearanceNameAqua,
+                    (false, false) => NSAppearanceNameDarkAqua,
+                }
+            };
+            if let Some(appearance) = NSAppearance::appearanceNamed(appearance_name) {
+                ns_window.setAppearance(Some(&appearance));
+            }
+        }
+
+        // `HasWindowHandle` on GPUI returns `GPUIView` (whose backing layer is `CAMetalLayer`).
+        // The backdrop MUST be added as a sibling on `contentView` (`native_view.superview`)
+        // positioned `Below` `native_view`, never as a subview of `GPUIView`.
+        let Some(content_view) = (unsafe { native_view.superview() }) else {
+            return false;
+        };
+        let content_key = Retained::as_ptr(&content_view) as usize;
+
+        BACKDROP_VIEWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(old) = map.remove(&content_key) {
+                old.removeFromSuperview();
+            }
+            map.retain(|_, v| v.window().is_some());
+        });
+
+        if !translucent {
+            return true;
+        }
+
+        let bounds = content_view.bounds();
+        let mask =
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+
+        let macos_major = NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion;
+        let backdrop_view: Retained<NSView> = if material == MAT_LIQUID_GLASS
+            && macos_major >= 26
+        {
+            if let Some(glass_cls) = AnyClass::get(c"NSGlassEffectView") {
+                unsafe {
+                    let allocated: Allocated<AnyObject> = msg_send![glass_cls, alloc];
+                    let glass_opt: Option<Retained<AnyObject>> =
+                        msg_send![allocated, initWithFrame: bounds];
+                    if let Some(glass_obj) = glass_opt {
+                        let style: isize = if glass_style == GLASS_CLEAR { 1 } else { 0 };
+                        let _: () = msg_send![&*glass_obj, setStyle: style];
+                        let view: Retained<NSView> = Retained::cast_unchecked(glass_obj);
+                        view.setAutoresizingMask(mask);
+                        view
+                    } else {
+                        create_visual_effect_view(mtm, bounds, mask)
+                    }
+                }
+            } else {
+                create_visual_effect_view(mtm, bounds, mask)
+            }
+        } else {
+            create_visual_effect_view(mtm, bounds, mask)
+        };
+
+        content_view.addSubview_positioned_relativeTo(
+            &backdrop_view,
+            NSWindowOrderingMode::Below,
+            Some(native_view),
+        );
+
+        BACKDROP_VIEWS.with(|cell| {
+            cell.borrow_mut().insert(content_key, backdrop_view);
+        });
+
+        true
+    }
+
+    fn create_visual_effect_view(
+        mtm: MainThreadMarker,
+        bounds: objc2_foundation::NSRect,
+        mask: NSAutoresizingMaskOptions,
+    ) -> Retained<NSView> {
+        // Keep `CAChameleonLayer` and default vibrancy saturation intact (unlike GPUI's
+        // `BlurredView`) so behind-window wallpaper/window light shines cleanly through glass UI.
+        let effect = NSVisualEffectView::initWithFrame(
+            mtm.alloc::<NSVisualEffectView>(),
+            bounds,
+        );
+        effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
+        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        effect.setState(NSVisualEffectState::Active);
+        effect.setAutoresizingMask(mask);
+        Retained::into_super(effect)
+    }
+}
+
 /// Live-switchable Media Shack palette (zero restart required).
 /// Supports Dark / Light / High Contrast, custom accents, and macOS Classic Blur / Liquid Glass translucency.
 pub struct Palette;
@@ -39,12 +180,31 @@ impl Palette {
         } else {
             Self::canvas().into()
         };
-        let theme = cx.global_mut::<Theme>();
-        theme.colors.background = root_bg;
-        theme.colors.slider_bar = accent;
-        theme.colors.slider_thumb = thumb;
-        theme.colors.primary = accent;
-        theme.colors.accent = accent;
+        // Must update BOTH `colors.background` and `tokens.background` via `Theme::update`,
+        // because `gpui_component::Root` paints `#root` using `cx.theme().tokens.background`
+        // (defaulting to opaque `#0a0a0a`), not `cx.theme().colors.background`.
+        Theme::update(cx, |theme| {
+            theme.colors.background = root_bg;
+            theme.tokens.background = root_bg.into();
+            theme.colors.slider_bar = accent;
+            theme.colors.slider_thumb = thumb;
+            theme.colors.primary = accent;
+            theme.colors.accent = accent;
+        });
+    }
+
+    pub fn desired_window_background() -> WindowBackgroundAppearance {
+        if !Self::is_translucent() {
+            return WindowBackgroundAppearance::Opaque;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            WindowBackgroundAppearance::Transparent
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            WindowBackgroundAppearance::Blurred
+        }
     }
 
     pub fn set_theme_mode(mode: &str, cx: Option<&mut App>) {
@@ -103,15 +263,26 @@ impl Palette {
     }
 
     pub fn apply_window_appearance(window: &mut Window, cx: &mut App) {
-        // Use GPUI's native WindowBackgroundAppearance::Blurred rather than adding an
-        // NSVisualEffectView/NSGlassEffectView subview onto GPUI's contentView (which would
-        // composite in front of GPUI's CAMetalLayer and hide the entire UI).
-        let appearance = if Self::is_translucent() {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
-        window.set_background_appearance(appearance);
+        let translucent = Self::is_translucent();
+        #[cfg(target_os = "macos")]
+        {
+            window.set_background_appearance(Self::desired_window_background());
+            let ok = macos_backdrop::apply(
+                window,
+                translucent,
+                WINDOW_MATERIAL.load(Ordering::Relaxed),
+                GLASS_STYLE.load(Ordering::Relaxed),
+                Self::is_light(),
+            );
+            if translucent && !ok {
+                window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = translucent;
+            window.set_background_appearance(Self::desired_window_background());
+        }
         Self::sync_gpui_theme(cx);
     }
 
@@ -141,25 +312,25 @@ impl Palette {
     }
 
     pub fn active_tab_bg() -> Rgba {
-        let base = match Self::mode() {
-            MODE_LIGHT => 0xFFFFFF,
-            MODE_HIGH_CONTRAST => 0x0C0C0E,
-            _ => 0x1E1E1E,
-        };
-        rgb(base)
+        Self::surface()
     }
 
     pub fn tab_strip() -> Rgba {
-        let base = match Self::mode() {
-            MODE_LIGHT => 0xE4E2DA,
-            MODE_HIGH_CONTRAST => 0x000000,
-            _ => 0x101010,
-        };
         let tb_pct = TITLEBAR_TRANSPARENCY.load(Ordering::Relaxed);
         if Self::is_translucent() && tb_pct > 0 {
+            let base = match Self::mode() {
+                MODE_LIGHT => 0xF5F5F7,
+                MODE_HIGH_CONTRAST => 0x000000,
+                _ => 0x1A1A1D,
+            };
             let t = tb_pct as f32 / 100.0;
             with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.0, 1.0))
         } else {
+            let base = match Self::mode() {
+                MODE_LIGHT => 0xE4E2DA,
+                MODE_HIGH_CONTRAST => 0x000000,
+                _ => 0x101010,
+            };
             rgb(base)
         }
     }
@@ -436,4 +607,65 @@ impl Palette {
 pub fn apply_warm_charcoal_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Palette::sync_gpui_theme(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_palette_defaults() {
+        Palette::set_theme_mode("dark", None);
+        Palette::set_accent_key("sage", None);
+        Palette::set_glass_style("regular");
+        Palette::set_window_material("opaque", 65, 25);
+    }
+
+    #[::core::prelude::v1::test]
+    fn titlebar_only_translucency_keeps_body_opaque_and_tab_strip_translucent() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_palette_defaults();
+
+        assert!(!Palette::is_translucent());
+        assert_eq!(
+            Palette::desired_window_background(),
+            WindowBackgroundAppearance::Opaque
+        );
+        assert!((Palette::tab_strip().a - 1.0).abs() < 1e-4);
+
+        Palette::set_window_material("blur", 65, 0);
+        assert!(Palette::is_translucent());
+        assert!((Palette::canvas().a - 1.0).abs() < 1e-4);
+        assert!((Palette::active_tab_bg().a - 1.0).abs() < 1e-4);
+        assert!(Palette::tab_strip().a < 0.4);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            Palette::desired_window_background(),
+            WindowBackgroundAppearance::Transparent
+        );
+
+        Palette::set_window_material("liquid_glass", 100, 0);
+        Palette::set_glass_style("clear");
+        assert!((Palette::tab_strip().a - 0.0).abs() < 1e-4);
+
+        Palette::set_window_material("blur", 65, 25);
+        assert!(Palette::surface().a < 1.0);
+        assert_eq!(Palette::active_tab_bg(), Palette::surface());
+
+        Palette::set_theme_mode("light", None);
+        assert!(Palette::is_light());
+        assert!(Palette::tab_strip().a < 0.4);
+
+        Palette::set_theme_mode("high-contrast", None);
+        assert!(!Palette::is_translucent());
+        assert!((Palette::tab_strip().a - 1.0).abs() < 1e-4);
+        assert_eq!(
+            Palette::desired_window_background(),
+            WindowBackgroundAppearance::Opaque
+        );
+
+        reset_palette_defaults();
+    }
 }

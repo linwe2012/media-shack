@@ -252,6 +252,7 @@ pub struct MediaShackApp {
     pub(super) job_edit_dest_input: Entity<InputState>,
     pub(super) job_edit_recipe: EncodeRecipe,
     pub(super) batch_resolve_open: bool,
+    #[allow(dead_code)]
     pub(super) batch_resolve_confirm_perm_delete: bool,
     pub(super) batch_resolve_job_ids: Vec<String>,
     pub(super) batch_resolve_dest_input: Entity<InputState>,
@@ -2405,6 +2406,9 @@ impl MediaShackApp {
             .pr(px(12.0))
             .pt(px(4.0))
             .bg(Palette::tab_strip())
+            .when(self.settings_open || self.library_view_active, |el| {
+                el.border_b_1().border_color(Palette::border())
+            })
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
                 if ev.click_count >= 2 {
@@ -2447,14 +2451,23 @@ impl MediaShackApp {
                             .min_w_0()
                             .overflow_x_scroll()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .children(queues.into_iter().map(|tab| {
+                            .children((0..queues.len()).map(|idx| {
+                        let tab = &queues[idx];
                         let is_active = tab.id == active_qid && !self.settings_open;
+                        let next_is_active = if idx + 1 < queues.len() {
+                            queues[idx + 1].id == active_qid && !self.settings_open
+                        } else if self.settings_tab_open {
+                            self.settings_open
+                        } else {
+                            false
+                        };
                         let count = summaries
                             .get(&tab.id)
                             .map(|s| s.total_count)
                             .unwrap_or(0);
                         let qid_select = tab.id.clone();
                         let qid_close = tab.id.clone();
+                        let tab_name = tab.name.clone();
                         let mode_icon = mode_icon_name(tab.tab_type);
                         let live_pct = self
                             .active_progress
@@ -2467,13 +2480,18 @@ impl MediaShackApp {
                             });
 
                         div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .child(
+                        div()
                             .id(SharedString::from(format!("tab-{}", tab.id)))
                             .flex()
                             .flex_shrink_0()
                             .items_center()
                             .gap(px(6.0))
-                            .h(px(34.0))
-                            .px(px(10.0))
+                            .h(px(36.0))
+                            .px(px(12.0))
                             .rounded_t(px(10.0))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -2481,6 +2499,12 @@ impl MediaShackApp {
                                 Palette::active_tab_bg()
                             } else {
                                 rgba(0x00000000)
+                            })
+                            .when(is_active && Palette::is_translucent(), |el| {
+                                el.border_t_1()
+                                    .border_l_1()
+                                    .border_r_1()
+                                    .border_color(Palette::border())
                             })
                             .text_color(if is_active {
                                 Palette::text()
@@ -2490,7 +2514,7 @@ impl MediaShackApp {
                             .when(!is_active, |el| {
                                 el.hover(|s| s.bg(Palette::tab_hover()).text_color(Palette::text()))
                             })
-                            .text_xs()
+                            .text_size(px(12.5))
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -2548,7 +2572,7 @@ impl MediaShackApp {
                                     Palette::muted()
                                 },
                             ))
-                            .child(tab.name.clone())
+                            .child(tab_name)
                             .child(
                                 div()
                                     .px(px(6.0))
@@ -2556,15 +2580,18 @@ impl MediaShackApp {
                                     .rounded_full()
                                     .bg(if live_pct.is_some() {
                                         Palette::accent_soft()
-                                    } else {
+                                    } else if is_active {
                                         Palette::surface_elevated()
+                                    } else {
+                                        rgba(0x00000000)
                                     })
                                     .text_color(if live_pct.is_some() {
                                         Palette::accent_text()
                                     } else {
                                         Palette::muted()
                                     })
-                                    .text_xs()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(match live_pct {
                                         Some(pct) => format!("{}%", pct.round() as u32),
                                         None => format_compact_count(count),
@@ -2607,18 +2634,33 @@ impl MediaShackApp {
                                         .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
                                 )
                             })
+                            )
+                            .when(!is_active && !next_is_active, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(1.0))
+                                        .h(px(18.0))
+                                        .bg(Palette::border()),
+                                )
+                            })
                     }))
                     .when(self.settings_tab_open, |el| {
                         let is_active = self.settings_open;
                         el.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .child(
                             div()
                                 .id("tab-settings")
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap(px(6.0))
-                                .h(px(34.0))
-                                .px(px(10.0))
+                                .h(px(36.0))
+                                .px(px(12.0))
                                 .rounded_t(px(10.0))
                                 .whitespace_nowrap()
                                 .cursor_pointer()
@@ -2626,6 +2668,12 @@ impl MediaShackApp {
                                     Palette::active_tab_bg()
                                 } else {
                                     rgba(0x00000000)
+                                })
+                                .when(is_active && Palette::is_translucent(), |el| {
+                                    el.border_t_1()
+                                        .border_l_1()
+                                        .border_r_1()
+                                        .border_color(Palette::border())
                                 })
                                 .text_color(if is_active {
                                     Palette::text()
@@ -2635,7 +2683,7 @@ impl MediaShackApp {
                                 .when(!is_active, |el| {
                                     el.hover(|s| s.bg(Palette::tab_hover()).text_color(Palette::text()))
                                 })
-                                .text_xs()
+                                .text_size(px(12.5))
                                 .font_weight(if is_active {
                                     FontWeight::SEMIBOLD
                                 } else {
@@ -2668,6 +2716,16 @@ impl MediaShackApp {
                                         }))
                                         .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
                                 ),
+                                )
+                                .when(!is_active, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(1.0))
+                                            .h(px(18.0))
+                                            .bg(Palette::border()),
+                                    )
+                                }),
                         )
                     })
                     )
@@ -12849,12 +12907,12 @@ impl MediaShackApp {
             .items_center()
             .justify_between()
             .h(px(26.0))
-            .pl(px(10.0))
+            .pl(px(12.0))
             .pr(px(0.0))
             .bg(Palette::tab_strip())
             .border_t_1()
             .border_color(Palette::border())
-            .text_xs()
+            .text_size(px(11.5))
             .text_color(Palette::muted())
             .child(
                 div()
@@ -12864,7 +12922,7 @@ impl MediaShackApp {
                     .min_w_0()
                     .overflow_x_scroll()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex()
@@ -12940,11 +12998,9 @@ impl MediaShackApp {
                                 .id("btn-status-sandbox")
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .px(px(10.0))
+                                .gap(px(6.0))
+                                .px(px(12.0))
                                 .h_full()
-                                .border_l_1()
-                                .border_color(Palette::border())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(Palette::surface_elevated()))
                                 .text_color(if sandbox_on {
@@ -12982,17 +13038,16 @@ impl MediaShackApp {
                                     "Sandbox: Off"
                                 }),
                         )
+                        .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     })
                     .child(
                         div()
                             .id("btn-recheck-tools")
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .px(px(10.0))
+                            .gap(px(6.0))
+                            .px(px(12.0))
                             .h_full()
-                            .border_l_1()
-                            .border_color(Palette::border())
                             .cursor_pointer()
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .text_color(Palette::text())
@@ -13013,16 +13068,15 @@ impl MediaShackApp {
                             )
                             .child(tools_label),
                     )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     .child(
                         div()
                             .id("btn-open-settings-tab")
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(32.0))
+                            .w(px(36.0))
                             .h_full()
-                            .border_l_1()
-                            .border_color(Palette::border())
                             .cursor_pointer()
                             .bg(if self.settings_open {
                                 Palette::accent_soft()

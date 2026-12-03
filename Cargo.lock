@@ -5254,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack"
-version = "0.3.103"
+version = "0.3.104"
 dependencies = [
  "blake3",
  "chrono",
@@ -5283,7 +5283,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-core"
-version = "0.3.103"
+version = "0.3.104"
 dependencies = [
  "blake3",
  "chrono",
@@ -5297,6 +5297,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
  "tract-onnx",
  "ureq",
  "uuid",
@@ -5306,7 +5307,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-gpui"
-version = "0.3.103"
+version = "0.3.104"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -5314,6 +5315,9 @@ dependencies = [
  "libloading 0.8.9",
  "media-shack-core",
  "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "rayon",
  "serde",
  "serde_json",

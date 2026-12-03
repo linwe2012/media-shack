@@ -94,10 +94,14 @@ impl Default for AppUiSettings {
         Self {
             theme: "dark".to_string(),
             accent: "sage".to_string(),
-            window_material: "opaque".to_string(),
+            window_material: if cfg!(target_os = "macos") {
+                "blur".to_string()
+            } else {
+                "opaque".to_string()
+            },
             glass_style: "regular".to_string(),
             titlebar_alpha: 65,
-            bg_alpha: 25,
+            bg_alpha: if cfg!(target_os = "macos") { 0 } else { 25 },
             show_status_bar: true,
             show_inline_preview: true,
             preview_muted: false,

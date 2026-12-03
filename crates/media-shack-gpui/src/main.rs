@@ -162,11 +162,7 @@ fn main() {
             );
             crate::ui::theme::Palette::set_glass_style(&initial_settings.glass_style);
             crate::ui::theme::Palette::sync_gpui_theme(cx);
-            let initial_bg = if crate::ui::theme::Palette::is_translucent() {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            };
+            let initial_bg = crate::ui::theme::Palette::desired_window_background();
 
             let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
             let options = WindowOptions {
