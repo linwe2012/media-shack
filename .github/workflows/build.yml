@@ -88,10 +88,13 @@ jobs:
       - name: Install pinned Cargo Tauri CLI (2.12.6)
         run: cargo binstall tauri-cli --version 2.12.6 --no-confirm
 
-      - name: Install FFmpeg (macOS)
+      - name: Install FFmpeg & libmpv (macOS)
         if: runner.os == 'macOS'
         run: |
           brew install ffmpeg
+          if [ "${{ matrix.build_gpui }}" = "true" ]; then
+            brew install mpv
+          fi
           mkdir -p src-tauri/binaries
           if [ "${{ matrix.rust_target }}" = "aarch64-apple-darwin" ]; then MR_ARCH="arm64"; else MR_ARCH="amd64"; fi
           curl -fsSL -o /tmp/ffmpeg.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${MR_ARCH}/snapshot/ffmpeg.zip"
@@ -212,7 +215,11 @@ jobs:
             cp "src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
           fi
           if [ -x "scripts/bundle-libmpv-macos.sh" ]; then
-            ./scripts/bundle-libmpv-macos.sh "$APP_DIR" || true
+            ./scripts/bundle-libmpv-macos.sh "$APP_DIR/Contents/Frameworks"
+          fi
+          if [ ! -f "$APP_DIR/Contents/Frameworks/libmpv.2.dylib" ]; then
+            echo "ERROR: libmpv.2.dylib was not bundled into $APP_DIR/Contents/Frameworks" >&2
+            exit 1
           fi
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -244,6 +251,8 @@ jobs:
 
       - name: Build and package GPUI app (Windows x64)
         if: matrix.build_gpui && runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -268,12 +277,26 @@ jobs:
             Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
           }
 
+          $mpvHeaders = @{ "User-Agent" = "media-shack-ci" }
+          if ($env:GH_TOKEN) { $mpvHeaders["Authorization"] = "Bearer $env:GH_TOKEN" }
+          $mpvRel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $mpvHeaders
+          $mpvAsset = $mpvRel.assets | Where-Object { $_.name -like "mpv-dev-x86_64-*.7z" -and $_.name -notlike "*v3*" } | Select-Object -First 1
+          if (-not $mpvAsset) { throw "Could not find mpv-dev-x86_64 release asset for libmpv-2.dll" }
+          $mpvZip = "$env:RUNNER_TEMP\mpv-dev.7z"
+          $mpvExt = "$env:RUNNER_TEMP\mpv-dev-ext"
+          if (Test-Path $mpvExt) { Remove-Item $mpvExt -Recurse -Force }
+          Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile $mpvZip
+          & 7z e $mpvZip "-o$mpvExt" "*libmpv-2.dll" -r -y | Out-Null
+          $dll = Get-ChildItem -Path $mpvExt -Filter "libmpv-2.dll" -Recurse | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found inside $($mpvAsset.name)" }
+          Copy-Item $dll.FullName "$stage/libmpv-2.dll" -Force
+
           Set-Content -Path "$stage/GPUI_README.txt" -Value @"
           Media Shack GPUI (Alpha v$ver - Windows x64)
           =============================================
 
           - Executable: media-shack-gpui.exe
-          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe
+          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe, libmpv-2.dll
           "@ -Encoding UTF8
 
           $outDir = "$relDir/bundle/gpui"

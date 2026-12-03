@@ -14,6 +14,7 @@ use crate::ui::organize_view::OrganizeUiState;
 use crate::ui::palette::{PendingCleanupConsent, SaveNameKind};
 use crate::ui::preview_modal::PreviewCompareState;
 use crate::ui::repair_view::RepairUiState;
+use crate::ui::segmented::{SegmentedGroup, SegmentedItem};
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::tasks_view::TasksUiState;
 use crate::ui::theme::Palette;
@@ -146,6 +147,8 @@ pub struct MediaShackApp {
     gallery_scroll_handle: UniformListScrollHandle,
     poster_cache_paths: HashMap<String, Option<std::path::PathBuf>>,
     poster_warming_tab: Option<String>,
+    poster_warm_gen: u64,
+    poster_warm_progress: Option<(String, usize, usize, String)>,
     last_filter_ms: f64,
     is_generating_stress: bool,
     is_rescanning: bool,
@@ -172,6 +175,7 @@ pub struct MediaShackApp {
     dur_unit: &'static str,
     stats_top_by_bitrate: bool,
     pub(super) settings_open: bool,
+    pub(super) settings_tab_open: bool,
     pub(super) ui_settings: AppUiSettings,
     optional_tools: OptionalToolsInfo,
     update_checking: bool,
@@ -427,6 +431,11 @@ impl MediaShackApp {
             } else {
                 None
             };
+            let refreshed_tasks = if needs_tasks {
+                backend_poll.tasks_list().ok()
+            } else {
+                None
+            };
             let update_res = this.update(cx, |app, cx| {
                 if let Some(m) = refreshed_meta {
                     let active_qid = m.active_queue_id.clone();
@@ -454,10 +463,14 @@ impl MediaShackApp {
                         app.ensure_tab_rows_loaded(&active_qid, true, cx);
                     } else {
                         app.rebuild_filtered_cache();
+                        app.ensure_posters_warmed_for_active_tab(cx);
                     }
                 }
                 if let Some(prog) = latest_progress {
                     app.active_progress = Some(prog);
+                }
+                if let Some(tasks) = refreshed_tasks {
+                    app.tasks_ui.tasks = tasks;
                 }
                 if needs_tasks && app.tasks_modal_open {
                     app.refresh_tasks_and_cache(cx);
@@ -614,6 +627,8 @@ impl MediaShackApp {
             gallery_scroll_handle: UniformListScrollHandle::new(),
             poster_cache_paths: HashMap::new(),
             poster_warming_tab: None,
+            poster_warm_gen: 0,
+            poster_warm_progress: None,
             last_filter_ms: 0.0,
             is_generating_stress: false,
             is_rescanning: false,
@@ -640,6 +655,7 @@ impl MediaShackApp {
             dur_unit: "m",
             stats_top_by_bitrate: false,
             settings_open: false,
+            settings_tab_open: false,
             ui_settings,
             optional_tools,
             update_checking: false,
@@ -738,6 +754,11 @@ impl MediaShackApp {
             app.refresh_organize_overview(&init_qid);
         }
         app.rebuild_filtered_cache();
+        app.tasks_ui.tasks = app.backend.tasks_list().unwrap_or_default();
+        app.ensure_posters_warmed_for_active_tab(cx);
+        if app.sidebar_open && app.sidebar_tab == SidebarTab::JobDetails {
+            app.sync_inline_preview_for_selected(cx);
+        }
         if app.ui_settings.auto_update_check {
             let backend_upd = app.backend.clone();
             cx.spawn(async move |this, cx| {
@@ -1384,6 +1405,10 @@ impl MediaShackApp {
             self.last_from_cache = true;
             self.last_load_ms = 0.0;
             self.rebuild_filtered_cache();
+            self.ensure_posters_warmed_for_active_tab(cx);
+            if self.sidebar_open && self.sidebar_tab == SidebarTab::JobDetails {
+                self.sync_inline_preview_for_selected(cx);
+            }
             cx.notify();
             return;
         }
@@ -1411,6 +1436,9 @@ impl MediaShackApp {
                         if app.active_queue_id() == qid {
                             app.rebuild_filtered_cache();
                             app.ensure_posters_warmed_for_active_tab(cx);
+                            if app.sidebar_open && app.sidebar_tab == SidebarTab::JobDetails {
+                                app.sync_inline_preview_for_selected(cx);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1590,7 +1618,10 @@ impl MediaShackApp {
     }
 
     fn ensure_posters_warmed_for_active_tab(&mut self, cx: &mut Context<Self>) {
-        if !self.show_preview_col && self.view_display_mode != ViewDisplayMode::Gallery {
+        if !self.show_preview_col
+            && self.view_display_mode != ViewDisplayMode::Gallery
+            && !self.ui_settings.show_inline_preview
+        {
             return;
         }
         let qid = self.active_queue_id();
@@ -1603,56 +1634,117 @@ impl MediaShackApp {
         let Some(rows) = self.active_rows().cloned() else {
             return;
         };
-        let mut to_warm: Vec<(String, String, Option<f64>)> = Vec::new();
-        for &ix in self.cached_filtered_indices.iter().take(80) {
+        let mut to_warm: Vec<(String, String, Option<f64>, String)> = Vec::new();
+        for &ix in self.cached_filtered_indices.iter() {
             let Some(job) = rows.get(ix) else { continue };
-            if self.poster_cache_paths.contains_key(&job.id) {
+            if self
+                .poster_cache_paths
+                .get(&job.id)
+                .and_then(|p| p.as_ref())
+                .is_some()
+            {
                 continue;
             }
             if let Some(p) = self.backend.cached_poster_path(&job.source_path) {
                 self.poster_cache_paths.insert(job.id.clone(), Some(p));
             } else if !job.source_path.starts_with("mock://") {
-                to_warm.push((job.id.clone(), job.source_path.clone(), job.duration_secs));
+                to_warm.push((
+                    job.id.clone(),
+                    job.source_path.clone(),
+                    job.duration_secs,
+                    job.filename_ref().to_string(),
+                ));
             }
         }
         if to_warm.is_empty() {
             return;
         }
+        let total = to_warm.len();
+        let first_name = to_warm
+            .first()
+            .map(|item| item.3.clone())
+            .unwrap_or_default();
+        self.poster_warm_gen = self.poster_warm_gen.wrapping_add(1);
+        let my_gen = self.poster_warm_gen;
         self.poster_warming_tab = Some(qid.clone());
+        self.poster_warm_progress = Some((qid.clone(), 0, total, first_name));
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            for chunk in to_warm.chunks(6) {
-                let batch: Vec<(String, String, Option<f64>)> = chunk.to_vec();
+            let mut done = 0usize;
+            for chunk in to_warm.chunks(4) {
+                // Pause background warming briefly while an encode is actively running.
+                loop {
+                    let state = this
+                        .update(cx, |app, _| {
+                            let still_active =
+                                app.poster_warm_gen == my_gen && app.active_queue_id() == qid;
+                            let encoding = app.active_progress.is_some();
+                            (still_active, encoding)
+                        })
+                        .unwrap_or((false, false));
+                    if !state.0 {
+                        break;
+                    }
+                    if !state.1 {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(160))
+                        .await;
+                }
+                let batch: Vec<(String, String, Option<f64>, String)> = chunk.to_vec();
+                let last_name = batch.last().map(|x| x.3.clone()).unwrap_or_default();
                 let b = backend.clone();
                 let results: Vec<(String, Option<std::path::PathBuf>)> = cx
                     .background_executor()
                     .spawn(async move {
                         batch
                             .into_iter()
-                            .map(|(id, src, dur)| {
+                            .map(|(id, src, dur, _)| {
                                 let p = b.warm_poster_for_source(&src, dur);
                                 (id, p)
                             })
                             .collect()
                     })
                     .await;
+                done = (done + results.len()).min(total);
                 let keep_going = this
                     .update(cx, |app, cx| {
-                        for (id, path) in results {
-                            app.poster_cache_paths.insert(id, path);
+                        if app.poster_warm_gen != my_gen || app.active_queue_id() != qid {
+                            return false;
                         }
+                        for (id, path) in results {
+                            if let Some(p) = path {
+                                if app.preview_job_id.as_deref() == Some(id.as_str())
+                                    && app.preview_frame_path.is_none()
+                                {
+                                    app.preview_frame_path = Some(p.clone());
+                                    app.preview_frame_loading = false;
+                                }
+                                app.poster_cache_paths.insert(id, Some(p));
+                            }
+                        }
+                        app.poster_warm_progress = if done < total {
+                            Some((qid.clone(), done, total, last_name))
+                        } else {
+                            None
+                        };
                         cx.notify();
-                        app.active_queue_id() == qid
+                        true
                     })
                     .unwrap_or(false);
                 if !keep_going {
                     break;
                 }
             }
-            let _ = this.update(cx, |app, _| {
+            let _ = this.update(cx, |app, cx| {
                 if app.poster_warming_tab.as_deref() == Some(qid.as_str()) {
                     app.poster_warming_tab = None;
                 }
+                if app.poster_warm_gen == my_gen {
+                    app.poster_warm_progress = None;
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2265,6 +2357,30 @@ impl MediaShackApp {
         n
     }
 
+    pub(super) fn open_settings_tab(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab_open = true;
+        self.settings_open = true;
+        self.library_view_active = false;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_settings_tab(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+        } else {
+            self.settings_tab_open = true;
+            self.settings_open = true;
+            self.library_view_active = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_settings_tab(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab_open = false;
+        self.settings_open = false;
+        cx.notify();
+    }
+
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let queues = self
             .meta
@@ -2492,6 +2608,68 @@ impl MediaShackApp {
                                 )
                             })
                     }))
+                    .when(self.settings_tab_open, |el| {
+                        let is_active = self.settings_open;
+                        el.child(
+                            div()
+                                .id("tab-settings")
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(6.0))
+                                .h(px(34.0))
+                                .px(px(10.0))
+                                .rounded_t(px(10.0))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .bg(if is_active {
+                                    Palette::active_tab_bg()
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .text_color(if is_active {
+                                    Palette::text()
+                                } else {
+                                    Palette::muted()
+                                })
+                                .when(!is_active, |el| {
+                                    el.hover(|s| s.bg(Palette::tab_hover()).text_color(Palette::text()))
+                                })
+                                .text_xs()
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings_tab(cx);
+                                }))
+                                .child(lucide_icon(
+                                    IconName::Settings,
+                                    13.0,
+                                    if is_active {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                ))
+                                .child("Settings")
+                                .child(
+                                    div()
+                                        .id("close-settings-tab")
+                                        .p(px(2.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_settings_tab(cx);
+                                        }))
+                                        .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
+                                ),
+                        )
+                    })
                     )
                     .child(
                         div()
@@ -2554,8 +2732,7 @@ impl MediaShackApp {
                                 .border_color(Palette::border())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_open = !this.settings_open;
-                                    cx.notify();
+                                    this.toggle_settings_tab(cx);
                                 }))
                                 .child(lucide_icon(
                                     IconName::Settings,
@@ -2603,46 +2780,14 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .p(px(3.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .children(modes.into_iter().map(|(mode, label, icon)| {
+                        SegmentedGroup::new()
+                            .items(modes.into_iter().map(|(mode, label, icon)| {
                                 let is_current = mode == active_mode;
                                 let qid = active_tab.as_ref().map(|t| t.id.clone());
-                                div()
-                                    .id(SharedString::from(format!("mode-{label}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(if is_current {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .bg(if is_current {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if is_current {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(!is_current, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                    })
+                                SegmentedItem::new(format!("mode-{label}"), is_current)
+                                    .icon(icon)
+                                    .active_icon_color(mode_accent_color(mode))
+                                    .label(label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(ref id) = qid {
                                             let _ = this.backend.set_queue_tab_type(id, mode);
@@ -2654,17 +2799,8 @@ impl MediaShackApp {
                                             this.reload_meta_only(cx);
                                         }
                                     }))
-                                    .child(lucide_icon(
-                                        icon,
-                                        13.0,
-                                        if is_current {
-                                            mode_accent_color(mode)
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    ))
-                                    .child(label)
-                            })),
+                            }))
+                            .render(),
                     )
                     .child(div().w(px(1.0)).h(px(20.0)).bg(Palette::border()))
                     .child(
@@ -3239,32 +3375,51 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
+                                    .h(px(30.0))
+                                    .pl(px(9.0))
+                                    .pr(px(3.0))
                                     .rounded(px(7.0))
                                     .bg(Palette::canvas())
                                     .border_1()
                                     .border_color(Palette::border())
-                                    .child(lucide_icon(IconName::Search, 12.5, Palette::muted()))
+                                    .child(lucide_icon(IconName::Search, 13.0, Palette::muted()))
                                     .child(
                                         div()
-                                            .w(px(170.0))
-                                            .child(Input::new(&self.search_input).with_size(ComponentSize::XSmall)),
+                                            .w(px(195.0))
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Input::new(&self.search_input)
+                                                    .appearance(false)
+                                                    .cleanable(true)
+                                                    .with_size(ComponentSize::Small),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(2.0))
+                                            .p(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(Palette::seg_track())
+                                            .border_1()
+                                            .border_color(Palette::border())
                                             .children(search_modes.into_iter().map(|(m, lbl)| {
                                                 let on = self.search_mode == m;
                                                 div()
                                                     .id(SharedString::from(format!("sm-{lbl}")))
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
                                                     .rounded(px(4.0))
                                                     .cursor_pointer()
                                                     .text_xs()
+                                                    .font_weight(if on {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
                                                     .bg(if on {
                                                         Palette::seg_active()
                                                     } else {
@@ -3486,81 +3641,33 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(8.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .child(
-                                        div()
-                                            .id("enc-view-list")
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .px(px(7.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(if self.view_display_mode == ViewDisplayMode::List {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .when(self.view_display_mode != ViewDisplayMode::List, |el| {
-                                                el.hover(|s| s.bg(Palette::hover_bg()))
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.view_display_mode = ViewDisplayMode::List;
-                                                this.ensure_posters_warmed_for_active_tab(cx);
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_icon(
-                                                IconName::List,
-                                                13.0,
-                                                if self.view_display_mode == ViewDisplayMode::List {
-                                                    Palette::text()
-                                                } else {
-                                                    Palette::muted()
-                                                },
-                                            )),
+                                SegmentedGroup::new()
+                                    .compact()
+                                    .item(
+                                        SegmentedItem::new(
+                                            "enc-view-list",
+                                            self.view_display_mode == ViewDisplayMode::List,
+                                        )
+                                        .icon(IconName::List)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.view_display_mode = ViewDisplayMode::List;
+                                            this.ensure_posters_warmed_for_active_tab(cx);
+                                            cx.notify();
+                                        })),
                                     )
-                                    .child(
-                                        div()
-                                            .id("enc-view-gallery")
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .px(px(7.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(if self.view_display_mode == ViewDisplayMode::Gallery {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .when(self.view_display_mode != ViewDisplayMode::Gallery, |el| {
-                                                el.hover(|s| s.bg(Palette::hover_bg()))
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.view_display_mode = ViewDisplayMode::Gallery;
-                                                this.ensure_posters_warmed_for_active_tab(cx);
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_icon(
-                                                IconName::LayoutGrid,
-                                                13.0,
-                                                if self.view_display_mode == ViewDisplayMode::Gallery {
-                                                    Palette::text()
-                                                } else {
-                                                    Palette::muted()
-                                                },
-                                            )),
-                                    ),
+                                    .item(
+                                        SegmentedItem::new(
+                                            "enc-view-gallery",
+                                            self.view_display_mode == ViewDisplayMode::Gallery,
+                                        )
+                                        .icon(IconName::LayoutGrid)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.view_display_mode = ViewDisplayMode::Gallery;
+                                            this.ensure_posters_warmed_for_active_tab(cx);
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .render(),
                             )
                             .when(self.view_display_mode == ViewDisplayMode::List, |el| {
                                 el.child(
@@ -5115,127 +5222,46 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .child(
-                                div()
-                                    .id("exp-view-list")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .px(px(7.0))
-                                    .py(px(3.5))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .when(self.stats_view_active || self.view_display_mode != ViewDisplayMode::List, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stats_view_active = false;
-                                        this.view_display_mode = ViewDisplayMode::List;
-                                        this.ensure_posters_warmed_for_active_tab(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::List,
-                                        13.0,
-                                        if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    )),
+                        SegmentedGroup::new()
+                            .compact()
+                            .item(
+                                SegmentedItem::new(
+                                    "exp-view-list",
+                                    !self.stats_view_active
+                                        && self.view_display_mode == ViewDisplayMode::List,
+                                )
+                                .icon(IconName::List)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stats_view_active = false;
+                                    this.view_display_mode = ViewDisplayMode::List;
+                                    this.ensure_posters_warmed_for_active_tab(cx);
+                                    cx.notify();
+                                })),
                             )
-                            .child(
-                                div()
-                                    .id("exp-view-gallery")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .px(px(7.0))
-                                    .py(px(3.5))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .when(self.stats_view_active || self.view_display_mode != ViewDisplayMode::Gallery, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stats_view_active = false;
-                                        this.view_display_mode = ViewDisplayMode::Gallery;
-                                        this.ensure_posters_warmed_for_active_tab(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::LayoutGrid,
-                                        13.0,
-                                        if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    )),
+                            .item(
+                                SegmentedItem::new(
+                                    "exp-view-gallery",
+                                    !self.stats_view_active
+                                        && self.view_display_mode == ViewDisplayMode::Gallery,
+                                )
+                                .icon(IconName::LayoutGrid)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stats_view_active = false;
+                                    this.view_display_mode = ViewDisplayMode::Gallery;
+                                    this.ensure_posters_warmed_for_active_tab(cx);
+                                    cx.notify();
+                                })),
                             )
-                            .child(
-                                div()
-                                    .id("exp-view-stats")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(if self.stats_view_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .bg(if self.stats_view_active {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if self.stats_view_active {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(!self.stats_view_active, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                    })
+                            .item(
+                                SegmentedItem::new("exp-view-stats", self.stats_view_active)
+                                    .icon(IconName::ChartColumn)
+                                    .label("Stats & Graphs")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stats_view_active = true;
                                         cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::ChartColumn,
-                                        12.0,
-                                        if self.stats_view_active {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    ))
-                                    .child("Stats & Graphs"),
-                            ),
+                                    })),
+                            )
+                            .render(),
                     )
                     .when(!self.stats_view_active && self.view_display_mode == ViewDisplayMode::List, |el| {
                         el.child(
@@ -6885,62 +6911,25 @@ impl MediaShackApp {
                                     }),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .gap(px(3.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .child(
-                                        div()
-                                            .id("top8-by-size")
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if !by_bitrate {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(if !by_bitrate {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
+                                SegmentedGroup::new()
+                                    .compact()
+                                    .item(
+                                        SegmentedItem::new("top8-by-size", !by_bitrate)
+                                            .label("By Size")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.stats_top_by_bitrate = false;
                                                 cx.notify();
-                                            }))
-                                            .child("By Size"),
+                                            })),
                                     )
-                                    .child(
-                                        div()
-                                            .id("top8-by-br")
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if by_bitrate {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(if by_bitrate {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
+                                    .item(
+                                        SegmentedItem::new("top8-by-br", by_bitrate)
+                                            .label("By Bitrate")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.stats_top_by_bitrate = true;
                                                 cx.notify();
-                                            }))
-                                            .child("By Bitrate"),
-                                    ),
+                                            })),
+                                    )
+                                    .render(),
                             ),
                     )
                     .children(top_rows_data.into_iter().enumerate().map(
@@ -8369,6 +8358,19 @@ impl MediaShackApp {
         duration_secs: Option<f64>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(cached) = self
+            .poster_cache_paths
+            .get(&job_id)
+            .cloned()
+            .flatten()
+            .or_else(|| self.backend.cached_poster_path(&source_path))
+        {
+            self.poster_cache_paths.insert(job_id, Some(cached.clone()));
+            self.preview_frame_path = Some(cached);
+            self.preview_frame_loading = false;
+            self.preview_frame_error = None;
+            return;
+        }
         self.preview_frame_loading = true;
         self.preview_frame_error = None;
         let backend = self.backend.clone();
@@ -9139,6 +9141,38 @@ impl MediaShackApp {
             TabType::Repair => ("Repair Setup", "Diagnosis"),
         };
 
+        let mut sidebar_tabs = vec![
+            SegmentedItem::new("sb-setup", self.sidebar_tab == SidebarTab::Setup)
+                .flex_1()
+                .inactive_weight(FontWeight::SEMIBOLD)
+                .label(tab_left_label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_tab = SidebarTab::Setup;
+                    cx.notify();
+                })),
+            SegmentedItem::new("sb-job", self.sidebar_tab == SidebarTab::JobDetails)
+                .flex_1()
+                .inactive_weight(FontWeight::SEMIBOLD)
+                .label(tab_right_label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_tab = SidebarTab::JobDetails;
+                    this.sync_inline_preview_for_selected(cx);
+                    cx.notify();
+                })),
+        ];
+        if active_mode == TabType::Organize {
+            sidebar_tabs.push(
+                SegmentedItem::new("sb-settings", self.sidebar_tab == SidebarTab::Settings)
+                    .flex_1()
+                    .inactive_weight(FontWeight::SEMIBOLD)
+                    .label("Settings")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_tab = SidebarTab::Settings;
+                        cx.notify();
+                    })),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -9152,110 +9186,7 @@ impl MediaShackApp {
                     .p(px(10.0))
                     .border_b_1()
                     .border_color(Palette::border())
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .p(px(3.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .child(
-                                div()
-                                    .id("sb-setup")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if self.sidebar_tab == SidebarTab::Setup {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if self.sidebar_tab == SidebarTab::Setup {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(self.sidebar_tab != SidebarTab::Setup, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sidebar_tab = SidebarTab::Setup;
-                                        cx.notify();
-                                    }))
-                                    .child(tab_left_label),
-                            )
-                            .child(
-                                div()
-                                    .id("sb-job")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if self.sidebar_tab == SidebarTab::JobDetails {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if self.sidebar_tab == SidebarTab::JobDetails {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(self.sidebar_tab != SidebarTab::JobDetails, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sidebar_tab = SidebarTab::JobDetails;
-                                        this.sync_inline_preview_for_selected(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(tab_right_label),
-                            )
-                            .when(active_mode == TabType::Organize, |el| {
-                                el.child(
-                                    div()
-                                        .id("sb-settings")
-                                        .flex_1()
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .justify_center()
-                                        .whitespace_nowrap()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .bg(if self.sidebar_tab == SidebarTab::Settings {
-                                            Palette::seg_active()
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if self.sidebar_tab == SidebarTab::Settings {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        })
-                                        .when(self.sidebar_tab != SidebarTab::Settings, |el| {
-                                            el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sidebar_tab = SidebarTab::Settings;
-                                            cx.notify();
-                                        }))
-                                        .child("Settings"),
-                                )
-                            }),
-                    ),
+                    .child(SegmentedGroup::new().sidebar().items(sidebar_tabs).render()),
             )
             .child(
                 div()
@@ -9528,8 +9459,7 @@ impl MediaShackApp {
                 .text_xs()
                 .text_color(Palette::text())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_open = true;
-                    cx.notify();
+                    this.open_settings_tab(cx);
                 }))
                 .child(lucide_icon(IconName::Settings, 12.5, Palette::muted()))
                 .child("Open Full Settings"),
@@ -12805,6 +12735,40 @@ impl MediaShackApp {
         let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
 
         let mut active_tasks: Vec<String> = Vec::new();
+        if let Some(ref prog) = self.active_progress {
+            let pct_str = prog
+                .duration_secs
+                .filter(|d| *d > 0.0)
+                .map(|d| format!(" · {:.0}%", ((prog.out_time_secs / d) * 100.0).clamp(0.0, 100.0)))
+                .unwrap_or_default();
+            let job_name = self
+                .tab_rows_cache
+                .get(&prog.queue_id)
+                .and_then(|rows| rows.iter().find(|r| r.id == prog.job_id))
+                .map(|r| r.filename_ref().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            active_tasks.push(format!("Encoding {job_name}{pct_str}"));
+        }
+        if let Some((_, done, total, _)) = &self.poster_warm_progress {
+            if *total > 0 {
+                let pct = ((*done as f64 / *total as f64) * 100.0).clamp(0.0, 99.0);
+                active_tasks.push(format!(
+                    "Caching previews {}/{} ({:.0}%)",
+                    format_thousands(*done),
+                    format_thousands(*total),
+                    pct
+                ));
+            }
+        }
+        if self.preview_frame_loading {
+            active_tasks.push("Loading preview…".to_string());
+        }
+        if self.storyboard_loading {
+            active_tasks.push("Loading storyboard…".to_string());
+        }
+        if self.compare_state.loading {
+            active_tasks.push("Loading comparison…".to_string());
+        }
         if let Some(ref prog) = self.import_progress {
             let lbl = match prog.phase {
                 ImportPhase::ScanningFiles => format!(
@@ -12839,12 +12803,46 @@ impl MediaShackApp {
         if self.reloading_ffprobe_tab {
             active_tasks.push("Reloading ffprobe…".to_string());
         }
+        let repairing_count = self
+            .repair_ui
+            .items
+            .values()
+            .filter(|r| r.status == "diagnosing" || r.status == "recovering")
+            .count();
+        if self.repair_ui.busy_job_id.is_some() || repairing_count > 0 {
+            let n = repairing_count.max(1);
+            active_tasks.push(format!("Repairing {n} clip(s)…"));
+        }
+        if self.organize_ui.busy_scan {
+            active_tasks.push("Scanning duplicates…".to_string());
+        }
+        if self.organize_ui.busy_ai {
+            active_tasks.push("Running AI organization…".to_string());
+        }
+        if self.library_ui.busy {
+            active_tasks.push("Catalog task…".to_string());
+        }
+        if self.cache_busy {
+            active_tasks.push("Updating cache…".to_string());
+        }
         if self.ocr_downloading {
             active_tasks.push("Downloading PP-OCRv6…".to_string());
+        }
+        if self.update_checking {
+            active_tasks.push("Checking updates…".to_string());
+        }
+        if self.tasks_ui.updating {
+            active_tasks.push("Downloading update…".to_string());
+        }
+        for t in &self.tasks_ui.tasks {
+            if matches!(t.state.as_str(), "running" | "queued") {
+                active_tasks.push(format!("{} · {:.0}%", t.task_type, t.progress_pct));
+            }
         }
         if self.loading_tab_id.is_some() {
             active_tasks.push("Loading tab…".to_string());
         }
+        let any_working = power_active || !active_tasks.is_empty();
 
         div()
             .flex()
@@ -12860,12 +12858,17 @@ impl MediaShackApp {
             .text_color(Palette::muted())
             .child(
                 div()
+                    .id("status-bar-left-scroll")
                     .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(5.0))
                             .child(
@@ -12873,7 +12876,7 @@ impl MediaShackApp {
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .rounded_full()
-                                    .bg(if power_active {
+                                    .bg(if any_working {
                                         Palette::accent()
                                     } else {
                                         Palette::muted()
@@ -12881,16 +12884,25 @@ impl MediaShackApp {
                             )
                             .child(
                                 div()
+                                    .whitespace_nowrap()
                                     .text_color(Palette::text())
-                                    .child(if power_active { "Encoding" } else { "Idle" }),
+                                    .child(if power_active {
+                                        "Encoding"
+                                    } else if any_working {
+                                        "Working"
+                                    } else {
+                                        "Idle"
+                                    }),
                             ),
                     )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
-                    .child(format!(
-                        "{} rows · {} tab(s)",
-                        format_thousands(cached_rows),
-                        cached_tabs
-                    ))
+                    .child(div().flex_shrink_0().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    .child(
+                        div().flex_shrink_0().whitespace_nowrap().child(format!(
+                            "{} rows · {} tab(s)",
+                            format_thousands(cached_rows),
+                            cached_tabs
+                        )),
+                    )
                     .when(power_active, |el| {
                         el.child(
                             div()
@@ -12904,9 +12916,11 @@ impl MediaShackApp {
                     })
                     .children(active_tasks.into_iter().map(|lbl| {
                         div()
+                            .flex_shrink_0()
                             .px(px(7.0))
                             .py(px(1.0))
                             .rounded_full()
+                            .whitespace_nowrap()
                             .bg(Palette::accent_soft())
                             .text_color(Palette::accent_text())
                             .child(lbl)
@@ -12915,6 +12929,7 @@ impl MediaShackApp {
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(0.0))
                     .h_full()
@@ -13016,8 +13031,7 @@ impl MediaShackApp {
                             })
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = !this.settings_open;
-                                cx.notify();
+                                this.toggle_settings_tab(cx);
                             }))
                             .child(lucide_icon(
                                 IconName::Settings,

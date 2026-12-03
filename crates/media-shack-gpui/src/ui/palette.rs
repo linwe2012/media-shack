@@ -150,10 +150,7 @@ impl MediaShackApp {
                 label: "Toggle Application Settings".to_string(),
                 category: "System",
                 shortcut: "",
-                run: |app, _w, cx| {
-                    app.settings_open = !app.settings_open;
-                    cx.notify();
-                },
+                run: |app, _w, cx| app.toggle_settings_tab(cx),
             },
             PaletteAction {
                 id: "cmd-start-all-ready",

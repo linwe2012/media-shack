@@ -62,7 +62,9 @@ icon_assets!(
         FileCheck,
         FileText,
         HardDrive,
+        Image,
         Layers,
+        LayoutGrid,
         ListTodo,
         Pencil,
         RefreshCw,
@@ -192,4 +194,32 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CombinedAssets;
+    use gpui_kit::assets::{AssetSource, IconName};
+
+    #[test]
+    fn combined_assets_embeds_display_toggle_icons() {
+        let assets = CombinedAssets;
+        for icon in [
+            IconName::List,
+            IconName::LayoutGrid,
+            IconName::Image,
+            IconName::ChartColumn,
+            IconName::Database,
+            IconName::Activity,
+            IconName::Clock,
+            IconName::X,
+        ] {
+            let path = icon.path();
+            let bytes = assets
+                .load(path.as_ref())
+                .unwrap_or_else(|e| panic!("failed loading {path}: {e}"))
+                .unwrap_or_else(|| panic!("missing icon asset {path}"));
+            assert!(!bytes.is_empty(), "empty icon asset {path}");
+        }
+    }
 }

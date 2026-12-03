@@ -5,6 +5,7 @@
   import ResourceTabs from './chrome/ResourceTabs.svelte';
   import LineageSourcesDrawer from './chrome/LineageSourcesDrawer.svelte';
   import BrandIcon from './chrome/BrandIcon.svelte';
+  import SegmentedGroup, { type SegmentedItem } from './chrome/SegmentedGroup.svelte';
   import SettingsIcon from './chrome/SettingsIcon.svelte';
   import Overlays from './chrome/Overlays.svelte';
   import ExploreWorkspace from './explore/ExploreWorkspace.svelte';
@@ -19,6 +20,23 @@
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
   let encActionsMenuOpen = $state(false);
   let encMetricMenuOpen = $state(false);
+
+  const modeSwitchItems = $derived<SegmentedItem[]>([
+    { key: 'explore', label: 'Explore', icon: 'explore', tabMode: 'explore', active: actions.mode === 'explore' },
+    { key: 'encode', label: 'Transcode', icon: 'encode', tabMode: 'encode', active: actions.mode === 'encode' },
+    { key: 'organize', label: 'Organize', icon: 'organize', tabMode: 'organize', active: actions.mode === 'organize' },
+    { key: 'repair', label: 'Repair', icon: 'repair', tabMode: 'repair', active: actions.mode === 'repair' },
+  ]);
+
+  const encViewItems: SegmentedItem[] = [
+    { key: 'list', id: 'btn-enc-view-list', icon: 'list', iconOnly: true, defaultActive: true, title: 'List view', ariaLabel: 'List view' },
+    { key: 'gallery', id: 'btn-enc-view-gallery', icon: 'gallery', iconOnly: true, defaultActive: false, title: 'Gallery view', ariaLabel: 'Gallery view' },
+  ];
+
+  const sidebarSwitchItems: SegmentedItem[] = [
+    { key: 'setup', id: 'sidebar-tab-setup', label: 'Queue Setup', defaultActive: true },
+    { key: 'job', id: 'sidebar-tab-job', label: 'Job Details', defaultActive: false },
+  ];
 
   function openSettingsTab(): void {
     window.dispatchEvent(new CustomEvent('ms-open-settings-tab'));
@@ -93,24 +111,12 @@
       <!-- Streamlined Connected Action Bar -->
       <section class="action-bar" aria-label="Tab Mode and Resource Actions">
         <div class="action-bar-left">
-          <div id="tab-mode-switcher" class="mode-switcher" role="tablist" aria-label="Tab action mode">
-            <button data-tab-mode="explore" role="tab" aria-selected={actions.mode === "explore"} class="tab-mode-btn" class:active={actions.mode === "explore"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
-              <span>Explore</span>
-            </button>
-            <button data-tab-mode="encode" role="tab" aria-selected={actions.mode === "encode"} class="tab-mode-btn" class:active={actions.mode === "encode"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z"/></svg>
-              <span>Transcode</span>
-            </button>
-            <button data-tab-mode="organize" role="tab" aria-selected={actions.mode === "organize"} class="tab-mode-btn" class:active={actions.mode === "organize"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 9.776c.112-.017.227-.026.344-.026h15.812c.117 0 .232.009.344.026m-16.5 0a2.25 2.25 0 0 0-1.883 2.542l.857 6a2.25 2.25 0 0 0 2.227 1.932H19.05a2.25 2.25 0 0 0 2.227-1.932l.857-6a2.25 2.25 0 0 0-1.883-2.542m-16.5 0V6A2.25 2.25 0 0 1 6 3.75h3.879a1.5 1.5 0 0 1 1.06.44l2.122 2.12a1.5 1.5 0 0 0 1.06.44H18A2.25 2.25 0 0 1 20.25 9v.776"/></svg>
-              <span>Organize</span>
-            </button>
-            <button data-tab-mode="repair" role="tab" aria-selected={actions.mode === "repair"} class="tab-mode-btn" class:active={actions.mode === "repair"} type="button">
-              <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d={MODES.repair.iconPath}/></svg>
-              <span>Repair</span>
-            </button>
-          </div>
+          <SegmentedGroup
+            id="tab-mode-switcher"
+            role="tablist"
+            ariaLabel="Tab action mode"
+            items={modeSwitchItems}
+          />
 
           <div class="divider-v"></div>
 
@@ -304,14 +310,11 @@
                 </div>
                 <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
                 <div class="enc-unified-right">
-                  <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Transcode display mode">
-                    <button id="btn-enc-view-list" type="button" class="tab-mode-btn enc-icon-btn active" aria-pressed="true" title="List view" aria-label="List view">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-                    </button>
-                    <button id="btn-enc-view-gallery" type="button" class="tab-mode-btn enc-icon-btn" aria-pressed="false" title="Gallery view" aria-label="Gallery view">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-                    </button>
-                  </div>
+                  <SegmentedGroup
+                    size="sm"
+                    ariaLabel="Transcode display mode"
+                    items={encViewItems}
+                  />
                   <button id="btn-enc-toggle-preview" type="button" class="btn btn-sm btn-secondary enc-icon-btn" aria-pressed="true" title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
                   </button>
@@ -691,10 +694,11 @@
         <div id="side-panel-resizer" class="resizer-v" data-target="side-panel" data-side="right" title="Drag to resize panel"></div>
         <aside id="side-panel" class="side-panel" aria-label="Contextual Inspector">
           <div class="sidebar-switcher-wrap">
-            <div class="sidebar-switcher">
-              <button id="sidebar-tab-setup" class="sidebar-tab-btn active" type="button">Queue Setup</button>
-              <button id="sidebar-tab-job" class="sidebar-tab-btn" type="button">Job Details</button>
-            </div>
+            <SegmentedGroup
+              fill={true}
+              ariaLabel="Sidebar panel mode"
+              items={sidebarSwitchItems}
+            />
           </div>
 
           <div class="sidebar-body">

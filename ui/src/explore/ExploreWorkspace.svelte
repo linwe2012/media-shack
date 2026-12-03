@@ -2,10 +2,40 @@
   import { untrack } from 'svelte';
   import type { JobDecision } from '../app-domain';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
+  import SegmentedGroup, { type SegmentedItem } from '../chrome/SegmentedGroup.svelte';
   import { formatBytes, formatDuration } from '../format-media';
   import type { ExploreFilter } from './explore-types';
 
   const view = $derived(chromeState.explore);
+  const expViewItems = $derived<SegmentedItem[]>([
+    {
+      key: 'list',
+      icon: 'list',
+      iconOnly: true,
+      expView: 'list',
+      active: view?.display === 'list',
+      title: 'List view',
+      ariaLabel: 'List view',
+      onclick: () => view?.changeDisplay('list'),
+    },
+    {
+      key: 'gallery',
+      icon: 'gallery',
+      iconOnly: true,
+      expView: 'gallery',
+      active: view?.display === 'gallery',
+      title: 'Gallery view',
+      ariaLabel: 'Gallery view',
+      onclick: () => view?.changeDisplay('gallery'),
+    },
+    {
+      key: 'stats',
+      label: 'Stats & Graphs',
+      expView: 'stats',
+      active: view?.display === 'stats',
+      onclick: () => view?.changeDisplay('stats'),
+    },
+  ]);
   let chart = $state<HTMLElement>();
   let expMetricMenuOpen = $state(false);
   const metricBarLabels: Record<string, string> = { size: 'Size', bitrate: 'Bitrate', duration: 'Duration', off: 'Off' };
@@ -85,15 +115,11 @@
             <span>Rescan</span>
           {/if}
         </button>
-        <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Explore display mode">
-          <button type="button" data-exp-view="list" class="tab-mode-btn enc-icon-btn" class:active={view.display === 'list'} aria-pressed={view.display === 'list'} title="List view" aria-label="List view" onclick={() => view?.changeDisplay('list')}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-          </button>
-          <button type="button" data-exp-view="gallery" class="tab-mode-btn enc-icon-btn" class:active={view.display === 'gallery'} aria-pressed={view.display === 'gallery'} title="Gallery view" aria-label="Gallery view" onclick={() => view?.changeDisplay('gallery')}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-          </button>
-          <button type="button" data-exp-view="stats" class="tab-mode-btn" class:active={view.display === 'stats'} aria-pressed={view.display === 'stats'} onclick={() => view?.changeDisplay('stats')}>Stats &amp; Graphs</button>
-        </div>
+        <SegmentedGroup
+          size="sm"
+          ariaLabel="Explore display mode"
+          items={expViewItems}
+        />
         {#if view.display === 'list'}
           <button type="button" id="btn-exp-toggle-preview" class="btn btn-sm btn-secondary enc-icon-btn" class:active={view.showPreview} aria-pressed={view.showPreview} title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails" onclick={() => view?.togglePreview()}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
