@@ -3,7 +3,7 @@
 > **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
 ## Architecture & Platform Targets
-- **Stack:** Single Cargo workspace with shared core (`crates/media-shack-core/`), Tauri 2 desktop app (`src-tauri/` + Svelte 5 Runes / TypeScript frontend in `ui/src/`), and an alpha native GPUI frontend (`crates/media-shack-gpui/`, local-only, excluded from CI).
+- **Stack:** Single Cargo workspace with shared core (`crates/media-shack-core/`), Tauri 2 desktop app (`src-tauri/` + Svelte 5 Runes / TypeScript frontend in `ui/src/`), and a native GPUI frontend (`crates/media-shack-gpui/`, checked, tested, and packaged in CI on selected matrix targets).
 - **Supported Targets:** macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`) and Windows (`x86_64-pc-windows-msvc`).
 - **Window Chrome:** Cross-platform Chrome-style overlay titlebar via `tauri-plugin-decorum` (`titleBarStyle: Overlay` + `hiddenTitle: true` on macOS; frameless Snap Layout controls in `#window-controls-slot` on Windows).
 - **In-App Updates:** `crates/media-shack-core/src/updater.rs` (`check_latest_release_for_version`) queries GitHub Releases (`linwe2012/media-shack`), compares semver strictly against `src-tauri`'s `CARGO_PKG_VERSION`, skips drafts and prereleases, and downloads the matching `.dmg` / `-setup.exe` installer into `app_data_dir/updates/`.

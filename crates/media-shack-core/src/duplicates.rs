@@ -109,6 +109,35 @@ pub fn detect_exact_duplicates(
     detect_exact_duplicates_with_progress(db, also_sha256, max_workers, cancel_flag, None)
 }
 
+const DUPLICATE_SCAN_PAGE_SIZE: usize = 50_000;
+
+fn load_all_online_entries_paged(
+    db: &Database,
+    media_type: Option<&str>,
+) -> Result<Vec<CatalogEntry>, String> {
+    let mut all = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let page = query_catalog(
+            db,
+            &CatalogFilter {
+                media_type: media_type.map(str::to_string),
+                online_only: Some(true),
+                limit: Some(DUPLICATE_SCAN_PAGE_SIZE),
+                offset: Some(offset),
+                ..Default::default()
+            },
+        )?;
+        let count = page.items.len();
+        all.extend(page.items);
+        offset += count;
+        if count < DUPLICATE_SCAN_PAGE_SIZE || offset >= page.total_count {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 pub fn detect_exact_duplicates_with_progress(
     db: &Database,
     also_sha256: bool,
@@ -116,15 +145,7 @@ pub fn detect_exact_duplicates_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, u64), String> {
-    let entries = query_catalog(
-        db,
-        &CatalogFilter {
-            online_only: Some(true),
-            limit: Some(250_000),
-            ..Default::default()
-        },
-    )?
-    .items;
+    let entries = load_all_online_entries_paged(db, None)?;
 
     // Step 1 & 3: group by (size_bytes, head_hash)
     let mut buckets: HashMap<(u64, String), Vec<CatalogEntry>> = HashMap::new();
@@ -217,16 +238,8 @@ pub fn detect_exact_duplicates_with_progress(
         tx.commit().map_err(|e| e.to_string())?;
     }
 
-    // Re-query online files and group by blake3_hash
-    let refreshed = query_catalog(
-        db,
-        &CatalogFilter {
-            online_only: Some(true),
-            limit: Some(5000),
-            ..Default::default()
-        },
-    )?
-    .items;
+    // Re-query online files across all pages and group by blake3_hash
+    let refreshed = load_all_online_entries_paged(db, None)?;
     let mut by_b3: HashMap<String, Vec<CatalogEntry>> = HashMap::new();
     for e in refreshed {
         if let Some(ref b3) = e.blake3_hash {
@@ -344,16 +357,7 @@ pub fn detect_equivalent_encoded_media_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<usize, String> {
-    let entries = query_catalog(
-        db,
-        &CatalogFilter {
-            media_type: Some("video".to_string()),
-            online_only: Some(true),
-            limit: Some(250_000),
-            ..Default::default()
-        },
-    )?
-    .items;
+    let entries = load_all_online_entries_paged(db, Some("video"))?;
 
     let mut stream_sigs: Vec<(CatalogEntry, String, Option<String>, Option<String>)> = Vec::new();
     let now = Utc::now().timestamp();
@@ -744,15 +748,7 @@ pub fn detect_perceptual_similarities_with_progress(
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, usize), String> {
     let min_conf = (get_perceptual_match_threshold(db).unwrap_or(DEFAULT_PERCEPTUAL_MATCH_PCT) / 100.0).clamp(0.50, 0.99);
-    let entries = query_catalog(
-        db,
-        &CatalogFilter {
-            online_only: Some(true),
-            limit: Some(250_000),
-            ..Default::default()
-        },
-    )?
-    .items;
+    let entries = load_all_online_entries_paged(db, None)?;
 
     let media_entries: Vec<CatalogEntry> = entries
         .into_iter()
@@ -788,18 +784,22 @@ pub fn detect_perceptual_similarities_with_progress(
         }
     }
 
+    const MAX_PERCEPTUAL_BUCKET_ITEMS: usize = 256;
     let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
     for bucket in lsh_index.values() {
-        if bucket.len() < 2 || bucket.len() > 256 {
+        if bucket.len() < 2 {
             continue;
         }
-        for i in 0..bucket.len() {
-            for j in (i + 1)..bucket.len() {
-                let a = bucket[i].min(bucket[j]);
-                let b = bucket[i].max(bucket[j]);
-                if a != b {
-                    candidate_pairs.insert((a, b));
-                }
+        let mut uniq: Vec<usize> = bucket.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        if uniq.len() < 2 {
+            continue;
+        }
+        let capped = &uniq[..uniq.len().min(MAX_PERCEPTUAL_BUCKET_ITEMS)];
+        for i in 0..capped.len() {
+            for j in (i + 1)..capped.len() {
+                candidate_pairs.insert((capped[i], capped[j]));
             }
         }
     }

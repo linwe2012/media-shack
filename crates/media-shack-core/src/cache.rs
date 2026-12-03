@@ -105,12 +105,19 @@ pub fn register_cache_entry(
              ON CONFLICT(cache_key) DO UPDATE SET
                  namespace = excluded.namespace,
                  rel_path = excluded.rel_path,
-                 owner_kind = COALESCE(excluded.owner_kind, cache_entries.owner_kind),
-                 owner_id = COALESCE(excluded.owner_id, cache_entries.owner_id),
+                 owner_kind = COALESCE(cache_entries.owner_kind, excluded.owner_kind),
+                 owner_id = COALESCE(cache_entries.owner_id, excluded.owner_id),
                  bytes = excluded.bytes,
                  last_accessed_at = excluded.last_accessed_at",
             params![cache_key, namespace, rel_path, owner_kind, owner_id, bytes as i64, now],
         );
+        if let (Some(ok), Some(oid)) = (owner_kind, owner_id) {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO cache_entry_owners (cache_key, owner_kind, owner_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![cache_key, ok, oid, now],
+            );
+        }
     }
 }
 
@@ -119,24 +126,56 @@ pub fn purge_owner(db: &Database, owner_kind: &str, owner_id: &str) -> usize {
         let Ok(conn) = db.lock_conn() else {
             return 0;
         };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT cache_key, rel_path FROM cache_entries WHERE owner_kind = ?1 AND owner_id = ?2",
-        ) else {
-            return 0;
-        };
-        let list = stmt
-            .query_map(params![owner_kind, owner_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+        // Collect keys associated with this owner (via many-to-many table or legacy single-owner columns)
+        let mut candidate_keys: Vec<String> = conn
+            .prepare(
+                "SELECT DISTINCT cache_key FROM cache_entry_owners WHERE owner_kind = ?1 AND owner_id = ?2
+                 UNION
+                 SELECT cache_key FROM cache_entries WHERE owner_kind = ?1 AND owner_id = ?2",
+            )
             .ok()
-            .map(|iter| iter.flatten().collect::<Vec<_>>())
+            .and_then(|mut s| {
+                s.query_map(params![owner_kind, owner_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|iter| iter.flatten().collect())
+            })
             .unwrap_or_default();
-        drop(stmt);
+        candidate_keys.sort();
+        candidate_keys.dedup();
+
+        // Release ONLY this owner's references
         let _ = conn.execute(
-            "DELETE FROM cache_entries WHERE owner_kind = ?1 AND owner_id = ?2",
+            "DELETE FROM cache_entry_owners WHERE owner_kind = ?1 AND owner_id = ?2",
             params![owner_kind, owner_id],
         );
-        list
+
+        let mut unreferenced = Vec::new();
+        for key in candidate_keys {
+            let remaining_owners: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM cache_entry_owners WHERE cache_key = ?1",
+                    params![&key],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if remaining_owners == 0 {
+                if let Ok(rel) = conn.query_row(
+                    "SELECT rel_path FROM cache_entries WHERE cache_key = ?1",
+                    params![&key],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    unreferenced.push((key.clone(), rel));
+                }
+                let _ = conn.execute("DELETE FROM cache_entries WHERE cache_key = ?1", params![&key]);
+            } else {
+                // Update legacy single-owner columns if they pointed to the purged owner
+                let _ = conn.execute(
+                    "UPDATE cache_entries SET owner_kind = NULL, owner_id = NULL WHERE cache_key = ?1 AND owner_kind = ?2 AND owner_id = ?3",
+                    params![&key, owner_kind, owner_id],
+                );
+            }
+        }
+        unreferenced
     };
     let mut removed = 0usize;
     for (_key, rel) in rows {
@@ -290,6 +329,73 @@ pub fn inline_previews_dir(db: &Database) -> PathBuf {
 
 fn updates_dir(db: &Database) -> PathBuf {
     db.app_data_dir.join("updates")
+}
+
+fn is_pinned_updater_file(name: &str, pinned_paths: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("rollback")
+        || lower.contains("pending")
+        || lower.contains("staging")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".part")
+        || lower.ends_with(".backup")
+        || lower.ends_with(".json")
+    {
+        return true;
+    }
+    pinned_paths.iter().any(|p| {
+        Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case(name))
+            .unwrap_or(false)
+    })
+}
+
+fn clear_updates_dir_preserving_pinned(db: &Database) -> (u64, usize) {
+    let dir = updates_dir(db);
+    if !dir.exists() {
+        return (0, 0);
+    }
+    let mut pinned_paths: Vec<String> = Vec::new();
+    for key in [
+        "pending_update_installer_path",
+        "pending_update_path",
+        "rollback_installer_path",
+        "updater_pinned_file",
+    ] {
+        if let Ok(Some(val)) = db.get_setting::<String>(key) {
+            if !val.trim().is_empty() {
+                pinned_paths.push(val);
+            }
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut freed = 0u64;
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_pinned_updater_file(&name, &pinned_paths) {
+            continue;
+        }
+        if p.is_dir() {
+            let (b, f) = walk_dir_stats(&p);
+            if std::fs::remove_dir_all(&p).is_ok() {
+                freed = freed.saturating_add(b);
+                removed += f;
+            }
+        } else if let Ok(meta) = entry.metadata() {
+            let sz = meta.len();
+            if std::fs::remove_file(&p).is_ok() {
+                freed = freed.saturating_add(sz);
+                removed += 1;
+            }
+        }
+    }
+    (freed, removed)
 }
 
 fn storyboard_and_sample_stats(db: &Database) -> (u64, usize) {
@@ -456,7 +562,7 @@ pub fn clear_cache_category(db: &Database, category_id: &str) -> Result<CacheCle
         }
         "updates" => {
             clear_namespace_index(db, "updates");
-            clear_dir_contents(&updates_dir(db))
+            clear_updates_dir_preserving_pinned(db)
         }
         other => return Err(format!("Unknown cache category: {other}")),
     };
@@ -616,6 +722,59 @@ mod tests {
         let freed = evict_namespace_lru(&db, "posters", 100, None);
         assert_eq!(freed, 200);
         assert!(!f2.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_cache_entry_survives_first_owner_purge_and_deletes_on_last_owner() {
+        let (db, dir) = temp_db();
+        let p_dir = posters_dir(&db);
+        std::fs::create_dir_all(&p_dir).unwrap();
+        let k = cache_key_hex(&["/movies/shared.mp4", "4096", "v1"]);
+        let file_path = p_dir.join(format!("poster_{k}.jpg"));
+        std::fs::write(&file_path, vec![9u8; 256]).unwrap();
+
+        register_cache_entry(&db, &k, "posters", &file_path, Some("job"), Some("job-a"), 256);
+        register_cache_entry(&db, &k, "posters", &file_path, Some("job"), Some("job-b"), 256);
+
+        // Purging the first owner must preserve the shared cached file for the second owner
+        let removed_first = purge_owner(&db, "job", "job-a");
+        assert_eq!(removed_first, 0);
+        assert!(file_path.exists());
+
+        // Purging the last remaining owner must remove the file
+        let removed_second = purge_owner(&db, "job", "job-b");
+        assert_eq!(removed_second, 1);
+        assert!(!file_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_updates_preserves_pinned_installer_and_rollback_files() {
+        let (db, dir) = temp_db();
+        let u_dir = updates_dir(&db);
+        std::fs::create_dir_all(&u_dir).unwrap();
+
+        let old_installer = u_dir.join("MediaShack-0.3.10.dmg");
+        let rollback_file = u_dir.join("MediaShack-rollback.dmg");
+        let pinned_file = u_dir.join("MediaShack-0.3.97.dmg");
+        std::fs::write(&old_installer, vec![1u8; 300]).unwrap();
+        std::fs::write(&rollback_file, vec![2u8; 500]).unwrap();
+        std::fs::write(&pinned_file, vec![3u8; 700]).unwrap();
+        db.set_setting(
+            "pending_update_installer_path",
+            &pinned_file.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        let cleared = clear_cache_category(&db, "updates").unwrap();
+        assert_eq!(cleared.removed_items, 1);
+        assert_eq!(cleared.freed_bytes, 300);
+        assert!(!old_installer.exists());
+        assert!(rollback_file.exists());
+        assert!(pinned_file.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

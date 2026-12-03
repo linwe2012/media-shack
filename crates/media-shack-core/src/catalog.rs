@@ -801,6 +801,7 @@ pub fn scan_library_root(
     let now = Utc::now().timestamp();
     let mut seen_current_paths: HashSet<String> = HashSet::with_capacity(discovered_paths.len());
     let mut newly_needing_probe: Vec<(String, PathBuf)> = Vec::new();
+    let mut needs_higher_analysis: Vec<(String, PathBuf)> = Vec::new();
     let mut warm_observations: Vec<(String, String, String, u64)> = Vec::new();
     let known_root_entries: HashMap<String, RootEntryCache> = {
         let conn = db.lock_conn()?;
@@ -845,6 +846,8 @@ pub fn scan_library_root(
                     unchanged_files += 1;
                     if cached.analysis_level < 1 && analysis_goal >= 1 {
                         newly_needing_probe.push((cached.file_key.clone(), abs_path.clone()));
+                    } else if cached.analysis_level < analysis_goal && analysis_goal >= 2 {
+                        needs_higher_analysis.push((cached.file_key.clone(), abs_path.clone()));
                     }
                     continue;
                 }
@@ -949,7 +952,8 @@ pub fn scan_library_root(
     }
 
     // Level 1..5 lazy analysis execution
-    let probed_targets: Vec<(String, PathBuf)> = newly_needing_probe.clone();
+    let mut higher_targets: Vec<(String, PathBuf)> = newly_needing_probe.clone();
+    higher_targets.extend(needs_higher_analysis);
     if analysis_goal >= 1 {
         if let Some(fp_bin) = ffprobe_path {
             for (file_key, path) in &newly_needing_probe {
@@ -974,7 +978,7 @@ pub fn scan_library_root(
             let cand = dir.join(name);
             if cand.is_file() { Some(cand) } else { None }
         }) {
-            for (file_key, _) in &probed_targets {
+            for (file_key, _) in &higher_targets {
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
@@ -987,15 +991,45 @@ pub fn scan_library_root(
                         &crate::analysis::SamplingMode::Percentage { count: 8 },
                     );
                 }
+                let mut single_pass_hashes: Option<(String, String)> = None;
+                let mut prior_b3_baseline: Option<String> = None;
                 if analysis_goal >= 3 {
                     let _ = crate::duplicates::extract_or_load_perceptual_sequence(db, &ff_bin, file_key);
                     if let Ok(Some(p)) = get_current_path_for_file(db, file_key) {
-                        if let Ok((b3, s2)) = crate::duplicates::compute_file_hashes(Path::new(&p), true) {
+                        let path_ref = Path::new(&p);
+                        prior_b3_baseline = {
+                            let conn = db.lock_conn()?;
+                            conn.query_row(
+                                "SELECT blake3_hash FROM media_files WHERE file_key = ?1",
+                                params![file_key],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .flatten()
+                        };
+                        let id_before = crate::platform::capture_file_identity(path_ref).ok();
+                        if let Ok((b3, s2_opt)) = crate::duplicates::compute_file_hashes(path_ref, true) {
+                            let id_after = crate::platform::capture_file_identity(path_ref).ok();
+                            let unchanged_during_read = match (&id_before, &id_after) {
+                                (Some(a), Some(b)) => {
+                                    a.file_id == b.file_id
+                                        && a.volume_id == b.volume_id
+                                        && a.size_bytes == b.size_bytes
+                                        && a.mtime_ns == b.mtime_ns
+                                }
+                                _ => false,
+                            };
+                            let s2 = s2_opt.clone().unwrap_or_default();
                             let conn = db.lock_conn()?;
                             let _ = conn.execute(
                                 "UPDATE media_files SET blake3_hash = ?1, sha256_hash = ?2, analysis_level = MAX(analysis_level, 3) WHERE file_key = ?3",
-                                params![b3, s2, file_key],
+                                params![&b3, &s2_opt, file_key],
                             );
+                            if unchanged_during_read {
+                                single_pass_hashes = Some((b3, s2));
+                            }
                         }
                     }
                 }
@@ -1004,7 +1038,15 @@ pub fn scan_library_root(
                     let _ = crate::intelligence::index_semantic_embeddings(db, &ff_bin, file_key);
                 }
                 if analysis_goal >= 5 {
-                    let _ = crate::integrity::verify_file_integrity(db, Some(&ff_bin), ffprobe_path, file_key, false);
+                    let _ = crate::integrity::verify_file_integrity_with_hashes(
+                        db,
+                        Some(&ff_bin),
+                        ffprobe_path,
+                        file_key,
+                        false,
+                        single_pass_hashes,
+                        prior_b3_baseline,
+                    );
                 }
             }
         }

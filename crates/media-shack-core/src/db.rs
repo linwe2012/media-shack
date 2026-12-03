@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub struct PendingJobCandidate {
+    pub id: String,
+    pub dest_volume_id: Option<String>,
+    pub recipe: EncodeRecipe,
+    pub plan_is_ready: bool,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pub(crate) conn: Arc<Mutex<Connection>>,
@@ -793,11 +801,24 @@ impl Database {
                  last_accessed_at INTEGER NOT NULL,
                  created_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS cache_entry_owners (
+                 cache_key TEXT NOT NULL,
+                 owner_kind TEXT NOT NULL,
+                 owner_id TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (cache_key, owner_kind, owner_id)
+             );
              CREATE INDEX IF NOT EXISTS idx_cache_entries_ns_lru ON cache_entries(namespace, last_accessed_at);
              CREATE INDEX IF NOT EXISTS idx_cache_entries_owner ON cache_entries(owner_kind, owner_id);
-             CREATE INDEX IF NOT EXISTS idx_jobs_queue_bytes ON jobs(queue_id, input_bytes DESC);",
+             CREATE INDEX IF NOT EXISTS idx_cache_entry_owners_owner ON cache_entry_owners(owner_kind, owner_id);
+             CREATE INDEX IF NOT EXISTS idx_jobs_queue_bytes ON jobs(queue_id, input_bytes DESC);
+             CREATE INDEX IF NOT EXISTS idx_jobs_queue_pending_pos ON jobs(queue_id, position) WHERE status IN ('ready', 'queued');",
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;
+
+        let _ = conn.execute("ALTER TABLE background_tasks ADD COLUMN attempt_generation INTEGER NOT NULL DEFAULT 1", []);
+        let _ = conn.execute("ALTER TABLE media_files ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 1", []);
+        let _ = conn.execute("ALTER TABLE media_files ADD COLUMN analysis_unverified INTEGER NOT NULL DEFAULT 0", []);
 
         Ok(())
     }
@@ -1269,6 +1290,193 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
+    }
+
+    /// Returns all active/pending/attention jobs plus at most `terminal_limit` recent terminal jobs.
+    pub fn list_queued_jobs_for_queue_bounded(
+        &self,
+        queue_id: &str,
+        terminal_limit: usize,
+    ) -> Result<Vec<JobRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        COALESCE(
+                            (SELECT pi.staged_path FROM publish_intents pi
+                             WHERE pi.job_id = jobs.id
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                             ORDER BY pi.updated_at DESC LIMIT 1),
+                            (SELECT ja.partial_path FROM job_attempts ja
+                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             ORDER BY ja.started_at DESC LIMIT 1)
+                        ) AS active_staged_path,
+                        (SELECT pi.staged_size FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE queue_id = ?1
+                   AND (
+                       status IN ('ready', 'queued', 'probing', 'encoding', 'verifying', 'publishing', 'needs_attention', 'interrupted')
+                       OR id IN (
+                           SELECT id FROM jobs
+                           WHERE queue_id = ?1
+                             AND status IN ('completed', 'failed', 'canceled', 'below_savings_target')
+                             AND NOT (status = 'canceled' AND status_reason = 'Not selected')
+                           ORDER BY COALESCE(completed_at, updated_at) DESC, position DESC
+                           LIMIT ?2
+                       )
+                   )
+                 ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        Self::collect_jobs(&mut stmt, params![queue_id, terminal_limit as i64])
+    }
+
+    /// Paths-only query across all queues for output reservation checks without decoding JSON blobs.
+    pub fn list_all_destination_paths(&self) -> Result<std::collections::HashSet<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT destination_path FROM jobs")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            if let Ok(p) = row {
+                out.insert(p.to_ascii_lowercase());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches full JobRecords only for the requested job IDs (chunked safely under SQLite param limits).
+    pub fn list_jobs_by_ids(&self, job_ids: &[String]) -> Result<Vec<JobRecord>, String> {
+        if job_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(job_ids.len());
+        for chunk in job_ids.chunks(400) {
+            let placeholders: String = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        COALESCE(
+                            (SELECT pi.staged_path FROM publish_intents pi
+                             WHERE pi.job_id = jobs.id
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                             ORDER BY pi.updated_at DESC LIMIT 1),
+                            (SELECT ja.partial_path FROM job_attempts ja
+                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             ORDER BY ja.started_at DESC LIMIT 1)
+                        ) AS active_staged_path,
+                        (SELECT pi.staged_size FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            let batch = Self::collect_jobs(&mut stmt, params_vec.as_slice())?;
+            out.extend(batch);
+        }
+        Ok(out)
+    }
+
+    /// Fetches only Ready/Queued jobs in a queue for preflight and consent checks.
+    pub fn list_ready_or_queued_jobs_for_queue(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        NULL AS active_staged_path,
+                        NULL AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE queue_id = ?1 AND status IN ('ready', 'queued')
+                 ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        Self::collect_jobs(&mut stmt, params![queue_id])
+    }
+
+    /// Lightweight scheduler candidate lookup using the partial pending index without decoding probe/plan JSON.
+    pub fn list_pending_candidates_for_queue(
+        &self,
+        queue_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<PendingJobCandidate>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, dest_volume_id, recipe_json,
+                        COALESCE(json_extract(plan_json, '$.is_ready'), 0)
+                 FROM jobs
+                 WHERE queue_id = ?1 AND status IN ('ready', 'queued')
+                 ORDER BY position ASC
+                 LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![queue_id, limit as i64, offset as i64], |r| {
+                let id: String = r.get(0)?;
+                let dest_volume_id: Option<String> = r.get(1)?;
+                let recipe_json: String = r.get(2)?;
+                let is_ready_i: i64 = r.get(3)?;
+                Ok((id, dest_volume_id, recipe_json, is_ready_i != 0))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, dest_volume_id, recipe_json, plan_is_ready) = row.map_err(|e| e.to_string())?;
+            let recipe: EncodeRecipe = serde_json::from_str(&recipe_json)
+                .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
+            out.push(PendingJobCandidate {
+                id,
+                dest_volume_id,
+                recipe,
+                plan_is_ready,
+            });
+        }
+        Ok(out)
     }
 
     pub fn list_all_jobs(&self) -> Result<Vec<JobRecord>, String> {

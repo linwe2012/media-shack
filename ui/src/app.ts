@@ -706,10 +706,12 @@ export function startApp() {
     updateBgLoadingIndicator();
     try {
       const batchSize = 5000;
+      const visiblePageSize = 500;
       let cursor = 0;
       while (!buf.cancelled && !buf.jobsDone && cursor < buf.totalCount) {
         const batchEnd = Math.min(buf.totalCount, cursor + batchSize);
         let hasMissing = false;
+        let overlapsVisibleInFlight = false;
         for (let i = cursor; i < batchEnd; i++) {
           if (buf.jobsSlots[i] === undefined) { hasMissing = true; break; }
         }
@@ -717,23 +719,39 @@ export function startApp() {
           cursor = batchEnd;
           continue;
         }
-        const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
-          queueId: buf.queueId,
-          sortBy: "position",
-          sortDesc: false,
-          search: null,
-          offset: cursor,
-          limit: batchSize,
-        });
-        if (buf.cancelled) break;
-        storeJobRowsPageInBuffer(buf, cursor, page);
-        updateBgLoadingIndicator();
-        if (lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === buf.queueId && cursor < lastEncodeVirtualRange.end && batchEnd > lastEncodeVirtualRange.start) {
-          scheduleVirtualWindowRender(true);
+        for (let p = Math.floor(cursor / visiblePageSize) * visiblePageSize; p < batchEnd; p += visiblePageSize) {
+          if (buf.jobsInFlightOffsets.has(p)) { overlapsVisibleInFlight = true; break; }
         }
-        if (page.items.length === 0) {
-          buf.jobsDone = true;
-          break;
+        if (overlapsVisibleInFlight) {
+          await new Promise((r) => setTimeout(r, 40));
+          continue;
+        }
+        const claimedOffsets: number[] = [];
+        for (let p = Math.floor(cursor / visiblePageSize) * visiblePageSize; p < batchEnd; p += visiblePageSize) {
+          buf.jobsInFlightOffsets.add(p);
+          claimedOffsets.push(p);
+        }
+        try {
+          const page = await invoke<TabJobRowsPage>("get_tab_job_rows_page", {
+            queueId: buf.queueId,
+            sortBy: "position",
+            sortDesc: false,
+            search: null,
+            offset: cursor,
+            limit: batchSize,
+          });
+          if (buf.cancelled) break;
+          storeJobRowsPageInBuffer(buf, cursor, page);
+          updateBgLoadingIndicator();
+          if (lastEncodeVirtualRange && lastEncodeVirtualRange.queueId === buf.queueId && cursor < lastEncodeVirtualRange.end && batchEnd > lastEncodeVirtualRange.start) {
+            scheduleVirtualWindowRender(true);
+          }
+          if (page.items.length === 0) {
+            buf.jobsDone = true;
+            break;
+          }
+        } finally {
+          for (const p of claimedOffsets) buf.jobsInFlightOffsets.delete(p);
         }
         cursor = batchEnd;
         if (!buf.jobsDone && !buf.cancelled) {
@@ -752,7 +770,9 @@ export function startApp() {
           scheduleVirtualWindowRender(true);
         }
       }
-      while (!buf.cancelled && !buf.dedupeDone) {
+      const queueTab = snapshot?.queues.find((q) => q.id === buf.queueId) ?? null;
+      const shouldPrefetchDedupe = queueTab ? activeMode(queueTab) === "organize" : false;
+      while (shouldPrefetchDedupe && !buf.cancelled && !buf.dedupeDone) {
         if (buf.dedupeGroups.length >= buf.totalDedupeGroups) {
           buf.dedupeDone = true;
           break;
@@ -1575,10 +1595,45 @@ export function startApp() {
     );
   }
 
+  function resolveAuthoritativeEncodeSelection(q: QueueTab | null, snapshotJobs: JobRecord[]): { readyIds: string[]; probingCount: number } {
+    if (!q || checkedJobIds.size === 0) return { readyIds: [], probingCount: 0 };
+    const byId = new Map<string, JobRecord>();
+    const buf = bgBuffersByQueue.get(q.id);
+    if (buf) {
+      for (const [id, row] of buf.jobsById) byId.set(id, row);
+    }
+    for (const j of snapshotJobs) byId.set(j.id, j);
+
+    const readyIds: string[] = [];
+    let probingCount = 0;
+    for (const id of checkedJobIds) {
+      const job = byId.get(id) as LightweightJobRecord | undefined;
+      if (!job) {
+        // Checked ID on an unloaded page: include it and let backend validate membership & readiness
+        readyIds.push(id);
+        continue;
+      }
+      if (!isEncodeSelectableJob(job)) continue;
+      if (job._lightweight) {
+        // Lightweight paged rows omit plan JSON; treat selectable non-probing rows as ready candidates
+        if (job.status === "probing") {
+          probingCount++;
+        } else {
+          readyIds.push(id);
+        }
+      } else if (job.plan?.is_ready || ["completed", "below_savings_target"].includes(job.status)) {
+        readyIds.push(id);
+      } else if (!job.plan) {
+        probingCount++;
+      }
+    }
+    return { readyIds, probingCount };
+  }
+
   function updateEncodeStartControl(q: QueueTab | null, jobs: JobRecord[]) {
-    const selected = jobs.filter((job) => checkedJobIds.has(job.id) && isEncodeSelectableJob(job));
-    const ready = selected.filter((job) => job.plan?.is_ready || ["completed", "below_savings_target"].includes(job.status)).length;
-    const probing = selected.filter((job) => !job.plan && !["completed", "below_savings_target"].includes(job.status)).length;
+    const { readyIds, probingCount } = resolveAuthoritativeEncodeSelection(q, jobs);
+    const ready = readyIds.length;
+    const probing = probingCount;
     if (ready === 0 && probing === 0 && hasPausedWaitingJobs(q, jobs)) {
       return {
         startDisabled: false,
@@ -10262,7 +10317,7 @@ export function startApp() {
       return;
     }
 
-    const selectedIds = jobs.filter((j) => checkedJobIds.has(j.id) && isEncodeSelectableJob(j) && (j.plan?.is_ready || ["completed", "below_savings_target"].includes(j.status))).map((j) => j.id);
+    const { readyIds: selectedIds } = resolveAuthoritativeEncodeSelection(q, jobs);
     if (selectedIds.length === 0) {
       if (hasPausedWaitingJobs(q, jobs)) {
         await resumeQueueWithConsent(q);

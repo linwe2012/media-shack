@@ -4,7 +4,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +58,8 @@ pub struct TaskManager {
     pub cancel_flags: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
     pub pause_flags: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
     pub active_hdd_volumes: Arc<Mutex<HashSet<String>>>,
+    cached_budgets: Arc<RwLock<Option<ResourceBudgets>>>,
+    wake_cond: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl TaskManager {
@@ -67,14 +69,31 @@ impl TaskManager {
             cancel_flags: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pause_flags: Arc::new(Mutex::new(std::collections::HashMap::new())),
             active_hdd_volumes: Arc::new(Mutex::new(HashSet::new())),
+            cached_budgets: Arc::new(RwLock::new(None)),
+            wake_cond: Arc::new((Mutex::new(()), Condvar::new())),
         }
     }
 
+    fn notify_waiters(&self) {
+        let (lock, cvar) = &*self.wake_cond;
+        let _g = lock.lock();
+        cvar.notify_all();
+    }
+
     pub fn get_budgets(&self) -> Result<ResourceBudgets, String> {
-        Ok(self
+        if let Ok(guard) = self.cached_budgets.read() {
+            if let Some(ref b) = *guard {
+                return Ok(b.clone());
+            }
+        }
+        let loaded = self
             .db
             .get_setting::<ResourceBudgets>("resource_budgets")?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.cached_budgets.write() {
+            *guard = Some(loaded.clone());
+        }
+        Ok(loaded)
     }
 
     pub fn save_budgets(&self, mut b: ResourceBudgets) -> Result<ResourceBudgets, String> {
@@ -87,6 +106,10 @@ impl TaskManager {
         self.db.set_setting("resource_budgets", &b)?;
         self.db
             .set_setting("analysis_cache_budget_bytes", &((b.cache_max_mb as u64) * 1024 * 1024))?;
+        if let Ok(mut guard) = self.cached_budgets.write() {
+            *guard = Some(b.clone());
+        }
+        self.notify_waiters();
         Ok(b)
     }
 
@@ -142,12 +165,10 @@ impl TaskManager {
         error_message: Option<&str>,
     ) -> Result<(), String> {
         let now = Utc::now().timestamp();
-        let completed_at = if matches!(state, "completed" | "failed" | "canceled") {
-            Some(now)
-        } else {
-            None
-        };
+        let is_terminal = matches!(state, "completed" | "failed" | "canceled");
+        let completed_at = if is_terminal { Some(now) } else { None };
         let conn = self.db.lock_conn()?;
+        // Guard against stale workers overwriting an already terminal task state
         conn.execute(
             "UPDATE analysis_jobs SET
                 state = ?1,
@@ -156,10 +177,20 @@ impl TaskManager {
                 error_message = ?4,
                 updated_at = ?5,
                 completed_at = COALESCE(?6, completed_at)
-             WHERE id = ?7",
+             WHERE id = ?7
+               AND state NOT IN ('completed', 'failed', 'canceled')",
             params![state, progress_pct.clamp(0.0, 100.0), throughput_label, error_message, now, completed_at, task_id],
         )
         .map_err(|e| e.to_string())?;
+        if is_terminal {
+            if let Ok(mut cf) = self.cancel_flags.lock() {
+                cf.remove(task_id);
+            }
+            if let Ok(mut pf) = self.pause_flags.lock() {
+                pf.remove(task_id);
+            }
+            self.notify_waiters();
+        }
         Ok(())
     }
 
@@ -220,7 +251,15 @@ impl TaskManager {
                 flag.store(true, Ordering::Relaxed);
             }
         }
-        self.update_task_progress(task_id, "paused", 0.0, None, None)
+        let conn = self.db.lock_conn()?;
+        conn.execute(
+            "UPDATE analysis_jobs SET state = 'paused', updated_at = ?1
+             WHERE id = ?2 AND state IN ('queued', 'running')",
+            params![Utc::now().timestamp(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        self.notify_waiters();
+        Ok(())
     }
 
     pub fn resume_task(&self, task_id: &str) -> Result<(), String> {
@@ -229,7 +268,15 @@ impl TaskManager {
                 flag.store(false, Ordering::Relaxed);
             }
         }
-        self.update_task_progress(task_id, "running", 0.0, None, None)
+        let conn = self.db.lock_conn()?;
+        conn.execute(
+            "UPDATE analysis_jobs SET state = 'running', updated_at = ?1
+             WHERE id = ?2 AND state = 'paused'",
+            params![Utc::now().timestamp(), task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        self.notify_waiters();
+        Ok(())
     }
 
     pub fn cancel_task(&self, task_id: &str) -> Result<(), String> {
@@ -238,7 +285,16 @@ impl TaskManager {
                 flag.store(true, Ordering::Relaxed);
             }
         }
-        self.update_task_progress(task_id, "canceled", 0.0, None, None)
+        let now = Utc::now().timestamp();
+        let conn = self.db.lock_conn()?;
+        conn.execute(
+            "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
+             WHERE id = ?2 AND state NOT IN ('completed', 'failed', 'canceled')",
+            params![now, task_id],
+        )
+        .map_err(|e| e.to_string())?;
+        self.notify_waiters();
+        Ok(())
     }
 
     pub fn set_task_priority(&self, task_id: &str, priority: i32) -> Result<(), String> {
@@ -256,8 +312,8 @@ impl TaskManager {
         let conn = self.db.lock_conn()?;
         let updated = conn
             .execute(
-                "UPDATE analysis_jobs SET state = 'paused', error_message = 'Interrupted by previous exit — click Resume to continue', updated_at = ?1
-                 WHERE state = 'running'",
+                "UPDATE analysis_jobs SET state = 'interrupted', error_message = 'Interrupted by previous exit — start a fresh attempt to retry', updated_at = ?1
+                 WHERE state IN ('running', 'queued')",
                 params![Utc::now().timestamp()],
             )
             .map_err(|e| e.to_string())?;
@@ -269,6 +325,7 @@ impl TaskManager {
         if storage_kind == "ssd" {
             return;
         }
+        let (lock, cvar) = &*self.wake_cond;
         loop {
             if let Ok(mut set) = self.active_hdd_volumes.lock() {
                 if !set.contains(volume_id) {
@@ -276,7 +333,9 @@ impl TaskManager {
                     return;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout(guard, std::time::Duration::from_millis(80));
+            }
         }
     }
 
@@ -284,6 +343,7 @@ impl TaskManager {
         if let Ok(mut set) = self.active_hdd_volumes.lock() {
             set.remove(volume_id);
         }
+        self.notify_waiters();
     }
 
     /// Wait while transcoding is active and `throttle_analysis_while_transcoding` is enabled, or task is paused.
@@ -293,6 +353,7 @@ impl TaskManager {
         pause_flag: Option<&Arc<AtomicBool>>,
         cancel_flag: Option<&Arc<AtomicBool>>,
     ) {
+        let (lock, cvar) = &*self.wake_cond;
         loop {
             if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
                 return;
@@ -307,7 +368,9 @@ impl TaskManager {
             if !paused && !throttle {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout(guard, std::time::Duration::from_millis(150));
+            }
         }
     }
 
@@ -319,5 +382,90 @@ impl TaskManager {
         self.get_budgets()
             .map(|b| b.throttle_analysis_while_transcoding)
             .unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_manager() -> (TaskManager, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("media_shack_tasks_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        (TaskManager::new(db), dir)
+    }
+
+    #[test]
+    fn pause_and_resume_preserve_progress_and_throughput() {
+        let (tm, dir) = temp_manager();
+        let task = tm
+            .enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({}))
+            .unwrap();
+        tm.update_task_progress(&task.id, "running", 42.5, Some("120 MB/s"), None)
+            .unwrap();
+
+        tm.pause_task(&task.id).unwrap();
+        let paused = tm.list_tasks().unwrap().into_iter().find(|t| t.id == task.id).unwrap();
+        assert_eq!(paused.state, "paused");
+        assert!((paused.progress_pct - 42.5).abs() < 0.01);
+        assert_eq!(paused.throughput_label.as_deref(), Some("120 MB/s"));
+
+        tm.resume_task(&task.id).unwrap();
+        let resumed = tm.list_tasks().unwrap().into_iter().find(|t| t.id == task.id).unwrap();
+        assert_eq!(resumed.state, "running");
+        assert!((resumed.progress_pct - 42.5).abs() < 0.01);
+        assert_eq!(resumed.throughput_label.as_deref(), Some("120 MB/s"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_worker_progress_cannot_overwrite_terminal_canceled_state() {
+        let (tm, dir) = temp_manager();
+        let task = tm
+            .enqueue_task("duplicate_scan", "duplicates", vec![], 5, "cpu", serde_json::json!({}))
+            .unwrap();
+        tm.update_task_progress(&task.id, "running", 60.0, Some("4 files/s"), None)
+            .unwrap();
+
+        tm.cancel_task(&task.id).unwrap();
+        // Simulate a stale worker reporting running or completed after cancel
+        tm.update_task_progress(&task.id, "running", 75.0, Some("5 files/s"), None)
+            .unwrap();
+        tm.update_task_progress(&task.id, "completed", 100.0, None, None)
+            .unwrap();
+
+        let rec = tm.list_tasks().unwrap().into_iter().find(|t| t.id == task.id).unwrap();
+        assert_eq!(rec.state, "canceled");
+        assert!((rec.progress_pct - 60.0).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_interrupted_tasks_marks_interrupted_not_paused() {
+        let (tm, dir) = temp_manager();
+        let running = tm
+            .enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({}))
+            .unwrap();
+        tm.update_task_progress(&running.id, "running", 30.0, None, None)
+            .unwrap();
+        let queued = tm
+            .enqueue_task("hash", "duplicates", vec![], 5, "cpu", serde_json::json!({}))
+            .unwrap();
+
+        let count = tm.reconcile_interrupted_tasks_on_launch().unwrap();
+        assert_eq!(count, 2);
+
+        let tasks = tm.list_tasks().unwrap();
+        for id in [&running.id, &queued.id] {
+            let rec = tasks.iter().find(|t| &t.id == id).unwrap();
+            assert_eq!(rec.state, "interrupted");
+            assert!(rec.error_message.as_deref().unwrap_or("").contains("Interrupted"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

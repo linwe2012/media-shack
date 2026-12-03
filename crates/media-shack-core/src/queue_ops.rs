@@ -209,31 +209,33 @@ pub fn enqueue_jobs_in_db(
     let mut q = db
         .get_queue(queue_id)?
         .ok_or_else(|| "Tab not found".to_string())?;
-    let mut jobs = db.list_jobs_for_queue(queue_id)?;
     let sel_set: HashSet<String> = job_ids.iter().cloned().collect();
     if sel_set.is_empty() {
         return Err("Select at least one video to add to the Queue.".to_string());
     }
 
+    let selected_jobs = db.list_jobs_by_ids(job_ids)?;
+    let selected_map: HashMap<String, JobRecord> = selected_jobs
+        .into_iter()
+        .filter(|j| j.queue_id == queue_id)
+        .map(|j| (j.id.clone(), j))
+        .collect();
     for jid in job_ids {
-        if !jobs.iter().any(|j| &j.id == jid) {
+        if !selected_map.contains_key(jid) {
             return Err(format!("Selected item '{jid}' does not belong to this tab."));
         }
     }
 
+    let mut jobs = db.list_ready_or_queued_jobs_for_queue(queue_id)?;
     apply_output_regex_to_stem("check", &q.output_config)?;
-    let all_jobs = db.list_all_jobs()?;
-    let mut reserved: HashSet<String> = all_jobs
-        .iter()
-        .map(|j| j.destination_path.to_ascii_lowercase())
-        .collect();
+    let mut reserved = db.list_all_destination_paths()?;
 
     let now = Utc::now().timestamp();
     let mut staged_candidates: Vec<(String, JobRecord)> = Vec::new();
     let mut blocked_reasons: Vec<String> = Vec::new();
 
     for jid in job_ids {
-        let Some(existing) = jobs.iter().find(|j| &j.id == jid) else {
+        let Some(existing) = selected_map.get(jid) else {
             continue;
         };
         let is_done_clone = matches!(
@@ -1737,6 +1739,104 @@ pub fn trash_selected_originals_in_scheduler(
     Ok(results)
 }
 
+/// Verifies both retained original and published output fingerprints before removing the output file.
+pub fn revert_single_job_in_db(db: &Database, job_id: &str) -> Result<String, String> {
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| "Job record not found.".to_string())?;
+    if job.cleanup_outcome == CleanupOutcome::Trashed {
+        return Err("Original was already deleted/trashed; cannot switch back.".to_string());
+    }
+    let src_p = Path::new(&job.source_path);
+    let dst_p = Path::new(&job.destination_path);
+    if !src_p.is_file() {
+        return Err("Original source file is missing on disk; keeping encoded file safely.".to_string());
+    }
+    if src_p == dst_p {
+        return Err("Original and destination paths are identical; refusing to remove file.".to_string());
+    }
+    if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
+        if sc == dc {
+            return Err("Original and destination resolve to the same file; keeping file safely.".to_string());
+        }
+    }
+
+    let recorded_src = job.source_fingerprint.as_ref().ok_or_else(|| {
+        "Missing recorded source fingerprint; refusing to remove encoded output without proof."
+            .to_string()
+    })?;
+    let current_src = if recorded_src.full_blake3.is_some() {
+        capture_file_identity_with_blake3(src_p)
+    } else {
+        capture_file_identity(src_p)
+    }
+    .map_err(|e| format!("Failed verifying original source identity ({e}); keeping encoded output safely."))?;
+
+    if current_src.file_id != recorded_src.file_id
+        || current_src.volume_id != recorded_src.volume_id
+        || current_src.size_bytes != recorded_src.size_bytes
+        || current_src.mtime_ns != recorded_src.mtime_ns
+        || current_src.head_hash != recorded_src.head_hash
+        || (recorded_src.full_blake3.is_some() && current_src.full_blake3 != recorded_src.full_blake3)
+    {
+        return Err(
+            "Original source file changed or was replaced since import; keeping encoded output safely."
+                .to_string(),
+        );
+    }
+
+    if dst_p.is_file() {
+        let recorded_out = job.output_fingerprint.as_ref().ok_or_else(|| {
+            "Missing recorded output fingerprint; refusing to remove destination file without proof."
+                .to_string()
+        })?;
+        let current_out = if recorded_out.full_blake3.is_some() {
+            capture_file_identity_with_blake3(dst_p)
+        } else {
+            capture_file_identity(dst_p)
+        }
+        .map_err(|e| {
+            format!("Failed verifying encoded output identity ({e}); refusing to remove destination file.")
+        })?;
+
+        if current_src.file_id == current_out.file_id && current_src.volume_id == current_out.volume_id {
+            return Err(
+                "Original and encoded file share the same file identity (hardlink/alias); keeping file safely."
+                    .to_string(),
+            );
+        }
+        if job.output_bytes.is_some() && Some(current_out.size_bytes) != job.output_bytes {
+            return Err(
+                "Destination file size changed since publication; refusing to delete unrelated file."
+                    .to_string(),
+            );
+        }
+        if current_out.file_id != recorded_out.file_id
+            || current_out.volume_id != recorded_out.volume_id
+            || current_out.size_bytes != recorded_out.size_bytes
+            || current_out.mtime_ns != recorded_out.mtime_ns
+            || current_out.head_hash != recorded_out.head_hash
+            || (recorded_out.full_blake3.is_some()
+                && current_out.full_blake3 != recorded_out.full_blake3)
+        {
+            return Err(
+                "Destination file identity or content changed since publication; refusing to delete unrelated file."
+                    .to_string(),
+            );
+        }
+        std::fs::remove_file(dst_p)
+            .map_err(|e| format!("Failed removing encoded output {}: {e}", dst_p.display()))?;
+    }
+
+    job.status = JobStatus::BelowSavingsTarget;
+    job.cleanup_outcome = CleanupOutcome::Declined;
+    job.cleanup_error = None;
+    job.status_reason = Some("Switched back to original · encoded output removed".to_string());
+    job.updated_at = Utc::now().timestamp();
+    db.upsert_job(&job)?;
+    Ok("Kept original & removed encoded output".to_string())
+}
+
 /// Reverts completed jobs back to their original source files by removing the encoded output safely.
 pub fn revert_jobs_to_original_in_scheduler(
     sched: &Scheduler,
@@ -1746,44 +1846,7 @@ pub fn revert_jobs_to_original_in_scheduler(
     let mut results = Vec::with_capacity(job_ids.len());
 
     for jid in job_ids {
-        let Some(mut job) = sched.db.get_job(jid)? else {
-            results.push((jid.clone(), Err("Job record not found.".to_string())));
-            continue;
-        };
-        let res: Result<String, String> = (|| {
-            if job.cleanup_outcome == CleanupOutcome::Trashed {
-                return Err("Original was already deleted/trashed; cannot switch back.".to_string());
-            }
-            let src_p = Path::new(&job.source_path);
-            let dst_p = Path::new(&job.destination_path);
-            if !src_p.is_file() {
-                return Err("Original source file is missing on disk; keeping encoded file safely.".to_string());
-            }
-            if src_p == dst_p {
-                return Err("Original and destination paths are identical; refusing to remove file.".to_string());
-            }
-            if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
-                if sc == dc {
-                    return Err("Original and destination resolve to the same file; keeping file safely.".to_string());
-                }
-            }
-            if dst_p.is_file() {
-                if let (Ok(sfp), Ok(dfp)) = (capture_file_identity(src_p), capture_file_identity(dst_p)) {
-                    if sfp.file_id == dfp.file_id && sfp.volume_id == dfp.volume_id {
-                        return Err("Original and encoded file share the same file identity (hardlink/alias); keeping file safely.".to_string());
-                    }
-                }
-                std::fs::remove_file(dst_p)
-                    .map_err(|e| format!("Failed removing encoded output {}: {e}", dst_p.display()))?;
-            }
-            job.status = JobStatus::BelowSavingsTarget;
-            job.cleanup_outcome = CleanupOutcome::Declined;
-            job.cleanup_error = None;
-            job.status_reason = Some("Switched back to original · encoded output removed".to_string());
-            job.updated_at = Utc::now().timestamp();
-            sched.db.upsert_job(&job)?;
-            Ok("Reverted to original".to_string())
-        })();
+        let res = revert_single_job_in_db(&sched.db, jid);
         results.push((jid.clone(), res));
     }
 
@@ -1998,6 +2061,66 @@ mod tests {
         let res = enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), None);
         assert!(res.is_err());
         assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_verifies_source_and_output_identities_before_deleting() {
+        let dir = temp_test_dir("revert_safety");
+        let db = Database::open(&dir).unwrap();
+        let q = seed_queue(&db, &dir);
+
+        // 1. Valid revert removes verified output and preserves original
+        let mut valid = seed_job(&db, &dir, &q.id, "valid_src.mp4", JobStatus::Completed);
+        let dst1 = PathBuf::from(&valid.destination_path);
+        std::fs::write(&dst1, b"verified encoded output bytes 1").unwrap();
+        valid.source_fingerprint = Some(capture_file_identity_with_blake3(Path::new(&valid.source_path)).unwrap());
+        valid.output_fingerprint = Some(capture_file_identity_with_blake3(&dst1).unwrap());
+        valid.output_bytes = Some(31);
+        db.upsert_job(&valid).unwrap();
+
+        assert!(revert_single_job_in_db(&db, &valid.id).is_ok());
+        assert!(Path::new(&valid.source_path).is_file());
+        assert!(!dst1.exists());
+        assert_eq!(db.get_job(&valid.id).unwrap().unwrap().status, JobStatus::BelowSavingsTarget);
+
+        // 2. Same-size unrelated file at output path must NOT be deleted
+        let mut swapped_out = seed_job(&db, &dir, &q.id, "swap_out_src.mp4", JobStatus::Completed);
+        let dst2 = PathBuf::from(&swapped_out.destination_path);
+        std::fs::write(&dst2, b"original encoded bytes 12345678").unwrap();
+        swapped_out.source_fingerprint = Some(capture_file_identity_with_blake3(Path::new(&swapped_out.source_path)).unwrap());
+        swapped_out.output_fingerprint = Some(capture_file_identity_with_blake3(&dst2).unwrap());
+        swapped_out.output_bytes = Some(31);
+        db.upsert_job(&swapped_out).unwrap();
+        std::fs::write(&dst2, b"UNRELATED USER FILE!!! 12345678").unwrap();
+
+        assert!(revert_single_job_in_db(&db, &swapped_out.id).is_err());
+        assert_eq!(std::fs::read(&dst2).unwrap(), b"UNRELATED USER FILE!!! 12345678");
+
+        // 3. Same-size unrelated file at source path must NOT delete genuine output
+        let mut swapped_src = seed_job(&db, &dir, &q.id, "swap_src_src.mp4", JobStatus::Completed);
+        let dst3 = PathBuf::from(&swapped_src.destination_path);
+        std::fs::write(&dst3, b"genuine encoded output bytes 33").unwrap();
+        swapped_src.source_fingerprint = Some(capture_file_identity_with_blake3(Path::new(&swapped_src.source_path)).unwrap());
+        swapped_src.output_fingerprint = Some(capture_file_identity_with_blake3(&dst3).unwrap());
+        swapped_src.output_bytes = Some(31);
+        db.upsert_job(&swapped_src).unwrap();
+        std::fs::write(Path::new(&swapped_src.source_path), b"REPLACED SOURCE BYTES FOR TEST!!!!").unwrap();
+
+        assert!(revert_single_job_in_db(&db, &swapped_src.id).is_err());
+        assert_eq!(std::fs::read(&dst3).unwrap(), b"genuine encoded output bytes 33");
+
+        // 4. Legacy job missing output_fingerprint must be rejected safely
+        let mut legacy = seed_job(&db, &dir, &q.id, "legacy_src.mp4", JobStatus::Completed);
+        let dst4 = PathBuf::from(&legacy.destination_path);
+        std::fs::write(&dst4, b"legacy output bytes preserved").unwrap();
+        legacy.source_fingerprint = Some(capture_file_identity(Path::new(&legacy.source_path)).unwrap());
+        legacy.output_fingerprint = None;
+        db.upsert_job(&legacy).unwrap();
+
+        assert!(revert_single_job_in_db(&db, &legacy.id).is_err());
+        assert_eq!(std::fs::read(&dst4).unwrap(), b"legacy output bytes preserved");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

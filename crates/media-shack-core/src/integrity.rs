@@ -71,6 +71,18 @@ pub fn verify_file_integrity(
     file_key: &str,
     full_decode: bool,
 ) -> Result<IntegrityCheckRecord, String> {
+    verify_file_integrity_with_hashes(db, ffmpeg_path, ffprobe_path, file_key, full_decode, None, None)
+}
+
+pub fn verify_file_integrity_with_hashes(
+    db: &Database,
+    ffmpeg_path: Option<&Path>,
+    ffprobe_path: Option<&Path>,
+    file_key: &str,
+    full_decode: bool,
+    precomputed_hashes: Option<(String, String)>,
+    prior_blake3_override: Option<String>,
+) -> Result<IntegrityCheckRecord, String> {
     let mut items = crate::catalog::load_entries_by_file_keys(db, &[file_key.to_string()])?;
     let entry = items
         .pop()
@@ -121,12 +133,18 @@ pub fn verify_file_integrity(
         );
     }
 
-    // Compute BLAKE3 + SHA-256
-    let (b3, s2_opt) = compute_file_hashes(p, true)?;
-    let s2 = s2_opt.unwrap_or_default();
+    // Compute BLAKE3 + SHA-256 (or reuse verified single-pass hashes from the same scan)
+    let (b3, s2) = match precomputed_hashes {
+        Some((b, s)) => (b, s),
+        None => {
+            let (b, s_opt) = compute_file_hashes(p, true)?;
+            (b, s_opt.unwrap_or_default())
+        }
+    };
 
     // Detect unexpected checksum changes vs intentional metadata edits
-    if let Some(ref prev_b3) = entry.blake3_hash {
+    let baseline_b3 = prior_blake3_override.as_ref().or(entry.blake3_hash.as_ref());
+    if let Some(prev_b3) = baseline_b3 {
         if prev_b3 != &b3 {
             let synced_recently: bool = {
                 let conn = db.lock_conn()?;

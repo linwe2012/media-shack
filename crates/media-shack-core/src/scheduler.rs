@@ -373,46 +373,61 @@ impl Scheduler {
             if q.tab_type != TabType::Encode || !q.is_running || q.is_paused {
                 continue;
             }
-            let jobs = self.db.list_jobs_for_queue(&q.id).ok()?;
             let mut found_ready: Option<JobRecord> = None;
+            let mut has_pending_work = false;
             let mut block_reason: Option<String> = None;
+            let mut cand_offset = 0usize;
+            const CAND_BATCH: usize = 32;
 
-            for j in &jobs {
-                if j.status != JobStatus::Ready && j.status != JobStatus::Queued {
-                    continue;
+            loop {
+                let cands = self
+                    .db
+                    .list_pending_candidates_for_queue(&q.id, cand_offset, CAND_BATCH)
+                    .ok()?;
+                if cands.is_empty() {
+                    break;
                 }
-                if j.plan.as_ref().map(|p| !p.is_ready).unwrap_or(true) {
-                    continue;
-                }
-                if let Some(ref vid) = j.dest_volume_id {
-                    if let Some(reason) = blocked.get(vid) {
-                        block_reason = Some(reason.clone());
+                let batch_len = cands.len();
+                for c in &cands {
+                    if !c.plan_is_ready {
                         continue;
                     }
-                }
-                // Tool / encoder check
-                match &tools_caps {
-                    None => {
-                        block_reason = Some("FFmpeg tools missing — click Locate FFmpeg tools".to_string());
-                        continue;
-                    }
-                    Some(caps) if j.recipe.family == PresetFamily::Archive => {
-                        let enc_ok = match j.recipe.codec {
-                            VideoCodec::Hevc => caps.has_libx265,
-                            VideoCodec::Av1 => caps.has_libsvtav1,
-                        };
-                        if !enc_ok {
-                            block_reason = Some(format!(
-                                "Required encoder {} is not available in current FFmpeg build",
-                                j.recipe.codec.encoder_name()
-                            ));
+                    has_pending_work = true;
+                    if let Some(ref vid) = c.dest_volume_id {
+                        if let Some(reason) = blocked.get(vid) {
+                            block_reason = Some(reason.clone());
                             continue;
                         }
                     }
-                    _ => {}
+                    match &tools_caps {
+                        None => {
+                            block_reason = Some("FFmpeg tools missing — click Locate FFmpeg tools".to_string());
+                            continue;
+                        }
+                        Some(caps) if c.recipe.family == PresetFamily::Archive => {
+                            let enc_ok = match c.recipe.codec {
+                                VideoCodec::Hevc => caps.has_libx265,
+                                VideoCodec::Av1 => caps.has_libsvtav1,
+                            };
+                            if !enc_ok {
+                                block_reason = Some(format!(
+                                    "Required encoder {} is not available in current FFmpeg build",
+                                    c.recipe.codec.encoder_name()
+                                ));
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Ok(Some(full_job)) = self.db.get_job(&c.id) {
+                        found_ready = Some(full_job);
+                        break;
+                    }
                 }
-                found_ready = Some(j.clone());
-                break;
+                if found_ready.is_some() || batch_len < CAND_BATCH {
+                    break;
+                }
+                cand_offset += batch_len;
             }
 
             if let Some(job) = found_ready {
@@ -432,11 +447,6 @@ impl Scheduler {
                 }
                 return Some((q, job));
             } else {
-                // Check if any ready/queued jobs remain at all for this queue
-                let has_pending_work = jobs.iter().any(|j| {
-                    matches!(j.status, JobStatus::Ready | JobStatus::Queued)
-                        && j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
-                });
                 if !has_pending_work {
                     q.is_running = false;
                     q.pause_after_current = false;
@@ -492,15 +502,27 @@ impl Scheduler {
         let dest_path = PathBuf::from(&job.destination_path);
         let dest_parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
 
-        match capture_file_identity(src_path) {
+        let fp_res = if job
+            .source_fingerprint
+            .as_ref()
+            .and_then(|p| p.full_blake3.as_ref())
+            .is_some()
+        {
+            capture_file_identity_with_blake3(src_path)
+        } else {
+            capture_file_identity(src_path)
+        };
+        match fp_res {
             Ok(fp) => {
                 if let Some(ref prev_fp) = job.source_fingerprint {
-                    if fp.file_id != prev_fp.file_id || fp.size_bytes != prev_fp.size_bytes {
+                    if !source_fingerprint_matches(prev_fp, &fp) {
+                        job.plan = None;
+                        job.consent_id = None;
                         self.mark_job_failed(
                             &mut queue,
                             &mut job,
                             "preflight",
-                            "Source file changed or was replaced since import. Retry with fresh preflight.",
+                            "Source file changed or was replaced since import. Plan and cleanup consent invalidated; retry with fresh preflight.",
                             "",
                         );
                         return;
@@ -954,7 +976,7 @@ impl Scheduler {
 
         let intent_id = Uuid::new_v4().to_string();
         let mut final_dest = PathBuf::from(&job.destination_path);
-        let _ = self.db.save_publish_intent(
+        if let Err(e) = self.db.save_publish_intent(
             &intent_id,
             &job.id,
             attempt_id,
@@ -963,7 +985,22 @@ impl Scheduler {
             &staged_fp.file_id,
             report.output_bytes,
             &final_dest.to_string_lossy(),
-        );
+        ) {
+            let reason = format!(
+                "Failed recording durable publish intent before publication ({e}); verified staged output preserved for retry."
+            );
+            job.status = JobStatus::NeedsAttention;
+            job.staged_path = Some(partial_path.to_string_lossy().to_string());
+            job.staged_bytes = Some(report.output_bytes);
+            job.output_bytes = Some(report.output_bytes);
+            job.error_stage = Some("publishing".to_string());
+            job.error_message = Some(reason);
+            job.diagnostics = Some(diagnostics.to_string());
+            job.updated_at = Utc::now().timestamp();
+            let _ = self.db.upsert_job(job);
+            self.emit_snapshot_changed();
+            return;
+        }
 
         // Final free-space & volume identity recheck before publication (preserve staged file on trouble!)
         let dest_parent = final_dest.parent().unwrap_or_else(|| Path::new("."));
@@ -1539,7 +1576,7 @@ impl Scheduler {
             )?;
             let mut seen_ids: std::collections::HashSet<String> =
                 page_items.iter().map(|j| j.id.clone()).collect();
-            for qj in self.db.list_queued_jobs_for_queue(&active_queue_id)? {
+            for qj in self.db.list_queued_jobs_for_queue_bounded(&active_queue_id, SNAPSHOT_JOB_INITIAL_PAGE)? {
                 if seen_ids.insert(qj.id.clone()) {
                     page_items.push(qj);
                 }
@@ -1690,6 +1727,21 @@ impl Scheduler {
     }
 }
 
+pub fn source_fingerprint_matches(prev: &SourceFingerprint, current: &SourceFingerprint) -> bool {
+    if prev.volume_id != current.volume_id
+        || prev.file_id != current.file_id
+        || prev.size_bytes != current.size_bytes
+        || prev.mtime_ns != current.mtime_ns
+        || prev.head_hash != current.head_hash
+    {
+        return false;
+    }
+    if prev.full_blake3.is_some() && prev.full_blake3 != current.full_blake3 {
+        return false;
+    }
+    true
+}
+
 pub fn format_bytes_short(b: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -1697,5 +1749,48 @@ pub fn format_bytes_short(b: u64) -> String {
         format!("{:.2} GiB", (b as f64) / GIB)
     } else {
         format!("{:.1} MiB", (b as f64) / MIB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_sched_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ms_sched_{tag}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn source_fingerprint_detects_in_place_same_size_and_middle_edits() {
+        let dir = temp_sched_dir("src_fp");
+        let p = dir.join("clip.mp4");
+        let mut buf = vec![0x41u8; 200 * 1024];
+        std::fs::write(&p, &buf).unwrap();
+
+        let prev_sampled = capture_file_identity(&p).unwrap();
+        let prev_full = capture_file_identity_with_blake3(&p).unwrap();
+
+        // 1. In-place same-size edit in sampled head region
+        buf[16] = 0x5A;
+        std::fs::write(&p, &buf).unwrap();
+        let cur_head = capture_file_identity(&p).unwrap();
+        assert!(!source_fingerprint_matches(&prev_sampled, &cur_head));
+
+        // 2. Restore head and modify only middle region (same size, simulated restored mtime)
+        buf[16] = 0x41;
+        buf[100 * 1024] = 0x7F;
+        std::fs::write(&p, &buf).unwrap();
+        let mut cur_mid = capture_file_identity_with_blake3(&p).unwrap();
+        cur_mid.mtime_ns = prev_full.mtime_ns;
+        assert!(!source_fingerprint_matches(&prev_full, &cur_mid));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

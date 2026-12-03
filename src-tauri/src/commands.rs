@@ -3857,7 +3857,7 @@ pub async fn revert_jobs_to_original(
         let mut failed = 0usize;
 
         for (idx, jid) in job_ids.into_iter().enumerate() {
-            let Some(mut job) = sched.db.get_job(&jid)? else {
+            let Some(job) = sched.db.get_job(&jid)? else {
                 failed += 1;
                 results.push((jid, Err("Job record not found.".to_string())));
                 continue;
@@ -3877,44 +3877,7 @@ pub async fn revert_jobs_to_original(
                 }),
             );
 
-            let res: Result<String, String> = (|| {
-                if job.cleanup_outcome == CleanupOutcome::Trashed {
-                    return Err("Original was already deleted/trashed; cannot switch back.".to_string());
-                }
-                let src_p = Path::new(&job.source_path);
-                let dst_p = Path::new(&job.destination_path);
-                if !src_p.is_file() {
-                    return Err("Original source file is missing on disk; keeping encoded file safely.".to_string());
-                }
-                if src_p == dst_p {
-                    return Err("Original and destination paths are identical; refusing to remove file.".to_string());
-                }
-                if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
-                    if sc == dc {
-                        return Err("Original and destination resolve to the same file; keeping file safely.".to_string());
-                    }
-                }
-                if dst_p.is_file() {
-                    if let (Ok(sfp), Ok(dfp)) = (
-                        crate::platform::capture_file_identity(src_p),
-                        crate::platform::capture_file_identity(dst_p),
-                    ) {
-                        if sfp.file_id == dfp.file_id && sfp.volume_id == dfp.volume_id {
-                            return Err("Original and encoded file share the same file identity (hardlink/alias); keeping file safely.".to_string());
-                        }
-                    }
-                    std::fs::remove_file(dst_p).map_err(|e| {
-                        format!("Failed removing encoded output {}: {e}", dst_p.display())
-                    })?;
-                }
-                job.status = JobStatus::BelowSavingsTarget;
-                job.cleanup_outcome = CleanupOutcome::Declined;
-                job.cleanup_error = None;
-                job.status_reason = Some("Switched back to original · encoded output removed".to_string());
-                job.updated_at = Utc::now().timestamp();
-                sched.db.upsert_job(&job)?;
-                Ok("Kept original & removed encoded output".to_string())
-            })();
+            let res = crate::queue_ops::revert_single_job_in_db(&sched.db, &jid);
 
             if res.is_ok() {
                 succeeded += 1;
