@@ -490,7 +490,6 @@ impl MediaShackApp {
                         }))
                         .overflow_y_scrollbar(),
                         ),
-                ),
-        )
+                )
     }
 }
