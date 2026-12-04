@@ -44,6 +44,12 @@ let peakBrowserRssKb = 0;
 let memoryLimitExceeded = false;
 let commandId = 0;
 const pending = new Map();
+const browserExceptions = [];
+
+function formatErrorWithBrowserExceptions(message) {
+  if (browserExceptions.length === 0) return message;
+  return `${message}\nBrowser exceptions (${browserExceptions.length}): ${JSON.stringify(browserExceptions.slice(0, 10))}`;
+}
 
 function send(method, params = {}) {
   const id = ++commandId;
@@ -117,6 +123,22 @@ try {
   }, timeoutMs);
   socket.addEventListener('message', event => {
     const message = JSON.parse(event.data);
+    if (message.method === 'Runtime.exceptionThrown') {
+      const details = message.params?.exceptionDetails;
+      browserExceptions.push({
+        type: 'exception',
+        text: details?.exception?.description || details?.text || 'Uncaught exception',
+        url: details?.url || null,
+        line: details?.lineNumber ?? null,
+        column: details?.columnNumber ?? null,
+      });
+      return;
+    }
+    if (message.method === 'Runtime.consoleAPICalled' && message.params?.type === 'error') {
+      const text = (message.params.args || []).map(a => a.description ?? a.value ?? '').filter(Boolean).join(' ');
+      if (text) browserExceptions.push({ type: 'console.error', text });
+      return;
+    }
     if (!message.id || !pending.has(message.id)) return;
     const { resolve, reject } = pending.get(message.id);
     pending.delete(message.id);
@@ -207,7 +229,7 @@ try {
     })()
   `);
   if (!inspection.canSelect || !inspection.checked || inspection.expanded !== 'true' || !inspection.detailsVisible) {
-    throw new Error(`Selection and expanded media check failed: ${JSON.stringify(inspection)}`);
+    throw new Error(formatErrorWithBrowserExceptions(`Selection and expanded media check failed: ${JSON.stringify(inspection)}`));
   }
   report.inspection = inspection;
 
@@ -362,10 +384,19 @@ try {
       };
     })()
   `);
+  report.browserExceptions = browserExceptions;
   report.domCounters = await send('Memory.getDOMCounters');
   report.performanceMetrics = (await send('Performance.getMetrics')).metrics;
   if (memoryLimitExceeded) throw new Error(`Chrome exceeded the RSS safety limit (${maxRssKb / 1024} MB)`);
+  if (browserExceptions.length > 0) {
+    throw new Error(formatErrorWithBrowserExceptions('Uncaught browser exceptions occurred during benchmark'));
+  }
   console.log(JSON.stringify(report, null, 2));
+} catch (err) {
+  if (browserExceptions.length > 0 && err instanceof Error && !err.message.includes('Browser exceptions (')) {
+    err.message = formatErrorWithBrowserExceptions(err.message);
+  }
+  throw err;
 } finally {
   clearInterval(rssTimer);
   clearTimeout(deadlineTimer);

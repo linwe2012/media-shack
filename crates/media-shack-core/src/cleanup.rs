@@ -359,11 +359,84 @@ pub fn verify_batch_consent(db: &Database, job: &JobRecord) -> Result<(), String
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CleanupDiscoveryMetrics {
+    pub decoded_job_records: usize,
+    pub trash_probes: usize,
+}
+
 pub fn build_cleanup_candidates(db: &Database, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {
-    let all_jobs = db.list_all_jobs()?;
-    let mut out = Vec::new();
-    for j in all_jobs.iter().filter(|j| j.queue_id == queue_id && j.status == JobStatus::Completed) {
-        let (mut eligible, mut reason) = evaluate_cleanup_eligibility(j, &all_jobs, false);
+    build_cleanup_candidates_for_jobs(db, queue_id, None)
+}
+
+pub fn build_cleanup_candidates_for_jobs(
+    db: &Database,
+    queue_id: &str,
+    selected_job_ids: Option<&[String]>,
+) -> Result<Vec<CleanupCandidate>, String> {
+    let (candidates, _) = build_cleanup_candidates_for_jobs_with_metrics(db, queue_id, selected_job_ids)?;
+    Ok(candidates)
+}
+
+/// Bounded cleanup candidate discovery: when `selected_job_ids` is provided, decodes only the
+/// selected jobs plus targeted cross-queue references to those same sources, and probes Trash
+/// availability once per distinct source volume/parent directory.
+pub fn build_cleanup_candidates_for_jobs_with_metrics(
+    db: &Database,
+    queue_id: &str,
+    selected_job_ids: Option<&[String]>,
+) -> Result<(Vec<CleanupCandidate>, CleanupDiscoveryMetrics), String> {
+    let mut metrics = CleanupDiscoveryMetrics::default();
+    let target_jobs: Vec<JobRecord> = match selected_job_ids {
+        Some(ids) => {
+            let fetched = db.list_jobs_by_ids(ids)?;
+            metrics.decoded_job_records += fetched.len();
+            fetched
+                .into_iter()
+                .filter(|j| j.queue_id == queue_id && j.status == JobStatus::Completed)
+                .collect()
+        }
+        None => {
+            let fetched = db.list_completed_jobs_for_queue(queue_id)?;
+            metrics.decoded_job_records += fetched.len();
+            fetched
+        }
+    };
+
+    if target_jobs.is_empty() {
+        return Ok((Vec::new(), metrics));
+    }
+
+    let mut source_paths_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut file_ids_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut target_id_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for j in &target_jobs {
+        target_id_set.insert(j.id.clone());
+        if !j.source_path.is_empty() {
+            source_paths_set.insert(j.source_path.clone());
+        }
+        if let Some(ref fp) = j.source_fingerprint {
+            if !fp.file_id.is_empty() {
+                file_ids_set.insert(fp.file_id.clone());
+            }
+        }
+    }
+
+    let source_paths: Vec<String> = source_paths_set.into_iter().collect();
+    let file_ids: Vec<String> = file_ids_set.into_iter().collect();
+    let ref_jobs = db.list_jobs_referencing_sources(&source_paths, &file_ids)?;
+    let extra_refs = ref_jobs
+        .iter()
+        .filter(|j| !target_id_set.contains(&j.id))
+        .count();
+    metrics.decoded_job_records += extra_refs;
+
+    let mut trash_cache: std::collections::HashMap<String, (bool, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(target_jobs.len());
+
+    for j in &target_jobs {
+        let (mut eligible, mut reason) = evaluate_cleanup_eligibility(j, &ref_jobs, false);
         if eligible {
             match is_file_protected(db, Some(Path::new(&j.source_path)), j.source_fingerprint.as_ref()) {
                 Ok(true) => {
@@ -377,19 +450,34 @@ pub fn build_cleanup_candidates(db: &Database, queue_id: &str) -> Result<Vec<Cle
                 }
             }
         }
-        let (trash_supported, trash_note) = match check_trash_support(Path::new(&j.source_path)) {
-            Ok(true) => (true, None),
-            Ok(false) => (
-                false,
-                Some("Recoverable OS Trash is not supported on this volume (direct permanent delete required).".to_string()),
-            ),
-            Err(e) => (false, Some(e)),
-        };
         let vol_id = j
             .source_fingerprint
             .as_ref()
             .map(|f| f.volume_id.clone())
             .unwrap_or_else(|| "unknown".to_string());
+        let trash_cache_key = if vol_id != "unknown" && !vol_id.is_empty() {
+            format!("vol:{vol_id}")
+        } else {
+            Path::new(&j.source_path)
+                .parent()
+                .map(|p| format!("dir:{}", p.to_string_lossy()))
+                .unwrap_or_else(|| format!("path:{}", j.source_path))
+        };
+        let (trash_supported, trash_note) = if let Some(cached) = trash_cache.get(&trash_cache_key) {
+            cached.clone()
+        } else {
+            metrics.trash_probes += 1;
+            let probed = match check_trash_support(Path::new(&j.source_path)) {
+                Ok(true) => (true, None),
+                Ok(false) => (
+                    false,
+                    Some("Recoverable OS Trash is not supported on this volume (direct permanent delete required).".to_string()),
+                ),
+                Err(e) => (false, Some(e)),
+            };
+            trash_cache.insert(trash_cache_key, probed.clone());
+            probed
+        };
         let codec_label = if j.recipe.family == PresetFamily::Remux {
             format!("Remux ({})", j.recipe.container.ext().to_uppercase())
         } else {
@@ -424,7 +512,7 @@ pub fn build_cleanup_candidates(db: &Database, queue_id: &str) -> Result<Vec<Cle
             trash_note,
         });
     }
-    Ok(out)
+    Ok((out, metrics))
 }
 
 pub fn execute_cleanup_for_job(
@@ -1437,4 +1525,202 @@ pub fn execute_guarded_trash_plan(
         failed_count,
         outcomes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::capture_file_identity;
+
+    fn make_queue(id: &str, order: i32) -> QueueTab {
+        QueueTab {
+            id: id.to_string(),
+            name: format!("Queue {id}"),
+            tab_order: order,
+            tab_type: TabType::Encode,
+            profile_id: None,
+            profile_name: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            priority: ProcessPriority::Background,
+            recursive_import: true,
+            destination_root: None,
+            output_config: OutputConfig::default(),
+            keep_awake: false,
+            error_policy: ErrorPolicy::Continue,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            full_decode_verify: false,
+            is_running: false,
+            is_paused: false,
+            pause_after_current: false,
+            waiting_reason: None,
+        }
+    }
+
+    fn make_completed_job(
+        id: &str,
+        queue_id: &str,
+        pos: i64,
+        src: &Path,
+        dst: &Path,
+        src_fp: Option<SourceFingerprint>,
+        out_fp: Option<SourceFingerprint>,
+    ) -> JobRecord {
+        let now = chrono::Utc::now().timestamp();
+        JobRecord {
+            id: id.to_string(),
+            queue_id: queue_id.to_string(),
+            batch_id: "b1".to_string(),
+            position: pos,
+            source_path: src.to_string_lossy().to_string(),
+            source_rel_path: src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            source_root: src.parent().map(|p| p.to_string_lossy().to_string()),
+            source_fingerprint: src_fp,
+            destination_path: dst.to_string_lossy().to_string(),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Completed,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: 1024,
+            output_bytes: Some(512),
+            output_fingerprint: out_fp,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: true,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: Some(now),
+        }
+    }
+
+    #[test]
+    fn cleanup_candidate_discovery_is_bounded_for_one_selected_job_in_10k_db() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("db");
+        let q1 = make_queue("q-main", 0);
+        let q2 = make_queue("q-other", 1);
+        db.upsert_queue(&q1).expect("q1");
+        db.upsert_queue(&q2).expect("q2");
+
+        let src = dir.path().join("selected_orig.mp4");
+        let dst = dir.path().join("selected_out.mp4");
+        std::fs::write(&src, b"original-video-bytes-0001").expect("write src");
+        std::fs::write(&dst, b"encoded-video-bytes").expect("write dst");
+        let src_fp = capture_file_identity(&src).expect("src fp");
+        let out_fp = capture_file_identity(&dst).expect("out fp");
+
+        // Insert 10,000 completed jobs into SQLite (1 real selected job + 9,999 background jobs).
+        let mut batch = Vec::with_capacity(10_000);
+        batch.push(make_completed_job(
+            "job-selected",
+            &q1.id,
+            0,
+            &src,
+            &dst,
+            Some(src_fp.clone()),
+            Some(out_fp.clone()),
+        ));
+        for i in 1..10_000usize {
+            let fake_src = dir.path().join(format!("clip_{i:05}.mp4"));
+            let fake_dst = dir.path().join(format!("out_{i:05}.mp4"));
+            batch.push(make_completed_job(
+                &format!("job-{i:05}"),
+                if i % 2 == 0 { &q1.id } else { &q2.id },
+                i as i64,
+                &fake_src,
+                &fake_dst,
+                None,
+                None,
+            ));
+        }
+        db.upsert_jobs_batch(&batch).expect("insert 10k jobs");
+
+        // Reviewing 1 selected job must decode O(1) records and run exactly 1 Trash probe.
+        let selected = vec!["job-selected".to_string()];
+        let (cands, metrics) =
+            build_cleanup_candidates_for_jobs_with_metrics(&db, &q1.id, Some(&selected))
+                .expect("bounded discovery");
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].eligible, "unblocked selected job should be eligible");
+        assert_eq!(
+            metrics.decoded_job_records, 1,
+            "must decode only the 1 selected job (not 10,000)"
+        );
+        assert_eq!(
+            metrics.trash_probes, 1,
+            "must probe Trash support only once for the 1 selected job"
+        );
+
+        // Cross-queue reference to the same source must still block eligibility.
+        let mut blocking_job = make_completed_job(
+            "job-cross-ref",
+            &q2.id,
+            10_001,
+            &src,
+            &dir.path().join("other_out.mp4"),
+            Some(src_fp.clone()),
+            Some(out_fp.clone()),
+        );
+        blocking_job.status = JobStatus::Queued;
+        db.upsert_job(&blocking_job).expect("upsert cross-queue ref");
+
+        let (cands2, metrics2) =
+            build_cleanup_candidates_for_jobs_with_metrics(&db, &q1.id, Some(&selected))
+                .expect("bounded discovery with cross-queue ref");
+        assert_eq!(cands2.len(), 1);
+        assert!(!cands2[0].eligible, "cross-queue queued reference must block cleanup");
+        assert_eq!(
+            metrics2.decoded_job_records, 2,
+            "must decode only the selected job + 1 matching cross-queue reference"
+        );
+        assert_eq!(metrics2.trash_probes, 1);
+
+        // Remove the cross-queue blocker and verify protected & replaced files are refused at execution.
+        db.delete_job("job-cross-ref").expect("delete cross-ref");
+
+        // 1) Mark source protected -> execution must refuse and keep the file.
+        let protected_list = vec![src.to_string_lossy().to_string()];
+        db.set_workspace_json("ws_protected_sources", &protected_list)
+            .expect("mark protected");
+        let prot_err = execute_cleanup_for_job_with_options(&db, None, "job-selected", false, true)
+            .unwrap_err();
+        assert!(prot_err.contains("Protected"), "expected protection refusal, got: {prot_err}");
+        assert!(src.is_file(), "protected source must survive");
+
+        // 2) Unprotect, then modify/replace source on disk -> execution must refuse due to fingerprint mismatch.
+        let empty_prot: Vec<String> = Vec::new();
+        db.set_workspace_json("ws_protected_sources", &empty_prot)
+            .expect("clear protected");
+        std::fs::write(&src, b"user-replaced-source-with-different-content!!").expect("replace src");
+        let rep_err = execute_cleanup_for_job_with_options(&db, None, "job-selected", false, true)
+            .unwrap_err();
+        assert!(
+            rep_err.contains("modified") || rep_err.contains("fingerprint") || rep_err.contains("changed") || rep_err.contains("identity"),
+            "expected replaced-file refusal, got: {rep_err}"
+        );
+        assert!(src.is_file(), "replaced source must survive");
+    }
 }

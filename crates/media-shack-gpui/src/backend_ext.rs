@@ -13,7 +13,8 @@ use media_shack_core::catalog::{
     AssetDetail, CatalogFilter, CatalogPage, CatalogStats, LibraryRoot, VolumeRecord,
 };
 use media_shack_core::cleanup::{
-    build_cleanup_candidates, execute_guarded_trash_plan, preview_guarded_trash,
+    build_cleanup_candidates, build_cleanup_candidates_for_jobs, execute_guarded_trash_plan,
+    preview_guarded_trash,
 };
 use media_shack_core::duplicates::{
     compute_file_hashes, compute_frame_phash_dhash, dismiss_similarity_edge,
@@ -412,6 +413,14 @@ impl Backend {
         build_cleanup_candidates(&self.scheduler.db, queue_id)
     }
 
+    pub fn get_cleanup_candidates_for_jobs(
+        &self,
+        queue_id: &str,
+        selected_job_ids: Option<&[String]>,
+    ) -> Result<Vec<CleanupCandidate>, String> {
+        build_cleanup_candidates_for_jobs(&self.scheduler.db, queue_id, selected_job_ids)
+    }
+
     pub fn locate_ffmpeg_tools(
         &self,
         ffmpeg_path: Option<&str>,
@@ -571,18 +580,22 @@ impl Backend {
         self.scheduler.previews.stop_live_preview();
     }
 
-    pub fn seek_live_preview(
+    pub fn seek_live_preview_for_session(
         &self,
         job_id: &str,
+        session_id: u64,
+        request_id: u64,
         ts_secs: Option<f64>,
         include_delta: bool,
         delta_gain: f64,
     ) -> Result<DecodedComparisonFrames, String> {
         let (ffmpeg_opt, _) = self.tool_paths();
         let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
-        let b = self.scheduler.previews.seek_live_preview(
+        let b = self.scheduler.previews.seek_live_preview_for_session(
             ffmpeg_path,
             job_id.to_string(),
+            Some(session_id),
+            Some(request_id),
             ts_secs,
             include_delta,
             delta_gain,

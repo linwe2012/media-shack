@@ -262,7 +262,14 @@ impl MediaShackApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.seek_live_preview(&job_id, target_ts, include_delta, delta_gain)
+                    backend.seek_live_preview_for_session(
+                        &job_id,
+                        session_id,
+                        seek_gen,
+                        target_ts,
+                        include_delta,
+                        delta_gain,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {

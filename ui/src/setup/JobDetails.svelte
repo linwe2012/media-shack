@@ -283,7 +283,7 @@
       {/if}
     </div>
 
-    {#if job.plan}
+    {#if job.plan && Array.isArray(job.plan.tracks)}
       <div class="setup-card">
         <span class="setup-kicker">Explicit Stream Plan ({job.plan.tracks.length} tracks)</span>
         <div class="sidebar-panel-stack" style:gap="5px">

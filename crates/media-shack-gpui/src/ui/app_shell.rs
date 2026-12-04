@@ -147,6 +147,9 @@ pub struct MediaShackApp {
     poster_cache_paths: HashMap<String, std::path::PathBuf>,
     poster_inflight_keys: HashSet<String>,
     poster_retry_after: HashMap<String, std::time::Instant>,
+    poster_last_visible_range: std::ops::Range<usize>,
+    poster_retry_wake_at: Option<std::time::Instant>,
+    poster_retry_wake_gen: u64,
     last_filter_ms: f64,
     is_generating_stress: bool,
     is_rescanning: bool,
@@ -620,6 +623,9 @@ impl MediaShackApp {
             poster_cache_paths: HashMap::new(),
             poster_inflight_keys: HashSet::new(),
             poster_retry_after: HashMap::new(),
+            poster_last_visible_range: 0..0,
+            poster_retry_wake_at: None,
+            poster_retry_wake_gen: 0,
             last_filter_ms: 0.0,
             is_generating_stress: false,
             is_rescanning: false,
@@ -1623,6 +1629,7 @@ impl MediaShackApp {
         if qid.is_empty() || total == 0 {
             return;
         }
+        self.poster_last_visible_range = visible_range.clone();
         let start = visible_range.start.saturating_sub(8);
         let end = (visible_range.end.saturating_add(24)).min(total);
         if start >= end {
@@ -1659,6 +1666,7 @@ impl MediaShackApp {
                 }
             }
         }
+        self.schedule_poster_retry_wakeup(cx);
         if to_warm.is_empty() {
             return;
         }
@@ -1682,6 +1690,7 @@ impl MediaShackApp {
                 let keep_going = this
                     .update(cx, |app, cx| {
                         let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        let mut any_failed = false;
                         for (src, path) in results {
                             app.poster_inflight_keys.remove(&src);
                             if let Some(p) = path {
@@ -1689,10 +1698,15 @@ impl MediaShackApp {
                                 app.poster_cache_paths.insert(src, p);
                             } else {
                                 app.poster_retry_after.insert(src, retry_until);
+                                any_failed = true;
                             }
                         }
+                        let same_tab = app.active_queue_id() == qid;
+                        if same_tab && any_failed {
+                            app.schedule_poster_retry_wakeup(cx);
+                        }
                         cx.notify();
-                        app.active_queue_id() == qid
+                        same_tab
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -1700,10 +1714,67 @@ impl MediaShackApp {
                         for (src, _) in &to_warm {
                             app.poster_inflight_keys.remove(src);
                         }
+                        app.poster_retry_wake_at = None;
+                        app.poster_retry_wake_gen = app.poster_retry_wake_gen.wrapping_add(1);
                     });
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Schedules a single deduplicated wake-up timer for the earliest outstanding retry deadline
+    /// among currently visible rows so an idle gallery automatically retries after a transient failure.
+    pub(super) fn schedule_poster_retry_wakeup(&mut self, cx: &mut Context<Self>) {
+        if !self.show_preview_col && self.view_display_mode != ViewDisplayMode::Gallery {
+            return;
+        }
+        let qid = self.active_queue_id();
+        let total = self.cached_filtered_indices.len();
+        if qid.is_empty() || total == 0 || self.poster_retry_after.is_empty() {
+            return;
+        }
+        let Some(rows) = self.active_rows() else {
+            return;
+        };
+        let vis_start = self.poster_last_visible_range.start.min(total);
+        let vis_end = self.poster_last_visible_range.end.min(total);
+        if vis_start >= vis_end {
+            return;
+        }
+        let visible_paths = self.cached_filtered_indices[vis_start..vis_end]
+            .iter()
+            .filter_map(|&ix| rows.get(ix).map(|j| j.source_path.as_str()));
+        let Some(earliest) = earliest_visible_poster_retry_deadline(
+            visible_paths,
+            &self.poster_cache_paths,
+            &self.poster_inflight_keys,
+            &self.poster_retry_after,
+        ) else {
+            return;
+        };
+        if let Some(scheduled) = self.poster_retry_wake_at {
+            if scheduled <= earliest {
+                return;
+            }
+        }
+        self.poster_retry_wake_at = Some(earliest);
+        let wake_gen = self.poster_retry_wake_gen.wrapping_add(1);
+        self.poster_retry_wake_gen = wake_gen;
+        let delay = earliest
+            .saturating_duration_since(std::time::Instant::now())
+            .saturating_add(std::time::Duration::from_millis(25));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.poster_retry_wake_gen != wake_gen || app.active_queue_id() != qid {
+                    return;
+                }
+                app.poster_retry_wake_at = None;
+                let range = app.poster_last_visible_range.clone();
+                app.schedule_posters_for_filtered_range(range, cx);
+            });
         })
         .detach();
     }
@@ -1748,10 +1819,11 @@ impl MediaShackApp {
         self.refresh_batch_resolve_candidates(cx);
     }
 
-    /// Load cleanup candidates asynchronously off the GPUI render thread.
+    /// Load cleanup candidates asynchronously off the GPUI render thread, bounded to the
+    /// selected job IDs when non-empty.
     pub(super) fn refresh_batch_resolve_candidates(&mut self, cx: &mut Context<Self>) {
         let qid = self.active_queue_id();
-        let selected_set: HashSet<String> = self.batch_resolve_job_ids.iter().cloned().collect();
+        let selected_ids: Vec<String> = self.batch_resolve_job_ids.clone();
         let gen = self.batch_resolve_gen.wrapping_add(1);
         self.batch_resolve_gen = gen;
         self.batch_resolve_loading = true;
@@ -1761,7 +1833,14 @@ impl MediaShackApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.get_cleanup_candidates(&qid) })
+                .spawn(async move {
+                    let filter = if selected_ids.is_empty() {
+                        None
+                    } else {
+                        Some(selected_ids.as_slice())
+                    };
+                    backend.get_cleanup_candidates_for_jobs(&qid, filter)
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if !app.batch_resolve_open || app.batch_resolve_gen != gen {
@@ -1769,11 +1848,8 @@ impl MediaShackApp {
                 }
                 app.batch_resolve_loading = false;
                 match res {
-                    Ok(all) => {
-                        app.batch_resolve_candidates = all
-                            .into_iter()
-                            .filter(|c| selected_set.is_empty() || selected_set.contains(&c.job_id))
-                            .collect();
+                    Ok(candidates) => {
+                        app.batch_resolve_candidates = candidates;
                         app.batch_resolve_error = None;
                     }
                     Err(err) => {
@@ -16335,9 +16411,40 @@ where
     }
 }
 
+/// Returns the earliest retry deadline among visible source paths that are not yet cached or in-flight.
+pub(super) fn earliest_visible_poster_retry_deadline<'a, I>(
+    visible_paths: I,
+    cached: &std::collections::HashMap<String, std::path::PathBuf>,
+    inflight: &std::collections::HashSet<String>,
+    retry_after: &std::collections::HashMap<String, std::time::Instant>,
+) -> Option<std::time::Instant>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut earliest: Option<std::time::Instant> = None;
+    for src in visible_paths {
+        if src.is_empty() || src.starts_with("mock://") {
+            continue;
+        }
+        if cached.contains_key(src) || inflight.contains(src) {
+            continue;
+        }
+        if let Some(&deadline) = retry_after.get(src) {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(deadline),
+                None => deadline,
+            });
+        }
+    }
+    earliest
+}
+
 #[cfg(test)]
 mod app_shell_tests {
-    use super::apply_face_consent_toggle;
+    use super::{apply_face_consent_toggle, earliest_visible_poster_retry_deadline};
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     #[::core::prelude::v1::test]
     fn face_consent_toggle_keeps_authoritative_value_on_failed_write() {
@@ -16356,5 +16463,58 @@ mod app_shell_tests {
         // Simulate successful On -> Off write
         let ok_res = apply_face_consent_toggle(true, false, |_| Ok(()), || Ok(false));
         assert_eq!(ok_res, Ok(false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn poster_retry_wakeup_selects_earliest_visible_deadline_and_recovers_when_idle() {
+        let t0 = Instant::now();
+        let mut cached: HashMap<String, PathBuf> = HashMap::new();
+        let inflight: HashSet<String> = HashSet::new();
+        let mut retry_after: HashMap<String, Instant> = HashMap::new();
+
+        // Visible item A failed with a 30ms backoff; visible item B failed with a 5s backoff;
+        // off-screen item C has an earlier 5ms backoff that must NOT trigger a wake-up.
+        let d_a = t0 + Duration::from_millis(30);
+        let d_b = t0 + Duration::from_secs(5);
+        let d_c = t0 + Duration::from_millis(5);
+        retry_after.insert("/tmp/a.mp4".to_string(), d_a);
+        retry_after.insert("/tmp/b.mp4".to_string(), d_b);
+        retry_after.insert("/tmp/c.mp4".to_string(), d_c);
+
+        let visible = ["/tmp/a.mp4", "/tmp/b.mp4"];
+        let wake = earliest_visible_poster_retry_deadline(
+            visible.iter().copied(),
+            &cached,
+            &inflight,
+            &retry_after,
+        );
+        assert_eq!(wake, Some(d_a), "must pick earliest visible retry deadline");
+
+        // Wait until the wake deadline passes without scrolling; simulate extractor recovery.
+        std::thread::sleep(Duration::from_millis(40));
+        let now = Instant::now();
+        assert!(now >= d_a && now < d_b);
+        // Retry eligible visible item A and cache it.
+        let mut attempts = 0usize;
+        for src in visible {
+            if let Some(&until) = retry_after.get(src) {
+                if now >= until {
+                    attempts += 1;
+                    retry_after.remove(src);
+                    cached.insert(src.to_string(), PathBuf::from("/tmp/a.poster.jpg"));
+                }
+            }
+        }
+        assert_eq!(attempts, 1, "only expired visible poster should be retried");
+        assert!(cached.contains_key("/tmp/a.mp4"), "recovered visible poster must be cached");
+
+        // Next wake-up now targets remaining visible item B.
+        let next_wake = earliest_visible_poster_retry_deadline(
+            visible.iter().copied(),
+            &cached,
+            &inflight,
+            &retry_after,
+        );
+        assert_eq!(next_wake, Some(d_b));
     }
 }

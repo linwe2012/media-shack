@@ -8,15 +8,21 @@
   const view = $derived(chromeState.explore);
   let chart = $state<HTMLElement>();
   let galleryWrap = $state<HTMLElement>();
+  let listWrap = $state<HTMLElement>();
   let expMetricMenuOpen = $state(false);
   let galleryScrollTop = $state(0);
   let galleryViewportH = $state(720);
   let galleryWidth = $state(960);
   let galleryMeasuredCardH = $state(0);
+  let listScrollTop = $state(0);
+  let listViewportH = $state(720);
+  let listMeasuredRowH = $state(0);
   const EXP_VIRTUAL_MAX_H = 12_000_000;
   const EXP_GALLERY_GAP = 12;
   const EXP_GALLERY_MIN_CARD_W = 236;
   const EXP_GALLERY_OVERSCAN_ROWS = 3;
+  const EXP_LIST_GAP = 9;
+  const EXP_LIST_OVERSCAN_ROWS = 6;
   const metricBarLabels: Record<string, string> = { size: 'Size', bitrate: 'Bitrate', duration: 'Duration', off: 'Off' };
   const filters: { id: ExploreFilter; label: string }[] = [
     { id: 'all', label: 'All' },
@@ -116,10 +122,71 @@
     return { cols, topPx, bottomPx, rows: current.buildSlice(start, end) };
   });
 
-  const listRows = $derived.by(() => {
+  $effect(() => {
+    const wrap = listWrap;
+    const showPreview = view?.showPreview;
+    if (!wrap || view?.display !== 'list') return;
+    void showPreview;
+    listMeasuredRowH = 0;
+    const scroller = (wrap.closest('.ws-main') as HTMLElement | null) ?? wrap.parentElement;
+    let rafId: number | null = null;
+    const syncMetrics = () => {
+      const nextH = scroller?.clientHeight || window.innerHeight || 720;
+      const wrapOffset = scroller ? Math.max(0, wrap.offsetTop - scroller.offsetTop) : 0;
+      const nextScrollTop = Math.max(0, (scroller?.scrollTop || 0) - wrapOffset);
+      listViewportH = nextH;
+      listScrollTop = nextScrollTop;
+      const rowEl = wrap.querySelector<HTMLElement>('.explore-row');
+      if (rowEl && rowEl.offsetHeight > 32 && Math.abs(rowEl.offsetHeight - listMeasuredRowH) > 2) {
+        listMeasuredRowH = rowEl.offsetHeight;
+      }
+    };
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        syncMetrics();
+      });
+    };
+    syncMetrics();
+    scroller?.addEventListener('scroll', onScroll, { passive: true });
+    const ro = new ResizeObserver(() => onScroll());
+    ro.observe(wrap);
+    if (scroller && scroller !== wrap) ro.observe(scroller);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      scroller?.removeEventListener('scroll', onScroll);
+      ro.disconnect();
+    };
+  });
+
+  const listWindow = $derived.by(() => {
     const current = view;
-    if (!current || current.display !== 'list') return [];
-    return current.buildSlice(0, current.totalCount);
+    if (!current || current.display !== 'list' || current.totalCount === 0) {
+      return { topPx: 0, bottomPx: 0, start: 0, end: 0, rows: [] };
+    }
+    const total = current.totalCount;
+    const baseRowH = listMeasuredRowH > 32 ? listMeasuredRowH : (current.showPreview ? 74 : 64);
+    const rowH = baseRowH + EXP_LIST_GAP;
+    const rawTotalPx = total * rowH;
+    const virtualTotalPx = Math.min(EXP_VIRTUAL_MAX_H, rawTotalPx);
+    const maxScrollTop = Math.max(0, virtualTotalPx - listViewportH);
+    const rawScrollTop = Math.max(0, Math.min(maxScrollTop, listScrollTop));
+    const rawMaxScroll = Math.max(1, rawTotalPx - listViewportH);
+    const virtualScrollTop = rawTotalPx > EXP_VIRTUAL_MAX_H && maxScrollTop > 0
+      ? (rawScrollTop / maxScrollTop) * rawMaxScroll
+      : rawScrollTop;
+    const firstRow = Math.floor(Math.max(0, virtualScrollTop) / rowH);
+    const visibleRows = Math.ceil(listViewportH / rowH) + 2;
+    const maxStartRow = Math.max(0, total - visibleRows - EXP_LIST_OVERSCAN_ROWS);
+    const start = Math.max(0, Math.min(maxStartRow, firstRow - EXP_LIST_OVERSCAN_ROWS));
+    const end = Math.min(total, start + visibleRows + EXP_LIST_OVERSCAN_ROWS * 2);
+    const windowPx = Math.max(0, (end - start) * rowH);
+    const topPx = rawTotalPx > EXP_VIRTUAL_MAX_H
+      ? Math.max(0, Math.round(rawScrollTop - (virtualScrollTop - start * rowH)))
+      : start * rowH;
+    const bottomPx = Math.max(0, virtualTotalPx - topPx - windowPx);
+    return { topPx, bottomPx, start, end, rows: current.buildSlice(start, end) };
   });
 
   function selectOutsideControls(event: MouseEvent | KeyboardEvent, id: string) {
@@ -259,8 +326,9 @@
           {#each galleryWindow.rows as row (row.id)}
             {@const decision = decisions[row.decision]}
             <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-            <article class={`exp-gallery-card ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
-              onkeydown={(event) => { if (event.key === 'Enter') selectOutsideControls(event, row.id); }}>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <article tabindex="0" data-job-id={row.id} class={`exp-gallery-card ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
+              onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectOutsideControls(event, row.id); } }}>
               <div class="tc-gallery-thumb">
                 <div class="tc-thumb-placeholder" aria-hidden="true">
                   <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
@@ -305,47 +373,56 @@
         {/if}
       </div>
     {:else}
-      <div id="explore-rows-list" class="sidebar-panel-stack">
-        {#each listRows as row (row.id)}
-          {@const decision = decisions[row.decision]}
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions (the card selects a row; the tag actions keep native button semantics) -->
-          <article class={`explore-row ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
-            onkeydown={(event) => { if (event.key === 'Enter') selectOutsideControls(event, row.id); }}>
-            <div class="explore-row-inner">
-              {#if view.showPreview}
-                <div class="exp-thumb">
-                  <div class="tc-thumb-placeholder" aria-hidden="true">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+      <div id="explore-rows-list" class="exp-list-virtual-wrap" bind:this={listWrap}>
+        {#if listWindow.topPx > 0}
+          <div class="exp-gallery-spacer" aria-hidden="true" style:height={`${listWindow.topPx}px`}></div>
+        {/if}
+        <div class="sidebar-panel-stack">
+          {#each listWindow.rows as row (row.id)}
+            {@const decision = decisions[row.decision]}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions (the card selects a row; the tag actions keep native button semantics) -->
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <article tabindex="0" data-job-id={row.id} class={`explore-row ${decision.row}`} class:selected={row.selected} onclick={(event) => selectOutsideControls(event, row.id)}
+              onkeydown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectOutsideControls(event, row.id); } }}>
+              <div class="explore-row-inner">
+                {#if view.showPreview}
+                  <div class="exp-thumb">
+                    <div class="tc-thumb-placeholder" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                    </div>
+                    {#if row.posterUrl}
+                      <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                    {/if}
                   </div>
-                  {#if row.posterUrl}
-                    <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
-                  {/if}
+                {/if}
+                <div class="min-w-0" style:flex="1">
+                  <div class="inline-row" style="flex-wrap:wrap;gap:6px;">
+                    <strong style:font-size="13px">{row.name}</strong>
+                    <span class={`badge ${decision.badge}`}>{decision.label}</span>
+                  </div>
+                  <div class="muted tabular-nums" style="font-size:11.5px;margin-top:3px;">
+                    {row.codec} · {row.resolution} · {row.bitrate > 0 ? `${row.bitrate} Mbps` : '—'} · {formatDuration(row.duration)} · <span class="mono">{row.source}</span>
+                  </div>
                 </div>
-              {/if}
-              <div class="min-w-0" style:flex="1">
-                <div class="inline-row" style="flex-wrap:wrap;gap:6px;">
-                  <strong style:font-size="13px">{row.name}</strong>
-                  <span class={`badge ${decision.badge}`}>{decision.label}</span>
-                </div>
-                <div class="muted tabular-nums" style="font-size:11.5px;margin-top:3px;">
-                  {row.codec} · {row.resolution} · {row.bitrate > 0 ? `${row.bitrate} Mbps` : '—'} · {formatDuration(row.duration)} · <span class="mono">{row.source}</span>
+                <div class="inline-row" style:gap="10px">
+                  <div style:text-align="right" class="tabular-nums">
+                    <div style="font-size:13px;font-weight:700;">{formatBytes(row.bytes)}</div>
+                  </div>
+                  <div class="triage-group">
+                    {#each tags as tag (tag.id)}
+                      <button type="button" class={`triage-btn ${row.decision === tag.id ? tag.active : ''}`} data-tag={`${row.id}:${tag.id}`} aria-pressed={row.decision === tag.id}
+                        onclick={() => handle(() => view?.tag(row.id, row.decision === tag.id ? 'unreviewed' : tag.id))}>{tag.label}</button>
+                    {/each}
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-sm" data-rm={row.id} title="Remove from tab" onclick={() => handle(() => view?.detach(row.id))}>×</button>
                 </div>
               </div>
-              <div class="inline-row" style:gap="10px">
-                <div style:text-align="right" class="tabular-nums">
-                  <div style="font-size:13px;font-weight:700;">{formatBytes(row.bytes)}</div>
-                </div>
-                <div class="triage-group">
-                  {#each tags as tag (tag.id)}
-                    <button type="button" class={`triage-btn ${row.decision === tag.id ? tag.active : ''}`} data-tag={`${row.id}:${tag.id}`} aria-pressed={row.decision === tag.id}
-                      onclick={() => handle(() => view?.tag(row.id, row.decision === tag.id ? 'unreviewed' : tag.id))}>{tag.label}</button>
-                  {/each}
-                </div>
-                <button type="button" class="btn btn-ghost btn-sm" data-rm={row.id} title="Remove from tab" onclick={() => handle(() => view?.detach(row.id))}>×</button>
-              </div>
-            </div>
-          </article>
-        {/each}
+            </article>
+          {/each}
+        </div>
+        {#if listWindow.bottomPx > 0}
+          <div class="exp-gallery-spacer" aria-hidden="true" style:height={`${listWindow.bottomPx}px`}></div>
+        {/if}
       </div>
     {/if}
   {/if}

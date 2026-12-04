@@ -17,6 +17,8 @@ pub struct PreviewManager {
     pub latest_live_orig_jpeg: Arc<Mutex<Option<(u64, f64, Vec<u8>)>>>,
     pub live_stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub live_session_id: Arc<AtomicU64>,
+    pub live_request_seq: Arc<AtomicU64>,
+    pub live_state_lock: Arc<Mutex<()>>,
     pub live_media_time: Arc<Mutex<f64>>,
     pub live_seek_target: Arc<Mutex<Option<f64>>>,
     pub active_packet_buffer: Arc<Mutex<Option<(String, PreviewPacketBuffer)>>>,
@@ -36,6 +38,8 @@ impl PreviewManager {
             latest_live_orig_jpeg: Arc::new(Mutex::new(None)),
             live_stop_flag: Arc::new(Mutex::new(None)),
             live_session_id: Arc::new(AtomicU64::new(0)),
+            live_request_seq: Arc::new(AtomicU64::new(0)),
+            live_state_lock: Arc::new(Mutex::new(())),
             live_media_time: Arc::new(Mutex::new(0.0)),
             live_seek_target: Arc::new(Mutex::new(None)),
             active_packet_buffer: Arc::new(Mutex::new(None)),
@@ -434,68 +438,110 @@ impl PreviewManager {
         self.live_session_id.load(Ordering::SeqCst)
     }
 
-    pub fn start_live_preview(&self, ffmpeg_path: PathBuf, job_id: String, current_media_time: f64) {
-        self.stop_live_preview();
-        let _session_id = self.live_session_id.fetch_add(1, Ordering::SeqCst) + 1;
-
-        let stop = Arc::new(AtomicBool::new(false));
+    fn stop_live_preview_locked(&self) {
+        self.live_session_id.fetch_add(1, Ordering::SeqCst);
+        self.live_request_seq.store(0, Ordering::SeqCst);
         if let Ok(mut sf) = self.live_stop_flag.lock() {
-            *sf = Some(stop.clone());
+            if let Some(flag) = sf.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
         }
-
-        let partial_opt = self
-            .active_partial_path
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .filter(|(jid, _, _)| jid == &job_id);
-
-        let pkt_buf_opt = self
-            .active_packet_buffer
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .filter(|(jid, _)| jid == &job_id)
-            .map(|(_, b)| b);
-
-        let mode = match (&partial_opt, &pkt_buf_opt) {
-            (_, Some(_)) => "packet_branch".to_string(),
-            (Some((_, _, ContainerFormat::Mkv)), _) => "direct_mkv".to_string(),
-            _ => "direct_read".to_string(),
-        };
-
         if let Ok(mut st) = self.live_seek_target.lock() {
             *st = None;
         }
-        if let Ok(mut li) = self.live_info.lock() {
-            *li = Some(LivePreviewInfo {
-                job_id: job_id.clone(),
-                active: true,
-                mode: mode.clone(),
-                media_time_secs: current_media_time,
-                encoded_secs: current_media_time,
-                seek_target_secs: None,
-                waiting_first_frame: true,
-                frame_seq: 0,
-                worker_pid: None,
-                limitation: None,
-            });
+        if let Ok(mut lj) = self.latest_live_jpeg.lock() {
+            *lj = None;
         }
+        if let Ok(mut loj) = self.latest_live_orig_jpeg.lock() {
+            *loj = None;
+        }
+        if let Ok(mut li) = self.live_info.lock() {
+            *li = None;
+        }
+    }
+
+    pub fn start_live_preview(&self, ffmpeg_path: PathBuf, job_id: String, current_media_time: f64) {
+        let (session_id, stop) = {
+            let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.stop_live_preview_locked();
+            let session_id = self.live_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+            self.live_request_seq.store(0, Ordering::SeqCst);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            if let Ok(mut sf) = self.live_stop_flag.lock() {
+                *sf = Some(stop.clone());
+            }
+
+            let partial_opt = self
+                .active_partial_path
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|(jid, _, _)| jid == &job_id);
+
+            let pkt_buf_opt = self
+                .active_packet_buffer
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|(jid, _)| jid == &job_id)
+                .map(|(_, b)| b);
+
+            let mode = match (&partial_opt, &pkt_buf_opt) {
+                (_, Some(_)) => "packet_branch".to_string(),
+                (Some((_, _, ContainerFormat::Mkv)), _) => "direct_mkv".to_string(),
+                _ => "direct_read".to_string(),
+            };
+
+            if let Ok(mut st) = self.live_seek_target.lock() {
+                *st = None;
+            }
+            if let Ok(mut li) = self.live_info.lock() {
+                *li = Some(LivePreviewInfo {
+                    job_id: job_id.clone(),
+                    active: true,
+                    mode: mode.clone(),
+                    media_time_secs: current_media_time,
+                    encoded_secs: current_media_time,
+                    seek_target_secs: None,
+                    waiting_first_frame: true,
+                    frame_seq: 0,
+                    worker_pid: None,
+                    limitation: None,
+                });
+            }
+            (session_id, stop)
+        };
 
         let pm = self.clone();
         std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed)
+                && pm.live_session_id.load(Ordering::SeqCst) == session_id
+            {
                 let tick_start = Instant::now();
-                let current_enc_ts = pm.live_media_time.lock().map(|g| *g).unwrap_or(0.0);
-                let pinned_seek = pm.live_seek_target.lock().ok().and_then(|g| *g);
-                if let Ok(mut li) = pm.live_info.lock() {
-                    if let Some(ref mut info) = *li {
-                        info.encoded_secs = info.encoded_secs.max(current_enc_ts);
-                        info.seek_target_secs = pinned_seek;
+                let pinned_seek = {
+                    let _guard = pm.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if pm.live_session_id.load(Ordering::SeqCst) != session_id {
+                        break;
                     }
-                }
+                    let current_enc_ts = pm.live_media_time.lock().map(|g| *g).unwrap_or(0.0);
+                    let pinned = pm.live_seek_target.lock().ok().and_then(|g| *g);
+                    if let Ok(mut li) = pm.live_info.lock() {
+                        if let Some(ref mut info) = *li {
+                            info.encoded_secs = info.encoded_secs.max(current_enc_ts);
+                            info.seek_target_secs = pinned;
+                        }
+                    }
+                    pinned
+                };
                 if pinned_seek.is_none() {
-                    match pm.capture_live_frame_once(&ffmpeg_path, &job_id, None) {
+                    match pm.capture_live_frame_once_for_session(
+                        &ffmpeg_path,
+                        &job_id,
+                        None,
+                        session_id,
+                        None,
+                    ) {
                         Ok(true) => {}
                         _ => break,
                     }
@@ -510,11 +556,13 @@ impl PreviewManager {
         });
     }
 
-    fn capture_live_frame_once(
+    fn capture_live_frame_once_for_session(
         &self,
         ffmpeg_path: &Path,
         job_id: &str,
         target_seek: Option<f64>,
+        expected_session_id: u64,
+        expected_request_id: Option<u64>,
     ) -> Result<bool, String> {
         let current_enc_ts = self.live_media_time.lock().map(|g| *g).unwrap_or(0.0);
         let seq = self
@@ -596,10 +644,29 @@ impl PreviewManager {
         };
 
         if let Some((jpeg, matched_ts, wpid)) = decoded {
-            let next_seq = seq + 1;
             let orig_jpeg = orig_src_opt
                 .as_ref()
                 .and_then(|sp| decode_live_reference_frame(ffmpeg_path, sp, matched_ts).ok());
+            let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.live_session_id.load(Ordering::SeqCst) != expected_session_id {
+                return Ok(false);
+            }
+            if let Some(req_id) = expected_request_id {
+                if self.live_request_seq.load(Ordering::SeqCst) > req_id {
+                    return Ok(true);
+                }
+            } else if target_seek.is_none()
+                && self.live_seek_target.lock().ok().and_then(|g| *g).is_some()
+            {
+                return Ok(true);
+            }
+            let cur_seq = self
+                .live_info
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|i| i.frame_seq))
+                .unwrap_or(seq);
+            let next_seq = cur_seq + 1;
             if let Ok(mut lj) = self.latest_live_jpeg.lock() {
                 *lj = Some((next_seq, matched_ts, jpeg));
             }
@@ -616,12 +683,49 @@ impl PreviewManager {
                         matched_ts.max(info.media_time_secs)
                     };
                     info.encoded_secs = info.encoded_secs.max(current_enc_ts).max(matched_ts);
-                    info.seek_target_secs = target_seek;
+                    info.seek_target_secs = self.live_seek_target.lock().ok().and_then(|g| *g);
                     info.worker_pid = wpid;
                 }
             }
         }
         Ok(true)
+    }
+
+    #[cfg(test)]
+    fn commit_live_frame_for_session_test(
+        &self,
+        expected_session_id: u64,
+        expected_request_id: Option<u64>,
+        matched_ts: f64,
+        jpeg: Vec<u8>,
+    ) -> bool {
+        let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.live_session_id.load(Ordering::SeqCst) != expected_session_id {
+            return false;
+        }
+        if let Some(req_id) = expected_request_id {
+            if self.live_request_seq.load(Ordering::SeqCst) > req_id {
+                return false;
+            }
+        }
+        let next_seq = self
+            .live_info
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.frame_seq + 1))
+            .unwrap_or(1);
+        if let Ok(mut lj) = self.latest_live_jpeg.lock() {
+            *lj = Some((next_seq, matched_ts, jpeg));
+        }
+        if let Ok(mut li) = self.live_info.lock() {
+            if let Some(ref mut info) = *li {
+                info.waiting_first_frame = false;
+                info.frame_seq = next_seq;
+                info.media_time_secs = matched_ts;
+                info.seek_target_secs = self.live_seek_target.lock().ok().and_then(|g| *g);
+            }
+        }
+        true
     }
 
     pub fn seek_live_preview(
@@ -632,48 +736,88 @@ impl PreviewManager {
         include_delta: bool,
         delta_gain: f64,
     ) -> Result<LiveComparisonBundle, String> {
+        self.seek_live_preview_for_session(
+            ffmpeg_path,
+            job_id,
+            None,
+            None,
+            target_secs,
+            include_delta,
+            delta_gain,
+        )
+    }
+
+    /// Session- and request-ordered live preview seek / Resume Live (`target_secs = None`).
+    /// Rejects stale requests whose `session_id` no longer owns the active session or whose
+    /// `request_id` is older than a request already committed for this session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seek_live_preview_for_session(
+        &self,
+        ffmpeg_path: PathBuf,
+        job_id: String,
+        session_id: Option<u64>,
+        request_id: Option<u64>,
+        target_secs: Option<f64>,
+        include_delta: bool,
+        delta_gain: f64,
+    ) -> Result<LiveComparisonBundle, String> {
         let clamped = target_secs.map(|t| t.max(0.0));
-        if let Ok(mut st) = self.live_seek_target.lock() {
-            *st = clamped;
-        }
-        if let Ok(mut li) = self.live_info.lock() {
-            if let Some(ref mut info) = *li {
-                info.seek_target_secs = clamped;
+        let (active_session_id, effective_request_id) = {
+            let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_session = self.live_session_id.load(Ordering::SeqCst);
+            if let Some(expected_sid) = session_id {
+                if expected_sid == 0 || cur_session != expected_sid {
+                    return Ok(self.get_live_comparison_bundle(include_delta, delta_gain));
+                }
             }
-        }
-        let _ = self.capture_live_frame_once(&ffmpeg_path, &job_id, clamped);
+            let effective_req = match request_id {
+                Some(req_id) => {
+                    let cur_req = self.live_request_seq.load(Ordering::SeqCst);
+                    if req_id < cur_req {
+                        return Ok(self.get_live_comparison_bundle(include_delta, delta_gain));
+                    }
+                    self.live_request_seq.store(req_id, Ordering::SeqCst);
+                    req_id
+                }
+                None => self.live_request_seq.fetch_add(1, Ordering::SeqCst) + 1,
+            };
+            if let Ok(mut st) = self.live_seek_target.lock() {
+                *st = clamped;
+            }
+            if let Ok(mut li) = self.live_info.lock() {
+                if let Some(ref mut info) = *li {
+                    info.seek_target_secs = clamped;
+                }
+            }
+            (cur_session, effective_req)
+        };
+        let _ = self.capture_live_frame_once_for_session(
+            &ffmpeg_path,
+            &job_id,
+            clamped,
+            active_session_id,
+            Some(effective_request_id),
+        );
         Ok(self.get_live_comparison_bundle(include_delta, delta_gain))
     }
 
     /// Stop the active live preview only if `session_id` still owns the current session.
-    /// Returns `true` if the session was stopped, `false` if a newer session has superseded it.
+    /// The session check and state clear run atomically under `live_state_lock`.
     pub fn stop_live_preview_if_session(&self, session_id: u64) -> bool {
-        if session_id == 0 || self.live_session_id.load(Ordering::SeqCst) != session_id {
+        if session_id == 0 {
             return false;
         }
-        self.stop_live_preview();
+        let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.live_session_id.load(Ordering::SeqCst) != session_id {
+            return false;
+        }
+        self.stop_live_preview_locked();
         true
     }
 
     pub fn stop_live_preview(&self) {
-        self.live_session_id.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut sf) = self.live_stop_flag.lock() {
-            if let Some(flag) = sf.take() {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
-        if let Ok(mut st) = self.live_seek_target.lock() {
-            *st = None;
-        }
-        if let Ok(mut lj) = self.latest_live_jpeg.lock() {
-            *lj = None;
-        }
-        if let Ok(mut loj) = self.latest_live_orig_jpeg.lock() {
-            *loj = None;
-        }
-        if let Ok(mut li) = self.live_info.lock() {
-            *li = None;
-        }
+        let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_live_preview_locked();
     }
 
     pub fn get_live_comparison_bundle(&self, include_delta: bool, delta_gain: f64) -> LiveComparisonBundle {
@@ -1173,13 +1317,17 @@ pub fn try_get_cached_poster_for_path(
     let (_, final_path, rel_path, cache_key) = poster_cache_target(preview_dir, source_path).ok()?;
     let existing = std::fs::metadata(&final_path).ok()?;
     if existing.is_file() && existing.len() >= 256 {
-        return Some(CachedPosterInfo {
-            abs_path: final_path,
-            rel_path,
-            cache_key,
-            size_bytes: existing.len(),
-            cached: true,
-        });
+        // Validate cached image decodability; evict corrupt files so callers regenerate cleanly.
+        if image::open(&final_path).is_ok() {
+            return Some(CachedPosterInfo {
+                abs_path: final_path,
+                rel_path,
+                cache_key,
+                size_bytes: existing.len(),
+                cached: true,
+            });
+        }
+        let _ = std::fs::remove_file(&final_path);
     }
     None
 }
@@ -1653,5 +1801,109 @@ mod poster_tests {
         // Active owner stopping second_session succeeds.
         assert!(pm.stop_live_preview_if_session(second_session));
         assert!(pm.live_info.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn live_preview_out_of_order_seek_after_resume_does_not_overwrite_seek_target() {
+        use std::sync::Barrier;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pm = PreviewManager::new(dir.path());
+        pm.start_live_preview(PathBuf::from("ffmpeg"), "job-a".to_string(), 10.0);
+        let sid = pm.current_live_session_id();
+
+        // Barrier forces older seek (req_id=1, target=Some(4.0)) to reach core AFTER Resume (req_id=2, target=None).
+        let barrier = Arc::new(Barrier::new(2));
+        let pm_old = pm.clone();
+        let b_old = barrier.clone();
+        let old_seek_thread = std::thread::spawn(move || {
+            b_old.wait();
+            pm_old
+                .seek_live_preview_for_session(
+                    PathBuf::from("ffmpeg"),
+                    "job-a".to_string(),
+                    Some(sid),
+                    Some(1),
+                    Some(4.0),
+                    false,
+                    4.0,
+                )
+                .expect("old seek call");
+        });
+
+        // Newer Resume Live (req_id=2, target=None) executes first.
+        pm.seek_live_preview_for_session(
+            PathBuf::from("ffmpeg"),
+            "job-a".to_string(),
+            Some(sid),
+            Some(2),
+            None,
+            false,
+            4.0,
+        )
+        .expect("resume call");
+        // Release the delayed older seek.
+        barrier.wait();
+        old_seek_thread.join().expect("join old seek");
+
+        // Seek target must remain cleared (None), job remains job-a, and frame_seq advances.
+        assert_eq!(*pm.live_seek_target.lock().unwrap(), None);
+        assert!(pm.commit_live_frame_for_session_test(sid, Some(2), 11.5, vec![1, 2, 3]));
+        assert!(!pm.commit_live_frame_for_session_test(sid, Some(1), 4.0, vec![9, 9, 9]));
+        let info = pm.live_info.lock().unwrap().clone().expect("live_info active");
+        assert_eq!(info.job_id, "job-a");
+        assert_eq!(info.seek_target_secs, None);
+        assert_eq!(info.frame_seq, 1);
+        assert!(pm.commit_live_frame_for_session_test(sid, None, 12.0, vec![4, 5, 6]));
+        let info2 = pm.live_info.lock().unwrap().clone().expect("live_info active 2");
+        assert_eq!(info2.frame_seq, 2);
+        pm.stop_live_preview_if_session(sid);
+    }
+
+    #[test]
+    fn live_preview_stale_stop_interleaved_with_new_job_preserves_new_session() {
+        use std::sync::Barrier;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pm = PreviewManager::new(dir.path());
+        pm.start_live_preview(PathBuf::from("ffmpeg"), "job-old".to_string(), 1.0);
+        let old_sid = pm.current_live_session_id();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let pm_stop = pm.clone();
+        let b_stop = barrier.clone();
+        let stale_stop_thread = std::thread::spawn(move || {
+            b_stop.wait();
+            pm_stop.stop_live_preview_if_session(old_sid)
+        });
+
+        // Start new job session, then release stale stop concurrently.
+        pm.start_live_preview(PathBuf::from("ffmpeg"), "job-new".to_string(), 5.0);
+        let new_sid = pm.current_live_session_id();
+        assert!(new_sid > old_sid);
+        barrier.wait();
+        let stopped = stale_stop_thread.join().expect("join stale stop");
+        assert!(!stopped, "stale stop must return false after new job started");
+
+        // New job must remain active and advance its frame sequence.
+        assert!(pm.commit_live_frame_for_session_test(new_sid, None, 5.5, vec![7, 8, 9]));
+        let info = pm.live_info.lock().unwrap().clone().expect("new job active");
+        assert_eq!(info.job_id, "job-new");
+        assert_eq!(info.frame_seq, 1);
+        assert_eq!(info.seek_target_secs, None);
+        assert!(pm.stop_live_preview_if_session(new_sid));
+    }
+
+    #[test]
+    fn try_get_cached_poster_evicts_corrupt_cached_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("sample.mp4");
+        std::fs::write(&src, b"dummy-video-data").expect("write src");
+        let (posters_dir, final_path, _, _) = poster_cache_target(dir.path(), &src).expect("target");
+        std::fs::create_dir_all(&posters_dir).expect("mkdir");
+        std::fs::write(&final_path, vec![0xDEu8; 512]).expect("write corrupt cache");
+        assert!(final_path.exists());
+
+        let hit = try_get_cached_poster_for_path(dir.path(), &src);
+        assert!(hit.is_none(), "corrupt cached poster must not be returned as a cache hit");
+        assert!(!final_path.exists(), "corrupt cached poster must be evicted on decode failure");
     }
 }

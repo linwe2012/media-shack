@@ -1411,6 +1411,126 @@ impl Database {
         Ok(out)
     }
 
+    /// Fetches only Completed jobs for a single queue (avoiding full-DB scans during cleanup review).
+    pub fn list_completed_jobs_for_queue(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        COALESCE(
+                            (SELECT pi.staged_path FROM publish_intents pi
+                             WHERE pi.job_id = jobs.id
+                               AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                             ORDER BY pi.updated_at DESC LIMIT 1),
+                            (SELECT ja.partial_path FROM job_attempts ja
+                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             ORDER BY ja.started_at DESC LIMIT 1)
+                        ) AS active_staged_path,
+                        (SELECT pi.staged_size FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE queue_id = ?1 AND status = 'completed'
+                 ORDER BY position ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        Self::collect_jobs(&mut stmt, params![queue_id])
+    }
+
+    /// Targeted cross-queue lookup: fetches only jobs referencing any of `source_paths` (case-insensitive)
+    /// or any of `file_ids` (via JSON extract on `source_fingerprint_json`), avoiding decoding the full DB.
+    pub fn list_jobs_referencing_sources(
+        &self,
+        source_paths: &[String],
+        file_ids: &[String],
+    ) -> Result<Vec<JobRecord>, String> {
+        if source_paths.is_empty() && file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+
+        for chunk in source_paths.chunks(300) {
+            let lowered: Vec<String> = chunk.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let placeholders: String = (0..lowered.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        NULL AS active_staged_path,
+                        NULL AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE LOWER(source_path) IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                lowered.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            for j in Self::collect_jobs(&mut stmt, params_vec.as_slice())? {
+                if seen.insert(j.id.clone()) {
+                    out.push(j);
+                }
+            }
+        }
+
+        for chunk in file_ids.chunks(300) {
+            let placeholders: String = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                        source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                        recipe_json, compat_overrides_json, status, status_reason,
+                        probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                        error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                        cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                        min_savings_pct, tool_versions, current_attempt_id, created_at,
+                        updated_at, completed_at, output_fingerprint_json,
+                        output_mode, replace_behavior,
+                        NULL AS active_staged_path,
+                        NULL AS active_staged_size,
+                        min_savings_mb,
+                        encode_elapsed_secs
+                 FROM jobs
+                 WHERE source_fingerprint_json IS NOT NULL
+                   AND json_extract(source_fingerprint_json, '$.file_id') IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let params_vec: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            for j in Self::collect_jobs(&mut stmt, params_vec.as_slice())? {
+                if seen.insert(j.id.clone()) {
+                    out.push(j);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Fetches only Ready/Queued jobs in a queue for preflight and consent checks.
     pub fn list_ready_or_queued_jobs_for_queue(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
