@@ -201,6 +201,9 @@ export function startApp() {
   let activeImportScanQueueId: string | null = null;
   type OrganizeSideTab = "largest" | "duplicates" | "watermarks" | "faces" | "folder" | "library" | "catalog_dups" | "batch" | "catalog_people" | "integrity" | "tasks";
   let organizeSideTab: OrganizeSideTab = "largest";
+  let organizeSidebarCollapsed = (() => {
+    try { return localStorage.getItem("ms_org_sidebar_collapsed") === "1"; } catch { return false; }
+  })();
   let activeEmbeddedTool: OrganizeSideTab | null = null;
   let organizeOverview: TabOrganizeOverview | null = null;
   let organizeOverviewQueueId: string | null = null;
@@ -312,7 +315,7 @@ export function startApp() {
   const ENCODE_VIRTUAL_MAX_H = 12_000_000;
   const ENCODE_VIRTUAL_OVERSCAN = 6;
   const ENCODE_VIRTUAL_CHUNK = 4;
-  const ORG_LARGEST_ROW_H = 68;
+  const ORG_LARGEST_ROW_H = 52;
   const ORG_LARGEST_OVERSCAN = 10;
   const rescanningQueues = new Set<string>();
   let virtualScrollRaf: number | null = null;
@@ -6610,27 +6613,33 @@ export function startApp() {
     const prot = isProtectedSource(j.source_path);
     const tags = jobTags?.[j.id] || [];
     const pct = Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100));
-    const subLine = isImg ? "Photo / Image" : `${fmtDuration(info.dur)}${info.mbps > 0 ? ` · ${info.mbps} Mbps` : ""}`;
+    const formatBadge = isImg ? "Image" : (info.codec || "MEDIA");
+    const subParts = isImg
+      ? ["Photo / Image"]
+      : [info.res && info.res !== "—" ? info.res : "", info.dur > 0 ? fmtDuration(info.dur) : "", info.mbps > 0 ? `${info.mbps} Mbps` : ""].filter(Boolean);
+    const subLine = subParts.join(" · ");
     return `
       <article class="org-largest-row ${selectedJobId === j.id ? "selected" : ""}" data-org-job-card="${escapeHtml(j.id)}">
         <div class="org-size-fill" style="width:${pct}%"></div>
         <div class="org-largest-inner">
           <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} ${prot ? "disabled" : ""} />
+          <span class="muted tabular-nums org-largest-rank">#${rank.toLocaleString()}</span>
           <div class="org-largest-meta">
             <div class="org-largest-line1">
-              <span class="muted tabular-nums" style="font-size:11px;font-weight:700;flex-shrink:0;">#${rank.toLocaleString()}</span>
-              <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
-              <span class="badge" style="flex-shrink:0;">${isImg ? "Image" : escapeHtml(info.res)}</span>
-              ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
-              ${renderJobTagsHtml(j.id, tags, true)}
+              <div class="org-largest-title-group">
+                <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
+                ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
+                ${renderJobTagsHtml(j.id, tags, true)}
+              </div>
+              <span class="badge org-largest-format-badge">${escapeHtml(formatBadge)}</span>
             </div>
-            <div class="mono muted truncate" style="font-size:11px;" title="${escapeHtml(j.source_path)}">${escapeHtml(j.source_path)}</div>
+            <div class="org-largest-line2">
+              <div class="mono muted truncate" style="font-size:11px;flex:1;min-width:0;" title="${escapeHtml(j.source_path)}">${escapeHtml(j.source_path)}</div>
+              ${subLine ? `<div class="muted tabular-nums" style="font-size:11px;flex-shrink:0;">${escapeHtml(subLine)}</div>` : ""}
+            </div>
           </div>
           <div class="org-largest-right">
-            <div class="org-largest-stats">
-              <div style="font-size:13px;font-weight:700;">${fmtBytes(j.input_bytes)}</div>
-              <div class="muted" style="font-size:11px;">${escapeHtml(subLine)}</div>
-            </div>
+            <div class="org-largest-size tabular-nums">${fmtBytes(j.input_bytes)}</div>
           </div>
         </div>
       </article>
@@ -6834,33 +6843,72 @@ export function startApp() {
           : { text: "Not started", cls: "is-idle" };
 
     const tabSideItems = [
-      { id: "largest", label: "Largest Files", statusText: `${totalTabCount.toLocaleString()}`, statusCls: "is-idle" },
-      { id: "duplicates", label: "Duplicates & Similar", statusText: dedupeStatus.text, statusCls: dedupeStatus.cls },
-      { id: "watermarks", label: "Watermarks & Tags", statusText: ocrStatus.text, statusCls: ocrStatus.cls },
-      { id: "faces", label: "People & Faces", statusText: faceStatus.text, statusCls: faceStatus.cls },
-      { id: "folder", label: "Sort to Folder", statusText: tagCount > 0 ? `${tagCount} tags` : "No tags", statusCls: tagCount > 0 ? "is-done" : "is-idle" },
+      { id: "largest", label: "Largest", statusText: `${totalTabCount.toLocaleString()}`, statusCls: "is-idle" },
+      { id: "duplicates", label: "Duplicates", statusText: dedupeStatus.text, statusCls: dedupeStatus.cls },
+      { id: "watermarks", label: "Watermarks", statusText: ocrStatus.text, statusCls: ocrStatus.cls },
+      { id: "faces", label: "People", statusText: faceStatus.text, statusCls: faceStatus.cls },
+      { id: "folder", label: "Sort Folder", statusText: tagCount > 0 ? `${tagCount} tags` : "No tags", statusCls: tagCount > 0 ? "is-done" : "is-idle" },
     ];
     const toolSideItems = [
-      { id: "library", label: "Catalog Library", statusText: null, statusCls: "" },
-      { id: "catalog_dups", label: "Catalog Duplicates", statusText: catDupBadge.text, statusCls: catDupBadge.cls },
-      { id: "batch", label: "Batch Rename & AI", statusText: null, statusCls: "" },
-      ...(catalogFacesEnabled ? [{ id: "catalog_people", label: "Catalog People", statusText: null, statusCls: "" }] : []),
-      { id: "integrity", label: "Integrity & PAR2", statusText: null, statusCls: "" },
-      { id: "tasks", label: "Tasks & Budgets", statusText: latestTasksCount > 0 ? `Running ${latestTasksCount}` : "Idle", statusCls: latestTasksCount > 0 ? "is-running" : "is-idle" },
+      { id: "library", label: "Library", statusText: null, statusCls: "" },
+      { id: "catalog_dups", label: "Duplicates", statusText: catDupBadge.text, statusCls: catDupBadge.cls },
+      { id: "batch", label: "Batch Rename", statusText: null, statusCls: "" },
+      ...(catalogFacesEnabled ? [{ id: "catalog_people", label: "People", statusText: null, statusCls: "" }] : []),
+      { id: "integrity", label: "Integrity", statusText: null, statusCls: "" },
+      { id: "tasks", label: "Tasks", statusText: latestTasksCount > 0 ? `Running ${latestTasksCount}` : "Idle", statusCls: latestTasksCount > 0 ? "is-running" : "is-idle" },
     ];
 
-    const renderSideBtn = (s) => `
-      <button type="button" class="org-side-tab ${organizeSideTab === s.id ? "active" : ""}" data-org-side="${s.id}">
-        <span class="truncate">${escapeHtml(s.label)}</span>
+    const orgSideIcons: Record<OrganizeSideTab, string> = {
+      largest: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>`,
+      duplicates: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`,
+      watermarks: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>`,
+      faces: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+      folder: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>`,
+      library: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`,
+      catalog_dups: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>`,
+      batch: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>`,
+      catalog_people: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+      integrity: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>`,
+      tasks: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>`,
+    };
+    const toggleSvg = organizeSidebarCollapsed
+      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>`
+      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>`;
+
+    sideRail.classList.toggle("is-collapsed", organizeSidebarCollapsed);
+    const renderSideBtn = (s: { id: OrganizeSideTab; label: string; statusText: string | null; statusCls: string }) => {
+      const tip = s.statusText ? `${s.label} · ${s.statusText}` : s.label;
+      const showDot = organizeSidebarCollapsed && (s.statusCls === "is-running" || s.statusCls === "is-done" || s.statusCls === "is-err");
+      return `
+      <button type="button" class="org-side-tab ${organizeSideTab === s.id ? "active" : ""}" data-org-side="${s.id}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">
+        <span class="org-side-main">
+          <span class="org-side-icon">${orgSideIcons[s.id]}</span>
+          <span class="org-side-label truncate">${escapeHtml(s.label)}</span>
+        </span>
         ${s.statusText !== null && s.statusText !== undefined ? `<span class="org-side-status ${s.statusCls}">${escapeHtml(s.statusText)}</span>` : ""}
+        ${showDot ? `<span class="org-side-dot ${s.statusCls}"></span>` : ""}
       </button>
     `;
+    };
     sideRail.innerHTML = `
-      <div class="org-side-group-label">This Tab</div>
-      ${tabSideItems.map(renderSideBtn).join("")}
-      <div class="org-side-group-label" style="margin-top:6px;">Library &amp; Tools</div>
-      ${toolSideItems.map(renderSideBtn).join("")}
+      ${organizeSidebarCollapsed
+        ? `<button type="button" class="org-side-toggle is-collapsed" data-org-side-toggle title="Expand sidebar" aria-label="Expand sidebar">${toggleSvg}</button>`
+        : `<div class="org-side-group-row"><div class="org-side-group-label">This Tab</div><button type="button" class="org-side-toggle" data-org-side-toggle title="Collapse sidebar" aria-label="Collapse sidebar">${toggleSvg}</button></div>`}
+      ${tabSideItems.map((s) => renderSideBtn(s as { id: OrganizeSideTab; label: string; statusText: string | null; statusCls: string })).join("")}
+      ${organizeSidebarCollapsed
+        ? `<div class="org-side-divider"></div>`
+        : `<div class="org-side-group-label" style="margin-top:6px;">Library &amp; Tools</div>`}
+      ${toolSideItems.map((s) => renderSideBtn(s as { id: OrganizeSideTab; label: string; statusText: string | null; statusCls: string })).join("")}
     `;
+
+    const toggleBtn = queryHtml(sideRail, "[data-org-side-toggle]");
+    if (toggleBtn) {
+      toggleBtn.onclick = () => {
+        organizeSidebarCollapsed = !organizeSidebarCollapsed;
+        try { localStorage.setItem("ms_org_sidebar_collapsed", organizeSidebarCollapsed ? "1" : "0"); } catch {}
+        renderOrganizeView(q, jobs);
+      };
+    }
 
     queryHtmlAll(sideRail, "[data-org-side]").forEach((btn) => {
       btn.onclick = () => {
@@ -7004,25 +7052,24 @@ export function startApp() {
       const selectedTrashBytes = computeOrgSelectedBytes(q.id, orgSel, jobById);
 
       mainHtml = `
-        <div class="summary-hero-card">
-          <div>
-            <strong style="font-size:14px;">Largest Files in Collection · ${fmtBytes(totalBytes)} Total</strong>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Sorted largest first across all ${totalFilesCount.toLocaleString()} videos &amp; images in this tab. Preview, apply tags, forward big videos to compress, or move unwanted files to Trash.</div>
+        ${orgSel.size > 0 ? `
+          <div class="org-largest-sel-bar">
+            <strong class="tabular-nums" style="font-size:12.5px;">${orgSel.size.toLocaleString()} selected · ${fmtBytes(selectedTrashBytes)}</strong>
+            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+              <button type="button" id="org-fwd-largest" class="btn btn-sm btn-primary">Forward Selected to Transcode</button>
+              <button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Delete Selected…</button>
+            </div>
           </div>
-          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            ${orgSel.size > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Move ${orgSel.size.toLocaleString()} (${fmtBytes(selectedTrashBytes)}) to Trash</button>` : ""}
-            <button type="button" id="org-fwd-largest" class="btn btn-sm btn-primary" ${totalFilesCount === 0 ? "disabled" : ""}>Forward Videos → Transcode</button>
-          </div>
-        </div>
+        ` : ""}
         ${pagerHtml}
         ${useVirtualOrgLargest ? `
-          <div id="org-largest-virtual" class="sidebar-panel-stack">
+          <div id="org-largest-virtual" class="org-largest-list">
             <div id="org-largest-vtop" style="height:0px;"></div>
-            <div id="org-largest-vitems" class="sidebar-panel-stack"></div>
+            <div id="org-largest-vitems" class="org-largest-list-items"></div>
             <div id="org-largest-vbottom" style="height:0px;"></div>
           </div>
         ` : `
-          <div class="sidebar-panel-stack">
+          <div class="org-largest-list">
             ${visibleSorted.map((j, idx) => renderOrgLargestCardHtml(j, rankOffset + idx + 1, maxBytes, orgSel, ov.job_tags || {})).join("")}
           </div>
         `}
@@ -7677,8 +7724,17 @@ export function startApp() {
 
     // Side-tab-specific handlers
     queryHtml(el, "#org-fwd-largest")?.addEventListener("click", () => {
-      const videoJobs = jobs.filter((j) => !isImagePath(j.source_path));
-      openForwardModal(videoJobs.map((j) => j.id), "encode", "videos from Organize", false);
+      const selIds = Array.from(getOrgSelectedSet(q.id));
+      const bufById = bgBuffersByQueue.get(q.id)?.jobsById;
+      const selectedVideoIds = selIds.filter((id) => {
+        const j = jobById.get(id) ?? bufById?.get(id);
+        return !j || !isImagePath(j.source_path);
+      });
+      if (selectedVideoIds.length === 0) {
+        showToast("Select at least one video to forward to Transcode.", "info");
+        return;
+      }
+      openForwardModal(selectedVideoIds, "encode", "selected videos from Organize", false);
     });
 
     queryHtml(el, "#org-trash-selected")?.addEventListener("click", () => trashOrgSelected(q));
@@ -8164,20 +8220,7 @@ export function startApp() {
       const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
       const visionEng = settingsView.visionEngine;
       const visionAiActive = visionEng && visionEng.active_engine === "rust_ai";
-      const tabNames: Record<OrganizeSideTab, string> = {
-        largest: "Largest Files",
-        duplicates: "Duplicates",
-        watermarks: "Watermarks & Tags",
-        faces: "People & Faces",
-        folder: "Move by Tag",
-        library: "Catalog Library",
-        catalog_dups: "Catalog Duplicates",
-        batch: "Batch Rename & Move",
-        catalog_people: "Catalog People",
-        integrity: "Integrity & PAR2",
-        tasks: "Background Tasks",
-      };
-      const sectionTitle = tabNames[sideTab] || "Organize";
+
       let bodyHtml = "";
 
       if (sideTab === "duplicates" || sideTab === "catalog_dups") {
@@ -8358,12 +8401,6 @@ export function startApp() {
       }
 
       el.innerHTML = `
-        <div class="setup-card">
-          <div class="setup-row-between">
-            <strong style="font-size:12.5px;">${escapeHtml(sectionTitle)} Rules</strong>
-          </div>
-          <div class="muted" style="font-size:11px;margin-top:3px;">Rules &amp; settings for ${escapeHtml(sectionTitle)}. Global engine choices apply across all tabs.</div>
-        </div>
         ${bodyHtml}
         <div class="setup-card">
           <button type="button" id="side-set-open-all" class="btn btn-sm btn-secondary" style="width:100%;">Open All Global Settings…</button>

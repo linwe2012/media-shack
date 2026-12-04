@@ -55,6 +55,7 @@ impl OrganizeSideTab {
 
 pub struct OrganizeUiState {
     pub side_tab: OrganizeSideTab,
+    pub sidebar_collapsed: bool,
     pub largest_scroll_handle: UniformListScrollHandle,
     pub also_sha256: bool,
     pub include_perceptual: bool,
@@ -131,6 +132,7 @@ impl OrganizeUiState {
         });
         Self {
             side_tab: OrganizeSideTab::Largest,
+            sidebar_collapsed: false,
             largest_scroll_handle: UniformListScrollHandle::new(),
             also_sha256: false,
             include_perceptual: true,
@@ -539,33 +541,74 @@ impl MediaShackApp {
             Some(tasks_status),
         ));
 
+        let sidebar_collapsed = self.organize_ui.sidebar_collapsed;
+        let collapse_toggle = div()
+            .id("org-side-collapse-toggle")
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(sidebar_collapsed, |el| el.w_full().h(px(28.0)))
+            .when(!sidebar_collapsed, |el| el.w(px(22.0)).h(px(22.0)))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(Palette::hover_bg()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.organize_ui.sidebar_collapsed = !this.organize_ui.sidebar_collapsed;
+                cx.notify();
+            }))
+            .child(lucide_icon(
+                if sidebar_collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronLeft
+                },
+                13.0,
+                Palette::muted(),
+            ));
+
         let side_rail = div()
             .id("org-side-rail")
-            .w(px(214.0))
+            .w(if sidebar_collapsed { px(48.0) } else { px(214.0) })
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .p(px(8.0))
+            .p(if sidebar_collapsed { px(6.0) } else { px(8.0) })
             .rounded(px(10.0))
             .bg(Palette::surface())
             .border_1()
             .border_color(Palette::border())
-            .child(
+            .child(if sidebar_collapsed {
+                div().pb(px(2.0)).child(collapse_toggle)
+            } else {
                 div()
-                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(8.0))
+                    .pr(px(2.0))
                     .pt(px(2.0))
                     .pb(px(3.0))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Palette::muted())
-                    .child("THIS TAB"),
-            )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child("THIS TAB"),
+                    )
+                    .child(collapse_toggle)
+            })
             .children(tab_items.into_iter().map(|(tab, label, icon, badge)| {
                 self.render_org_side_btn(tab, label, icon, badge, cx)
             }))
-            .child(
+            .child(if sidebar_collapsed {
+                div()
+                    .h(px(1.0))
+                    .mx(px(4.0))
+                    .my(px(4.0))
+                    .bg(Palette::border())
+            } else {
                 div()
                     .px(px(8.0))
                     .pt(px(10.0))
@@ -573,8 +616,8 @@ impl MediaShackApp {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Palette::muted())
-                    .child("LIBRARY & TOOLS"),
-            )
+                    .child("LIBRARY & TOOLS")
+            })
             .children(tool_items.into_iter().map(|(tab, label, icon, badge)| {
                 self.render_org_side_btn(tab, label, icon, badge, cx)
             }))
@@ -659,14 +702,21 @@ impl MediaShackApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.organize_ui.side_tab == tab;
-        div()
+        let collapsed = self.organize_ui.sidebar_collapsed;
+        let icon_color = if active {
+            Palette::accent_text()
+        } else {
+            Palette::muted()
+        };
+        let base = div()
             .id(SharedString::from(format!("org-side-{tab:?}")))
+            .relative()
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .px(px(8.0))
-            .py(px(6.0))
+            .when(collapsed, |el| el.justify_center().px(px(0.0)).py(px(7.0)))
+            .when(!collapsed, |el| {
+                el.justify_between().gap(px(6.0)).px(px(8.0)).py(px(6.0))
+            })
             .rounded(px(7.0))
             .cursor_pointer()
             .bg(if active {
@@ -683,23 +733,36 @@ impl MediaShackApp {
             .when(!active, |el| el.hover(|s| s.bg(Palette::hover_bg())))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_organize_side_tab(tab, cx);
-            }))
-            .child(
+            }));
+
+        if collapsed {
+            let dot_color = badge.as_ref().and_then(|(_, tone)| match tone {
+                StatusTone::Running => Some(Palette::accent_text()),
+                StatusTone::Done => Some(Palette::ok()),
+                StatusTone::Idle => None,
+            });
+            base.child(lucide_icon(icon, 15.0, icon_color))
+                .when_some(dot_color, |el, color| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .right(px(5.0))
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                })
+        } else {
+            base.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(7.0))
                     .min_w_0()
                     .flex_1()
-                    .child(lucide_icon(
-                        icon,
-                        13.0,
-                        if active {
-                            Palette::accent_text()
-                        } else {
-                            Palette::muted()
-                        },
-                    ))
+                    .child(lucide_icon(icon, 13.0, icon_color))
                     .child(
                         div()
                             .text_xs()
@@ -736,6 +799,7 @@ impl MediaShackApp {
                         .child(txt),
                 )
             })
+        }
     }
 
     fn render_org_empty_tab_pane(
@@ -1173,14 +1237,10 @@ impl MediaShackApp {
         qid: &str,
         rows: &[JobRowSummary],
         groups: &[crate::models::TabDedupeGroup],
-        ov: Option<&TabOrganizeOverview>,
+        _ov: Option<&TabOrganizeOverview>,
         cx: &mut Context<Self>,
     ) -> Div {
         let org = &self.organize_ui;
-        let cache = ov.map(|o| &o.hash_cache);
-        let cache_entries = cache.map(|c| c.entry_count).unwrap_or(0);
-        let cache_hashed = cache.map(|c| c.total_hashed_bytes).unwrap_or(0);
-        let cache_db = cache.map(|c| c.cache_bytes_estimate).unwrap_or(0);
 
         let protected_set: std::collections::HashSet<&str> = self
             .meta
@@ -1208,249 +1268,108 @@ impl MediaShackApp {
             .sum();
 
         let qid_scan = qid.to_string();
-        let qid_clear = qid.to_string();
         let qid_trash = qid.to_string();
         let rec_ids_click = recommended_ids.clone();
         let sel_for_trash = sel_ids.clone();
+        let scanning = org.active_ops.contains_key(&OrganizeOpKind::TabDuplicates);
 
         div()
             .flex()
             .flex_col()
             .size_full()
             .gap(px(8.0))
-            // SQLite Hash Cache bar
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .text_xs()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text())
-                                    .child("SQLite Hash Cache:"),
-                            )
-                            .child(div().text_color(Palette::muted()).child(format!(
-                                "{} files cached · {} indexed · {} cache DB",
-                                format_thousands(cache_entries),
-                                format_bytes_pub(cache_hashed),
-                                format_bytes_pub(cache_db)
-                            ))),
-                    )
-                    .child(modal_btn(
-                        "org-dup-clear-cache",
-                        "Delete Hash Cache",
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            match this.backend.clear_hash_cache() {
-                                Ok(n) => {
-                                    this.set_status(format!(
-                                        "Deleted {n} cached SQLite file hash entry(ies)."
-                                    ));
-                                    this.refresh_organize_overview(&qid_clear);
-                                }
-                                Err(e) => this.set_error(e),
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            )
-            // Hero card
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .rounded(px(10.0))
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .child(format!(
-                                                "{} Exact / Similar Group{}",
-                                                format_thousands(groups.len()),
-                                                if groups.len() == 1 { "" } else { "s" }
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(Palette::muted())
-                                            .child("Uses cached BLAKE3/SHA-256 + perceptual hashes in SQLite. Exact copies can be bulk-selected safely; similar clips require review before Trashing."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .flex_shrink_0()
-                                    .child(modal_btn(
-                                        "org-dup-scan",
-                                        if org.active_ops.contains_key(&OrganizeOpKind::TabDuplicates) {
-                                            "Scanning…"
-                                        } else {
-                                            "Scan Duplicates & Similar"
-                                        },
-                                        true,
+            // Results summary header when groups are present (rules & cache live in the sidebar)
+            .when(!groups.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child(format!(
+                                            "{} Exact / Similar Group{}",
+                                            format_thousands(groups.len()),
+                                            if groups.len() == 1 { "" } else { "s" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child("Exact copies can be bulk-selected safely; similar clips require review before Trashing."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .when(!recommended_ids.is_empty(), |d| {
+                                    d.child(modal_btn(
+                                        "org-dup-sel-rec",
+                                        format!("Select Recommended ({})", recommended_ids.len()),
+                                        false,
                                         cx.listener(move |this, _, _, cx| {
-                                            if this.organize_ui.active_ops.contains_key(&OrganizeOpKind::TabDuplicates) {
-                                                return;
+                                            for id in &rec_ids_click {
+                                                this.selected_ids.insert(id.clone());
                                             }
-                                            this.organize_ui.busy_scan = true;
-                                            let (prog_shared, in_flight) = this.start_organize_op_poller(
-                                                OrganizeOpProgress::initial(
-                                                    OrganizeOpKind::TabDuplicates,
-                                                    "Scanning duplicates",
-                                                    "Hashing files",
-                                                ),
-                                                cx,
-                                            );
-                                            this.set_status("Scanning files for exact & perceptual duplicates…");
+                                            this.persist_selected_ids();
                                             cx.notify();
-                                            let backend = this.backend.clone();
-                                            let q = qid_scan.clone();
-                                            let q2 = qid_scan.clone();
-                                            let sha = this.organize_ui.also_sha256;
-                                            let perc = this.organize_ui.include_perceptual;
-                                            let sim = this.organize_ui.similarity_pct;
-                                            cx.spawn(async move |this, cx| {
-                                                let res = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        backend.run_tab_dedupe_scan_with_progress(
-                                                            &q,
-                                                            sha,
-                                                            perc,
-                                                            Some(sim),
-                                                            Some(prog_shared),
-                                                        )
-                                                    })
-                                                    .await;
-                                                in_flight.store(false, Ordering::Relaxed);
-                                                let _ = this.update(cx, |app, cx| {
-                                                    app.organize_ui.active_ops.remove(&OrganizeOpKind::TabDuplicates);
-                                                    app.organize_ui.busy_scan = app.organize_ui.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates);
-                                                    app.organize_ui.dedupe_completed = true;
-                                                    match res {
-                                                        Ok(gs) => {
-                                                            app.set_status(format!(
-                                                                "Duplicate scan complete: {} group(s) found.",
-                                                                gs.len()
-                                                            ));
-                                                            app.refresh_organize_overview(&q2);
-                                                        }
-                                                        Err(e) => app.set_error(e),
-                                                    }
-                                                    app.reload_meta_only(cx);
-                                                });
-                                            })
-                                            .detach();
                                         }),
                                     ))
-                                    .when(!recommended_ids.is_empty(), |d| {
-                                        d.child(modal_btn(
-                                            "org-dup-sel-rec",
-                                            format!("Select Recommended ({})", recommended_ids.len()),
-                                            false,
-                                            cx.listener(move |this, _, _, cx| {
-                                                for id in &rec_ids_click {
-                                                    this.selected_ids.insert(id.clone());
+                                })
+                                .when(!sel_ids.is_empty(), |d| {
+                                    d.child(modal_btn(
+                                        "org-dup-trash-sel",
+                                        format!(
+                                            "Review Trash ({} · {})",
+                                            sel_ids.len(),
+                                            format_bytes_pub(sel_bytes)
+                                        ),
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            match this.backend.preview_tab_trash(
+                                                Some(&qid_trash),
+                                                &sel_for_trash,
+                                                RemovalReason::QueueDuplicateGroup,
+                                            ) {
+                                                Ok(plan) => {
+                                                    this.organize_ui.trash_preview = Some(plan);
                                                 }
-                                                this.persist_selected_ids();
-                                                cx.notify();
-                                            }),
-                                        ))
-                                    })
-                                    .when(!sel_ids.is_empty(), |d| {
-                                        d.child(modal_btn(
-                                            "org-dup-trash-sel",
-                                            format!(
-                                                "Review Trash ({} · {})",
-                                                sel_ids.len(),
-                                                format_bytes_pub(sel_bytes)
-                                            ),
-                                            false,
-                                            cx.listener(move |this, _, _, cx| {
-                                                match this.backend.preview_tab_trash(
-                                                    Some(&qid_trash),
-                                                    &sel_for_trash,
-                                                    RemovalReason::QueueDuplicateGroup,
-                                                ) {
-                                                    Ok(plan) => {
-                                                        this.organize_ui.trash_preview = Some(plan);
-                                                    }
-                                                    Err(e) => this.set_error(e),
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ))
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(org_toggle(
-                                "org-dup-sha256",
-                                "Exact + SHA-256",
-                                org.also_sha256,
-                                cx.listener(|this, _, _, cx| {
-                                    this.organize_ui.also_sha256 = !this.organize_ui.also_sha256;
-                                    cx.notify();
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
                                 }),
-                            ))
-                            .child(org_toggle(
-                                "org-dup-perceptual",
-                                &format!("Perceptual ({:.0}%)", org.similarity_pct),
-                                org.include_perceptual,
-                                cx.listener(|this, _, _, cx| {
-                                    this.organize_ui.include_perceptual =
-                                        !this.organize_ui.include_perceptual;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
+                        ),
+                )
+            })
             .when_some(org.active_ops.get(&OrganizeOpKind::TabDuplicates), |d, prog| {
                 d.child(self.render_org_op_progress_banner(prog))
             })
             .when_some(org.trash_preview.as_ref(), |d, plan| {
                 d.child(self.render_org_trash_preview_card(plan, cx))
             })
-            // Duplicate groups list
+            // Duplicate groups list (or empty-state scan CTA when empty)
             .child(
                 div()
                     .id("org-dup-groups-scroll")
@@ -1462,14 +1381,102 @@ impl MediaShackApp {
                     .when(groups.is_empty(), |d| {
                         d.child(
                             div()
-                                .p(px(20.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .p(px(16.0))
                                 .rounded(px(10.0))
                                 .bg(Palette::surface())
                                 .border_1()
                                 .border_color(Palette::border())
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child("No duplicate groups found yet. Click \"Scan Duplicates & Similar\" above to scan this tab."),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child("No duplicate groups found yet"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Scan this tab for exact BLAKE3/SHA-256 and perceptual duplicates. Adjust scan rules or manage the hash cache in the sidebar."),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(modal_btn(
+                                            "org-dup-scan",
+                                            if scanning {
+                                                "Scanning…"
+                                            } else {
+                                                "Scan Duplicates & Similar"
+                                            },
+                                            true,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.organize_ui.active_ops.contains_key(&OrganizeOpKind::TabDuplicates) {
+                                                    return;
+                                                }
+                                                this.organize_ui.busy_scan = true;
+                                                let (prog_shared, in_flight) = this.start_organize_op_poller(
+                                                    OrganizeOpProgress::initial(
+                                                        OrganizeOpKind::TabDuplicates,
+                                                        "Scanning duplicates",
+                                                        "Hashing files",
+                                                    ),
+                                                    cx,
+                                                );
+                                                this.set_status("Scanning files for exact & perceptual duplicates…");
+                                                cx.notify();
+                                                let backend = this.backend.clone();
+                                                let q = qid_scan.clone();
+                                                let q2 = qid_scan.clone();
+                                                let sha = this.organize_ui.also_sha256;
+                                                let perc = this.organize_ui.include_perceptual;
+                                                let sim = this.organize_ui.similarity_pct;
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            backend.run_tab_dedupe_scan_with_progress(
+                                                                &q,
+                                                                sha,
+                                                                perc,
+                                                                Some(sim),
+                                                                Some(prog_shared),
+                                                            )
+                                                        })
+                                                        .await;
+                                                    in_flight.store(false, Ordering::Relaxed);
+                                                    let _ = this.update(cx, |app, cx| {
+                                                        app.organize_ui.active_ops.remove(&OrganizeOpKind::TabDuplicates);
+                                                        app.organize_ui.busy_scan = app.organize_ui.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates);
+                                                        app.organize_ui.dedupe_completed = true;
+                                                        match res {
+                                                            Ok(gs) => {
+                                                                app.set_status(format!(
+                                                                    "Duplicate scan complete: {} group(s) found.",
+                                                                    gs.len()
+                                                                ));
+                                                                app.refresh_organize_overview(&q2);
+                                                            }
+                                                            Err(e) => app.set_error(e),
+                                                        }
+                                                        app.reload_meta_only(cx);
+                                                    });
+                                                })
+                                                .detach();
+                                            }),
+                                        )),
+                                ),
                         )
                     })
                     .children(groups.iter().enumerate().map(|(gi, grp)| {
