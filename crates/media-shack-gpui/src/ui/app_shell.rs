@@ -10278,6 +10278,8 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .flex_col()
+                    .min_w_0()
+                    .overflow_hidden()
                     .gap(px(7.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
@@ -10287,53 +10289,60 @@ impl MediaShackApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .min_w_0()
+                            .gap(px(6.0))
                             .text_xs()
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::text())
+                                    .whitespace_nowrap()
                                     .child("Workflow Profile"),
                             )
-                            .when(waiting_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .id("btn-apply-waiting")
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .border_1()
-                                        .border_color(Palette::accent_border())
-                                        .text_color(Palette::accent_text())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match this
-                                                .backend
-                                                .apply_recipe_to_waiting_jobs(&qid_apply_waiting)
-                                            {
-                                                Ok(n) => {
-                                                    this.status_message = Some(format!(
-                                                        "Applied queue settings to {n} waiting item(s)."
-                                                    ));
-                                                    this.reload_meta_only(cx);
-                                                }
-                                                Err(e) => {
-                                                    this.status_message = Some(e);
-                                                    cx.notify();
-                                                }
-                                            }
-                                        }))
-                                        .child(format!("Apply to Waiting ({waiting_count})")),
-                                )
-                            })
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
+                                    .min_w_0()
                                     .gap(px(4.0))
+                                    .when(waiting_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .id("btn-apply-waiting")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .whitespace_nowrap()
+                                                .bg(Palette::accent_soft())
+                                                .border_1()
+                                                .border_color(Palette::accent_border())
+                                                .text_color(Palette::accent_text())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match this
+                                                        .backend
+                                                        .apply_recipe_to_waiting_jobs(&qid_apply_waiting)
+                                                    {
+                                                        Ok(n) => {
+                                                            this.status_message = Some(format!(
+                                                                "Applied queue settings to {n} waiting item(s)."
+                                                            ));
+                                                            this.reload_meta_only(cx);
+                                                        }
+                                                        Err(e) => {
+                                                            this.status_message = Some(e);
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                }))
+                                                .child(format!("Apply to Waiting ({waiting_count})")),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("btn-save-profile")
@@ -10341,6 +10350,7 @@ impl MediaShackApp {
                                             .py(px(2.0))
                                             .rounded(px(5.0))
                                             .cursor_pointer()
+                                            .whitespace_nowrap()
                                             .bg(Palette::surface())
                                             .border_1()
                                             .border_color(Palette::border())
