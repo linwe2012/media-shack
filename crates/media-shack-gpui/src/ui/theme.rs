@@ -361,7 +361,7 @@ impl Palette {
         let base = match Self::mode() {
             MODE_LIGHT => 0xFFFFFF,
             MODE_HIGH_CONTRAST => 0x0C0C0E,
-            _ => 0x0D0D0E,
+            _ => 0x18181A,
         };
         if Self::is_body_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
@@ -375,7 +375,7 @@ impl Palette {
         let base = match Self::mode() {
             MODE_LIGHT => 0xECEAE3,
             MODE_HIGH_CONTRAST => 0x18181B,
-            _ => 0x161618,
+            _ => 0x232326,
         };
         if Self::is_body_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
@@ -404,8 +404,8 @@ impl Palette {
     pub fn seg_track() -> Rgba {
         let base = match Self::mode() {
             MODE_LIGHT => 0xE6E4DD,
-            MODE_HIGH_CONTRAST => 0x000000,
-            _ => 0x000000,
+            MODE_HIGH_CONTRAST => 0x09090B,
+            _ => 0x0C0C0E,
         };
         if Self::is_body_translucent() {
             with_alpha(base, 0.55)
@@ -417,8 +417,8 @@ impl Palette {
     pub fn seg_active() -> Rgba {
         match Self::mode() {
             MODE_LIGHT => rgb(0xFFFFFF),
-            MODE_HIGH_CONTRAST => rgb(0x26262B),
-            _ => rgb(0x1C1C1F),
+            MODE_HIGH_CONTRAST => rgb(0x2E2E36),
+            _ => rgb(0x323236),
         }
     }
 
@@ -426,7 +426,7 @@ impl Palette {
         match Self::mode() {
             MODE_LIGHT => rgba(0x00000018),
             MODE_HIGH_CONTRAST => rgba(0xFFFFFF44),
-            _ => rgba(0xFFFFFF1E),
+            _ => rgba(0xFFFFFF18),
         }
     }
 
