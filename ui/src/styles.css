@@ -3018,7 +3018,8 @@ body {
 }
 
 .org-largest-row.is-placeholder {
-  min-height: 58px;
+  min-height: 52px;
+  height: 52px;
   pointer-events: none;
   opacity: 0.72;
 }
@@ -3473,42 +3474,181 @@ body {
   color: var(--err, #ef4444);
 }
 
-.org-largest-row {
+.org-side-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.org-side-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.org-side-toggle:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.org-side-toggle.is-collapsed {
+  width: 100%;
+  height: 28px;
+  margin-bottom: 2px;
+}
+
+.org-side-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.org-side-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.org-side-divider {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border);
+}
+
+.org-side-rail.is-collapsed {
+  width: 48px;
+  padding: 6px;
+}
+
+.org-side-rail.is-collapsed .org-side-tab {
   position: relative;
-  overflow: hidden;
+  justify-content: center;
+  padding: 7px 0;
+}
+
+.org-side-rail.is-collapsed .org-side-main {
+  flex: 0 0 auto;
+  justify-content: center;
+}
+
+.org-side-rail.is-collapsed .org-side-label,
+.org-side-rail.is-collapsed .org-side-status {
+  display: none;
+}
+
+.org-side-dot {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+}
+
+.org-side-dot.is-running {
+  background: var(--accent-text);
+}
+
+.org-side-dot.is-done {
+  background: var(--ok, #10b981);
+}
+
+.org-side-dot.is-err {
+  background: var(--err, #ef4444);
+}
+
+.org-largest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--surface);
+  overflow: hidden;
+}
+
+.org-largest-list-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.org-largest-row {
+  position: relative;
+  box-sizing: border-box;
+  min-height: 52px;
+  overflow: hidden;
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
   cursor: pointer;
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 120ms ease;
+}
+
+.org-largest-row:last-child {
+  border-bottom: none;
 }
 
 .org-largest-row:hover {
-  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--text) 3.5%, transparent);
 }
 
 .org-largest-row.selected {
-  border-color: var(--accent-border);
-  box-shadow: 0 0 0 1px var(--accent-soft);
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent-solid);
+}
+
+.org-largest-sel-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--accent-border);
 }
 
 .org-size-fill {
   position: absolute;
   inset: 0 auto 0 0;
   pointer-events: none;
-  background: color-mix(in srgb, var(--accent-solid) 11%, transparent);
-  border-right: 1px solid color-mix(in srgb, var(--accent-solid) 20%, transparent);
+  background: var(--accent-soft);
   transition: width 260ms ease;
 }
 
 .org-largest-inner {
   position: relative;
   z-index: 1;
-  padding: 9px 12px;
+  min-height: 52px;
+  padding: 6px 12px;
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.org-largest-rank {
+  min-width: 36px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .org-largest-meta {
@@ -3516,15 +3656,36 @@ body {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .org-largest-line1 {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.org-largest-title-group {
+  display: flex;
+  align-items: center;
   gap: 6px;
+  flex: 1;
   min-width: 0;
   overflow: hidden;
+}
+
+.org-largest-format-badge {
+  flex-shrink: 0;
+}
+
+.org-largest-line2 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
 .org-largest-tags {
@@ -3538,16 +3699,14 @@ body {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-end;
+  min-width: 76px;
 }
 
-.org-largest-stats {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 1px;
+.org-largest-size {
+  font-size: 13px;
+  font-weight: 700;
   text-align: right;
-  font-variant-numeric: tabular-nums;
 }
 
 .dup-progress-banner {
@@ -3787,21 +3946,21 @@ input[type="number"]::-webkit-outer-spin-button {
   margin: 0;
 }
 
-/* Sleek Toggle Switch for single boolean settings (.switch-chk) */
+/* Sleek Toggle Switch for single boolean settings (.switch-chk) — unified with GPUI render_toggle_pill */
 input[type="checkbox"].switch-chk {
   -webkit-appearance: none;
   appearance: none;
-  width: 34px;
+  width: 36px;
   height: 20px;
   margin: 0;
   padding: 0;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--text) 24%, transparent);
   background-color: var(--surface-3);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23FFFFFF'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23FFFFFF'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
-  background-position: left 2px center;
-  background-size: 14px 14px;
+  background-position: left 1px center;
+  background-size: 16px 16px;
   cursor: pointer;
   flex-shrink: 0;
   transition: background-color 150ms ease, border-color 150ms ease, background-position 150ms ease, box-shadow 150ms ease;
@@ -3814,8 +3973,8 @@ input[type="checkbox"].switch-chk:hover {
 input[type="checkbox"].switch-chk:checked {
   border-color: var(--accent-solid);
   background-color: var(--accent-solid);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23FFFFFF'/%3E%3C/svg%3E");
-  background-position: right 2px center;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23FFFFFF'/%3E%3C/svg%3E");
+  background-position: right 1px center;
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
@@ -7077,7 +7236,7 @@ body.os-windows .window-controls-slot:empty {
 :root[data-theme="high-contrast"][data-accent="neutral"] input[type="checkbox"].switch-chk:checked,
 :root[data-theme="high-contrast"][data-accent="amber"] input[type="checkbox"].switch-chk:checked,
 :root[data-theme="high-contrast"][data-accent="sage"] input[type="checkbox"].switch-chk:checked {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23000000'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23000000'/%3E%3C/svg%3E");
 }
 
 :root[data-theme="high-contrast"][data-accent="neutral"] input[type="checkbox"]:not(.switch-chk):checked,
@@ -7140,7 +7299,7 @@ body.os-windows .window-controls-slot:empty {
 :root[data-theme="high-contrast"] input[type="checkbox"].switch-chk {
   border-color: #FFFFFF;
   background-color: #000000;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Ccircle cx='7' cy='7' r='6' fill='%23FFFFFF'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23FFFFFF'/%3E%3C/svg%3E");
 }
 
 :root[data-theme="high-contrast"] tr.tc-row .job-chk:not(:checked),

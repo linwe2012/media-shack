@@ -1,6 +1,6 @@
 [package]
 name = "media-shack-gpui"
-version = "0.3.110"
+version = "0.3.111"
 description = "Media Shack (GPUI) — native GPU-accelerated local video archiving, triage, and repair desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"

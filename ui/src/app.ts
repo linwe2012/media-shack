@@ -6253,6 +6253,9 @@ export function startApp() {
     const checkedRemovable = allQueued.filter((j) =>
       queueCheckedIds.has(j.id) && !["probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
+    const checkedRetryable = checkedRemovable.filter((j) =>
+      ["failed", "interrupted", "canceled", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)
+    );
     const checkedRequeueable = checkedRemovable.filter((j) =>
       ["completed", "below_savings_target", "failed", "interrupted", "canceled", "needs_attention"].includes(j.status)
     );
@@ -6323,8 +6326,10 @@ export function startApp() {
           <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
             ${sameIssueExpandable.length > 0 ? `<button type="button" id="qp-sel-same-err" class="btn btn-sm btn-secondary">Select +${sameIssueExpandable.length} Same Error</button>` : ""}
             ${checkedRecoverable.length > 0 ? `<button type="button" id="qp-batch-resolve" class="btn btn-sm btn-primary">Batch Resolve (${checkedRecoverable.length})…</button>` : ""}
-            ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-secondary" title="Re-queue checked items using the current Queue Setup">Re-queue Checked (${checkedRequeueable.length})</button>` : ""}
+            ${checkedRetryable.length > 0 ? `<button type="button" id="qp-retry-checked" class="btn btn-sm btn-primary" title="Retry checked failed/interrupted items">Retry Failed (${checkedRetryable.length})</button>` : ""}
+            ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-secondary" title="Restart checked items using the current Queue Setup">Restart (${checkedRequeueable.length})</button>` : ""}
             <button type="button" id="qp-remove-checked" class="btn btn-sm btn-danger-outline">Remove ${checkedRemovable.length} from Queue</button>
+            <button type="button" id="qp-clear-checked" class="btn btn-sm btn-ghost">Clear</button>
           </div>
         </div>
       ` : ""}
@@ -6426,6 +6431,13 @@ export function startApp() {
     queryHtml(el, "#qp-retry-all")?.addEventListener("click", () => {
       if (retryableIds.length > 0) invoke("retry_jobs", { jobIds: retryableIds });
     });
+    queryHtml(el, "#qp-retry-checked")?.addEventListener("click", async () => {
+      const ids = checkedRetryable.map((j) => j.id);
+      if (!ids.length) return;
+      await invoke("retry_jobs", { jobIds: ids });
+      ids.forEach((id) => queueCheckedIds.delete(id));
+      showToast(`Retried ${ids.length} failed item(s).`, "success");
+    });
     queryHtml(el, "#qp-requeue-checked")?.addEventListener("click", async () => {
       const ids = checkedRequeueable.map((j) => j.id);
       await requeueJobsWithCurrentSetup(q, ids);
@@ -6436,6 +6448,11 @@ export function startApp() {
       await invoke("dequeue_jobs", { jobIds: ids });
       ids.forEach((id) => queueCheckedIds.delete(id));
       showToast(`Removed ${ids.length} item(s) from Queue (still in Video List).`, "info");
+    });
+    queryHtml(el, "#qp-clear-checked")?.addEventListener("click", () => {
+      queueCheckedIds.clear();
+      renderTabQueueView(q, tabJobs);
+      renderSidebar();
     });
     queryHtml(el, "#qp-clear-finished")?.addEventListener("click", async () => {
       if (!finishedIds.length) return;

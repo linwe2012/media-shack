@@ -1798,7 +1798,8 @@ impl MediaShackApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_wrap()
+                    .items_start()
                     .justify_between()
                     .gap(px(10.0))
                     .p(px(12.0))
@@ -1806,17 +1807,21 @@ impl MediaShackApp {
                     .bg(Palette::surface())
                     .border_1()
                     .border_color(Palette::border())
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
-                            .min_w_0()
+                            .flex_1()
+                            .gap(px(4.0))
+                            .min_w(px(220.0))
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_sm()
@@ -1827,6 +1832,9 @@ impl MediaShackApp {
                                     .when_some(self.ocr_engine.as_ref(), |d, eng| {
                                         d.child(
                                             div()
+                                                .min_w_0()
+                                                .max_w_full()
+                                                .truncate()
                                                 .px(px(6.0))
                                                 .py(px(1.5))
                                                 .rounded_full()
@@ -1839,6 +1847,9 @@ impl MediaShackApp {
                                     .when_some(self.vision_engine.as_ref(), |d, eng| {
                                         d.child(
                                             div()
+                                                .min_w_0()
+                                                .max_w_full()
+                                                .truncate()
                                                 .px(px(6.0))
                                                 .py(px(1.5))
                                                 .rounded_full()
@@ -1859,6 +1870,7 @@ impl MediaShackApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .flex_shrink_0()
@@ -5446,7 +5458,9 @@ fn org_sb_card() -> Div {
     div()
         .flex()
         .flex_col()
+        .w_full()
         .min_w_0()
+        .overflow_hidden()
         .gap(px(8.0))
         .p(px(12.0))
         .rounded(px(10.0))
@@ -5458,9 +5472,12 @@ fn org_sb_card() -> Div {
 fn org_sb_status_row(label: &str, badge: &str, ok: bool) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .w_full()
+        .min_w_0()
+        .gap(px(6.0))
         .text_xs()
         .child(
             div()
@@ -5470,7 +5487,9 @@ fn org_sb_status_row(label: &str, badge: &str, ok: bool) -> Div {
         )
         .child(
             div()
-                .flex_shrink_0()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
                 .px(px(6.0))
                 .py(px(1.5))
                 .rounded_full()
