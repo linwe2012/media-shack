@@ -33,7 +33,6 @@ use std::time::{Duration, Instant};
 pub(super) enum SidebarTab {
     Setup,
     JobDetails,
-    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +170,7 @@ pub struct MediaShackApp {
     cached_ready_count: usize,
     cached_modern_count: usize,
     cached_explore_counts: (usize, usize, usize, usize, usize),
-    cached_total_bytes: u64,
+    pub(super) cached_total_bytes: u64,
     cached_max_bytes: u64,
     cached_max_bitrate: f64,
     cached_max_duration: f64,
@@ -233,7 +232,7 @@ pub struct MediaShackApp {
     pub(super) settings_open: bool,
     pub(super) settings_tab_mounted: bool,
     pub(super) ui_settings: AppUiSettings,
-    optional_tools: OptionalToolsInfo,
+    pub(super) optional_tools: OptionalToolsInfo,
     update_checking: bool,
     update_badge_text: String,
     settings_banner: Option<String>,
@@ -262,9 +261,9 @@ pub struct MediaShackApp {
     pub(super) ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
     ocr_pending_count: usize,
     pub(super) vision_engine: Option<crate::intelligence::VisionEngineStatus>,
-    face_engine: Option<crate::intelligence::FaceEngineStatus>,
-    ocr_downloading: bool,
-    ocr_download_error: Option<String>,
+    pub(super) face_engine: Option<crate::intelligence::FaceEngineStatus>,
+    pub(super) ocr_downloading: bool,
+    pub(super) ocr_download_error: Option<String>,
     cache_overview: Option<crate::cache::CacheOverview>,
     cache_busy: bool,
     reloading_ffprobe_tab: bool,
@@ -9917,8 +9916,17 @@ impl MediaShackApp {
             return;
         }
 
-        // Always ensure a poster preview image is available immediately (or extracted in background)
-        // so the stage never stays blank while libmpv opens or if a file cannot be decoded.
+        // Unload any previously playing file in libmpv without preloading frame 0 of the new item:
+        // keep displaying the cached poster thumbnail until the user explicitly clicks Play or seeks.
+        if let Some(mpv) = self.mpv_player.clone() {
+            cx.background_executor()
+                .spawn(async move {
+                    mpv.stop();
+                })
+                .detach();
+        }
+
+        // Always ensure a poster preview image is available immediately (or extracted in background).
         if self.preview_frame_path.is_none() {
             self.load_inline_poster_preview(
                 job.id.clone(),
@@ -9926,87 +9934,6 @@ impl MediaShackApp {
                 job.duration_secs,
                 cx,
             );
-        }
-
-        if self.use_internal_mpv_player() {
-            if let Some(mpv) = self.mpv_player.clone() {
-                let jid = job.id.clone();
-                let sp = job.source_path.clone();
-                let load_gen = self.preview_playback_gen;
-                self.preview_frame_loading = self.preview_frame_path.is_none();
-                cx.spawn(async move |this, cx| {
-                    let mpv_bg = mpv.clone();
-                    let sp_bg = sp.clone();
-                    let muted_bg = this.update(cx, |app, _| app.preview_muted).unwrap_or(false);
-                    cx.background_executor()
-                        .spawn(async move {
-                            mpv_bg.load_file(&sp_bg, false);
-                            mpv_bg.set_muted(muted_bg);
-                        })
-                        .await;
-                    // Wait for libmpv to switch to the target file and decode its initial frame
-                    for _ in 0..40 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                        let (poll_w, poll_h, still_current) = this
-                            .update(cx, |app, _| {
-                                let (w, h) = app.preview_poll_dimensions();
-                                (
-                                    w,
-                                    h,
-                                    app.preview_job_id.as_deref() == Some(jid.as_str())
-                                        && app.preview_playback_gen == load_gen,
-                                )
-                            })
-                            .unwrap_or((640, 360, false));
-                        if !still_current {
-                            break;
-                        }
-                        let mpv_poll = mpv.clone();
-                        let upd = cx
-                            .background_executor()
-                            .spawn(async move { mpv_poll.poll_frame(poll_w, poll_h, false) })
-                            .await;
-                        let mut got_frame = false;
-                        let _ = this.update(cx, |app, cx| {
-                            if app.preview_job_id.as_deref() != Some(jid.as_str())
-                                || app.preview_playback_gen != load_gen
-                            {
-                                return;
-                            }
-                            if let Some(u) = upd {
-                                if u.path_ready {
-                                    if u.duration > 0.0 {
-                                        app.preview_duration_secs = u.duration;
-                                    }
-                                    app.preview_time_secs = u.time_pos;
-                                    app.sync_preview_seek_slider(cx);
-                                    if let Some(img) = u.frame {
-                                        app.preview_render_image = Some(img);
-                                        app.preview_frame_loading = false;
-                                        got_frame = true;
-                                    }
-                                }
-                            }
-                            cx.notify();
-                        });
-                        if got_frame {
-                            break;
-                        }
-                    }
-                    let _ = this.update(cx, |app, cx| {
-                        if app.preview_job_id.as_deref() == Some(jid.as_str())
-                            && app.preview_playback_gen == load_gen
-                        {
-                            app.preview_frame_loading = false;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-                return;
-            }
         }
     }
 
@@ -10128,59 +10055,83 @@ impl MediaShackApp {
                 let seek_gen = self.preview_seek_gen;
                 cx.spawn(async move |this, cx| {
                     let mpv_bg = mpv.clone();
-                    cx.background_executor()
+                    let did_load = cx
+                        .background_executor()
                         .spawn(async move {
-                            if need_load || !mpv_bg.is_loaded_path(&sp) {
+                            let loaded_fresh = need_load || !mpv_bg.is_loaded_path(&sp);
+                            if loaded_fresh {
                                 mpv_bg.load_file(&sp, false);
                                 mpv_bg.set_muted(muted);
                             }
                             mpv_bg.seek_absolute(clamped);
+                            loaded_fresh
                         })
                         .await;
                     if is_playing {
                         return;
                     }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(35))
-                        .await;
-                    let (poll_w, poll_h, still_latest) = this
-                        .update(cx, |app, _| {
-                            let (w, h) = app.preview_poll_dimensions();
-                            (
-                                w,
-                                h,
-                                app.preview_seek_gen == seek_gen
-                                    && app.preview_job_id.as_deref() == Some(jid.as_str()),
-                            )
-                        })
-                        .unwrap_or((640, 360, false));
-                    if !still_latest {
-                        return;
-                    }
-                    let mpv_poll = mpv.clone();
-                    let upd = cx
-                        .background_executor()
-                        .spawn(async move { mpv_poll.poll_frame(poll_w, poll_h, true) })
-                        .await;
-                    let _ = this.update(cx, |app, cx| {
-                        if app.preview_seek_gen == seek_gen
-                            && app.preview_job_id.as_deref() == Some(jid.as_str())
-                        {
-                            if let Some(u) = upd {
-                                if u.path_ready {
-                                    app.preview_time_secs = u.time_pos;
-                                    if u.duration > 0.0 {
-                                        app.preview_duration_secs = u.duration;
-                                    }
-                                    app.sync_preview_seek_slider(cx);
-                                    if let Some(img) = u.frame {
-                                        app.preview_render_image = Some(img);
+                    let attempts = if did_load { 25 } else { 1 };
+                    let mut sought_after_ready = !did_load;
+                    for _ in 0..attempts {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                        let (poll_w, poll_h, still_latest) = this
+                            .update(cx, |app, _| {
+                                let (w, h) = app.preview_poll_dimensions();
+                                (
+                                    w,
+                                    h,
+                                    app.preview_seek_gen == seek_gen
+                                        && app.preview_job_id.as_deref() == Some(jid.as_str()),
+                                )
+                            })
+                            .unwrap_or((640, 360, false));
+                        if !still_latest {
+                            return;
+                        }
+                        let mpv_poll = mpv.clone();
+                        let upd = cx
+                            .background_executor()
+                            .spawn(async move { mpv_poll.poll_frame(poll_w, poll_h, true) })
+                            .await;
+                        if let Some(ref u) = upd {
+                            if u.path_ready && !sought_after_ready {
+                                sought_after_ready = true;
+                                let mpv_seek = mpv.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        mpv_seek.seek_absolute(clamped);
+                                    })
+                                    .await;
+                                continue;
+                            }
+                        }
+                        let mut got_frame = false;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.preview_seek_gen == seek_gen
+                                && app.preview_job_id.as_deref() == Some(jid.as_str())
+                            {
+                                if let Some(u) = upd {
+                                    if u.path_ready {
+                                        app.preview_time_secs = u.time_pos;
+                                        if u.duration > 0.0 {
+                                            app.preview_duration_secs = u.duration;
+                                        }
+                                        app.sync_preview_seek_slider(cx);
+                                        if let Some(img) = u.frame {
+                                            app.preview_render_image = Some(img);
+                                            got_frame = true;
+                                        }
                                     }
                                 }
+                                cx.notify();
                             }
-                            cx.notify();
+                        });
+                        if got_frame {
+                            break;
                         }
-                    });
+                    }
                 })
                 .detach();
                 cx.notify();
@@ -11453,40 +11404,7 @@ impl MediaShackApp {
                                         cx.notify();
                                     }))
                                     .child(tab_right_label),
-                            )
-                            .when(active_mode == TabType::Organize, |el| {
-                                el.child(
-                                    div()
-                                        .id("sb-settings")
-                                        .flex_1()
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .justify_center()
-                                        .whitespace_nowrap()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .bg(if self.sidebar_tab == SidebarTab::Settings {
-                                            Palette::seg_active()
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if self.sidebar_tab == SidebarTab::Settings {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        })
-                                        .when(self.sidebar_tab != SidebarTab::Settings, |el| {
-                                            el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sidebar_tab = SidebarTab::Settings;
-                                            cx.notify();
-                                        }))
-                                        .child("Settings"),
-                                )
-                            }),
+                            ),
                     ),
             )
             .child(
@@ -11528,250 +11446,9 @@ impl MediaShackApp {
                     .when(self.sidebar_tab == SidebarTab::JobDetails, |el| {
                         self.render_mode_detail_panel(el, active_mode, active_tab, selected_job, cx)
                     })
-                    // ──────────────────────────────────────────────────────────────
-                    // TAB 3: CONTEXTUAL GLOBAL SETTINGS (ORGANIZE)
-                    // ──────────────────────────────────────────────────────────────
-                    .when(self.sidebar_tab == SidebarTab::Settings, |el| {
-                        self.render_organize_settings_panel(el, cx)
-                    })
                     .overflow_y_scrollbar(),
                     ),
             )
-    }
-
-    fn render_organize_settings_panel(
-        &self,
-        el: Stateful<Div>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let ocr_eng = self.ocr_engine.clone();
-        let ocr_mode = ocr_eng
-            .as_ref()
-            .map(|e| e.mode.as_str())
-            .unwrap_or("auto");
-        let ocr_label = ocr_eng
-            .as_ref()
-            .map(|e| e.active_engine_label.clone())
-            .unwrap_or_else(|| "Checking…".to_string());
-        let ocr_ai_active = ocr_eng
-            .as_ref()
-            .map(|e| e.active_engine == "rust_ai" || e.active_engine == "python_rapidocr")
-            .unwrap_or(false);
-        let models_ready = ocr_eng.as_ref().map(|e| e.rust_models_ready).unwrap_or(false);
-        let models_bytes = ocr_eng.as_ref().map(|e| e.rust_models_bytes).unwrap_or(0);
-        let modes = [
-            ("auto", "Auto"),
-            ("rust_ai", "Rust AI"),
-            ("python_rapidocr", "Python"),
-            ("heuristic_only", "Heuristic"),
-        ];
-
-        el.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(Palette::surface())
-                .border_1()
-                .border_color(Palette::border())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::text())
-                                .child("AI OCR Engine (Global)"),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(if ocr_ai_active {
-                                    Palette::ok_soft()
-                                } else {
-                                    Palette::surface()
-                                })
-                                .text_color(if ocr_ai_active {
-                                    Palette::ok()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .child(ocr_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(Palette::muted())
-                        .child("Native Rust AI OCR (PP-OCRv6, 50+ languages) runs locally without Python. Subtitle HTML/ASS markup is stripped automatically."),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .children(modes.into_iter().map(|(k, lbl)| {
-                            let on = ocr_mode == k;
-                            div()
-                                .id(SharedString::from(format!("sb-ocr-mode-{k}")))
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(if on {
-                                    Palette::accent_soft()
-                                } else {
-                                    Palette::surface()
-                                })
-                                .border_1()
-                                .border_color(if on {
-                                    Palette::accent_border()
-                                } else {
-                                    Palette::border()
-                                })
-                                .text_color(if on {
-                                    Palette::accent_text()
-                                } else {
-                                    Palette::muted()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    match this.backend.set_ocr_engine_mode(k) {
-                                        Ok(st) => {
-                                            this.ocr_engine = Some(st);
-                                            this.ocr_download_error = None;
-                                        }
-                                        Err(e) => this.ocr_download_error = Some(e),
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(lbl)
-                        })),
-                )
-                .when(!models_ready, |card| {
-                    card.child(
-                        div()
-                            .id("sb-ocr-download")
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(Palette::accent())
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::accent_fg())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.ocr_downloading {
-                                    return;
-                                }
-                                this.ocr_downloading = true;
-                                this.ocr_download_error = None;
-                                cx.notify();
-                                let backend = this.backend.clone();
-                                cx.spawn(async move |this, cx| {
-                                    let res = cx
-                                        .background_executor()
-                                        .spawn(async move { backend.download_ppocrv6_models() })
-                                        .await;
-                                    let _ = this.update(cx, |app, cx| {
-                                        app.ocr_downloading = false;
-                                        match res {
-                                            Ok(st) => app.ocr_engine = Some(st),
-                                            Err(e) => app.ocr_download_error = Some(e),
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            }))
-                            .child(if self.ocr_downloading {
-                                "Downloading PP-OCRv6…"
-                            } else {
-                                "Download AI OCR Models"
-                            }),
-                    )
-                })
-                .when(models_ready, |card| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .text_color(Palette::ok())
-                            .child(format!("PP-OCRv6 ready ({})", format_bytes(models_bytes))),
-                    )
-                })
-                .when_some(self.ocr_download_error.clone(), |card, err| {
-                    card.child(div().text_xs().text_color(Palette::danger()).child(err))
-                }),
-        )
-        .child(
-            div()
-                .id("sb-org-faces-toggle")
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(Palette::surface())
-                .border_1()
-                .border_color(Palette::border())
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = !this.ui_settings.faces_enabled;
-                    this.set_faces_enabled(next, cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::text())
-                                .child("Anonymous Face Grouping"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child("Opt-in local face clustering across tabs"),
-                        ),
-                )
-                .child(render_toggle_pill(self.ui_settings.faces_enabled)),
-        )
-        .child(
-            div()
-                .id("sb-open-full-settings")
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .bg(Palette::surface())
-                .border_1()
-                .border_color(Palette::border())
-                .text_xs()
-                .text_color(Palette::text())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_tab_mounted = true;
-                    this.settings_open = true;
-                    this.library_view_active = false;
-                    cx.notify();
-                }))
-                .child(lucide_icon(IconName::Settings, 12.5, Palette::muted()))
-                .child("Open Full Settings"),
-        )
     }
 
     fn render_encode_setup_panel(
@@ -18893,7 +18570,7 @@ fn render_dist_chart_card(
         }))
 }
 
-fn render_toggle_pill(on: bool) -> impl IntoElement {
+pub(super) fn render_toggle_pill(on: bool) -> impl IntoElement {
     div()
         .w(px(36.0))
         .h(px(20.0))
