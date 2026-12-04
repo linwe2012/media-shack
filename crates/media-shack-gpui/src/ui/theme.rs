@@ -361,7 +361,7 @@ impl Palette {
         let base = match Self::mode() {
             MODE_LIGHT => 0xFFFFFF,
             MODE_HIGH_CONTRAST => 0x0C0C0E,
-            _ => 0x0C0C0D,
+            _ => 0x0D0D0E,
         };
         if Self::is_body_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
@@ -371,16 +371,15 @@ impl Palette {
         }
     }
 
-    /// Second surface layer stays flat (same fill as `surface()` in dark mode; borders carry hierarchy).
     pub fn surface_elevated() -> Rgba {
         let base = match Self::mode() {
-            MODE_LIGHT => 0xFFFFFF,
-            MODE_HIGH_CONTRAST => 0x0C0C0E,
-            _ => 0x0C0C0D,
+            MODE_LIGHT => 0xECEAE3,
+            MODE_HIGH_CONTRAST => 0x18181B,
+            _ => 0x161618,
         };
         if Self::is_body_translucent() {
             let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
-            with_alpha(base, (1.0 - t * Self::glass_clear_boost()).clamp(0.06, 1.0))
+            with_alpha(base, (1.0 - t + 0.12).clamp(0.12, 1.0))
         } else {
             rgb(base)
         }

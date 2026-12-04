@@ -9298,7 +9298,7 @@ impl MediaShackApp {
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .text_xs()
@@ -9341,7 +9341,7 @@ impl MediaShackApp {
             .min_w_0()
             .overflow_hidden()
             .rounded(px(10.0))
-            .bg(Palette::surface_elevated())
+            .bg(Palette::surface())
             .border_1()
             .border_color(Palette::border())
             // Edge-to-edge 16:9 video stage (clickable to play/pause)
@@ -9914,7 +9914,7 @@ impl MediaShackApp {
                 .gap(px(8.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .child(
@@ -10060,7 +10060,7 @@ impl MediaShackApp {
                 .gap(px(8.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .cursor_pointer()
@@ -10099,7 +10099,7 @@ impl MediaShackApp {
                 .py(px(6.0))
                 .rounded(px(8.0))
                 .cursor_pointer()
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .text_xs()
@@ -10283,7 +10283,7 @@ impl MediaShackApp {
                     .gap(px(7.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
-                    .bg(Palette::surface_elevated())
+                    .bg(Palette::surface())
                     .border_1()
                     .border_color(Palette::border())
                     .child(
@@ -10455,7 +10455,7 @@ impl MediaShackApp {
                     .gap(px(10.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
-                    .bg(Palette::surface_elevated())
+                    .bg(Palette::surface())
                     .border_1()
                     .border_color(Palette::border())
                     .child(
@@ -11761,7 +11761,7 @@ impl MediaShackApp {
                     .gap(px(9.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
-                    .bg(Palette::surface_elevated())
+                    .bg(Palette::surface())
                     .border_1()
                     .border_color(Palette::border())
                     .child(
@@ -12165,7 +12165,7 @@ impl MediaShackApp {
                                                         .px(px(6.0))
                                                         .py(px(3.0))
                                                         .rounded(px(5.0))
-                                                        .bg(Palette::surface_elevated())
+                                                        .bg(Palette::surface())
                                                         .child(
                                                             div()
                                                                 .text_color(Palette::text())
@@ -12356,7 +12356,7 @@ impl MediaShackApp {
                     .gap(px(8.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
-                    .bg(Palette::surface_elevated())
+                    .bg(Palette::surface())
                     .border_1()
                     .border_color(Palette::border())
                     .child(
@@ -12714,7 +12714,7 @@ impl MediaShackApp {
                     .flex()
                     .flex_col()
                     .rounded(px(10.0))
-                    .bg(Palette::surface_elevated())
+                    .bg(Palette::surface())
                     .border_1()
                     .border_color(Palette::border())
                     .overflow_hidden()
@@ -12999,7 +12999,7 @@ impl MediaShackApp {
                 .gap(px(8.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .child(
@@ -13050,7 +13050,7 @@ impl MediaShackApp {
                 .gap(px(8.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .child(
@@ -13134,7 +13134,7 @@ impl MediaShackApp {
                 .gap(px(6.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .child(
@@ -13184,7 +13184,7 @@ impl MediaShackApp {
                             .gap(px(6.0))
                             .p(px(12.0))
                             .rounded(px(10.0))
-                            .bg(Palette::surface_elevated())
+                            .bg(Palette::surface())
                             .border_1()
                             .border_color(Palette::border())
                             .child(
@@ -16369,29 +16369,36 @@ impl Render for MediaShackApp {
                 this.start_real_import(qid, dropped, label, is_folder, cx);
             }))
             .text_color(Palette::text())
-            .child(self.render_tab_bar(cx))
-            .when(!self.settings_open && !self.library_view_active, |el| {
-                el.child(self.render_action_bar(cx))
-            })
             .child(
                 div()
                     .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .bg(Palette::canvas())
-                    .when(self.settings_open, |el| el.child(self.render_settings_view(cx)))
-                    .when(!self.settings_open && self.library_view_active, |el| {
-                        el.child(self.render_library_view(cx))
-                    })
+                    .flex_col()
+                    .size_full()
+                    .when(self.palette_open, |el| el.opacity(0.32))
+                    .child(self.render_tab_bar(cx))
                     .when(!self.settings_open && !self.library_view_active, |el| {
-                        el.child(self.render_workspace_main(cx))
-                            .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
+                        el.child(self.render_action_bar(cx))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .bg(Palette::canvas())
+                            .when(self.settings_open, |el| el.child(self.render_settings_view(cx)))
+                            .when(!self.settings_open && self.library_view_active, |el| {
+                                el.child(self.render_library_view(cx))
+                            })
+                            .when(!self.settings_open && !self.library_view_active, |el| {
+                                el.child(self.render_workspace_main(cx))
+                                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(cx)))
+                            }),
+                    )
+                    .when(self.ui_settings.show_status_bar, |el| {
+                        el.child(self.render_status_bar(cx))
                     }),
             )
-            .when(self.ui_settings.show_status_bar, |el| {
-                el.child(self.render_status_bar(cx))
-            })
             .children(self.render_phase1_modals(cx))
             .when(self.preview_compare_open, |el| {
                 el.child(self.render_preview_compare_modal(cx))
