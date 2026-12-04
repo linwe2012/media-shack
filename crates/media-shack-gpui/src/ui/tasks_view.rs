@@ -5,6 +5,7 @@ use crate::ui::palette::{modal_backdrop, modal_btn};
 use crate::ui::theme::Palette;
 use crate::updater::UpdateCheckResult;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -389,13 +390,17 @@ impl MediaShackApp {
                 // Background Tasks List
                 .child(
                     div()
-                        .id("tm-tasks-list")
-                        .flex()
-                        .flex_col()
                         .flex_1()
                         .min_h(px(180.0))
                         .max_h(px(280.0))
-                        .overflow_y_scroll()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                    div()
+                        .id("tm-tasks-list")
+                        .size_full()
+                        .flex()
+                        .flex_col()
                         .gap(px(4.0))
                         .when(tu.tasks.is_empty(), |d| {
                             d.child(
@@ -469,7 +474,9 @@ impl MediaShackApp {
                                             )),
                                     )
                                 })
-                        })),
+                        }))
+                        .overflow_y_scrollbar(),
+                        ),
                 ),
         )
     }

@@ -20,6 +20,7 @@ use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarAxis};
 use gpui_kit::component::{Icon, Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -6225,6 +6226,12 @@ impl MediaShackApp {
             })
             .when(filtered_count > 0, |el| {
                 el.child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
                 // Native GPU Virtualized List reading compact in-memory `JobRowSummary` rows
                 uniform_list(
                     "virtual-file-table",
@@ -6750,8 +6757,10 @@ impl MediaShackApp {
                             .collect()
                     }),
                 )
-                .flex_1()
+                .size_full()
                 .track_scroll(&self.scroll_handle),
+                    )
+                    .child(Scrollbar::new(&self.scroll_handle).axis(ScrollbarAxis::Vertical)),
             )
             })
     }
@@ -7043,12 +7052,16 @@ impl MediaShackApp {
             .unwrap_or_default();
 
         div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(
+        div()
             .id("stats-scroll")
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            .size_full()
             .gap(px(12.0))
             .pr(px(4.0))
             // 1. Hero Header Card
@@ -7496,6 +7509,8 @@ impl MediaShackApp {
                         },
                     )),
             )
+            .overflow_y_scrollbar(),
+            )
     }
 
     fn render_workspace_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7917,6 +7932,12 @@ impl MediaShackApp {
             })
             .when(filtered_count > 0, |el| {
                 el.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
                     uniform_list(
                         "gallery-grid-rows",
                         row_count,
@@ -8192,8 +8213,9 @@ impl MediaShackApp {
                         }),
                     )
                     .track_scroll(&self.gallery_scroll_handle)
-                    .flex_1()
-                    .w_full(),
+                    .size_full(),
+                        )
+                        .child(Scrollbar::new(&self.gallery_scroll_handle).axis(ScrollbarAxis::Vertical)),
                 )
             })
     }
@@ -8516,6 +8538,12 @@ impl MediaShackApp {
                             .child(div().w(px(104.0)).flex_shrink_0().flex().justify_end().child("Status").into_any_element()),
                     )
                     .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
                         uniform_list(
                             "virtual-queue-table",
                             visible_count,
@@ -8717,8 +8745,10 @@ impl MediaShackApp {
                                     .collect()
                             }),
                         )
-                        .flex_1()
+                        .size_full()
                         .track_scroll(&self.queue_scroll_handle),
+                            )
+                            .child(Scrollbar::new(&self.queue_scroll_handle).axis(ScrollbarAxis::Vertical)),
                     )
                     .into_any_element()
             })
@@ -9743,12 +9773,16 @@ impl MediaShackApp {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                div()
                     .id("sidebar-scroll")
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                    .size_full()
                     .p(px(12.0))
                     .gap(px(10.0))
                     // ──────────────────────────────────────────────────────────────
@@ -9781,7 +9815,9 @@ impl MediaShackApp {
                     // ──────────────────────────────────────────────────────────────
                     .when(self.sidebar_tab == SidebarTab::Settings, |el| {
                         self.render_organize_settings_panel(el, cx)
-                    }),
+                    })
+                    .overflow_y_scrollbar(),
+                    ),
             )
     }
 
@@ -12022,7 +12058,6 @@ impl MediaShackApp {
                                                 .gap(px(4.0))
                                                 .p(px(8.0))
                                                 .max_h(px(220.0))
-                                                .overflow_y_scroll()
                                                 .rounded(px(7.0))
                                                 .bg(Palette::canvas())
                                                 .border_1()
@@ -12094,7 +12129,8 @@ impl MediaShackApp {
                                                                 )
                                                             },
                                                         )
-                                                })),
+                                                }))
+                                                .overflow_y_scrollbar(),
                                         )
                                     })
                                     .when(help_tmpl, |d| {
@@ -13606,13 +13642,17 @@ impl MediaShackApp {
         let par2_ok = self.optional_tools.par2_path.is_some();
 
         div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(
+        div()
             .id("settings-scroll")
             .flex()
             .flex_col()
             .items_center()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            .size_full()
             .p(px(20.0))
             .child(
                 div()
@@ -16091,7 +16131,6 @@ impl MediaShackApp {
                                                 .flex_col()
                                                 .gap(px(4.0))
                                                 .max_h(px(200.0))
-                                                .overflow_y_scroll()
                                                 .children(pending.into_iter().enumerate().map(|(di, det)| {
                                                     let did_app = det.id.clone();
                                                     let did_rej = det.id.clone();
@@ -16148,11 +16187,14 @@ impl MediaShackApp {
                                                                     }),
                                                                 )),
                                                         )
-                                                })),
+                                                }))
+                                                .overflow_y_scrollbar(),
                                         )
                                     })
                             }),
                     ),
+            )
+            .overflow_y_scrollbar(),
             )
     }
 }

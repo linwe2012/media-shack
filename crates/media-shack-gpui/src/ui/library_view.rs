@@ -7,6 +7,7 @@ use crate::ui::palette::modal_btn;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -164,17 +165,21 @@ impl MediaShackApp {
             // Left column: Roots, Volumes & Smart Collections
             .child(
                 div()
-                    .id("lib-left-col")
                     .w(px(270.0))
                     .flex_shrink_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(Palette::surface())
+                    .border_r_1()
+                    .border_color(Palette::border())
+                    .child(
+                div()
+                    .id("lib-left-col")
+                    .size_full()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .p(px(12.0))
-                    .bg(Palette::surface())
-                    .border_r_1()
-                    .border_color(Palette::border())
-                    .overflow_y_scroll()
                     .child(
                         div()
                             .flex()
@@ -433,6 +438,8 @@ impl MediaShackApp {
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    .overflow_y_scrollbar(),
                     ),
             )
             // Center: Search, Results List, Batch Rename / Move, Undo History & LLM Proposal
@@ -725,7 +732,6 @@ impl MediaShackApp {
                                         .flex_col()
                                         .gap(px(3.0))
                                         .max_h(px(160.0))
-                                        .overflow_y_scroll()
                                         .children(prev.items.iter().enumerate().map(|(idx, it)| {
                                             div()
                                                 .id(SharedString::from(format!("lib-bp-it-{idx}")))
@@ -781,23 +787,28 @@ impl MediaShackApp {
                                                 .when_some(it.validation_error.as_ref(), |b, err| {
                                                     b.child(div().text_color(Palette::danger()).child(err.clone()))
                                                 })
-                                        })),
+                                        }))
+                                        .overflow_y_scrollbar(),
                                 ),
                         )
                     })
                     // Results List
                     .child(
                         div()
-                            .id("lib-results-scroll")
-                            .flex()
-                            .flex_col()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .w_full()
+                            .overflow_hidden()
                             .rounded(px(10.0))
                             .bg(Palette::surface())
                             .border_1()
                             .border_color(Palette::border())
+                            .child(
+                        div()
+                            .id("lib-results-scroll")
+                            .size_full()
+                            .flex()
+                            .flex_col()
                             .when(!lib.semantic_hits.is_empty(), |d| {
                                 d.children(lib.semantic_hits.iter().enumerate().map(|(i, h)| {
                                     let fk = h.file_key.clone();
@@ -874,7 +885,9 @@ impl MediaShackApp {
                                         )
                                         .child(div().text_xs().text_color(Palette::muted()).child(format_bytes_pub(e.size_bytes)))
                                 }))
-                            }),
+                            })
+                            .overflow_y_scrollbar(),
+                            ),
                     )
                     // Pagination footer for Catalog Library
                     .when_some(lib.page.as_ref().filter(|_| lib.semantic_hits.is_empty() && lib.active_collection_id.is_none()), |d, pg| {

@@ -4,6 +4,7 @@ use crate::queue_ops::StartQueueResponse;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -347,7 +348,6 @@ impl MediaShackApp {
                         .flex()
                         .flex_col()
                         .max_h(px(360.0))
-                        .overflow_y_scroll()
                         .p(px(6.0))
                         .gap(px(2.0))
                         .when(actions.is_empty(), |d| {
@@ -406,7 +406,8 @@ impl MediaShackApp {
                                         .text_color(Palette::muted())
                                         .child(act.category),
                                 )
-                        })),
+                        }))
+                        .overflow_y_scrollbar(),
                 ),
         )
     }
@@ -1011,7 +1012,6 @@ impl MediaShackApp {
                                     .flex_col()
                                     .gap(px(3.0))
                                     .max_h(px(160.0))
-                                    .overflow_y_scroll()
                                     .children(candidates.iter().enumerate().map(|(i, c)| {
                                         let saved = c.input_bytes.saturating_sub(c.output_bytes);
                                         div()
@@ -1068,7 +1068,8 @@ impl MediaShackApp {
                                             .when_some(c.trash_note.as_ref().filter(|_| !c.trash_supported), |b, note| {
                                                 b.child(div().text_color(Palette::warn()).child(note.clone()))
                                             })
-                                    })),
+                                    }))
+                                    .overflow_y_scrollbar(),
                             ),
                     )
                 })

@@ -1,3 +1,4 @@
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
@@ -180,6 +181,9 @@ impl Palette {
         } else {
             Self::canvas().into()
         };
+        let sb_track: Hsla = rgba(0x00000000).into();
+        let sb_thumb: Hsla = Self::border_strong().into();
+        let sb_thumb_hover: Hsla = Self::muted().into();
         // Must update BOTH `colors.background` and `tokens.background` via `Theme::update`,
         // because `gpui_component::Root` paints `#root` using `cx.theme().tokens.background`
         // (defaulting to opaque `#0a0a0a`), not `cx.theme().colors.background`.
@@ -190,7 +194,11 @@ impl Palette {
             theme.colors.slider_thumb = thumb;
             theme.colors.primary = accent;
             theme.colors.accent = accent;
+            theme.colors.scrollbar = sb_track;
+            theme.colors.scrollbar_thumb = sb_thumb;
+            theme.colors.scrollbar_thumb_hover = sb_thumb_hover;
         });
+        Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
     }
 
     pub fn desired_window_background() -> WindowBackgroundAppearance {

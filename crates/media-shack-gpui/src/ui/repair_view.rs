@@ -5,6 +5,7 @@ use crate::models::{QueueTab, TabRepairItemState};
 use crate::ui::palette::modal_btn;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -549,7 +550,6 @@ impl MediaShackApp {
                             .flex_col()
                             .gap(px(3.0))
                             .max_h(px(180.0))
-                            .overflow_y_scroll()
                             .children(self.repair_ui.integrity_history.iter().map(|rec| {
                                 div()
                                     .flex()
@@ -562,7 +562,8 @@ impl MediaShackApp {
                                     .text_size(px(10.5))
                                     .child(div().text_color(Palette::text()).truncate().child(rec.path.clone()))
                                     .child(div().text_color(if rec.status == "valid" { Palette::ok() } else { Palette::warn() }).child(rec.status.clone()))
-                            })),
+                            }))
+                            .overflow_y_scrollbar(),
                     )
                 }),
         )

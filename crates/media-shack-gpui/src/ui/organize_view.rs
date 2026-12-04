@@ -9,6 +9,7 @@ use crate::ui::palette::modal_btn;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -408,7 +409,6 @@ impl MediaShackApp {
                                         .flex_col()
                                         .gap(px(6.0))
                                         .max_h(px(240.0))
-                                        .overflow_y_scroll()
                                         .children(org.catalog_dup_groups.iter().enumerate().map(|(gi, grp)| {
                                             let selected_keeper: Option<String> = org
                                                 .catalog_dup_keeper_by_group
@@ -541,7 +541,8 @@ impl MediaShackApp {
                                                                 )
                                                         })),
                                                 )
-                                        })),
+                                        }))
+                                        .overflow_y_scrollbar(),
                                 ),
                         )
                     }),
@@ -940,7 +941,6 @@ impl MediaShackApp {
                                         .flex_col()
                                         .gap(px(3.0))
                                         .max_h(px(180.0))
-                                        .overflow_y_scroll()
                                         .children(prev.items.iter().enumerate().map(|(idx, it)| {
                                             div()
                                                 .id(SharedString::from(format!("org-mv-it-{idx}")))
@@ -1007,7 +1007,8 @@ impl MediaShackApp {
                                                 .when_some(it.error.as_ref(), |b, err| {
                                                     b.child(div().text_color(Palette::danger()).child(err.clone()))
                                                 })
-                                        })),
+                                        }))
+                                        .overflow_y_scrollbar(),
                                 ),
                         )
                     }),
@@ -1172,7 +1173,6 @@ impl MediaShackApp {
                                 .flex_col()
                                 .gap(px(4.0))
                                 .max_h(px(260.0))
-                                .overflow_y_scroll()
                                 .children(ov.face_groups.iter().enumerate().map(|(i, fg)| {
                                     let gid = fg.group_id.clone();
                                     let gid_obs = fg.group_id.clone();
@@ -1353,7 +1353,8 @@ impl MediaShackApp {
                                                     })),
                                             )
                                         })
-                                })),
+                                }))
+                                .overflow_y_scrollbar(),
                         )
                         .into_any_element(),
                 );
