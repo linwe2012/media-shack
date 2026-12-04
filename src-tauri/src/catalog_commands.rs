@@ -17,7 +17,8 @@ use crate::integrity::{
     list_integrity_history, verify_file_integrity, IntegrityCheckRecord,
 };
 use crate::intelligence::{
-    dismiss_tag_suggestion, download_face_models, download_ppocrv6_models, download_vision_model,
+    dismiss_tag_suggestion, download_face_models_with_progress,
+    download_ppocrv6_models_with_progress, download_vision_model_with_progress,
     exclude_face_observation, generate_llm_organization_proposal, get_creator_aliases,
     get_face_engine_status, get_llm_config, get_ocr_engine_status, get_vision_engine_status,
     index_semantic_embeddings, is_face_grouping_enabled, label_face_group, list_face_groups,
@@ -1219,11 +1220,19 @@ pub async fn ocr_set_engine_mode(
 }
 
 #[tauri::command]
-pub async fn ocr_download_models(state: State<'_, AppState>) -> Result<OcrEngineStatus, String> {
+pub async fn ocr_download_models(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<OcrEngineStatus, String> {
     let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || download_ppocrv6_models(&db))
-        .await
-        .map_err(|e| format!("ocr_download_models task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let cb = |p: &crate::intelligence::ModelDownloadProgress| {
+            let _ = app.emit("model-download-progress", p);
+        };
+        download_ppocrv6_models_with_progress(&db, Some(&cb))
+    })
+    .await
+    .map_err(|e| format!("ocr_download_models task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1250,11 +1259,17 @@ pub async fn vision_set_engine_mode(
 #[tauri::command]
 pub async fn vision_download_model(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<VisionEngineStatus, String> {
     let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || download_vision_model(&db))
-        .await
-        .map_err(|e| format!("vision_download_model task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let cb = |p: &crate::intelligence::ModelDownloadProgress| {
+            let _ = app.emit("model-download-progress", p);
+        };
+        download_vision_model_with_progress(&db, Some(&cb))
+    })
+    .await
+    .map_err(|e| format!("vision_download_model task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1373,12 +1388,18 @@ pub async fn faces_set_engine_mode(
 #[tauri::command]
 pub async fn faces_download_models(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     profile: Option<String>,
 ) -> Result<FaceEngineStatus, String> {
     let db = state.scheduler.db.clone();
-    tokio::task::spawn_blocking(move || download_face_models(&db, profile.as_deref()))
-        .await
-        .map_err(|e| format!("faces_download_models task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let cb = |p: &crate::intelligence::ModelDownloadProgress| {
+            let _ = app.emit("model-download-progress", p);
+        };
+        download_face_models_with_progress(&db, profile.as_deref(), Some(&cb))
+    })
+    .await
+    .map_err(|e| format!("faces_download_models task failed: {e}"))?
 }
 
 #[tauri::command]

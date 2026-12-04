@@ -134,6 +134,14 @@ pub fn parse_tag_parts(raw: &str) -> (String, Option<String>, String) {
     (trimmed.to_string(), None, trimmed.to_string())
 }
 
+pub fn normalize_tag_name(name: &str) -> String {
+    parse_tag_parts(name).0
+}
+
+pub fn ensure_tag(db: &Database, name: &str) -> Result<String, String> {
+    Ok(create_or_get_tag(db, name, None)?.id)
+}
+
 pub fn create_or_get_tag(
     db: &Database,
     name: &str,
@@ -2295,6 +2303,53 @@ pub fn tab_get_organize_overview_in_db(
         }
     }
 
+    let mut candidate_tags: Vec<crate::models::AiCandidateTagRecord> = Vec::new();
+    {
+        let conn = db.lock_conn()?;
+        let mut cstmt = conn
+            .prepare(
+                "SELECT mt.asset_id, t.name, mt.source, mt.confidence, fl.path, fl.filename
+                 FROM media_tags mt
+                 JOIN tags t ON t.id = mt.tag_id
+                 JOIN media_files mf ON mf.asset_id = mt.asset_id
+                 JOIN file_locations fl ON fl.file_key = mf.file_key AND fl.is_current = 1
+                 WHERE mt.status = 'candidate'
+                 ORDER BY mt.confidence DESC
+                 LIMIT 500",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut seen_cand: HashSet<(String, String)> = HashSet::new();
+        for row in cstmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let (aid, tname, source, conf, path, filename) = row;
+            if let Some(jid) = path_to_job.get(&path) {
+                if seen_cand.insert((jid.clone(), tname.clone())) {
+                    candidate_tags.push(crate::models::AiCandidateTagRecord {
+                        job_id: jid.clone(),
+                        asset_id: aid,
+                        filename,
+                        path,
+                        tag_name: tname,
+                        source,
+                        confidence: conf,
+                    });
+                }
+            }
+        }
+    }
+
     let mut available_tags: Vec<String> = avail_set.into_iter().collect();
     available_tags.sort();
     Ok(TabOrganizeOverview {
@@ -2303,7 +2358,45 @@ pub fn tab_get_organize_overview_in_db(
         ocr_detections,
         face_groups,
         hash_cache,
+        candidate_tags,
     })
+}
+
+/// Promotes an AI-extracted candidate tag to an active user-confirmed tag (which also
+/// feeds into Suggest Tags learning).
+pub fn accept_candidate_tag(db: &Database, asset_id: &str, tag_name: &str) -> Result<(), String> {
+    let (norm, _, _) = parse_tag_parts(tag_name);
+    if norm.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp();
+    let conn = db.lock_conn()?;
+    conn.execute(
+        "UPDATE media_tags SET status = 'active', source = 'manual', confidence = 1.0, updated_at = ?1
+         WHERE asset_id = ?2 AND tag_id IN (SELECT id FROM tags WHERE LOWER(name) = LOWER(?3))",
+        params![now, asset_id, norm],
+    )
+    .map_err(|e| e.to_string())?;
+    drop(conn);
+    let _ = crate::catalog::refresh_fts_for_asset(db, asset_id);
+    Ok(())
+}
+
+/// Dismisses an AI-extracted candidate tag so future extractions will not re-propose it.
+pub fn dismiss_candidate_tag(db: &Database, asset_id: &str, tag_name: &str) -> Result<(), String> {
+    let (norm, _, _) = parse_tag_parts(tag_name);
+    if norm.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp();
+    let conn = db.lock_conn()?;
+    conn.execute(
+        "UPDATE media_tags SET status = 'dismissed', updated_at = ?1
+         WHERE asset_id = ?2 AND tag_id IN (SELECT id FROM tags WHERE LOWER(name) = LOWER(?3))",
+        params![now, asset_id, norm],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Removes one active tag from a tab resource by job ID and tag name.

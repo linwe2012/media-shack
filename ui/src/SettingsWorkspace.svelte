@@ -470,6 +470,16 @@
               {/if}
             {/if}
           </div>
+          {#if settingsView.ocrDownloading && settingsView.ocrDownloadProgress}
+            {@const dl = settingsView.ocrDownloadProgress}
+            <div style="margin-top:8px;">
+              <div class="muted" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">
+                <span>{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</span>
+                <span class="mono">{dl.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
+              </div>
+              <div class="update-progress-track"><div class="update-progress-fill" style={`width:${(dl.percent ?? 35).toFixed(1)}%;`}></div></div>
+            </div>
+          {/if}
           {#if settingsView.ocrDownloadError}
             <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.ocrDownloadError}</div>
           {/if}
@@ -523,6 +533,16 @@
               {/if}
             {/if}
           </div>
+          {#if settingsView.visionDownloading && settingsView.visionDownloadProgress}
+            {@const dl = settingsView.visionDownloadProgress}
+            <div style="margin-top:8px;">
+              <div class="muted" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">
+                <span>{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</span>
+                <span class="mono">{dl.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
+              </div>
+              <div class="update-progress-track"><div class="update-progress-fill" style={`width:${(dl.percent ?? 35).toFixed(1)}%;`}></div></div>
+            </div>
+          {/if}
           {#if settingsView.visionDownloadError}
             <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.visionDownloadError}</div>
           {/if}
@@ -599,6 +619,16 @@
               {/if}
             {/if}
           </div>
+          {#if settingsView.faceDownloading && settingsView.faceDownloadProgress}
+            {@const dl = settingsView.faceDownloadProgress}
+            <div style="margin-top:8px;">
+              <div class="muted" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">
+                <span>{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</span>
+                <span class="mono">{dl.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
+              </div>
+              <div class="update-progress-track"><div class="update-progress-fill" style={`width:${(dl.percent ?? 35).toFixed(1)}%;`}></div></div>
+            </div>
+          {/if}
           {#if settingsView.faceDownloadError}
             <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.faceDownloadError}</div>
           {/if}

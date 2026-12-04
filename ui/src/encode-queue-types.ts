@@ -47,11 +47,23 @@ export type EncodeQueueRow = {
   slotIndex?: number;
 };
 
+export type TableColumnsConfig = {
+  rowNum: boolean;
+  preview: boolean;
+  codec: boolean;
+  res: boolean;
+  duration: boolean;
+  size: boolean;
+  bitrate: boolean;
+  status: boolean;
+};
+
 export type EncodeQueueSurfaceState = {
   rows: EncodeQueueRow[];
   compact: boolean;
   viewMode: EncodeViewMode;
   showPreviewCol: boolean;
+  visibleCols?: TableColumnsConfig;
   metricBarMode: MetricBarMode;
   sortColumn: string | null;
   sortDirection: 'asc' | 'desc';

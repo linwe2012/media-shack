@@ -2118,14 +2118,14 @@ export function startPlatform() {
   });
   window.addEventListener("ms-settings-ocr-download", async () => {
     if (settingsRune.ocrDownloading) return;
-    updateSettingsView({ ocrDownloading: true, ocrDownloadError: null });
+    updateSettingsView({ ocrDownloading: true, ocrDownloadError: null, ocrDownloadProgress: null });
     window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { downloading: true } }));
     try {
       const ocrEngine = await invoke<SettingsOcrEngineStatus>("ocr_download_models");
-      updateSettingsView({ ocrEngine, ocrDownloading: false, ocrDownloadError: null });
+      updateSettingsView({ ocrEngine, ocrDownloading: false, ocrDownloadError: null, ocrDownloadProgress: null });
       window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { status: ocrEngine, downloading: false } }));
     } catch (err) {
-      updateSettingsView({ ocrDownloading: false, ocrDownloadError: String(err) });
+      updateSettingsView({ ocrDownloading: false, ocrDownloadError: String(err), ocrDownloadProgress: null });
       window.dispatchEvent(new CustomEvent("ms-ocr-engine-changed", { detail: { downloading: false, error: String(err) } }));
     }
   });
@@ -2141,14 +2141,14 @@ export function startPlatform() {
   });
   window.addEventListener("ms-settings-vision-download", async () => {
     if (settingsRune.visionDownloading) return;
-    updateSettingsView({ visionDownloading: true, visionDownloadError: null });
+    updateSettingsView({ visionDownloading: true, visionDownloadError: null, visionDownloadProgress: null });
     window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { downloading: true } }));
     try {
       const visionEngine = await invoke<SettingsVisionEngineStatus>("vision_download_model");
-      updateSettingsView({ visionEngine, visionDownloading: false, visionDownloadError: null });
+      updateSettingsView({ visionEngine, visionDownloading: false, visionDownloadError: null, visionDownloadProgress: null });
       window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { status: visionEngine, downloading: false } }));
     } catch (err) {
-      updateSettingsView({ visionDownloading: false, visionDownloadError: String(err) });
+      updateSettingsView({ visionDownloading: false, visionDownloadError: String(err), visionDownloadProgress: null });
       window.dispatchEvent(new CustomEvent("ms-vision-engine-changed", { detail: { downloading: false, error: String(err) } }));
     }
   });
@@ -2165,14 +2165,14 @@ export function startPlatform() {
   window.addEventListener("ms-settings-face-download", async (event) => {
     if (settingsRune.faceDownloading) return;
     const profile = (event as CustomEvent<{ profile?: string }>).detail?.profile ?? settingsRune.faceEngine?.mode ?? null;
-    updateSettingsView({ faceDownloading: true, faceDownloadError: null });
+    updateSettingsView({ faceDownloading: true, faceDownloadError: null, faceDownloadProgress: null });
     window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { downloading: true } }));
     try {
       const faceEngine = await invoke<SettingsFaceEngineStatus>("faces_download_models", { profile });
-      updateSettingsView({ faceEngine, faceDownloading: false, faceDownloadError: null });
+      updateSettingsView({ faceEngine, faceDownloading: false, faceDownloadError: null, faceDownloadProgress: null });
       window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine, downloading: false } }));
     } catch (err) {
-      updateSettingsView({ faceDownloading: false, faceDownloadError: String(err) });
+      updateSettingsView({ faceDownloading: false, faceDownloadError: String(err), faceDownloadProgress: null });
       window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { downloading: false, error: String(err) } }));
     }
   });

@@ -130,42 +130,131 @@ install_app_bundle() {
 prune_cargo_artifacts() {
   local target_dir="${CARGO_TARGET_DIR:-}"
   local ver="${1:-}"
-  local clean_every="${CARGO_CLEAN_EVERY:-5}"
-  local max_gb="${CARGO_TARGET_MAX_GB:-12}"
+  local sweep_hours="${CARGO_SWEEP_HOURS:-12}"
+  local max_gb="${CARGO_TARGET_MAX_GB:-24}"
 
   [[ -n "$target_dir" && -d "$target_dir" ]] || return 0
 
-  local do_full_clean=false
-  local reason=""
+  # 1. Always drop previous-version app bundles & stale release incremental graphs
+  rm -rf "$target_dir/release/bundle" "$target_dir/release/incremental"
 
-  # 1. Full cargo clean every Nth patch version (e.g., v0.3.95, v0.4.0, v0.4.5...)
-  if [[ -n "$ver" && "$clean_every" =~ ^[0-9]+$ ]] && (( clean_every > 0 )); then
-    local patch="${ver##*.}"
-    if [[ "$patch" =~ ^[0-9]+$ ]] && (( patch % clean_every == 0 )); then
-      do_full_clean=true
-      reason="version v${ver} (every ${clean_every} versions)"
-    fi
+  # 2. Per-crate stale-hash sweep:
+  # For every crate stem in debug/release deps/, build/, and incremental/, ALWAYS keep
+  # the newest compiled hash (so unchanged 3rd-party crates like gpui-pre/tract-onnx
+  # stay cached indefinitely), and remove only superseded older hashes untouched for
+  # > sweep_hours (default: 12h), plus superseded workspace media_shack* hashes.
+  if [[ "$sweep_hours" =~ ^[0-9]+$ ]] && (( sweep_hours > 0 )); then
+    node -e '
+      const fs = require("fs");
+      const path = require("path");
+      const targetDir = process.argv[1];
+      const cutoffMs = Date.now() - Number(process.argv[2]) * 3600 * 1000;
+      let removedCount = 0;
+      let removedBytes = 0;
+
+      const sizeOf = (p) => {
+        try {
+          const st = fs.lstatSync(p);
+          if (!st.isDirectory()) return st.size;
+          let sum = 0;
+          for (const e of fs.readdirSync(p)) sum += sizeOf(path.join(p, e));
+          return sum;
+        } catch { return 0; }
+      };
+
+      const rmSafe = (p) => {
+        const sz = sizeOf(p);
+        try {
+          fs.rmSync(p, { recursive: true, force: true });
+          removedCount++;
+          removedBytes += sz;
+        } catch {}
+      };
+
+      // Group entries by (stem, ext) -> Map<hash, { mtime, paths[] }>
+      const sweepHashedDir = (dir, isDirEntries) => {
+        if (!fs.existsSync(dir)) return;
+        const groups = new Map();
+        for (const name of fs.readdirSync(dir)) {
+          const full = path.join(dir, name);
+          let st;
+          try { st = fs.lstatSync(full); } catch { continue; }
+          if (isDirEntries && !st.isDirectory()) continue;
+          // Match <stem>-<16-hex-hash><optional-ext>
+          const m = name.match(/^(.+?)-([0-9a-f]{16})(\..+)?$/);
+          if (!m) continue;
+          const stem = m[1];
+          const hash = m[2];
+          const gKey = stem;
+          if (!groups.has(gKey)) groups.set(gKey, new Map());
+          const byHash = groups.get(gKey);
+          if (!byHash.has(hash)) byHash.set(hash, { mtime: st.mtimeMs, paths: [] });
+          const rec = byHash.get(hash);
+          if (st.mtimeMs > rec.mtime) rec.mtime = st.mtimeMs;
+          rec.paths.push(full);
+        }
+
+        for (const [stem, byHash] of groups) {
+          if (byHash.size <= 1) continue; // Always keep the single active hash for each crate
+          const ranked = [...byHash.entries()].sort((a, b) => b[1].mtime - a[1].mtime);
+          const isWorkspace = /media[_-]shack/.test(stem);
+          // Keep newest hash; remove older superseded hashes if > cutoffMs (or immediately for workspace crates)
+          for (let i = 1; i < ranked.length; i++) {
+            const [, rec] = ranked[i];
+            if (isWorkspace || rec.mtime < cutoffMs) {
+              for (const p of rec.paths) rmSafe(p);
+            }
+          }
+        }
+      };
+
+      for (const profile of ["debug", "release"]) {
+        sweepHashedDir(path.join(targetDir, profile, "deps"), false);
+        sweepHashedDir(path.join(targetDir, profile, "build"), true);
+        sweepHashedDir(path.join(targetDir, profile, "incremental"), true);
+        // Inside each active incremental/<crate>-<hash>/ dir, also prune old session dirs > cutoffMs (keeping newest)
+        const incRoot = path.join(targetDir, profile, "incremental");
+        if (fs.existsSync(incRoot)) {
+          for (const crateDir of fs.readdirSync(incRoot)) {
+            const fullCrate = path.join(incRoot, crateDir);
+            let st;
+            try { st = fs.lstatSync(fullCrate); } catch { continue; }
+            if (!st.isDirectory()) continue;
+            const sessions = [];
+            for (const s of fs.readdirSync(fullCrate)) {
+              if (!s.startsWith("s-")) continue;
+              const sf = path.join(fullCrate, s);
+              try {
+                const sst = fs.lstatSync(sf);
+                sessions.push({ path: sf, mtime: sst.mtimeMs });
+              } catch {}
+            }
+            if (sessions.length > 1) {
+              sessions.sort((a, b) => b.mtime - a.mtime);
+              for (let i = 1; i < sessions.length; i++) {
+                if (sessions[i].mtime < cutoffMs) rmSafe(sessions[i].path);
+              }
+            }
+          }
+        }
+      }
+
+      if (removedCount > 0) {
+        const mb = (removedBytes / (1024 * 1024)).toFixed(1);
+        console.log(`Swept ${removedCount} stale Cargo artifact(s) older than ${process.argv[2]}h (${mb} MiB reclaimed; active module caches kept).`);
+      }
+    ' "$target_dir" "$sweep_hours"
   fi
 
-  # 2. Safety net: full cargo clean if target dir exceeds max_gb GiB
-  if [[ "$do_full_clean" == false && "$max_gb" =~ ^[0-9]+$ ]] && (( max_gb > 0 )); then
+  # 3. Last-resort safety net only if target dir STILL exceeds max_gb GiB after stale-hash sweep
+  if [[ "$max_gb" =~ ^[0-9]+$ ]] && (( max_gb > 0 )); then
     local size_mb
     size_mb="$(du -sm "$target_dir" 2>/dev/null | awk '{print $1}')"
     if [[ "$size_mb" =~ ^[0-9]+$ ]] && (( size_mb >= max_gb * 1024 )); then
-      do_full_clean=true
-      reason="target cache size ${size_mb} MiB >= ${max_gb} GiB"
+      echo "Cleaning release Cargo target cache (${size_mb} MiB >= ${max_gb} GiB; keeping debug deps)..."
+      cargo clean --release
     fi
   fi
-
-  if [[ "$do_full_clean" == true ]]; then
-    echo "Cleaning Cargo target cache (${reason})..."
-    cargo clean
-    return 0
-  fi
-
-  # 3. Otherwise, drop previous-version workspace artifacts & old app bundles while keeping 3rd-party deps cached
-  rm -rf "$target_dir/release/bundle" "$target_dir/release/incremental"
-  rm -rf "$target_dir/release/deps/"*media_shack* "$target_dir/release/deps/"*media-shack*
 }
 
 # Read current version from HEAD when using --files (so concurrent dirty edits in working tree

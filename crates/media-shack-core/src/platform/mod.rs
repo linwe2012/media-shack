@@ -433,3 +433,171 @@ pub fn fault_tolerant_replace_file(
 
     Ok(None)
 }
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct OfflineMountInfo {
+    pub mount_point: String,
+    pub affected_count: usize,
+    pub is_network_like: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TabDriveStatus {
+    pub offline_mounts: Vec<OfflineMountInfo>,
+    pub total_checked: usize,
+    pub offline_count: usize,
+    pub all_offline: bool,
+}
+
+/// Extract an external/network volume root from a media path if it resides on a
+/// removable or network mount. Returns `(mount_root, is_network_like)`.
+pub fn extract_external_mount_root(path: &str) -> Option<(String, bool)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with("mock://") {
+        return None;
+    }
+
+    // Windows UNC network share: \\server\share\...
+    if let Some(rest) = trimmed.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        let server = parts.next()?;
+        let share = parts.next()?;
+        return Some((format!("\\\\{server}\\{share}"), true));
+    }
+
+    // Windows drive letter (non-system C:\): e.g. Z:\Movies\...
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        if drive != 'C' {
+            return Some((format!("{drive}:\\"), false));
+        }
+        return None;
+    }
+
+    // macOS external / SMB / NFS volumes: /Volumes/<VolumeName>/...
+    if let Some(rest) = trimmed.strip_prefix("/Volumes/") {
+        let vol_name = rest.split('/').next().filter(|s| !s.is_empty())?;
+        return Some((format!("/Volumes/{vol_name}"), true));
+    }
+
+    // Linux common mount roots: /mnt/<name>, /media/<user>/<name>, /run/media/<user>/<name>
+    if let Some(rest) = trimmed.strip_prefix("/mnt/") {
+        let name = rest.split('/').next().filter(|s| !s.is_empty())?;
+        return Some((format!("/mnt/{name}"), true));
+    }
+    for prefix in ["/run/media/", "/media/"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let mut parts = rest.split('/').filter(|s| !s.is_empty());
+            let user = parts.next()?;
+            let name = parts.next()?;
+            return Some((format!("{prefix}{user}/{name}"), true));
+        }
+    }
+
+    None
+}
+
+/// Returns true if the given mount root currently exists and is actively mounted.
+pub fn is_mount_root_online(mount_root: &str) -> bool {
+    let p = Path::new(mount_root);
+    if !p.exists() {
+        return false;
+    }
+    // On macOS, a dismounted /Volumes/<Name> can occasionally leave behind an empty
+    // stub directory on the root filesystem ("/"). Check statfs mount_point to catch that.
+    #[cfg(target_os = "macos")]
+    if mount_root.starts_with("/Volumes/") {
+        if let Ok(stats) = disk_space_for_path(p) {
+            if stats.mount_point == "/" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Inspect a tab's source paths by deduplicating their external/network mount roots
+/// and checking whether each mount is currently online.
+pub fn check_paths_drive_status<S: AsRef<str>>(paths: &[S]) -> TabDriveStatus {
+    let mut counts_by_mount: std::collections::BTreeMap<String, (usize, bool)> =
+        std::collections::BTreeMap::new();
+    let mut total_checked = 0usize;
+
+    for raw in paths {
+        let s = raw.as_ref();
+        if s.is_empty() || s.starts_with("mock://") {
+            continue;
+        }
+        total_checked += 1;
+        if let Some((mount_root, is_net)) = extract_external_mount_root(s) {
+            let entry = counts_by_mount.entry(mount_root).or_insert((0, is_net));
+            entry.0 += 1;
+            entry.1 = entry.1 || is_net;
+        }
+    }
+
+    let mut offline_mounts = Vec::new();
+    let mut offline_count = 0usize;
+    for (mount_point, (count, is_network_like)) in counts_by_mount {
+        if !is_mount_root_online(&mount_point) {
+            offline_count += count;
+            offline_mounts.push(OfflineMountInfo {
+                mount_point,
+                affected_count: count,
+                is_network_like,
+            });
+        }
+    }
+
+    TabDriveStatus {
+        all_offline: total_checked > 0 && offline_count >= total_checked,
+        offline_mounts,
+        total_checked,
+        offline_count,
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_macos_windows_and_linux_mounts() {
+        assert_eq!(
+            extract_external_mount_root("/Volumes/NAS-Media/Movies/a.mp4"),
+            Some(("/Volumes/NAS-Media".to_string(), true))
+        );
+        assert_eq!(
+            extract_external_mount_root(r"\\nas-box\videos\clip.mkv"),
+            Some((r"\\nas-box\videos".to_string(), true))
+        );
+        assert_eq!(
+            extract_external_mount_root(r"Z:\Archive\clip.mp4"),
+            Some((r"Z:\".to_string(), false))
+        );
+        assert_eq!(extract_external_mount_root(r"C:\Users\me\clip.mp4"), None);
+        assert_eq!(extract_external_mount_root("/Users/leon/Movies/a.mp4"), None);
+        assert_eq!(
+            extract_external_mount_root("/mnt/nas/videos/a.mp4"),
+            Some(("/mnt/nas".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn detects_missing_volume_as_offline() {
+        let paths = vec![
+            "/Volumes/__media_shack_nonexistent_test_vol__/a.mp4",
+            "/Volumes/__media_shack_nonexistent_test_vol__/b.mp4",
+        ];
+        let st = check_paths_drive_status(&paths);
+        assert_eq!(st.total_checked, 2);
+        assert_eq!(st.offline_count, 2);
+        assert!(st.all_offline);
+        assert_eq!(st.offline_mounts.len(), 1);
+        assert_eq!(
+            st.offline_mounts[0].mount_point,
+            "/Volumes/__media_shack_nonexistent_test_vol__"
+        );
+    }
+}

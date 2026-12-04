@@ -346,40 +346,192 @@ pub fn get_ocr_engine_status(db: &Database) -> Result<OcrEngineStatus, String> {
     })
 }
 
-pub fn download_ppocrv6_models(db: &Database) -> Result<OcrEngineStatus, String> {
-    let models_dir = ppocrv6_models_dir(db);
-    for (rel, repo, filename) in PPOCRV6_MODEL_SPECS {
-        let dest = models_dir.join(rel);
-        if std::fs::metadata(&dest)
-            .map(|m| m.is_file() && m.len() > 100)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create OCR model directory: {e}"))?;
-        }
-        let url = format!("https://huggingface.co/{repo}/resolve/main/{filename}");
-        let part = dest.with_extension("part");
-        let resp = ureq::get(&url)
-            .timeout(std::time::Duration::from_secs(120))
-            .call()
-            .map_err(|e| format!("Failed to download {rel}: {e}"))?;
-        let mut reader = resp.into_reader();
-        {
-            let mut file = std::fs::File::create(&part)
-                .map_err(|e| format!("Failed to create temp model file: {e}"))?;
-            let written = std::io::copy(&mut reader, &mut file)
-                .map_err(|e| format!("Failed to write {rel}: {e}"))?;
-            if written <= 100 {
-                let _ = std::fs::remove_file(&part);
-                return Err(format!("Downloaded {rel} was unexpectedly empty."));
-            }
-        }
-        std::fs::rename(&part, &dest)
-            .map_err(|e| format!("Failed to finalize model file {rel}: {e}"))?;
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelDownloadProgress {
+    pub kind: String,
+    pub file_label: String,
+    pub file_index: usize,
+    pub file_count: usize,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<f64>,
+    pub active: bool,
+}
+
+static MODEL_DOWNLOAD_PROGRESS: OnceLock<Mutex<HashMap<String, ModelDownloadProgress>>> =
+    OnceLock::new();
+
+pub fn get_model_download_progress(kind: &str) -> Option<ModelDownloadProgress> {
+    let map = MODEL_DOWNLOAD_PROGRESS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().ok()?.get(kind).cloned()
+}
+
+fn update_model_download_progress(
+    prog: ModelDownloadProgress,
+    on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
+) {
+    let map = MODEL_DOWNLOAD_PROGRESS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(prog.kind.clone(), prog.clone());
     }
+    if let Some(cb) = on_progress {
+        cb(&prog);
+    }
+}
+
+fn clear_model_download_progress(
+    kind: &str,
+    on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
+) {
+    let map = MODEL_DOWNLOAD_PROGRESS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.remove(kind);
+    }
+    if let Some(cb) = on_progress {
+        cb(&ModelDownloadProgress {
+            kind: kind.to_string(),
+            active: false,
+            ..ModelDownloadProgress::default()
+        });
+    }
+}
+
+fn download_url_with_progress(
+    kind: &str,
+    url: &str,
+    dest: &Path,
+    min_bytes: u64,
+    label: &str,
+    file_index: usize,
+    file_count: usize,
+    timeout_secs: u64,
+    on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let part = dest.with_extension("part");
+    let resp = ureq::get(url)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .call()
+        .map_err(|e| format!("Failed to download {label}: {e}"))?;
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&part)
+        .map_err(|e| format!("Failed to create temp model file for {label}: {e}"))?;
+
+    update_model_download_progress(
+        ModelDownloadProgress {
+            kind: kind.to_string(),
+            file_label: label.to_string(),
+            file_index,
+            file_count,
+            downloaded_bytes: 0,
+            total_bytes,
+            percent: total_bytes.map(|_| 0.0),
+            active: true,
+        },
+        on_progress,
+    );
+
+    let mut buf = [0u8; 65536];
+    let mut written: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read {label}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Failed to write {label}: {e}"))?;
+        written += n as u64;
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+            last_emit = std::time::Instant::now();
+            let percent = total_bytes.map(|t| ((written as f64 / t as f64) * 100.0).clamp(0.0, 100.0));
+            update_model_download_progress(
+                ModelDownloadProgress {
+                    kind: kind.to_string(),
+                    file_label: label.to_string(),
+                    file_index,
+                    file_count,
+                    downloaded_bytes: written,
+                    total_bytes,
+                    percent,
+                    active: true,
+                },
+                on_progress,
+            );
+        }
+    }
+    file.flush()
+        .map_err(|e| format!("Failed to flush {label}: {e}"))?;
+    drop(file);
+
+    if written < min_bytes {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("Downloaded {label} was unexpectedly small ({written} bytes)."));
+    }
+    update_model_download_progress(
+        ModelDownloadProgress {
+            kind: kind.to_string(),
+            file_label: label.to_string(),
+            file_index,
+            file_count,
+            downloaded_bytes: written,
+            total_bytes: total_bytes.or(Some(written)),
+            percent: Some(100.0),
+            active: true,
+        },
+        on_progress,
+    );
+    std::fs::rename(&part, dest)
+        .map_err(|e| format!("Failed to finalize model file for {label}: {e}"))?;
+    Ok(())
+}
+
+pub fn download_ppocrv6_models(db: &Database) -> Result<OcrEngineStatus, String> {
+    download_ppocrv6_models_with_progress(db, None)
+}
+
+pub fn download_ppocrv6_models_with_progress(
+    db: &Database,
+    on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
+) -> Result<OcrEngineStatus, String> {
+    let models_dir = ppocrv6_models_dir(db);
+    let total_files = PPOCRV6_MODEL_SPECS.len();
+    let res = (|| -> Result<(), String> {
+        for (idx, (rel, repo, filename)) in PPOCRV6_MODEL_SPECS.iter().enumerate() {
+            let dest = models_dir.join(rel);
+            if std::fs::metadata(&dest)
+                .map(|m| m.is_file() && m.len() > 100)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create OCR model directory: {e}"))?;
+            }
+            let url = format!("https://huggingface.co/{repo}/resolve/main/{filename}");
+            download_url_with_progress(
+                "ocr",
+                &url,
+                &dest,
+                101,
+                rel,
+                idx + 1,
+                total_files,
+                120,
+                on_progress,
+            )?;
+        }
+        Ok(())
+    })();
+    clear_model_download_progress("ocr", on_progress);
+    res?;
 
     if let Some(lock) = RUST_OCR_ENGINE.get() {
         if let Ok(mut guard) = lock.lock() {
@@ -852,6 +1004,75 @@ pub const VISION_MODE_FAST_RUST: &str = "fast_rust";
 
 const SIGLIP2_VISION_REPO: &str = "eyepop-ai/siglip2-base-patch16-224-onnx";
 const SIGLIP2_VISION_FILE: &str = "vision_model.onnx";
+const SIGLIP2_TEXT_FILE: &str = "text_model.onnx";
+const SIGLIP2_TOKENIZER_FILE: &str = "tokenizer.json";
+
+pub const DEFAULT_VISUAL_TAG_VOCABULARY: &[&str] = &[
+    "anime",
+    "animation",
+    "gaming",
+    "screen recording",
+    "tutorial",
+    "vlog",
+    "interview",
+    "music video",
+    "concert",
+    "sports",
+    "cooking",
+    "food",
+    "travel",
+    "nature",
+    "beach",
+    "mountain",
+    "forest",
+    "city",
+    "street",
+    "night",
+    "sunset",
+    "indoor",
+    "outdoor",
+    "portrait",
+    "selfie",
+    "crowd",
+    "party",
+    "animals",
+    "cat",
+    "dog",
+    "cars",
+    "motorcycle",
+    "drone",
+    "aerial view",
+    "timelapse",
+    "slow motion",
+    "dance",
+    "fitness",
+    "workout",
+    "comedy",
+    "art",
+    "drawing",
+    "tech",
+    "unboxing",
+    "product review",
+    "documentary",
+    "news",
+    "lecture",
+    "podcast",
+    "cinema",
+    "movie scene",
+    "black and white",
+    "macro",
+    "underwater",
+    "rain",
+    "snow",
+    "fireworks",
+    "architecture",
+    "fashion",
+    "musical instrument",
+    "diy",
+    "science",
+    "space",
+    "text overlay",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionEngineStatus {
@@ -861,6 +1082,10 @@ pub struct VisionEngineStatus {
     pub rust_model_ready: bool,
     pub rust_model_path: String,
     pub rust_model_bytes: u64,
+    #[serde(default)]
+    pub text_model_ready: bool,
+    #[serde(default)]
+    pub text_model_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -880,6 +1105,11 @@ type VisionTractRunnable = Arc<tract_onnx::prelude::TypedRunnableModel>;
 
 static RUST_VISION_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> =
     OnceLock::new();
+static RUST_TEXT_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> =
+    OnceLock::new();
+static RUST_TEXT_TOKENIZER: OnceLock<Mutex<Option<(PathBuf, Arc<tokenizers::Tokenizer>)>>> =
+    OnceLock::new();
+static SIGLIP2_PROMPT_CACHE: OnceLock<Mutex<HashMap<String, Vec<f32>>>> = OnceLock::new();
 
 pub fn vision_model_path(db: &Database) -> PathBuf {
     db.app_data_dir
@@ -888,10 +1118,69 @@ pub fn vision_model_path(db: &Database) -> PathBuf {
         .join("siglip2_vision.onnx")
 }
 
+pub fn vision_text_model_path(db: &Database) -> PathBuf {
+    db.app_data_dir
+        .join("models")
+        .join("vision")
+        .join("siglip2_text.onnx")
+}
+
+pub fn vision_tokenizer_path(db: &Database) -> PathBuf {
+    db.app_data_dir
+        .join("models")
+        .join("vision")
+        .join("siglip2_tokenizer.json")
+}
+
 pub fn is_vision_model_ready(model_path: &Path) -> bool {
     std::fs::metadata(model_path)
         .map(|m| m.is_file() && m.len() > 1_000_000)
         .unwrap_or(false)
+}
+
+pub fn is_text_model_ready(text_path: &Path, tokenizer_path: &Path) -> bool {
+    let text_ok = std::fs::metadata(text_path)
+        .map(|m| m.is_file() && m.len() > 1_000_000)
+        .unwrap_or(false);
+    let tok_ok = std::fs::metadata(tokenizer_path)
+        .map(|m| m.is_file() && m.len() > 10_000)
+        .unwrap_or(false);
+    text_ok && tok_ok
+}
+
+pub fn get_visual_tag_custom_vocab(db: &Database) -> Vec<String> {
+    db.get_setting::<Vec<String>>("visual_tag_custom_vocab")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+pub fn set_visual_tag_custom_vocab(
+    db: &Database,
+    tags: &[String],
+) -> Result<Vec<String>, String> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in tags {
+        let t = raw.trim().to_ascii_lowercase();
+        if !t.is_empty() && !cleaned.contains(&t) {
+            cleaned.push(t);
+        }
+    }
+    db.set_setting("visual_tag_custom_vocab", &cleaned)?;
+    Ok(cleaned)
+}
+
+pub fn active_visual_tag_vocabulary(db: &Database) -> Vec<String> {
+    let mut vocab: Vec<String> = DEFAULT_VISUAL_TAG_VOCABULARY
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for custom in get_visual_tag_custom_vocab(db) {
+        if !vocab.contains(&custom) {
+            vocab.push(custom);
+        }
+    }
+    vocab
 }
 
 pub fn get_vision_engine_mode(db: &Database) -> Result<String, String> {
@@ -918,15 +1207,25 @@ pub fn set_vision_engine_mode(db: &Database, mode: &str) -> Result<VisionEngineS
 pub fn get_vision_engine_status(db: &Database) -> Result<VisionEngineStatus, String> {
     let mode = get_vision_engine_mode(db)?;
     let path = vision_model_path(db);
+    let text_path = vision_text_model_path(db);
+    let tok_path = vision_tokenizer_path(db);
     let ready = is_vision_model_ready(&path);
+    let text_ready = is_text_model_ready(&text_path, &tok_path);
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let text_bytes = std::fs::metadata(&text_path).map(|m| m.len()).unwrap_or(0)
+        + std::fs::metadata(&tok_path).map(|m| m.len()).unwrap_or(0);
 
     let (active_engine, active_engine_label) = match mode.as_str() {
         VISION_MODE_RUST_AI => {
-            if ready {
+            if ready && text_ready {
                 (
                     VISION_MODE_RUST_AI.to_string(),
-                    "Native Rust Neural (SigLIP 2)".to_string(),
+                    "Native Rust Neural (SigLIP 2 Open-Vocab)".to_string(),
+                )
+            } else if ready {
+                (
+                    VISION_MODE_RUST_AI.to_string(),
+                    "SigLIP 2 Vision (download Text Encoder for Open-Vocab)".to_string(),
                 )
             } else {
                 (
@@ -940,10 +1239,15 @@ pub fn get_vision_engine_status(db: &Database) -> Result<VisionEngineStatus, Str
             "Fast Built-in Vector (64-dim)".to_string(),
         ),
         _ => {
-            if ready {
+            if ready && text_ready {
                 (
                     VISION_MODE_RUST_AI.to_string(),
-                    "Native Rust Neural (SigLIP 2)".to_string(),
+                    "Native Rust Neural (SigLIP 2 Open-Vocab)".to_string(),
+                )
+            } else if ready {
+                (
+                    VISION_MODE_RUST_AI.to_string(),
+                    "SigLIP 2 Vision (download Text Encoder for Open-Vocab)".to_string(),
                 )
             } else {
                 (
@@ -961,46 +1265,435 @@ pub fn get_vision_engine_status(db: &Database) -> Result<VisionEngineStatus, Str
         rust_model_ready: ready,
         rust_model_path: path.to_string_lossy().to_string(),
         rust_model_bytes: bytes,
+        text_model_ready: text_ready,
+        text_model_bytes: text_bytes,
     })
 }
 
 pub fn download_vision_model(db: &Database) -> Result<VisionEngineStatus, String> {
-    let dest = vision_model_path(db);
-    if !is_vision_model_ready(&dest) {
-        if let Some(parent) = dest.parent() {
+    download_vision_model_with_progress(db, None)
+}
+
+pub fn download_vision_model_with_progress(
+    db: &Database,
+    on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
+) -> Result<VisionEngineStatus, String> {
+    let vision_dest = vision_model_path(db);
+    let text_dest = vision_text_model_path(db);
+    let tok_dest = vision_tokenizer_path(db);
+    let res = (|| -> Result<(), String> {
+        if let Some(parent) = vision_dest.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create vision model directory: {e}"))?;
         }
-        let url = format!(
-            "https://huggingface.co/{SIGLIP2_VISION_REPO}/resolve/main/{SIGLIP2_VISION_FILE}"
-        );
-        let part = dest.with_extension("part");
-        let resp = ureq::get(&url)
-            .timeout(std::time::Duration::from_secs(300))
-            .call()
-            .map_err(|e| format!("Failed to download SigLIP 2 vision model: {e}"))?;
-        let mut reader = resp.into_reader();
-        {
-            let mut file = std::fs::File::create(&part)
-                .map_err(|e| format!("Failed to create temp vision model file: {e}"))?;
-            let written = std::io::copy(&mut reader, &mut file)
-                .map_err(|e| format!("Failed to write SigLIP 2 vision model: {e}"))?;
-            if written < 1_000_000 {
-                let _ = std::fs::remove_file(&part);
-                return Err("Downloaded SigLIP 2 vision model was unexpectedly small.".to_string());
-            }
+        if !is_vision_model_ready(&vision_dest) {
+            let url = format!(
+                "https://huggingface.co/{SIGLIP2_VISION_REPO}/resolve/main/{SIGLIP2_VISION_FILE}"
+            );
+            download_url_with_progress(
+                "vision",
+                &url,
+                &vision_dest,
+                1_000_000,
+                "SigLIP 2 vision model",
+                1,
+                3,
+                300,
+                on_progress,
+            )?;
         }
-        std::fs::rename(&part, &dest)
-            .map_err(|e| format!("Failed to finalize vision model file: {e}"))?;
-    }
+        if !std::fs::metadata(&text_dest)
+            .map(|m| m.is_file() && m.len() > 1_000_000)
+            .unwrap_or(false)
+        {
+            let url = format!(
+                "https://huggingface.co/{SIGLIP2_VISION_REPO}/resolve/main/{SIGLIP2_TEXT_FILE}"
+            );
+            download_url_with_progress(
+                "vision",
+                &url,
+                &text_dest,
+                1_000_000,
+                "SigLIP 2 open-vocab text encoder",
+                2,
+                3,
+                600,
+                on_progress,
+            )?;
+        }
+        if !std::fs::metadata(&tok_dest)
+            .map(|m| m.is_file() && m.len() > 10_000)
+            .unwrap_or(false)
+        {
+            let url = format!(
+                "https://huggingface.co/{SIGLIP2_VISION_REPO}/resolve/main/{SIGLIP2_TOKENIZER_FILE}"
+            );
+            download_url_with_progress(
+                "vision",
+                &url,
+                &tok_dest,
+                10_000,
+                "SigLIP 2 tokenizer",
+                3,
+                3,
+                120,
+                on_progress,
+            )?;
+        }
+        Ok(())
+    })();
+    clear_model_download_progress("vision", on_progress);
+    res?;
 
     if let Some(lock) = RUST_VISION_MODEL.get() {
         if let Ok(mut guard) = lock.lock() {
             *guard = None;
         }
     }
+    if let Some(lock) = RUST_TEXT_MODEL.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+    if let Some(lock) = RUST_TEXT_TOKENIZER.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
 
     get_vision_engine_status(db)
+}
+
+fn get_or_init_rust_text_model(model_path: &Path) -> Result<VisionTractRunnable, String> {
+    use tract_onnx::prelude::*;
+
+    let lock = RUST_TEXT_MODEL.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock
+            .lock()
+            .map_err(|e| format!("Text model lock poisoned: {e}"))?;
+        if let Some((ref cached_path, ref plan)) = *guard {
+            if cached_path == model_path {
+                return Ok(Arc::clone(plan));
+            }
+        }
+    }
+
+    let plan = tract_onnx::onnx()
+        .model_for_path(model_path)
+        .map_err(|e| format!("Failed to parse SigLIP 2 text ONNX model: {e}"))?
+        .with_input_fact(0, InferenceFact::dt_shape(i64::datum_type(), tvec![1, 64]))
+        .map_err(|e| format!("Failed to bind SigLIP 2 text input shape: {e}"))?
+        .into_optimized()
+        .map_err(|e| format!("Failed to optimize SigLIP 2 text model: {e}"))?
+        .into_runnable()
+        .map_err(|e| format!("Failed to build runnable SigLIP 2 text plan: {e}"))?;
+
+    let mut guard = lock
+        .lock()
+        .map_err(|e| format!("Text model lock poisoned: {e}"))?;
+    *guard = Some((model_path.to_path_buf(), Arc::clone(&plan)));
+    Ok(plan)
+}
+
+fn get_or_init_rust_tokenizer(tok_path: &Path) -> Result<Arc<tokenizers::Tokenizer>, String> {
+    let lock = RUST_TEXT_TOKENIZER.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock
+            .lock()
+            .map_err(|e| format!("Tokenizer lock poisoned: {e}"))?;
+        if let Some((ref cached_path, ref tok)) = *guard {
+            if cached_path == tok_path {
+                return Ok(Arc::clone(tok));
+            }
+        }
+    }
+
+    let tok = tokenizers::Tokenizer::from_file(tok_path)
+        .map_err(|e| format!("Failed loading SigLIP 2 tokenizer: {e}"))?;
+    let arc = Arc::new(tok);
+    let mut guard = lock
+        .lock()
+        .map_err(|e| format!("Tokenizer lock poisoned: {e}"))?;
+    *guard = Some((tok_path.to_path_buf(), Arc::clone(&arc)));
+    Ok(arc)
+}
+
+fn encode_text_with_siglip2(
+    plan: &VisionTractRunnable,
+    tokenizer: &tokenizers::Tokenizer,
+    prompt: &str,
+) -> Result<Vec<f32>, String> {
+    use tract_onnx::prelude::*;
+
+    // SigLIP 2 expects lowercased prompts, EOS token, padded/truncated to 64 tokens.
+    let lower = prompt.trim().to_ascii_lowercase();
+    let encoding = tokenizer
+        .encode(lower, true)
+        .map_err(|e| format!("SigLIP 2 tokenization failed: {e}"))?;
+    let pad_id = tokenizer
+        .token_to_id("<pad>")
+        .or_else(|| tokenizer.token_to_id("</s>"))
+        .unwrap_or(0) as i64;
+    let eos_id = tokenizer
+        .token_to_id("</s>")
+        .or_else(|| tokenizer.token_to_id("<eos>"))
+        .map(|id| id as i64);
+
+    let mut ids = vec![pad_id; 64];
+    let raw_ids = encoding.get_ids();
+    let copy_len = raw_ids.len().min(64);
+    for (i, &tok_id) in raw_ids.iter().take(copy_len).enumerate() {
+        ids[i] = tok_id as i64;
+    }
+    if let Some(eos) = eos_id {
+        if copy_len < 64 && (copy_len == 0 || ids[copy_len - 1] != eos) {
+            ids[copy_len] = eos;
+        } else if copy_len == 64 {
+            ids[63] = eos;
+        }
+    }
+
+    let tensor = Tensor::from_shape(&[1, 64], &ids)
+        .map_err(|e| format!("Failed creating text token tensor: {e}"))?;
+    let outputs = plan
+        .run(tvec!(tensor.into()))
+        .map_err(|e| format!("SigLIP 2 text inference failed: {e}"))?;
+    let chosen = outputs
+        .iter()
+        .find(|t| t.shape().len() == 2 && t.shape()[0] == 1 && t.shape()[1] >= 128)
+        .or_else(|| outputs.last())
+        .ok_or_else(|| "SigLIP 2 text model produced no output tensors.".to_string())?;
+    let view = chosen
+        .to_plain_array_view::<f32>()
+        .map_err(|e| format!("Unexpected SigLIP 2 text output dtype: {e}"))?;
+    Ok(l2_normalize(view.iter().copied().collect()))
+}
+
+fn get_or_compute_prompt_embeddings(
+    db: &Database,
+    vocab: &[String],
+) -> Result<Vec<(String, Vec<f32>)>, String> {
+    let text_path = vision_text_model_path(db);
+    let tok_path = vision_tokenizer_path(db);
+    if !is_text_model_ready(&text_path, &tok_path) {
+        return Err(
+            "SigLIP 2 open-vocabulary text encoder is not downloaded yet. Click Download SigLIP 2 Models in the sidebar."
+                .to_string(),
+        );
+    }
+
+    let mem_lock = SIGLIP2_PROMPT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache: HashMap<String, Vec<f32>> = {
+        let mut guard = mem_lock.lock().map_err(|e| e.to_string())?;
+        if guard.is_empty() {
+            if let Ok(Some(persisted)) =
+                db.get_setting::<HashMap<String, Vec<f32>>>("siglip2_prompt_embed_cache_v1")
+            {
+                *guard = persisted;
+            }
+        }
+        guard.clone()
+    };
+
+    let missing: Vec<String> = vocab
+        .iter()
+        .filter(|tag| !cache.contains_key(*tag))
+        .cloned()
+        .collect();
+
+    if !missing.is_empty() {
+        let plan = get_or_init_rust_text_model(&text_path)?;
+        let tokenizer = get_or_init_rust_tokenizer(&tok_path)?;
+        for tag in missing {
+            let prompt = format!("a photo of {tag}");
+            if let Ok(vec) = encode_text_with_siglip2(&plan, &tokenizer, &prompt) {
+                if !vec.is_empty() {
+                    cache.insert(tag, vec);
+                }
+            }
+        }
+        if let Ok(mut guard) = mem_lock.lock() {
+            *guard = cache.clone();
+        }
+        let _ = db.set_setting("siglip2_prompt_embed_cache_v1", &cache);
+    }
+
+    Ok(vocab
+        .iter()
+        .filter_map(|tag| cache.get(tag).map(|v| (tag.clone(), v.clone())))
+        .collect())
+}
+
+/// Extracts open-vocabulary visual tags for a video using SigLIP 2 vision + text encoders,
+/// saving top matches as reviewable `status = 'candidate'` tags in `media_tags` (never
+/// overwriting user-accepted or dismissed tags).
+pub fn extract_visual_tags_for_file(
+    db: &Database,
+    ffmpeg_path: &Path,
+    file_key: &str,
+    max_tags: usize,
+) -> Result<usize, String> {
+    let vision_path = vision_model_path(db);
+    let text_path = vision_text_model_path(db);
+    let tok_path = vision_tokenizer_path(db);
+    if !is_vision_model_ready(&vision_path) || !is_text_model_ready(&text_path, &tok_path) {
+        return Ok(0);
+    }
+
+    // Ensure SigLIP 2 frame embeddings exist for this file
+    let existing_vecs: Vec<Vec<f32>> = {
+        let conn = db.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT vector_blob FROM media_embeddings
+                 WHERE file_key = ?1 AND model_version = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let out = stmt
+            .query_map(params![file_key, RUST_NEURAL_VISION_MODEL_VERSION], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|b| bytes_to_f32_slice(&b))
+            .filter(|v| !v.is_empty())
+            .collect();
+        out
+    };
+
+    let frame_vecs = if existing_vecs.is_empty() {
+        let _ = index_semantic_embeddings(db, ffmpeg_path, file_key)?;
+        let conn = db.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT vector_blob FROM media_embeddings
+                 WHERE file_key = ?1 AND model_version = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let out = stmt
+            .query_map(params![file_key, RUST_NEURAL_VISION_MODEL_VERSION], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|b| bytes_to_f32_slice(&b))
+            .filter(|v| !v.is_empty())
+            .collect();
+        out
+    } else {
+        existing_vecs
+    };
+
+    if frame_vecs.is_empty() {
+        return Ok(0);
+    }
+
+    let dim = frame_vecs[0].len();
+    let mut avg = vec![0.0f32; dim];
+    let mut count = 0usize;
+    for v in &frame_vecs {
+        if v.len() == dim {
+            for (a, &x) in avg.iter_mut().zip(v.iter()) {
+                *a += x;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    let video_emb = l2_normalize(avg);
+
+    let vocab = active_visual_tag_vocabulary(db);
+    let prompt_embs = get_or_compute_prompt_embeddings(db, &vocab)?;
+    if prompt_embs.is_empty() {
+        return Ok(0);
+    }
+
+    let mut scored: Vec<(String, f64)> = prompt_embs
+        .iter()
+        .filter_map(|(tag, pvec)| {
+            if pvec.len() != video_emb.len() {
+                return None;
+            }
+            let sim: f32 = video_emb.iter().zip(pvec.iter()).map(|(a, b)| a * b).sum();
+            Some((tag.clone(), sim as f64))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // SigLIP 2 cosine similarities for matching text-image pairs typically cluster around 0.08..0.25+.
+    // Compute relative z-score / margin above median so only genuinely distinctive concepts are proposed.
+    let median = scored
+        .get(scored.len() / 2)
+        .map(|(_, s)| *s)
+        .unwrap_or(0.0);
+    let min_score = (median + 0.035).max(0.06);
+
+    let asset_id: String = {
+        let conn = db.lock_conn()?;
+        match conn
+            .query_row(
+                "SELECT asset_id FROM media_files WHERE file_key = ?1",
+                params![file_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            Some(a) => a,
+            None => return Ok(0),
+        }
+    };
+
+    // Never overwrite already active or user-dismissed/rejected tags
+    let existing_tags: HashSet<String> = {
+        let conn = db.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.name FROM media_tags mt
+                 JOIN tags t ON t.id = mt.tag_id
+                 WHERE mt.asset_id = ?1 AND mt.status IN ('active', 'dismissed', 'rejected')",
+            )
+            .map_err(|e| e.to_string())?;
+        let out = stmt
+            .query_map(params![&asset_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        out
+    };
+
+    let now = Utc::now().timestamp();
+    let mut inserted = 0usize;
+    for (tag_name, raw_sim) in scored.into_iter().take(max_tags.clamp(1, 10)) {
+        if raw_sim < min_score {
+            break;
+        }
+        let (norm_tag, _, _) = crate::organize::parse_tag_parts(&tag_name);
+        if norm_tag.is_empty() || existing_tags.contains(&norm_tag.to_ascii_lowercase()) {
+            continue;
+        }
+        let tag_id = crate::organize::create_or_get_tag(db, &norm_tag, None)?.id;
+        // Map raw SigLIP 2 cosine (0.06..0.28) to an intuitive 0.55..0.98 confidence
+        let conf = (0.55 + ((raw_sim - 0.06) / 0.22).clamp(0.0, 1.0) * 0.43).clamp(0.50, 0.99);
+        let conn = db.lock_conn()?;
+        conn.execute(
+            "INSERT INTO media_tags (asset_id, tag_id, source, confidence, status, created_at, updated_at)
+             VALUES (?1, ?2, 'ai_vision', ?3, 'candidate', ?4, ?4)
+             ON CONFLICT(asset_id, tag_id) DO UPDATE SET
+                confidence = excluded.confidence,
+                updated_at = excluded.updated_at
+             WHERE media_tags.status = 'candidate'",
+            params![asset_id, tag_id, conf, now],
+        )
+        .map_err(|e| e.to_string())?;
+        inserted += 1;
+    }
+
+    Ok(inserted)
 }
 
 fn get_or_init_rust_vision_model(model_path: &Path) -> Result<VisionTractRunnable, String> {
@@ -2261,6 +2954,9 @@ fn download_hf_onnx_file(
     dest: &Path,
     min_bytes: u64,
     label: &str,
+    file_index: usize,
+    file_count: usize,
+    on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
 ) -> Result<(), String> {
     if is_file_ready_with_min_bytes(dest, min_bytes) {
         return Ok(());
@@ -2270,30 +2966,30 @@ fn download_hf_onnx_file(
             .map_err(|e| format!("Failed to create face model directory: {e}"))?;
     }
     let url = format!("https://huggingface.co/{repo}/resolve/main/{remote_path}");
-    let part = dest.with_extension("part");
-    let resp = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(300))
-        .call()
-        .map_err(|e| format!("Failed to download {label}: {e}"))?;
-    let mut reader = resp.into_reader();
-    {
-        let mut file = std::fs::File::create(&part)
-            .map_err(|e| format!("Failed to create temp model file for {label}: {e}"))?;
-        let written = std::io::copy(&mut reader, &mut file)
-            .map_err(|e| format!("Failed to write {label}: {e}"))?;
-        if written < min_bytes {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("Downloaded {label} was unexpectedly small ({written} bytes)."));
-        }
-    }
-    std::fs::rename(&part, dest)
-        .map_err(|e| format!("Failed to finalize model file for {label}: {e}"))?;
-    Ok(())
+    download_url_with_progress(
+        "face",
+        &url,
+        dest,
+        min_bytes,
+        label,
+        file_index,
+        file_count,
+        300,
+        on_progress,
+    )
 }
 
 pub fn download_face_models(
     db: &Database,
     profile: Option<&str>,
+) -> Result<FaceEngineStatus, String> {
+    download_face_models_with_progress(db, profile, None)
+}
+
+pub fn download_face_models_with_progress(
+    db: &Database,
+    profile: Option<&str>,
+    on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
 ) -> Result<FaceEngineStatus, String> {
     let dir = face_models_dir(db);
     let target_profile = match profile.map(str::trim) {
@@ -2305,31 +3001,45 @@ pub fn download_face_models(
         },
     };
 
-    download_hf_onnx_file(
-        YUNET_MODEL_REPO,
-        YUNET_MODEL_FILE,
-        &dir.join(YUNET_LOCAL_FILE),
-        50_000,
-        "YuNet face detector",
-    )?;
+    let res = (|| -> Result<(), String> {
+        download_hf_onnx_file(
+            YUNET_MODEL_REPO,
+            YUNET_MODEL_FILE,
+            &dir.join(YUNET_LOCAL_FILE),
+            50_000,
+            "YuNet face detector",
+            1,
+            2,
+            on_progress,
+        )?;
 
-    if target_profile == FACE_MODE_AI_QUALITY {
-        download_hf_onnx_file(
-            FACE_QUALITY_REC_REPO,
-            FACE_QUALITY_REC_FILE,
-            &dir.join(FACE_QUALITY_REC_LOCAL),
-            10_000_000,
-            "ArcFace ResNet-50 recognizer",
-        )?;
-    } else {
-        download_hf_onnx_file(
-            FACE_FAST_REC_REPO,
-            FACE_FAST_REC_FILE,
-            &dir.join(FACE_FAST_REC_LOCAL),
-            1_000_000,
-            "MobileFaceNet recognizer",
-        )?;
-    }
+        if target_profile == FACE_MODE_AI_QUALITY {
+            download_hf_onnx_file(
+                FACE_QUALITY_REC_REPO,
+                FACE_QUALITY_REC_FILE,
+                &dir.join(FACE_QUALITY_REC_LOCAL),
+                10_000_000,
+                "ArcFace ResNet-50 recognizer",
+                2,
+                2,
+                on_progress,
+            )?;
+        } else {
+            download_hf_onnx_file(
+                FACE_FAST_REC_REPO,
+                FACE_FAST_REC_FILE,
+                &dir.join(FACE_FAST_REC_LOCAL),
+                1_000_000,
+                "MobileFaceNet recognizer",
+                2,
+                2,
+                on_progress,
+            )?;
+        }
+        Ok(())
+    })();
+    clear_model_download_progress("face", on_progress);
+    res?;
 
     if let Some(lock) = RUST_YUNET_MODEL.get() {
         if let Ok(mut guard) = lock.lock() {
@@ -2828,6 +3538,7 @@ pub fn run_face_grouping_for_files(
             }
         }
 
+        let mut matched_group_tags: Vec<(String, f64)> = Vec::new();
         for (ts, bbox, emb, conf, crop_path) in detections {
             let group_id = assign_face_to_group(db, &emb, conf, crop_path.as_deref(), now)?;
             let conn = db.lock_conn()?;
@@ -2849,7 +3560,50 @@ pub fn run_face_grouping_for_files(
                 ],
             )
             .map_err(|e| e.to_string())?;
+            let existing_label: Option<String> = conn
+                .query_row(
+                    "SELECT label FROM face_groups WHERE id = ?1",
+                    params![&group_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten();
+            let face_tag = match existing_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(lbl) if lbl.contains(':') => lbl.to_string(),
+                Some(lbl) => format!("person:{lbl}"),
+                None => anonymous_face_tag_for_group(&group_id),
+            };
+            if !matched_group_tags.iter().any(|(t, _)| t == &face_tag) {
+                matched_group_tags.push((face_tag, conf));
+            }
             new_observations += 1;
+        }
+
+        // Automatically attach anonymous (or labeled) face tag(s) to this video's asset
+        if !matched_group_tags.is_empty() {
+            let asset_id_opt: Option<String> = {
+                let conn = db.lock_conn()?;
+                conn.query_row(
+                    "SELECT asset_id FROM media_files WHERE file_key = ?1",
+                    params![fkey],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            };
+            if let Some(aid) = asset_id_opt {
+                for (ftag, conf) in matched_group_tags {
+                    let _ = crate::organize::assign_tags_bulk(
+                        db,
+                        std::slice::from_ref(&aid),
+                        std::slice::from_ref(&ftag),
+                        "face_group",
+                        conf,
+                    );
+                }
+            }
         }
     }
 
@@ -3055,13 +3809,66 @@ pub fn list_face_observations(db: &Database, group_id: &str) -> Result<Vec<FaceO
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+pub fn anonymous_face_tag_for_group(group_id: &str) -> String {
+    let short: String = group_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if short.is_empty() {
+        "face:unknown".to_string()
+    } else {
+        format!("face:p-{short}")
+    }
+}
+
 pub fn label_face_group(db: &Database, group_id: &str, label: &str) -> Result<(), String> {
-    let conn = db.lock_conn()?;
-    conn.execute(
-        "UPDATE face_groups SET label = ?1, is_unassigned = 0, updated_at = ?2 WHERE id = ?3",
-        params![label.trim(), Utc::now().timestamp(), group_id],
-    )
-    .map_err(|e| e.to_string())?;
+    let clean = label.trim();
+    let now = Utc::now().timestamp();
+    let asset_ids: Vec<String> = {
+        let conn = db.lock_conn()?;
+        conn.execute(
+            "UPDATE face_groups SET label = ?1, is_unassigned = 0, updated_at = ?2 WHERE id = ?3",
+            params![clean, now, group_id],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Find all assets containing observations in this face group
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT mf.asset_id
+                 FROM face_observations fo
+                 JOIN media_files mf ON mf.file_key = fo.file_key
+                 WHERE fo.group_id = ?1 AND fo.is_excluded = 0",
+            )
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<String> = stmt
+            .query_map(params![group_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        // Remove the anonymous `face:p-<short>` tag from those assets now that it has a real label
+        let anon_tag = anonymous_face_tag_for_group(group_id);
+        for aid in &ids {
+            let _ = conn.execute(
+                "DELETE FROM media_tags
+                 WHERE asset_id = ?1 AND tag_id IN (SELECT id FROM tags WHERE name = ?2)",
+                params![aid, anon_tag],
+            );
+        }
+        ids
+    };
+
+    if !clean.is_empty() && !asset_ids.is_empty() {
+        let named_tag = if clean.contains(':') {
+            clean.to_string()
+        } else {
+            format!("person:{clean}")
+        };
+        let _ = crate::organize::assign_tags_bulk(db, &asset_ids, &[named_tag], "face_group", 1.0);
+    }
     Ok(())
 }
 
@@ -3363,6 +4170,20 @@ pub fn unload_idle_ml_models() -> usize {
             }
         }
     }
+    if let Some(lock) = RUST_TEXT_MODEL.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.take().is_some() {
+                unloaded += 1;
+            }
+        }
+    }
+    if let Some(lock) = RUST_TEXT_TOKENIZER.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if guard.take().is_some() {
+                unloaded += 1;
+            }
+        }
+    }
     if let Some(lock) = RUST_YUNET_MODEL.get() {
         if let Ok(mut guard) = lock.try_lock() {
             if guard.take().is_some() {
@@ -3552,5 +4373,70 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!((kept[0].score - 0.92).abs() < 1e-5);
         assert!((kept[1].score - 0.85).abs() < 1e-5);
+    }
+
+    #[test]
+    fn open_vocab_custom_tags_and_anonymous_face_tag_helpers_work() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(tmp.path()).expect("open db");
+
+        assert_eq!(
+            anonymous_face_tag_for_group("A1B2C3-9999-xxxx"),
+            "face:p-a1b2c3"
+        );
+
+        let saved = set_visual_tag_custom_vocab(
+            &db,
+            &[
+                " Cyberpunk ".to_string(),
+                "cyberpunk".to_string(),
+                "Lo-Fi".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(saved, vec!["cyberpunk".to_string(), "lo-fi".to_string()]);
+        let vocab = active_visual_tag_vocabulary(&db);
+        assert!(vocab.contains(&"anime".to_string()));
+        assert!(vocab.contains(&"cyberpunk".to_string()));
+        assert!(vocab.contains(&"lo-fi".to_string()));
+
+        // Verify candidate tag promotion & dismissal
+        let f1 = tmp.path().join("demo.mp4");
+        std::fs::write(&f1, b"demo video").unwrap();
+        let (_fk, aid) = crate::catalog::ensure_path_in_catalog(&db, &f1, None).unwrap();
+        let tag_a = crate::organize::create_or_get_tag(&db, "cyberpunk", None).unwrap();
+        let tag_b = crate::organize::create_or_get_tag(&db, "lo-fi", None).unwrap();
+        let now = Utc::now().timestamp();
+        {
+            let conn = db.lock_conn().unwrap();
+            for tid in [&tag_a.id, &tag_b.id] {
+                conn.execute(
+                    "INSERT INTO media_tags (asset_id, tag_id, source, confidence, status, created_at, updated_at)
+                     VALUES (?1, ?2, 'ai_vision', 0.88, 'candidate', ?3, ?3)",
+                    params![aid, tid, now],
+                )
+                .unwrap();
+            }
+        }
+        crate::organize::accept_candidate_tag(&db, &aid, "cyberpunk").unwrap();
+        crate::organize::dismiss_candidate_tag(&db, &aid, "lo-fi").unwrap();
+
+        let conn = db.lock_conn().unwrap();
+        let st_a: String = conn
+            .query_row(
+                "SELECT status FROM media_tags WHERE asset_id = ?1 AND tag_id = ?2",
+                params![aid, tag_a.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let st_b: String = conn
+            .query_row(
+                "SELECT status FROM media_tags WHERE asset_id = ?1 AND tag_id = ?2",
+                params![aid, tag_b.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(st_a, "active");
+        assert_eq!(st_b, "dismissed");
     }
 }

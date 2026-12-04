@@ -19,8 +19,7 @@ use media_shack_core::cleanup::{
 use media_shack_core::duplicates::{
     compute_file_hashes, compute_frame_phash_dhash, dismiss_similarity_edge,
     get_perceptual_match_threshold, list_duplicate_groups, merge_tags_from_copies,
-    run_full_duplicate_scan_with_progress, set_perceptual_match_threshold, DuplicateGroup,
-    DuplicateProgressCb, DuplicateScanSummary,
+    set_perceptual_match_threshold, DuplicateGroup, DuplicateProgressCb, DuplicateScanSummary,
 };
 use media_shack_core::integrity::{
     create_par2_parity_if_available, export_checksum_manifest_file, list_integrity_history,
@@ -92,6 +91,7 @@ pub struct OrganizeOpProgress {
     pub total: usize,
     pub pct: Option<f64>,
     pub current_file: String,
+    pub paused: bool,
 }
 
 impl OrganizeOpProgress {
@@ -104,6 +104,7 @@ impl OrganizeOpProgress {
             total: 0,
             pct: Some(2.0),
             current_file: String::new(),
+            paused: false,
         }
     }
 }
@@ -260,6 +261,15 @@ impl Backend {
         let removed = dequeue_jobs_in_db(&self.scheduler.db, job_ids)?;
         self.scheduler.emit_snapshot_changed();
         Ok(removed)
+    }
+
+    pub fn check_tab_drive_status(
+        &self,
+        queue_id: &str,
+    ) -> Result<media_shack_core::platform::TabDriveStatus, String> {
+        let rows = self.scheduler.db.list_job_rows_for_queue(queue_id)?;
+        let paths: Vec<String> = rows.into_iter().map(|r| r.source_path).collect();
+        Ok(media_shack_core::platform::check_paths_drive_status(&paths))
     }
 
     pub fn start_all_ready_queues(
@@ -1118,9 +1128,12 @@ impl Backend {
             include_perceptual,
             min_similarity_pct,
             None,
+            None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run_tab_dedupe_scan_with_progress(
         &self,
         queue_id: &str,
@@ -1128,13 +1141,16 @@ impl Backend {
         include_perceptual: bool,
         min_similarity_pct: Option<f64>,
         progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Vec<TabDedupeGroup>, String> {
+        let cancel = cancel_flag.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let threshold_pct = match min_similarity_pct {
             Some(pct) => set_perceptual_match_threshold(&self.scheduler.db, pct)?,
             None => get_perceptual_match_threshold(&self.scheduler.db).unwrap_or(88.0),
         };
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
-        let (ffmpeg_opt, _) = self.tool_paths();
+        let (ffmpeg_opt, ffprobe_opt) = self.tool_paths();
         let total_jobs = jobs.len();
         let hash_weight = if include_perceptual { 50.0 } else { 96.0 };
 
@@ -1151,6 +1167,12 @@ impl Backend {
         );
 
         for (idx, j) in jobs.iter().enumerate() {
+            if media_shack_core::duplicates::wait_while_paused(
+                &cancel,
+                pause_flag.as_deref(),
+            ) {
+                break;
+            }
             let fname = Path::new(&j.source_path)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1246,136 +1268,199 @@ impl Backend {
         }
 
         if include_perceptual {
-            let perc_candidates: Vec<JobRecord> = jobs
-                .into_iter()
-                .filter(|j| {
-                    !grouped_ids.contains(&j.id)
-                        && !j.source_path.starts_with("mock://")
-                        && Path::new(&j.source_path).is_file()
-                })
-                .collect();
-            let perc_total = perc_candidates.len();
-            let mut sigs: Vec<(JobRecord, Vec<(u64, u64)>)> = Vec::new();
-            for (pidx, j) in perc_candidates.into_iter().enumerate() {
-                let fname = Path::new(&j.source_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&j.source_path)
-                    .to_string();
-                let pct = 50.0
-                    + if perc_total > 0 {
-                        ((pidx + 1) as f64 / perc_total as f64) * 44.0
-                    } else {
-                        44.0
-                    };
-                update_org_progress(
-                    &progress,
-                    "Perceptual fingerprints",
-                    pidx + 1,
-                    perc_total,
-                    Some(pct),
-                    fname,
-                );
-                if let Some(cached_sig) = cached_perceptual.remove(&j.id) {
-                    sigs.push((j, cached_sig));
+            let mut video_candidates: Vec<JobRecord> = Vec::new();
+            let mut image_candidates: Vec<JobRecord> = Vec::new();
+            for j in jobs {
+                if grouped_ids.contains(&j.id)
+                    || j.source_path.starts_with("mock://")
+                    || !Path::new(&j.source_path).is_file()
+                {
                     continue;
                 }
-                let p = Path::new(&j.source_path);
-                let mut hashes = Vec::new();
-                if media_shack_core::catalog::classify_media_type(p) == "image" {
-                    if let Ok(img) = image::open(p) {
-                        hashes.push(compute_frame_phash_dhash(&img));
+                if media_shack_core::catalog::classify_media_type(Path::new(&j.source_path)) == "image" {
+                    image_candidates.push(j);
+                } else {
+                    video_candidates.push(j);
+                }
+            }
+
+            let use_hash_cache = media_shack_core::cache::get_cache_preferences(&self.scheduler.db).file_hashes;
+
+            // 1. Videos: powered by similario_core (3D-DCT 1000-bit hashes + letterbox cropdetect + sub-clip detection)
+            if video_candidates.len() >= 2 {
+                if let Some(ref ff) = ffmpeg_opt {
+                    let video_paths: Vec<PathBuf> = video_candidates
+                        .iter()
+                        .map(|j| PathBuf::from(&j.source_path))
+                        .collect();
+                    let prog_ref = progress.clone();
+                    if let Ok(sim_groups) = media_shack_core::duplicates::find_similar_videos_with_similario_controlled(
+                        &self.scheduler.db,
+                        ff,
+                        ffprobe_opt.as_deref(),
+                        &video_paths,
+                        threshold_pct,
+                        use_hash_cache,
+                        &cancel,
+                        pause_flag.as_ref(),
+                        move |done, total, fname| {
+                            let pct = 50.0
+                                + if total > 0 {
+                                    (done as f64 / total as f64) * 42.0
+                                } else {
+                                    42.0
+                                };
+                            update_org_progress(
+                                &prog_ref,
+                                "Perceptual 3D-DCT (similario)",
+                                done,
+                                total,
+                                Some(pct),
+                                fname.to_string(),
+                            );
+                        },
+                    ) {
+                        for grp in sim_groups {
+                            let mut cluster: Vec<JobRecord> = grp
+                                .indices
+                                .into_iter()
+                                .filter_map(|idx| video_candidates.get(idx).cloned())
+                                .collect();
+                            if cluster.len() < 2 {
+                                continue;
+                            }
+                            cluster.sort_by(|a, b| {
+                                let area = |j: &JobRecord| -> u64 {
+                                    j.probe
+                                        .as_ref()
+                                        .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video"))
+                                        .map(|v| v.width.unwrap_or(0) as u64 * v.height.unwrap_or(0) as u64)
+                                        .unwrap_or(0)
+                                };
+                                area(b)
+                                    .cmp(&area(a))
+                                    .then_with(|| b.input_bytes.cmp(&a.input_bytes))
+                            });
+                            let items = cluster
+                                .iter()
+                                .map(|j| make_tab_dedupe_item(j, "review"))
+                                .collect();
+                            out_groups.push(TabDedupeGroup {
+                                id: format!("dg-vis-{}", Uuid::new_v4().simple()),
+                                match_type: grp.kind_label,
+                                similarity: grp.similarity_pct,
+                                items,
+                            });
+                        }
                     }
-                } else if let Some(ref ff) = ffmpeg_opt {
-                    let dur = j.probe.as_ref().and_then(|pr| pr.format.duration_secs).unwrap_or(10.0).max(1.0);
-                    for frac in [0.15, 0.35, 0.55, 0.75, 0.9] {
-                        let ts = (dur * frac).min((dur - 0.1).max(0.0));
-                        if let Ok(bytes) = self.scheduler.previews.decode_comparison_frame(ff, p, ts, false) {
-                            if let Ok(img) = image::load_from_memory(&bytes) {
-                                hashes.push(compute_frame_phash_dhash(&img));
+                }
+            }
+
+            // 2. Images: retain 2D-DCT pHash/dHash matching
+            if image_candidates.len() >= 2 {
+                let img_total = image_candidates.len();
+                let mut sigs: Vec<(JobRecord, Vec<(u64, u64)>)> = Vec::new();
+                for (pidx, j) in image_candidates.into_iter().enumerate() {
+                    let fname = Path::new(&j.source_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&j.source_path)
+                        .to_string();
+                    let pct = 92.0
+                        + if img_total > 0 {
+                            ((pidx + 1) as f64 / img_total as f64) * 5.0
+                        } else {
+                            5.0
+                        };
+                    update_org_progress(
+                        &progress,
+                        "Perceptual images",
+                        pidx + 1,
+                        img_total,
+                        Some(pct),
+                        fname,
+                    );
+                    if let Some(cached_sig) = cached_perceptual.remove(&j.id) {
+                        sigs.push((j, cached_sig));
+                        continue;
+                    }
+                    let p = Path::new(&j.source_path);
+                    if let Ok(img) = image::open(p) {
+                        let hashes = vec![compute_frame_phash_dhash(&img)];
+                        if use_hash_cache {
+                            if let Ok(fp) = capture_file_identity(p) {
+                                if let Ok(pj) = serde_json::to_string(&hashes) {
+                                    let existing_b3 = self
+                                        .scheduler
+                                        .db
+                                        .get_cached_file_hash(&j.source_path, fp.size_bytes, fp.mtime_ns)
+                                        .ok()
+                                        .flatten()
+                                        .map(|(b3, _, _)| b3)
+                                        .unwrap_or_else(|| fp.head_hash.clone());
+                                    let _ = self.scheduler.db.upsert_cached_file_hash(
+                                        &j.source_path,
+                                        fp.size_bytes,
+                                        fp.mtime_ns,
+                                        &existing_b3,
+                                        None,
+                                        Some(&pj),
+                                    );
+                                }
                             }
                         }
+                        sigs.push((j, hashes));
                     }
                 }
-                if !hashes.is_empty() {
-                    if let Ok(fp) = capture_file_identity(p) {
-                        if let Ok(pj) = serde_json::to_string(&hashes) {
-                            let _ = self.scheduler.db.upsert_cached_file_hash(
-                                &j.source_path,
-                                fp.size_bytes,
-                                fp.mtime_ns,
-                                &fp.head_hash,
-                                None,
-                                Some(&pj),
-                            );
+                let mut used = vec![false; sigs.len()];
+                for i in 0..sigs.len() {
+                    if used[i] {
+                        continue;
+                    }
+                    let mut cluster = vec![sigs[i].0.clone()];
+                    let mut best_sim = 0.0f64;
+                    for k in (i + 1)..sigs.len() {
+                        if used[k] {
+                            continue;
+                        }
+                        let pairs = sigs[i].1.len().min(sigs[k].1.len());
+                        if pairs == 0 {
+                            continue;
+                        }
+                        let mut total_dist = 0u32;
+                        for idx in 0..pairs {
+                            let d_p = (sigs[i].1[idx].0 ^ sigs[k].1[idx].0).count_ones();
+                            let d_d = (sigs[i].1[idx].1 ^ sigs[k].1[idx].1).count_ones();
+                            total_dist += d_p.min(d_d);
+                        }
+                        let avg_dist = total_dist as f64 / pairs as f64;
+                        let sim = ((64.0 - avg_dist) / 64.0) * 100.0;
+                        if sim >= threshold_pct {
+                            used[k] = true;
+                            cluster.push(sigs[k].0.clone());
+                            best_sim = best_sim.max(sim);
                         }
                     }
-                    sigs.push((j, hashes));
+                    if cluster.len() >= 2 {
+                        used[i] = true;
+                        cluster.sort_by(|a, b| b.input_bytes.cmp(&a.input_bytes));
+                        let items = cluster
+                            .iter()
+                            .map(|j| make_tab_dedupe_item(j, "review"))
+                            .collect();
+                        out_groups.push(TabDedupeGroup {
+                            id: format!("dg-vis-{}", Uuid::new_v4().simple()),
+                            match_type: format!("Visual Match · {:.1}% similar", best_sim),
+                            similarity: best_sim,
+                            items,
+                        });
+                    }
                 }
             }
-            update_org_progress(
-                &progress,
-                "Matching similar groups",
-                sigs.len(),
-                sigs.len(),
-                Some(96.0),
-                String::new(),
-            );
-            let mut used = vec![false; sigs.len()];
-            for i in 0..sigs.len() {
-                if used[i] {
-                    continue;
-                }
-                let mut cluster = vec![sigs[i].0.clone()];
-                let mut best_sim = 0.0f64;
-                for k in (i + 1)..sigs.len() {
-                    if used[k] {
-                        continue;
-                    }
-                    let pairs = sigs[i].1.len().min(sigs[k].1.len());
-                    if pairs == 0 {
-                        continue;
-                    }
-                    let mut total_dist = 0u32;
-                    for idx in 0..pairs {
-                        let d_p = (sigs[i].1[idx].0 ^ sigs[k].1[idx].0).count_ones();
-                        let d_d = (sigs[i].1[idx].1 ^ sigs[k].1[idx].1).count_ones();
-                        total_dist += d_p.min(d_d);
-                    }
-                    let avg_dist = total_dist as f64 / pairs as f64;
-                    let sim = ((64.0 - avg_dist) / 64.0) * 100.0;
-                    if sim >= threshold_pct {
-                        used[k] = true;
-                        cluster.push(sigs[k].0.clone());
-                        best_sim = best_sim.max(sim);
-                    }
-                }
-                if cluster.len() >= 2 {
-                    used[i] = true;
-                    cluster.sort_by(|a, b| {
-                        let area = |j: &JobRecord| -> u64 {
-                            j.probe
-                                .as_ref()
-                                .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video"))
-                                .map(|v| v.width.unwrap_or(0) as u64 * v.height.unwrap_or(0) as u64)
-                                .unwrap_or(0)
-                        };
-                        area(b)
-                            .cmp(&area(a))
-                            .then_with(|| b.input_bytes.cmp(&a.input_bytes))
-                    });
-                    let items = cluster
-                        .iter()
-                        .map(|j| make_tab_dedupe_item(j, "review"))
-                        .collect();
-                    out_groups.push(TabDedupeGroup {
-                        id: format!("dg-vis-{}", Uuid::new_v4().simple()),
-                        match_type: format!("Visual Match · {:.1}% similar", best_sim),
-                        similarity: best_sim,
-                        items,
-                    });
-                }
-            }
+        }
+
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(out_groups);
         }
 
         update_org_progress(&progress, "Saving results", total_jobs, total_jobs, Some(99.0), String::new());
@@ -1413,20 +1498,30 @@ impl Backend {
     }
 
     pub fn tab_extract_watermarks(&self, queue_id: &str) -> Result<usize, String> {
-        self.tab_extract_watermarks_with_progress(queue_id, None)
+        let (ocr_hits, vis_hits) =
+            self.tab_extract_watermarks_with_progress(queue_id, None, None, None)?;
+        Ok(ocr_hits + vis_hits)
     }
 
     pub fn tab_extract_watermarks_with_progress(
         &self,
         queue_id: &str,
         progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
-    ) -> Result<usize, String> {
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(usize, usize), String> {
+        let cancel =
+            cancel_flag.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
         let (ff_opt, fp_opt) = self.tool_paths();
         let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
         let total = jobs.len();
-        let mut hits = 0usize;
+        let mut ocr_hits = 0usize;
+        let mut visual_hits = 0usize;
         for (idx, j) in jobs.into_iter().enumerate() {
+            if media_shack_core::duplicates::wait_while_paused(&cancel, pause_flag.as_deref()) {
+                break;
+            }
             let fname = Path::new(&j.source_path)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1437,19 +1532,56 @@ impl Backend {
             } else {
                 98.0
             };
-            update_org_progress(&progress, "Running watermark OCR", idx + 1, total, Some(pct), fname);
+            update_org_progress(
+                &progress,
+                "Running OCR + SigLIP 2 visual tagging",
+                idx + 1,
+                total,
+                Some(pct),
+                fname,
+            );
             let p = Path::new(&j.source_path);
             if !p.is_file() {
                 continue;
             }
             if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
                 if let Ok(recs) = run_ocr_and_watermark_analysis(&self.scheduler.db, &ff, &fk) {
-                    hits += recs.len();
+                    ocr_hits += recs.len();
+                }
+                if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(vh) = media_shack_core::intelligence::extract_visual_tags_for_file(
+                        &self.scheduler.db,
+                        &ff,
+                        &fk,
+                        5,
+                    ) {
+                        visual_hits += vh;
+                    }
                 }
             }
         }
         self.scheduler.emit_snapshot_changed();
-        Ok(hits)
+        Ok((ocr_hits, visual_hits))
+    }
+
+    pub fn get_visual_tag_custom_vocab(&self) -> Vec<String> {
+        media_shack_core::intelligence::get_visual_tag_custom_vocab(&self.scheduler.db)
+    }
+
+    pub fn set_visual_tag_custom_vocab(&self, tags: &[String]) -> Result<Vec<String>, String> {
+        media_shack_core::intelligence::set_visual_tag_custom_vocab(&self.scheduler.db, tags)
+    }
+
+    pub fn accept_candidate_tag(&self, asset_id: &str, tag_name: &str) -> Result<(), String> {
+        media_shack_core::organize::accept_candidate_tag(&self.scheduler.db, asset_id, tag_name)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
+    pub fn dismiss_candidate_tag(&self, asset_id: &str, tag_name: &str) -> Result<(), String> {
+        media_shack_core::organize::dismiss_candidate_tag(&self.scheduler.db, asset_id, tag_name)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
     }
 
     pub fn tab_suggest_tags(
@@ -1866,12 +1998,23 @@ impl Backend {
         undo_operation(&self.scheduler.db, operation_id)
     }
 
+    pub fn get_similario_settings(&self) -> media_shack_core::duplicates::SimilarioSettings {
+        media_shack_core::duplicates::get_similario_settings(&self.scheduler.db)
+    }
+
+    pub fn set_similario_settings(
+        &self,
+        settings: &media_shack_core::duplicates::SimilarioSettings,
+    ) -> Result<media_shack_core::duplicates::SimilarioSettings, String> {
+        media_shack_core::duplicates::set_similario_settings(&self.scheduler.db, settings)
+    }
+
     pub fn duplicates_run_scan(
         &self,
         also_sha256: bool,
         include_perceptual: bool,
     ) -> Result<DuplicateScanSummary, String> {
-        self.duplicates_run_scan_with_progress(also_sha256, include_perceptual, None)
+        self.duplicates_run_scan_with_progress(also_sha256, include_perceptual, None, None, None)
     }
 
     pub fn duplicates_run_scan_with_progress(
@@ -1879,6 +2022,8 @@ impl Backend {
         also_sha256: bool,
         include_perceptual: bool,
         progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+        cancel_override: Option<Arc<std::sync::atomic::AtomicBool>>,
+        pause_override: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<DuplicateScanSummary, String> {
         let (ff, _) = self.tool_paths();
         let task = self.task_manager.enqueue_task(
@@ -1889,7 +2034,9 @@ impl Backend {
             "cpu",
             serde_json::json!({ "also_sha256": also_sha256, "include_perceptual": include_perceptual }),
         )?;
-        let (cancel, _pause) = self.task_manager.register_control_flags(&task.id);
+        let (tm_cancel, tm_pause) = self.task_manager.register_control_flags(&task.id);
+        let cancel = cancel_override.unwrap_or(tm_cancel);
+        let pause = pause_override.unwrap_or(tm_pause);
         let attempt_gen = task.attempt_generation;
         let tid = task.id.clone();
         self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
@@ -1926,25 +2073,33 @@ impl Backend {
                 }
             }) as DuplicateProgressCb
         });
-        let res = run_full_duplicate_scan_with_progress(
+        let res = media_shack_core::duplicates::run_full_duplicate_scan_with_progress_controlled(
             &self.scheduler.db,
             ff.as_deref(),
             also_sha256,
             include_perceptual,
             &cancel,
+            Some(&pause),
             prog_cb.as_ref(),
         );
         match &res {
             Ok(sum) => {
-                let label = format!(
-                    "{} exact group(s), {} perceptual pair(s)",
-                    sum.exact_groups_found, sum.perceptual_pairs_found
-                );
+                let (state, label) = if sum.canceled {
+                    ("canceled", "Stopped by user (partial cache saved)".to_string())
+                } else {
+                    (
+                        "completed",
+                        format!(
+                            "{} exact group(s), {} perceptual pair(s)",
+                            sum.exact_groups_found, sum.perceptual_pairs_found
+                        ),
+                    )
+                };
                 let _ = self.task_manager.update_task_progress_for_attempt(
                     &tid,
                     attempt_gen,
-                    "completed",
-                    100.0,
+                    state,
+                    if sum.canceled { 0.0 } else { 100.0 },
                     Some(&label),
                     None,
                 );

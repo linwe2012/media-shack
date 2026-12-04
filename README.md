@@ -27,6 +27,17 @@ video-recover batch ./damaged --output-dir ./recovered --reference healthy.mp4
 
 ## Installing Prebuilt Releases
 
+Download the latest build from **[GitHub Releases (Latest)](../../releases/latest)** (or browse [all releases](../../releases)):
+
+| Platform | Edition | Release Asset | Notes |
+| --- | --- | --- | --- |
+| **macOS (Apple Silicon / M1–M4)** | Standard (Tauri) | `Media-Shack-v<ver>-macOS-Apple-Silicon-arm64.dmg` | Drag `Media Shack.app` to `/Applications` |
+| **macOS (Intel x86_64)** | Standard (Tauri) | `Media-Shack-v<ver>-macOS-Intel-x86_64.dmg` | Drag `Media Shack.app` to `/Applications` |
+| **Windows (x64 Installer)** | Standard (Tauri) | `Media-Shack-v<ver>-Windows-x64-setup.exe` | NSIS installer with in-app auto-updater |
+| **Windows (x64 Portable)** | Standard (Tauri) | `Media-Shack-v<ver>-Windows-x64-portable.zip` | Unzip and run `media-shack.exe`; stores data in `.\data\` |
+| **macOS (Apple Silicon / M1–M4)** | Native GPUI (Alpha) | `Media-Shack-GPUI-v<ver>-Apple-Silicon-macos-arm64.zip` | Unzip `Media Shack GPUI.app` (bundles `libmpv` + FFmpeg) |
+| **Windows (x64)** | Native GPUI (Alpha) | `Media-Shack-GPUI-v<ver>-Windows-x64.zip` | Unzip and run `media-shack-gpui.exe` (bundles `libmpv` + FFmpeg) |
+
 ### Installing on macOS (Unsigned Build)
 
 Because the GitHub Actions macOS builds are not signed with an Apple Developer ID or notarized, macOS Gatekeeper marks downloaded `.dmg` / `.app` bundles as quarantined and may display **"Media Shack is damaged and can't be opened"** or **"Apple could not verify Media Shack"**.
@@ -44,7 +55,7 @@ Because the GitHub Actions macOS builds are not signed with an Apple Developer I
 
 ### Installing on Windows
 
-1. Download and run the NSIS installer (`Media Shack_*_x64-setup.exe`).
+1. Download and run the NSIS installer (`Media-Shack-v<ver>-Windows-x64-setup.exe`) or extract the portable archive (`Media-Shack-v<ver>-Windows-x64-portable.zip`).
 2. Because the installer is unsigned, Windows Defender SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** if you trust the release source.
 
 ---

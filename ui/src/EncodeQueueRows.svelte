@@ -2,7 +2,7 @@
   import { flushSync, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { showToast } from './chrome/chrome.svelte';
-  import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode } from './encode-queue-types';
+  import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode, TableColumnsConfig } from './encode-queue-types';
 
   type Props = EncodeQueueSurfaceState & {
     onAction: (id: string, action: string) => void;
@@ -53,7 +53,18 @@
   let selectedId = initialRows.find((row) => row.selected)?.id ?? null;
   let compact = $state(untrack(() => props.compact));
   let viewMode = $state<EncodeViewMode>(untrack(() => props.viewMode ?? 'list'));
+  const defaultVisibleCols = (preview: boolean): TableColumnsConfig => ({
+    rowNum: true,
+    preview,
+    codec: true,
+    res: true,
+    duration: true,
+    size: true,
+    bitrate: true,
+    status: true,
+  });
   let showPreviewCol = $state(untrack(() => props.showPreviewCol ?? true));
+  let visibleCols = $state<TableColumnsConfig>(untrack(() => props.visibleCols ?? defaultVisibleCols(props.showPreviewCol ?? true)));
   let metricBarMode = $state<MetricBarMode>(untrack(() => props.metricBarMode ?? 'size'));
   let sortColumn = $state(untrack(() => props.sortColumn));
   let sortDirection = $state(untrack(() => props.sortDirection));
@@ -69,7 +80,28 @@
   let masterInput: HTMLInputElement | undefined = $state();
   let tableElement: HTMLTableElement | undefined = $state();
 
-  let colSpan = $derived((compact ? 10 : 9) + (showPreviewCol ? 1 : 0));
+  function isColVisible(key: string): boolean {
+    if (key === 'codec') return visibleCols.codec;
+    if (key === 'res') return visibleCols.res;
+    if (key === 'duration') return visibleCols.duration;
+    if (key === 'size') return visibleCols.size;
+    if (key === 'bitrate') return visibleCols.bitrate;
+    if (key === 'status') return visibleCols.status;
+    return true;
+  }
+
+  let colSpan = $derived(
+    3
+    + (visibleCols.rowNum ? 1 : 0)
+    + ((visibleCols.preview && showPreviewCol) ? 1 : 0)
+    + (visibleCols.codec ? 1 : 0)
+    + (visibleCols.res ? 1 : 0)
+    + (visibleCols.duration ? 1 : 0)
+    + (visibleCols.size ? 1 : 0)
+    + (visibleCols.bitrate ? 1 : 0)
+    + (compact ? 1 : 0)
+    + (visibleCols.status ? 1 : 0)
+  );
 
   function toggleLogRow(id: string) {
     if (openLogRowIds.has(id)) openLogRowIds.delete(id);
@@ -112,6 +144,7 @@
     compact = next.compact;
     viewMode = next.viewMode ?? 'list';
     showPreviewCol = next.showPreviewCol ?? true;
+    visibleCols = next.visibleCols ?? defaultVisibleCols(showPreviewCol);
     metricBarMode = next.metricBarMode ?? 'size';
     sortColumn = next.sortColumn;
     sortDirection = next.sortDirection;
@@ -356,10 +389,13 @@
         if (event.target instanceof Element && event.target.closest('input')) return;
         if (masterInput && !masterInput.disabled) props.onToggleAll(!masterInput.checked);
       }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
-      {#if showPreviewCol}
+      {#if visibleCols.rowNum}
+        <th class="col-rownum muted tabular-nums" style="width:42px;">#</th>
+      {/if}
+      {#if showPreviewCol && visibleCols.preview}
         <th class="col-preview" style="width:84px;">Preview</th>
       {/if}
-      {#each columns.filter(([key]) => compact || key !== 'target') as [key, label] (key)}
+      {#each columns.filter(([key]) => (compact || key !== 'target') && isColVisible(key)) as [key, label] (key)}
         <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} aria-sort={sortColumn === key ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
           <span class="col-th-inner">
             <button type="button" class="col-sort-btn" class:is-sorted={sortColumn === key} data-col-sort={key} title={`Sort by ${label}`} onclick={() => props.onSort(key)}>
@@ -380,13 +416,15 @@
   {/if}
   {#each rowGroups as group, groupIndex (groupIndex)}
     <tbody class:tc-compact-group={compact} style={virtualTotalPx === 0 && compact ? `--tc-estimated-group-height:${group.filter((row) => row.visible).length * 48}px` : undefined}>
-    {#each group as state (state.id)}
+    {#each group as state, rowInGroupIndex (state.id)}
       {@const row = state.data}
+      {@const rowNum = row.slotIndex != null ? row.slotIndex + 1 : groupIndex * 200 + rowInGroupIndex + 1}
       {@const progress = row.progress}
       {#if row.placeholder}
       <tr class="tc-row tc-placeholder-row" class:tc-compact-row={compact} aria-hidden="true">
         <td class="col-chk"><span class="ms-skel-box"></span></td>
-        {#if showPreviewCol}<td data-col="preview" class="col-preview"><span class="ms-skel-bar" style="width:68px;height:38px;border-radius:5px;display:block;"></span></td>{/if}
+        {#if visibleCols.rowNum}<td data-col="rowNum" class="col-rownum muted tabular-nums" style="font-size:11px;">{rowNum}</td>{/if}
+        {#if showPreviewCol && visibleCols.preview}<td data-col="preview" class="col-preview"><span class="ms-skel-bar" style="width:68px;height:38px;border-radius:5px;display:block;"></span></td>{/if}
         <td data-col="file" class="min-w-0">
           <div class="inline-row" style="gap:8px;min-width:0;">
             <span class="muted tabular-nums" style="font-size:11px;min-width:44px;">{row.name}</span>
@@ -396,19 +434,20 @@
             </div>
           </div>
         </td>
-        <td data-col="codec"><span class="ms-skel-bar" style="width:44px;height:14px;"></span></td>
-        <td data-col="res"><span class="ms-skel-bar" style="width:52px;height:12px;"></span></td>
-        <td data-col="duration"><span class="ms-skel-bar" style="width:40px;height:12px;"></span></td>
-        <td data-col="size" style="text-align:right;"><span class="ms-skel-bar" style="width:54px;height:12px;margin-left:auto;"></span></td>
-        <td data-col="bitrate" style="text-align:right;"><span class="ms-skel-bar" style="width:46px;height:12px;margin-left:auto;"></span></td>
+        {#if visibleCols.codec}<td data-col="codec"><span class="ms-skel-bar" style="width:44px;height:14px;"></span></td>{/if}
+        {#if visibleCols.res}<td data-col="res"><span class="ms-skel-bar" style="width:52px;height:12px;"></span></td>{/if}
+        {#if visibleCols.duration}<td data-col="duration"><span class="ms-skel-bar" style="width:40px;height:12px;"></span></td>{/if}
+        {#if visibleCols.size}<td data-col="size" style="text-align:right;"><span class="ms-skel-bar" style="width:54px;height:12px;margin-left:auto;"></span></td>{/if}
+        {#if visibleCols.bitrate}<td data-col="bitrate" style="text-align:right;"><span class="ms-skel-bar" style="width:46px;height:12px;margin-left:auto;"></span></td>{/if}
         {#if compact}<td><span class="ms-skel-bar" style="width:60px;height:12px;"></span></td>{/if}
-        <td data-col="status"><span class="ms-skel-bar" style="width:52px;height:16px;border-radius:999px;"></span></td>
+        {#if visibleCols.status}<td data-col="status"><span class="ms-skel-bar" style="width:52px;height:16px;border-radius:999px;"></span></td>{/if}
         <td data-col="actions" style="text-align:right;"><span class="ms-skel-bar" style="width:42px;height:18px;margin-left:auto;"></span></td>
       </tr>
       {:else}
       <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id} data-job-id={row.id}>
         <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
-        {#if showPreviewCol}
+        {#if visibleCols.rowNum}<td data-col="rowNum" class="col-rownum muted tabular-nums" style="font-size:11px;">{rowNum}</td>{/if}
+        {#if showPreviewCol && visibleCols.preview}
           <td data-col="preview" class="col-preview">
             <div class="tc-thumb">
               <div class="tc-thumb-placeholder" aria-hidden="true">
@@ -452,13 +491,13 @@
           </div>
           {/if}
         </td>
-        <td data-col="codec" class:tc-compact-codec={compact}>{#if compact}{row.codec}{:else}<span class="badge" class:badge-warn={row.modernCodec}>{row.codec}</span>{/if}</td>
-        <td data-col="res" class="tabular-nums muted" class:tc-compact-res={compact} title={row.resolution}>{row.resolution}</td>
-        <td data-col="duration" class="tabular-nums muted" class:tc-compact-duration={compact}>{row.duration}</td>
-        <td data-col="size" class="tabular-nums" class:tc-compact-size={compact} style="text-align:right;font-weight:600;">{row.size}</td>
-        <td data-col="bitrate" class="tabular-nums muted" class:tc-compact-bitrate={compact} style="text-align:right;">{row.bitrate}</td>
+        {#if visibleCols.codec}<td data-col="codec" class:tc-compact-codec={compact}>{#if compact}{row.codec}{:else}<span class="badge" class:badge-warn={row.modernCodec}>{row.codec}</span>{/if}</td>{/if}
+        {#if visibleCols.res}<td data-col="res" class="tabular-nums muted" class:tc-compact-res={compact} title={row.resolution}>{row.resolution}</td>{/if}
+        {#if visibleCols.duration}<td data-col="duration" class="tabular-nums muted" class:tc-compact-duration={compact}>{row.duration}</td>{/if}
+        {#if visibleCols.size}<td data-col="size" class="tabular-nums" class:tc-compact-size={compact} style="text-align:right;font-weight:600;">{row.size}</td>{/if}
+        {#if visibleCols.bitrate}<td data-col="bitrate" class="tabular-nums muted" class:tc-compact-bitrate={compact} style="text-align:right;">{row.bitrate}</td>{/if}
         {#if compact}<td class="tc-compact-recipe muted">{row.recipe}</td>{/if}
-        <td data-col="status" data-status-cell class:tc-compact-status={compact}>
+        {#if visibleCols.status}<td data-col="status" data-status-cell class:tc-compact-status={compact}>
           {#if progress}
             <div class="tabular-nums" style:min-width="185px">
               <div style="font-size:11px;font-weight:600;color:var(--accent-text);">{progress.summary}</div>
@@ -474,7 +513,7 @@
               title={badgeLabel}
             >{badgeLabel}</span>
           {/if}
-        </td>
+        </td>{/if}
         <td data-col="actions" class:col-actions={!compact} class:tc-compact-actions={compact} style="text-align:right;">
           {#if compact}
             {#each row.actions as action (action.id)}

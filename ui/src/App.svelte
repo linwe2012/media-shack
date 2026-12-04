@@ -19,6 +19,7 @@
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
   let encActionsMenuOpen = $state(false);
   let encMetricMenuOpen = $state(false);
+  let encColsMenuOpen = $state(false);
 
   function openSettingsTab(): void {
     window.dispatchEvent(new CustomEvent('ms-open-settings-tab'));
@@ -35,11 +36,13 @@
   onclick={() => {
     if (encActionsMenuOpen) encActionsMenuOpen = false;
     if (encMetricMenuOpen) encMetricMenuOpen = false;
+    if (encColsMenuOpen) encColsMenuOpen = false;
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
       if (encActionsMenuOpen) encActionsMenuOpen = false;
       if (encMetricMenuOpen) encMetricMenuOpen = false;
+      if (encColsMenuOpen) encColsMenuOpen = false;
     }
   }}
 />
@@ -277,6 +280,8 @@
             </div>
           </div>
 
+          <div id="drive-offline-banner" class="drive-offline-banner hidden" role="alert"></div>
+
           <!-- Mode A: Explore & Triage -->
           <ExploreWorkspace />
 
@@ -311,6 +316,27 @@
                     <button id="btn-enc-view-gallery" type="button" class="tab-mode-btn enc-icon-btn" aria-pressed="false" title="Gallery view" aria-label="Gallery view">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
                     </button>
+                  </div>
+                  <div id="lbl-enc-columns" class="qp-row-menu-wrap">
+                    <button
+                      id="btn-enc-columns"
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      aria-haspopup="menu"
+                      aria-expanded={encColsMenuOpen}
+                      title="Configure visible table columns"
+                      onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = false; encMetricMenuOpen = false; encColsMenuOpen = !encColsMenuOpen; }}
+                    >Columns ▾</button>
+                    <div class="qp-row-menu" class:hidden={!encColsMenuOpen} role="menu" onclick={(e) => e.stopPropagation()}>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="rowNum" role="menuitemcheckbox" aria-checked="true">Row #</button>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="preview" role="menuitemcheckbox" aria-checked="true">Preview</button>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="codec" role="menuitemcheckbox" aria-checked="true">Codec</button>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="res" role="menuitemcheckbox" aria-checked="true">Resolution</button>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="duration" role="menuitemcheckbox" aria-checked="true">Duration</button>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="size" role="menuitemcheckbox" aria-checked="true">Size</button>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="bitrate" role="menuitemcheckbox" aria-checked="true">Bitrate</button>
+                      <button type="button" class="qp-row-menu-item" data-enc-col="status" role="menuitemcheckbox" aria-checked="true">Status</button>
+                    </div>
                   </div>
                   <button id="btn-enc-toggle-preview" type="button" class="btn btn-sm btn-secondary enc-icon-btn" aria-pressed="true" title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>

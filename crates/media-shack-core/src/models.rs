@@ -1089,12 +1089,25 @@ pub struct TabFaceGroupView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiCandidateTagRecord {
+    pub job_id: String,
+    pub asset_id: String,
+    pub filename: String,
+    pub path: String,
+    pub tag_name: String,
+    pub source: String,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabOrganizeOverview {
     pub job_tags: HashMap<String, Vec<String>>,
     pub available_tags: Vec<String>,
     pub ocr_detections: Vec<crate::intelligence::OcrDetectionRecord>,
     pub face_groups: Vec<TabFaceGroupView>,
     pub hash_cache: HashCacheStats,
+    #[serde(default)]
+    pub candidate_tags: Vec<AiCandidateTagRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

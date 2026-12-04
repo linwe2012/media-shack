@@ -210,7 +210,7 @@ jobs:
 
           $outDir = "$relDir/bundle/portable"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $zipPath = "$outDir/Media-Shack_${ver}_x64-portable.zip"
+          $zipPath = "$outDir/Media-Shack-v${ver}-Windows-x64-portable.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
           Write-Host "Packaged portable archive: $zipPath"
 
@@ -267,7 +267,7 @@ jobs:
           EOF
 
           codesign --force --deep --sign - "$APP_DIR" || true
-          ZIP_PATH="${OUT_DIR}/Media-Shack-GPUI_${VER}_aarch64-macos.zip"
+          ZIP_PATH="${OUT_DIR}/Media-Shack-GPUI-v${VER}-Apple-Silicon-macos-arm64.zip"
           rm -f "$ZIP_PATH"
           ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
           echo "Packaged GPUI macOS archive: $ZIP_PATH"
@@ -319,7 +319,7 @@ jobs:
 
           $outDir = "$relDir/bundle/gpui"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $zipPath = "$outDir/Media-Shack-GPUI_${ver}_x64-windows.zip"
+          $zipPath = "$outDir/Media-Shack-GPUI-v${ver}-Windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
           Write-Host "Packaged GPUI Windows archive: $zipPath"
 
@@ -345,10 +345,48 @@ jobs:
         with:
           path: artifacts
 
+      - name: Normalize release asset filenames
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          mkdir -p release-assets
+
+          copy_asset() {
+            local src="$1"
+            local dest="$2"
+            if [ -n "$src" ] && [ -f "$src" ]; then
+              cp "$src" "release-assets/${dest}"
+              echo "Staged: ${dest} (from ${src})"
+            fi
+          }
+
+          MAC_ARM_DMG="$(find artifacts/media-shack-macos-arm64 -type f -name '*.dmg' 2>/dev/null | head -n 1 || true)"
+          MAC_X64_DMG="$(find artifacts/media-shack-macos-x64 -type f -name '*.dmg' 2>/dev/null | head -n 1 || true)"
+          WIN_EXE="$(find artifacts/media-shack-windows-x64 -type f -name '*-setup.exe' 2>/dev/null | head -n 1 || true)"
+          if [ -z "$WIN_EXE" ]; then
+            WIN_EXE="$(find artifacts/media-shack-windows-x64 -type f -name '*.exe' 2>/dev/null | head -n 1 || true)"
+          fi
+          WIN_PORTABLE="$(find artifacts/media-shack-windows-x64 -type f -name '*portable*.zip' 2>/dev/null | head -n 1 || true)"
+          MAC_GPUI_ZIP="$(find artifacts/media-shack-macos-arm64 -type f -name '*GPUI*.zip' 2>/dev/null | head -n 1 || true)"
+          WIN_GPUI_ZIP="$(find artifacts/media-shack-windows-x64 -type f -name '*GPUI*.zip' 2>/dev/null | head -n 1 || true)"
+
+          copy_asset "$MAC_ARM_DMG"  "Media-Shack-v${VER}-macOS-Apple-Silicon-arm64.dmg"
+          copy_asset "$MAC_X64_DMG"  "Media-Shack-v${VER}-macOS-Intel-x86_64.dmg"
+          copy_asset "$WIN_EXE"      "Media-Shack-v${VER}-Windows-x64-setup.exe"
+          copy_asset "$WIN_PORTABLE" "Media-Shack-v${VER}-Windows-x64-portable.zip"
+          copy_asset "$MAC_GPUI_ZIP" "Media-Shack-GPUI-v${VER}-Apple-Silicon-macos-arm64.zip"
+          copy_asset "$WIN_GPUI_ZIP" "Media-Shack-GPUI-v${VER}-Windows-x64.zip"
+
+          ls -lh release-assets
+
       - name: Generate release notes from commits
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          DL_BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" --match 'v*' 2>/dev/null || true)"
           TAG_MSG=""
           if [ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" = "tag" ]; then
@@ -360,6 +398,18 @@ jobs:
               echo "$TAG_MSG"
               echo ""
             fi
+
+            echo "## Downloads"
+            echo ""
+            echo "| Platform | Edition | Download |"
+            echo "| --- | --- | --- |"
+            [ -f "release-assets/Media-Shack-v${VER}-macOS-Apple-Silicon-arm64.dmg" ] && echo "| macOS (Apple Silicon) | Standard (Tauri) | [Media-Shack-v${VER}-macOS-Apple-Silicon-arm64.dmg](${DL_BASE}/Media-Shack-v${VER}-macOS-Apple-Silicon-arm64.dmg) |"
+            [ -f "release-assets/Media-Shack-v${VER}-macOS-Intel-x86_64.dmg" ] && echo "| macOS (Intel x86_64) | Standard (Tauri) | [Media-Shack-v${VER}-macOS-Intel-x86_64.dmg](${DL_BASE}/Media-Shack-v${VER}-macOS-Intel-x86_64.dmg) |"
+            [ -f "release-assets/Media-Shack-v${VER}-Windows-x64-setup.exe" ] && echo "| Windows (x64 Installer) | Standard (Tauri) | [Media-Shack-v${VER}-Windows-x64-setup.exe](${DL_BASE}/Media-Shack-v${VER}-Windows-x64-setup.exe) |"
+            [ -f "release-assets/Media-Shack-v${VER}-Windows-x64-portable.zip" ] && echo "| Windows (x64 Portable) | Standard (Tauri) | [Media-Shack-v${VER}-Windows-x64-portable.zip](${DL_BASE}/Media-Shack-v${VER}-Windows-x64-portable.zip) |"
+            [ -f "release-assets/Media-Shack-GPUI-v${VER}-Apple-Silicon-macos-arm64.zip" ] && echo "| macOS (Apple Silicon) | Native GPUI (Alpha) | [Media-Shack-GPUI-v${VER}-Apple-Silicon-macos-arm64.zip](${DL_BASE}/Media-Shack-GPUI-v${VER}-Apple-Silicon-macos-arm64.zip) |"
+            [ -f "release-assets/Media-Shack-GPUI-v${VER}-Windows-x64.zip" ] && echo "| Windows (x64 Portable) | Native GPUI (Alpha) | [Media-Shack-GPUI-v${VER}-Windows-x64.zip](${DL_BASE}/Media-Shack-GPUI-v${VER}-Windows-x64.zip) |"
+            echo ""
 
             echo "## What's Changed"
             if [ -n "$PREV_TAG" ]; then
@@ -386,8 +436,6 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          name: Media Shack ${{ github.ref_name }}
           body_path: release_notes.md
-          files: |
-            artifacts/**/*.dmg
-            artifacts/**/*.exe
-            artifacts/**/*.zip
+          files: release-assets/*

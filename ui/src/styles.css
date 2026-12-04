@@ -3403,6 +3403,37 @@ body {
   top: 0;
 }
 
+.drive-offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.drive-offline-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.drive-offline-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--warn, #f59e0b);
+}
+
+.drive-offline-sub {
+  font-size: 11.5px;
+  color: var(--text);
+  opacity: 0.9;
+}
+
 .org-side-tab {
   display: flex;
   align-items: center;
@@ -3816,6 +3847,33 @@ body {
 .mode-switcher.settings-seg {
   width: fit-content;
   align-self: flex-start;
+  background: transparent;
+  border: none;
+  padding: 0;
+  gap: 2px;
+}
+
+.mode-switcher.settings-seg .tab-mode-btn {
+  padding: 5px 11px;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 450;
+  box-shadow: none;
+}
+
+.mode-switcher.settings-seg .tab-mode-btn:not(.active):hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+}
+
+.mode-switcher.settings-seg .tab-mode-btn.active {
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  color: var(--text);
+  font-weight: 550;
+  border: none;
+  box-shadow: none;
 }
 
 .settings-swatch-btn {

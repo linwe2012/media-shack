@@ -7,7 +7,7 @@ import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domai
 import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrome/modes";
 import { flushSync, mount, unmount } from "svelte";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
-import { settingsView, type TagSuggestionRecord } from "./settings-view.svelte";
+import { settingsView, updateSettingsView, type SettingsModelDownloadProgress, type TagSuggestionRecord } from "./settings-view.svelte";
 import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import EncodeQueueRows from './EncodeQueueRows.svelte';
@@ -1015,6 +1015,29 @@ export function startApp() {
   let exploreViewMode: "list" | "gallery" | "stats" = localStorage.getItem("ms_explore_view_mode") === "gallery" ? "gallery" : "list";
   let encodeViewMode: "list" | "gallery" = localStorage.getItem("ms_encode_view_mode") === "gallery" ? "gallery" : "list";
   let showEncodePreviewCol: boolean = localStorage.getItem("ms_encode_preview_col") !== "0";
+  type EncodeTableCols = { rowNum: boolean; preview: boolean; codec: boolean; res: boolean; duration: boolean; size: boolean; bitrate: boolean; status: boolean };
+  let encodeTableCols: EncodeTableCols = (() => {
+    const defaults: EncodeTableCols = { rowNum: true, preview: showEncodePreviewCol, codec: true, res: true, duration: true, size: true, bitrate: true, status: true };
+    try {
+      const raw = localStorage.getItem("ms_encode_table_cols");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return { ...defaults, ...parsed, preview: showEncodePreviewCol };
+      }
+    } catch {}
+    return defaults;
+  })();
+  function syncEncodeColsMenuUi() {
+    document.querySelectorAll<HTMLButtonElement>("#lbl-enc-columns [data-enc-col]").forEach((btn) => {
+      const key = btn.getAttribute("data-enc-col") as keyof EncodeTableCols | null;
+      if (!key) return;
+      const on = key === "preview" ? showEncodePreviewCol : Boolean(encodeTableCols[key]);
+      btn.setAttribute("aria-checked", on ? "true" : "false");
+      btn.classList.toggle("active", on);
+      const base = btn.textContent?.replace(/^[✓\s]+/, "") || "";
+      btn.textContent = `${on ? "✓ " : "   "}${base}`;
+    });
+  }
   let metricBarMode: "size" | "bitrate" | "duration" | "off" = (() => {
     const raw = localStorage.getItem("ms_metric_bar_mode");
     return raw === "bitrate" || raw === "duration" || raw === "off" ? raw : "size";
@@ -2052,6 +2075,57 @@ export function startApp() {
     void invoke("warm_tab_posters", { queueId: q.id }).catch(() => {});
   }
 
+  type OfflineMountInfo = { mount_point: string; affected_count: number; is_network_like: boolean };
+  type TabDriveStatus = { offline_mounts: OfflineMountInfo[]; total_checked: number; offline_count: number; all_offline: boolean };
+  const tabDriveStatusByQueue = new Map<string, TabDriveStatus>();
+  let lastDriveCheckSig = "";
+
+  function renderDriveOfflineBanner(queueId: string) {
+    const banner = $("drive-offline-banner");
+    if (!banner) return;
+    const st = tabDriveStatusByQueue.get(queueId);
+    if (!st || !st.offline_mounts.length) {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+      return;
+    }
+    const mounts = st.offline_mounts.map((m) => m.mount_point).join(", ");
+    banner.classList.remove("hidden");
+    banner.innerHTML = `
+      <div class="drive-offline-copy">
+        <div class="drive-offline-title">Drive dismounted: ${escapeHtml(mounts)} (${st.offline_count.toLocaleString()}/${st.total_checked.toLocaleString()} files offline)</div>
+        <div class="drive-offline-sub">Most operations (encoding, previews, scans, moving, deleting) are unavailable until reconnected. Cached metadata remains viewable.</div>
+      </div>
+      <button type="button" id="btn-recheck-drive" class="btn btn-sm btn-warn-outline">Recheck Drive</button>
+    `;
+    const btn = queryHtml(banner, "#btn-recheck-drive");
+    if (btn) {
+      btn.onclick = () => {
+        btn.textContent = "Checking…";
+        void refreshTabDriveStatus(queueId, true);
+      };
+    }
+  }
+
+  async function refreshTabDriveStatus(queueId: string, force = false) {
+    const jobs = activeQueueJobs();
+    const sig = `${queueId}:${jobs.length}`;
+    if (!force && sig === lastDriveCheckSig && tabDriveStatusByQueue.has(queueId)) {
+      renderDriveOfflineBanner(queueId);
+      return;
+    }
+    lastDriveCheckSig = sig;
+    try {
+      const st = await invoke<TabDriveStatus>("check_tab_drive_status", { queueId });
+      tabDriveStatusByQueue.set(queueId, st);
+      if (activeQueue()?.id === queueId) {
+        renderDriveOfflineBanner(queueId);
+      }
+    } catch {
+      // Ignore transient IPC errors
+    }
+  }
+
   function renderWorkspace() {
     const q = activeQueue();
     if (!q) return;
@@ -2059,6 +2133,8 @@ export function startApp() {
     const mode = activeMode(q);
     const jobs = activeQueueJobs();
     triggerBackgroundPosterWarm(q, jobs);
+    renderDriveOfflineBanner(q.id);
+    void refreshTabDriveStatus(q.id);
 
     const views = {
       explore: $("mode-view-explore"),
@@ -5302,7 +5378,8 @@ export function startApp() {
       encodeJobsById = new Map(allJobs.map((job) => [job.id, job]));
     }
     const surfaceState: EncodeQueueSurfaceState = {
-      rows, compact, viewMode: encodeViewMode, showPreviewCol: showEncodePreviewCol, metricBarMode,
+      rows, compact, viewMode: encodeViewMode, showPreviewCol: showEncodePreviewCol,
+      visibleCols: { ...encodeTableCols, preview: showEncodePreviewCol }, metricBarMode,
       sortColumn: encodeSort.col, sortDirection: encodeSort.dir,
       activeFilters, allChecked: selectableVisible.length > 0 && checkedVisible === selectableVisible.length,
       someChecked: checkedVisible > 0 && checkedVisible < selectableVisible.length,
@@ -5421,6 +5498,7 @@ export function startApp() {
       compact: false,
       viewMode: encodeViewMode,
       showPreviewCol: showEncodePreviewCol,
+      visibleCols: { ...encodeTableCols, preview: showEncodePreviewCol },
       metricBarMode,
       sortColumn: encodeSort.col,
       sortDirection: encodeSort.dir,
@@ -8309,6 +8387,7 @@ export function startApp() {
                     ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
                     : ""}
               </div>
+              ${renderSideModelDownloadProgressHtml("ocr", settingsView.ocrDownloading, settingsView.ocrDownloadProgress)}
             ` : ""}
             ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
           </div>
@@ -8330,6 +8409,7 @@ export function startApp() {
                     ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
                     : ""}
               </div>
+              ${renderSideModelDownloadProgressHtml("vision", settingsView.visionDownloading, settingsView.visionDownloadProgress)}
             ` : ""}
             ${settingsView.visionDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.visionDownloadError)}</div>` : ""}
           </div>
@@ -8376,6 +8456,7 @@ export function startApp() {
                     ? `<span class="muted mono" style="font-size:11px;">${faceIsQuality ? "YuNet + ArcFace" : "YuNet + MobileFaceNet"} ready (${fmtBytes(faceSelectedBytes)})</span>`
                     : ""}
               </div>
+              ${renderSideModelDownloadProgressHtml("face", settingsView.faceDownloading, settingsView.faceDownloadProgress)}
             ` : ""}
             ${settingsView.faceDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.faceDownloadError)}</div>` : ""}
             <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Catalog People.</div>
@@ -10642,7 +10723,12 @@ export function startApp() {
   $<HTMLButtonElement>("btn-enc-view-gallery")?.addEventListener("click", () => setEncodeViewMode("gallery"));
   $<HTMLButtonElement>("btn-enc-toggle-preview")?.addEventListener("click", () => {
     showEncodePreviewCol = !showEncodePreviewCol;
-    try { localStorage.setItem("ms_encode_preview_col", showEncodePreviewCol ? "1" : "0"); } catch {}
+    encodeTableCols.preview = showEncodePreviewCol;
+    try {
+      localStorage.setItem("ms_encode_preview_col", showEncodePreviewCol ? "1" : "0");
+      localStorage.setItem("ms_encode_table_cols", JSON.stringify(encodeTableCols));
+    } catch {}
+    syncEncodeColsMenuUi();
     encodeRowsCache = null;
     const q = activeQueue();
     if (q) {
@@ -10650,6 +10736,28 @@ export function startApp() {
       renderQueueList(q, activeQueueJobs());
     }
   });
+  document.querySelectorAll<HTMLButtonElement>("#lbl-enc-columns [data-enc-col]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-enc-col") as keyof EncodeTableCols | null;
+      if (!key) return;
+      if (key === "preview") {
+        showEncodePreviewCol = !showEncodePreviewCol;
+        encodeTableCols.preview = showEncodePreviewCol;
+        try { localStorage.setItem("ms_encode_preview_col", showEncodePreviewCol ? "1" : "0"); } catch {}
+      } else {
+        encodeTableCols[key] = !encodeTableCols[key];
+      }
+      try { localStorage.setItem("ms_encode_table_cols", JSON.stringify(encodeTableCols)); } catch {}
+      syncEncodeColsMenuUi();
+      encodeRowsCache = null;
+      const q = activeQueue();
+      if (q) {
+        if (key === "preview" && showEncodePreviewCol) triggerBackgroundPosterWarm(q, activeQueueJobs());
+        renderQueueList(q, activeQueueJobs());
+      }
+    });
+  });
+  syncEncodeColsMenuUi();
   document.querySelectorAll<HTMLButtonElement>("#lbl-enc-metric-bar [data-enc-metric-bar]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const v = btn.getAttribute("data-enc-metric-bar");
@@ -10875,7 +10983,64 @@ export function startApp() {
     if (!updatedJob || !snapshot) return;
     patchSingleEncodeRowStats(updatedJob);
   });
+  function formatModelDownloadMeta(p: SettingsModelDownloadProgress): string {
+    const filePart = p.file_count > 1 ? `${p.file_label} (${p.file_index}/${p.file_count})` : p.file_label;
+    const bytesPart = p.total_bytes ? `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.total_bytes)}` : fmtBytes(p.downloaded_bytes);
+    return `${filePart} · ${bytesPart}`;
+  }
+
+  function renderSideModelDownloadProgressHtml(
+    kind: string,
+    downloading: boolean,
+    prog: SettingsModelDownloadProgress | null,
+  ): string {
+    if (!downloading) return "";
+    const meta = prog ? formatModelDownloadMeta(prog) : "Starting download…";
+    const pctText = prog?.percent != null ? `${prog.percent.toFixed(0)}%` : "…";
+    const widthPct = prog?.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "35";
+    return `
+      <div id="side-dl-prog-${kind}" style="margin-top:8px;">
+        <div class="muted" style="font-size:11px;display:flex;justify-content:space-between;gap:6px;">
+          <span data-dl-meta style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(meta)}</span>
+          <span data-dl-pct class="mono" style="flex-shrink:0;color:var(--accent);font-weight:600;">${pctText}</span>
+        </div>
+        <div class="update-progress-track"><div data-dl-fill class="update-progress-fill" style="width:${widthPct}%;"></div></div>
+      </div>
+    `;
+  }
+
+  function patchSideModelDownloadProgressDom(kind: string, prog: SettingsModelDownloadProgress | null): void {
+    const host = document.getElementById(`side-dl-prog-${kind}`);
+    if (!host) return;
+    if (!prog || !prog.active) {
+      host.remove();
+      return;
+    }
+    const metaEl = host.querySelector("[data-dl-meta]");
+    if (metaEl) metaEl.textContent = formatModelDownloadMeta(prog);
+    const pctEl = host.querySelector("[data-dl-pct]");
+    if (pctEl) pctEl.textContent = prog.percent != null ? `${prog.percent.toFixed(0)}%` : "…";
+    const fillEl = host.querySelector("[data-dl-fill]") as HTMLElement | null;
+    if (fillEl) {
+      const widthPct = prog.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "35";
+      fillEl.style.width = `${widthPct}%`;
+    }
+  }
+
   event.listen("snapshot_changed", () => scheduleRefreshSnapshot(180));
+  event.listen<SettingsModelDownloadProgress>("model-download-progress", (e) => {
+    const p = e.payload;
+    if (!p?.kind) return;
+    const val = p.active ? p : null;
+    if (p.kind === "ocr") {
+      updateSettingsView({ ocrDownloadProgress: val });
+    } else if (p.kind === "vision") {
+      updateSettingsView({ visionDownloadProgress: val });
+    } else if (p.kind === "face") {
+      updateSettingsView({ faceDownloadProgress: val });
+    }
+    patchSideModelDownloadProgressDom(p.kind, val);
+  });
   function updateTabProgressState(prog: JobProgressEvent) {
     if (!prog?.queue_id || !snapshot) return;
     const tab = chromeState.tabs.find((item) => item.id === prog.queue_id);

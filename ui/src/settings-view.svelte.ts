@@ -120,6 +120,17 @@ export interface SettingsCacheOverview {
   total_items: number;
 }
 
+export interface SettingsModelDownloadProgress {
+  kind: string;
+  file_label: string;
+  file_index: number;
+  file_count: number;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  active: boolean;
+}
+
 export interface SettingsViewState {
   theme: ThemeMode;
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
@@ -151,12 +162,15 @@ export interface SettingsViewState {
   ocrEngine: SettingsOcrEngineStatus | null;
   ocrDownloading: boolean;
   ocrDownloadError: string | null;
+  ocrDownloadProgress: SettingsModelDownloadProgress | null;
   visionEngine: SettingsVisionEngineStatus | null;
   visionDownloading: boolean;
   visionDownloadError: string | null;
+  visionDownloadProgress: SettingsModelDownloadProgress | null;
   faceEngine: SettingsFaceEngineStatus | null;
   faceDownloading: boolean;
   faceDownloadError: string | null;
+  faceDownloadProgress: SettingsModelDownloadProgress | null;
   facesEnabled: boolean;
   llm: SettingsLlmConfig;
   ocr: SettingsOcrDetection[];
@@ -198,12 +212,15 @@ export const settingsView = $state<SettingsViewState>({
   ocrEngine: null,
   ocrDownloading: false,
   ocrDownloadError: null,
+  ocrDownloadProgress: null,
   visionEngine: null,
   visionDownloading: false,
   visionDownloadError: null,
+  visionDownloadProgress: null,
   faceEngine: null,
   faceDownloading: false,
   faceDownloadError: null,
+  faceDownloadProgress: null,
   facesEnabled: false,
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
   ocr: [],

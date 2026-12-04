@@ -200,6 +200,11 @@ pub fn run() {
                     let _ = main_window.set_traffic_lights_inset(14.0, 14.0);
                 }
                 clamp_window_to_work_area(&main_window);
+                let _ = main_window.unminimize();
+                let _ = main_window.show();
+                let _ = main_window.set_focus();
+                #[cfg(target_os = "macos")]
+                activate_macos_app();
             }
 
             Ok(())
@@ -264,6 +269,7 @@ pub fn run() {
             commands::open_output_player,
             commands::set_volume_reserve,
             commands::recheck_volumes,
+            commands::check_tab_drive_status,
             commands::get_cleanup_candidates,
             commands::trash_selected_originals,
             commands::replace_original_with_completed_output,
@@ -413,8 +419,46 @@ pub fn run() {
             commands::get_tab_dedupe_page,
             commands::get_tab_dedupe_recommended_ids,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Media Shack");
+        .on_window_event(|window, event| {
+            #[cfg(target_os = "macos")]
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (window, event);
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Media Shack")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            match event {
+                tauri::RunEvent::Ready => {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        clamp_window_to_work_area(&win);
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                        activate_macos_app();
+                        eprintln!("[media-shack] window ready");
+                    }
+                }
+                tauri::RunEvent::Reopen { .. } => {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        clamp_window_to_work_area(&win);
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                        activate_macos_app();
+                    }
+                }
+                _ => {}
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }
 
 #[cfg(target_os = "macos")]
@@ -503,6 +547,18 @@ fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<t
     Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu])
 }
 
+#[cfg(target_os = "macos")]
+fn activate_macos_app() {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if !app.is_null() {
+            let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
+        }
+    }
+}
+
 fn clamp_window_to_work_area(window: &tauri::WebviewWindow) {
     let monitor = window
         .current_monitor()
@@ -515,13 +571,30 @@ fn clamp_window_to_work_area(window: &tauri::WebviewWindow) {
     let work = monitor.work_area();
     let max_w = ((work.size.width as f64) * 0.92).round().max(640.0) as u32;
     let max_h = ((work.size.height as f64) * 0.92).round().max(480.0) as u32;
+    let mut recenter = false;
     if let Ok(cur) = window.outer_size() {
         let clamped_w = cur.width.min(max_w);
         let clamped_h = cur.height.min(max_h);
         if clamped_w < cur.width || clamped_h < cur.height {
             let _ = window.set_size(tauri::PhysicalSize::new(clamped_w, clamped_h));
-            let _ = window.center();
+            recenter = true;
         }
+        if let Ok(pos) = window.outer_position() {
+            let right = pos.x + clamped_w as i32;
+            let bottom = pos.y + clamped_h as i32;
+            let work_right = work.position.x + work.size.width as i32;
+            let work_bottom = work.position.y + work.size.height as i32;
+            if right <= work.position.x + 40
+                || pos.x >= work_right - 40
+                || bottom <= work.position.y + 40
+                || pos.y >= work_bottom - 40
+            {
+                recenter = true;
+            }
+        }
+    }
+    if recenter {
+        let _ = window.center();
     }
 }
 
