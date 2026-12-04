@@ -157,7 +157,7 @@ pub struct MediaShackApp {
     /// Per-tab in-memory scalar row cache (~15–20 MB per 100k rows; zero JSON blobs).
     /// Switching back to an already-opened tab hits RAM directly with zero SQLite queries.
     pub(super) tab_rows_cache: HashMap<String, Arc<Vec<JobRowSummary>>>,
-    loading_tab_id: Option<String>,
+    pub(super) loading_tab_id: Option<String>,
     last_load_ms: f64,
     last_from_cache: bool,
     pub(super) active_progress: Option<JobProgressEvent>,
@@ -165,8 +165,9 @@ pub struct MediaShackApp {
     pub(super) selected_job_index: Option<usize>,
     pub(super) selected_ids: HashSet<String>,
     scroll_handle: UniformListScrollHandle,
+    tab_strip_scroll_handle: ScrollHandle,
     cached_filtered_indices: Vec<usize>,
-    cached_active_count: usize,
+    pub(super) cached_active_count: usize,
     cached_ready_count: usize,
     cached_modern_count: usize,
     cached_explore_counts: (usize, usize, usize, usize, usize),
@@ -186,6 +187,8 @@ pub struct MediaShackApp {
     poster_scroll_debounce_gen: u64,
     poster_tab_preload_gen: u64,
     poster_bg_loading_active: bool,
+    poster_prewarm_active_qid: Option<String>,
+    poster_warmed_tabs: HashSet<String>,
     poster_warm_total: usize,
     poster_warm_done: usize,
     poster_retry_wake_at: Option<std::time::Instant>,
@@ -213,7 +216,9 @@ pub struct MediaShackApp {
     pub(super) queue_view_active: bool,
     pub(super) library_view_active: bool,
     pub(super) tasks_modal_open: bool,
+    pub(super) tools_modal_open: bool,
     pub(super) preview_compare_open: bool,
+    pub(super) preview_popup_open: bool,
     queue_page_filter: &'static str,
     queue_scroll_handle: UniformListScrollHandle,
     filter_focus_handle: FocusHandle,
@@ -226,6 +231,7 @@ pub struct MediaShackApp {
     dur_unit: &'static str,
     stats_top_by_bitrate: bool,
     pub(super) settings_open: bool,
+    pub(super) settings_tab_mounted: bool,
     pub(super) ui_settings: AppUiSettings,
     optional_tools: OptionalToolsInfo,
     update_checking: bool,
@@ -251,11 +257,11 @@ pub struct MediaShackApp {
     cached_status_counts: (usize, usize, usize, usize, usize, usize),
     explore_filter: ExploreFilter,
     sort_by: SortBy,
-    forward_menu_open: bool,
+    pub(super) forward_menu_open: bool,
     enc_actions_menu_open: bool,
-    ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
+    pub(super) ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
     ocr_pending_count: usize,
-    vision_engine: Option<crate::intelligence::VisionEngineStatus>,
+    pub(super) vision_engine: Option<crate::intelligence::VisionEngineStatus>,
     face_engine: Option<crate::intelligence::FaceEngineStatus>,
     ocr_downloading: bool,
     ocr_download_error: Option<String>,
@@ -540,6 +546,7 @@ impl MediaShackApp {
                         app.ensure_tab_rows_loaded(&active_qid, true, cx);
                     } else {
                         app.rebuild_filtered_cache();
+        app.ensure_posters_warmed_for_active_tab(cx);
                     }
                 }
                 if let Some(prog) = latest_progress {
@@ -694,6 +701,7 @@ impl MediaShackApp {
             selected_job_index: None,
             selected_ids: HashSet::new(),
             scroll_handle: UniformListScrollHandle::new(),
+            tab_strip_scroll_handle: ScrollHandle::new(),
             cached_filtered_indices: Vec::new(),
             cached_active_count: 0,
             cached_ready_count: 0,
@@ -715,6 +723,8 @@ impl MediaShackApp {
             poster_scroll_debounce_gen: 0,
             poster_tab_preload_gen: 0,
             poster_bg_loading_active: false,
+            poster_prewarm_active_qid: None,
+            poster_warmed_tabs: HashSet::new(),
             poster_warm_total: 0,
             poster_warm_done: 0,
             poster_retry_wake_at: None,
@@ -742,7 +752,9 @@ impl MediaShackApp {
             queue_view_active: false,
             library_view_active: false,
             tasks_modal_open: false,
+            tools_modal_open: false,
             preview_compare_open: false,
+            preview_popup_open: false,
             queue_page_filter: "all",
             queue_scroll_handle: UniformListScrollHandle::new(),
             filter_focus_handle: cx.focus_handle(),
@@ -755,6 +767,7 @@ impl MediaShackApp {
             dur_unit: "m",
             stats_top_by_bitrate: false,
             settings_open: false,
+            settings_tab_mounted: false,
             ui_settings,
             optional_tools,
             update_checking: false,
@@ -859,6 +872,7 @@ impl MediaShackApp {
             app.refresh_organize_overview(&init_qid);
         }
         app.rebuild_filtered_cache();
+        app.ensure_posters_warmed_for_active_tab(cx);
         if app.ui_settings.auto_update_check {
             let backend_upd = app.backend.clone();
             cx.spawn(async move |this, cx| {
@@ -1115,7 +1129,7 @@ impl MediaShackApp {
         }
     }
 
-    fn trigger_add_files(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn trigger_add_files(&mut self, cx: &mut Context<Self>) {
         if cfg!(debug_assertions) && !self.ui_settings.allow_external_files {
             self.status_message = Some(
                 "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
@@ -1158,7 +1172,7 @@ impl MediaShackApp {
         .detach();
     }
 
-    fn trigger_add_folder(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn trigger_add_folder(&mut self, cx: &mut Context<Self>) {
         if cfg!(debug_assertions) && !self.ui_settings.allow_external_files {
             self.status_message = Some(
                 "Sandbox Mode is enabled (Dev) — disable Sandbox Mode in Settings or the bottom status bar to load real local files."
@@ -1285,6 +1299,7 @@ impl MediaShackApp {
                         app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
                         app.last_from_cache = false;
                         app.rebuild_filtered_cache();
+        app.ensure_posters_warmed_for_active_tab(cx);
                         if report.canceled {
                             app.status_message = Some(format!(
                                 "Import canceled ({} dir(s) scanned).",
@@ -1628,11 +1643,17 @@ impl MediaShackApp {
     /// - Cache hit (`!force`): instant (<2 ms), zero SQLite queries!
     /// - Cache miss (`force` or first open): loads scalar columns asynchronously on background thread.
     pub(super) fn ensure_tab_rows_loaded(&mut self, queue_id: &str, force: bool, cx: &mut Context<Self>) {
+        if force {
+            self.poster_warmed_tabs.remove(queue_id);
+        }
         if !force && self.tab_rows_cache.contains_key(queue_id) {
             self.loading_tab_id = None;
             self.last_from_cache = true;
             self.last_load_ms = 0.0;
             self.rebuild_filtered_cache();
+            if self.active_queue_id() == queue_id {
+                self.ensure_posters_warmed_for_active_tab(cx);
+            }
             cx.notify();
             return;
         }
@@ -1659,6 +1680,7 @@ impl MediaShackApp {
                         app.last_from_cache = false;
                         if app.active_queue_id() == qid {
                             app.rebuild_filtered_cache();
+        app.ensure_posters_warmed_for_active_tab(cx);
                             app.ensure_posters_warmed_for_active_tab(cx);
                         }
                     }
@@ -1824,185 +1846,296 @@ impl MediaShackApp {
         }
     }
 
-    /// Background full-tab poster preloader:
-    /// Phase 1 hydrates all already-cached disk posters into `poster_cache_paths` off the UI thread
-    /// so scrolling hits RAM immediately without placeholder flashes.
-    /// Phase 2 warms any remaining uncached posters in small background chunks while reporting
-    /// progress in the bottom-left status indicator, while letting visible-range scrolls jump ahead.
+    /// Background full-workspace poster preloader:
+    /// Prioritizes the active tab first (filtered/visible rows first, then remaining rows),
+    /// then continues warming all other tabs in `meta.queues` in the background so switching
+    /// tabs or scrolling hits already-computed previews without placeholders.
+    /// Phase 1 hydrates already-cached disk posters into `poster_cache_paths` off the UI thread.
+    /// Phase 2 warms uncached posters in small parallel batches while reporting status bar progress.
     fn ensure_posters_warmed_for_active_tab(&mut self, cx: &mut Context<Self>) {
         if !self.show_preview_col && self.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
         let qid = self.active_queue_id();
-        let total = self.cached_filtered_indices.len();
-        if qid.is_empty() || total == 0 {
-            return;
-        }
-        let Some(rows) = self.active_rows().cloned() else {
-            return;
+        let active_candidates = if let Some(rows) = self.active_rows() {
+            collect_uncached_poster_candidates(
+                self.cached_filtered_indices
+                    .iter()
+                    .filter_map(|&ix| rows.get(ix))
+                    .chain(rows.iter()),
+                &self.poster_cache_paths,
+            )
+        } else {
+            Vec::new()
         };
-        let mut candidates: Vec<(String, Option<f64>)> = Vec::with_capacity(total);
-        let mut seen: HashSet<String> = HashSet::with_capacity(total);
-        for &ix in &self.cached_filtered_indices {
-            let Some(job) = rows.get(ix) else { continue };
-            if job.source_path.is_empty()
-                || job.source_path.starts_with("mock://")
-                || self.poster_cache_paths.contains_key(&job.source_path)
-            {
-                continue;
-            }
-            if seen.insert(job.source_path.clone()) {
-                candidates.push((job.source_path.clone(), job.duration_secs));
-            }
+
+        if !active_candidates.is_empty() {
+            self.poster_warmed_tabs.remove(&qid);
+        } else if !qid.is_empty() && self.tab_rows_cache.contains_key(&qid) {
+            self.poster_warmed_tabs.insert(qid.clone());
         }
-        if candidates.is_empty() {
+
+        let other_tabs: Vec<String> = self
+            .meta
+            .as_ref()
+            .map(|m| {
+                m.queues
+                    .iter()
+                    .filter(|t| t.id != qid && !self.poster_warmed_tabs.contains(&t.id))
+                    .map(|t| t.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if self.poster_bg_loading_active
+            && self.poster_prewarm_active_qid.as_deref() == Some(qid.as_str())
+            && active_candidates.is_empty()
+        {
             return;
         }
+        if active_candidates.is_empty() && other_tabs.is_empty() {
+            return;
+        }
+
         let preload_gen = self.poster_tab_preload_gen.wrapping_add(1);
         self.poster_tab_preload_gen = preload_gen;
         self.poster_bg_loading_active = true;
-        self.poster_warm_total = candidates.len();
+        self.poster_prewarm_active_qid = (!qid.is_empty()).then(|| qid.clone());
+        self.poster_warm_total = active_candidates.len();
         self.poster_warm_done = 0;
         cx.notify();
 
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            // Phase 1: Fast disk-cache hydration across the whole tab in chunks of 128.
-            let mut missing: Vec<(String, Option<f64>)> = Vec::new();
-            for chunk in candidates.chunks(128) {
-                let batch: Vec<(String, Option<f64>)> = chunk.to_vec();
-                let b = backend.clone();
-                let checked: Vec<(String, Option<f64>, Option<std::path::PathBuf>)> = cx
-                    .background_executor()
-                    .spawn(async move {
-                        batch
-                            .into_iter()
-                            .map(|(src, dur)| {
-                                let p = b.cached_poster_path(&src);
-                                (src, dur, p)
-                            })
-                            .collect()
-                    })
-                    .await;
-                let mut chunk_missing = Vec::new();
-                let mut chunk_hits: Vec<(String, std::path::PathBuf)> = Vec::new();
-                for (src, dur, p) in checked {
-                    if let Some(path) = p {
-                        chunk_hits.push((src, path));
-                    } else {
-                        chunk_missing.push((src, dur));
-                    }
-                }
-                missing.extend(chunk_missing);
-                let hits_count = chunk_hits.len();
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        if app.poster_tab_preload_gen != preload_gen || app.active_queue_id() != qid {
-                            return false;
-                        }
-                        for (src, path) in chunk_hits {
-                            app.poster_retry_after.remove(&src);
-                            app.poster_cache_paths.insert(src, path);
-                        }
-                        app.poster_warm_done = app.poster_warm_done.saturating_add(hits_count);
-                        if hits_count > 0 {
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
-                }
+            let mut tab_queue: Vec<(String, Option<Vec<(String, Option<f64>)>>)> = Vec::new();
+            if !qid.is_empty() && !active_candidates.is_empty() {
+                tab_queue.push((qid.clone(), Some(active_candidates)));
+            }
+            for other_qid in other_tabs {
+                tab_queue.push((other_qid, None));
             }
 
-            // Phase 2: Background FFmpeg extraction for uncached posters in small chunks of 4.
-            for chunk in missing.chunks(4) {
-                let candidates_chunk: Vec<(String, Option<f64>)> = chunk.to_vec();
-                let to_run: Option<Vec<(String, Option<f64>)>> = this
-                    .update(cx, |app, _| {
-                        if app.poster_tab_preload_gen != preload_gen || app.active_queue_id() != qid {
-                            return None;
-                        }
-                        let now = std::time::Instant::now();
-                        let mut run_batch = Vec::new();
-                        let mut skipped = 0usize;
-                        for (src, dur) in candidates_chunk {
-                            if app.poster_cache_paths.contains_key(&src)
-                                || app.poster_inflight_keys.contains(&src)
-                            {
-                                skipped += 1;
-                                continue;
+            for (tab_id, precollected) in tab_queue {
+                let candidates = match precollected {
+                    Some(c) => c,
+                    None => {
+                        let cached_or_need_load = this
+                            .update(cx, |app, cx| {
+                                if app.poster_tab_preload_gen != preload_gen {
+                                    return Err(());
+                                }
+                                if let Some(rows) = app.tab_rows_cache.get(&tab_id) {
+                                    let c = collect_uncached_poster_candidates(
+                                        rows.iter(),
+                                        &app.poster_cache_paths,
+                                    );
+                                    if !c.is_empty() {
+                                        app.poster_warm_total =
+                                            app.poster_warm_total.saturating_add(c.len());
+                                        cx.notify();
+                                    }
+                                    Ok(Some(c))
+                                } else {
+                                    Ok(None)
+                                }
+                            })
+                            .unwrap_or(Err(()));
+                        let Ok(maybe_c) = cached_or_need_load else {
+                            return;
+                        };
+                        match maybe_c {
+                            Some(c) => c,
+                            None => {
+                                let b = backend.clone();
+                                let tid = tab_id.clone();
+                                let loaded = cx
+                                    .background_executor()
+                                    .spawn(async move { b.load_tab_rows(&tid) })
+                                    .await;
+                                let Ok(rows) = loaded else {
+                                    continue;
+                                };
+                                let loaded_c = this
+                                    .update(cx, |app, cx| {
+                                        if app.poster_tab_preload_gen != preload_gen {
+                                            return None;
+                                        }
+                                        let arc_rows = Arc::new(rows);
+                                        app.tab_rows_cache
+                                            .entry(tab_id.clone())
+                                            .or_insert_with(|| arc_rows.clone());
+                                        let c = collect_uncached_poster_candidates(
+                                            arc_rows.iter(),
+                                            &app.poster_cache_paths,
+                                        );
+                                        if !c.is_empty() {
+                                            app.poster_warm_total =
+                                                app.poster_warm_total.saturating_add(c.len());
+                                            cx.notify();
+                                        }
+                                        Some(c)
+                                    })
+                                    .ok()
+                                    .flatten();
+                                let Some(c) = loaded_c else {
+                                    return;
+                                };
+                                c
                             }
-                            if let Some(until) = app.poster_retry_after.get(&src) {
-                                if now < *until {
+                        }
+                    }
+                };
+
+                if candidates.is_empty() {
+                    let _ = this.update(cx, |app, _| {
+                        if app.poster_tab_preload_gen == preload_gen {
+                            app.poster_warmed_tabs.insert(tab_id.clone());
+                        }
+                    });
+                    continue;
+                }
+
+                // Phase 1: Fast disk-cache hydration across the tab in chunks of 128.
+                let mut missing: Vec<(String, Option<f64>)> = Vec::new();
+                for chunk in candidates.chunks(128) {
+                    let batch: Vec<(String, Option<f64>)> = chunk.to_vec();
+                    let b = backend.clone();
+                    let checked: Vec<(String, Option<f64>, Option<std::path::PathBuf>)> = cx
+                        .background_executor()
+                        .spawn(async move {
+                            batch
+                                .into_iter()
+                                .map(|(src, dur)| {
+                                    let p = b.cached_poster_path(&src);
+                                    (src, dur, p)
+                                })
+                                .collect()
+                        })
+                        .await;
+                    let mut chunk_missing = Vec::new();
+                    let mut chunk_hits: Vec<(String, std::path::PathBuf)> = Vec::new();
+                    for (src, dur, p) in checked {
+                        if let Some(path) = p {
+                            chunk_hits.push((src, path));
+                        } else {
+                            chunk_missing.push((src, dur));
+                        }
+                    }
+                    missing.extend(chunk_missing);
+                    let hits_count = chunk_hits.len();
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if app.poster_tab_preload_gen != preload_gen {
+                                return false;
+                            }
+                            for (src, path) in chunk_hits {
+                                app.poster_retry_after.remove(&src);
+                                app.poster_cache_paths.insert(src, path);
+                            }
+                            app.poster_warm_done = app.poster_warm_done.saturating_add(hits_count);
+                            if hits_count > 0 {
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        return;
+                    }
+                }
+
+                // Phase 2: Parallel background FFmpeg extraction for uncached posters in batches of 4.
+                let mut tab_had_failure = false;
+                for chunk in missing.chunks(4) {
+                    let candidates_chunk: Vec<(String, Option<f64>)> = chunk.to_vec();
+                    let to_run: Option<Vec<(String, Option<f64>)>> = this
+                        .update(cx, |app, _| {
+                            if app.poster_tab_preload_gen != preload_gen {
+                                return None;
+                            }
+                            let now = std::time::Instant::now();
+                            let mut run_batch = Vec::new();
+                            let mut skipped = 0usize;
+                            for (src, dur) in candidates_chunk {
+                                if app.poster_cache_paths.contains_key(&src)
+                                    || app.poster_inflight_keys.contains(&src)
+                                {
                                     skipped += 1;
                                     continue;
                                 }
+                                if let Some(until) = app.poster_retry_after.get(&src) {
+                                    if now < *until {
+                                        skipped += 1;
+                                        continue;
+                                    }
+                                }
+                                app.poster_inflight_keys.insert(src.clone());
+                                run_batch.push((src, dur));
                             }
-                            app.poster_inflight_keys.insert(src.clone());
-                            run_batch.push((src, dur));
-                        }
-                        if skipped > 0 {
-                            app.poster_warm_done = app.poster_warm_done.saturating_add(skipped);
-                        }
-                        Some(run_batch)
-                    })
-                    .ok()
-                    .flatten();
+                            if skipped > 0 {
+                                app.poster_warm_done =
+                                    app.poster_warm_done.saturating_add(skipped);
+                            }
+                            Some(run_batch)
+                        })
+                        .ok()
+                        .flatten();
 
-                let Some(batch) = to_run else {
-                    return;
-                };
-                if batch.is_empty() {
-                    continue;
-                }
-                let b = backend.clone();
-                let results: Vec<(String, Option<std::path::PathBuf>)> = cx
-                    .background_executor()
-                    .spawn(async move {
-                        batch
-                            .into_iter()
-                            .map(|(src, dur)| {
-                                let p = b.warm_poster_for_source(&src, dur);
-                                (src, p)
-                            })
-                            .collect()
-                    })
-                    .await;
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                        let mut any_failed = false;
-                        let count = results.len();
-                        for (src, path) in results {
-                            app.poster_inflight_keys.remove(&src);
-                            if let Some(p) = path {
-                                app.poster_retry_after.remove(&src);
-                                app.poster_cache_paths.insert(src, p);
-                            } else {
-                                app.poster_retry_after.insert(src, retry_until);
-                                any_failed = true;
+                    let Some(batch) = to_run else {
+                        return;
+                    };
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let b = backend.clone();
+                    let results: Vec<(String, Option<std::path::PathBuf>)> = cx
+                        .background_executor()
+                        .spawn(async move { warm_poster_batch_parallel(&b, batch) })
+                        .await;
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            let retry_until =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            let mut any_failed = false;
+                            let count = results.len();
+                            for (src, path) in results {
+                                app.poster_inflight_keys.remove(&src);
+                                if let Some(p) = path {
+                                    app.poster_retry_after.remove(&src);
+                                    app.poster_cache_paths.insert(src, p);
+                                } else {
+                                    app.poster_retry_after.insert(src, retry_until);
+                                    any_failed = true;
+                                }
                             }
+                            tab_had_failure |= any_failed;
+                            app.poster_warm_done = app.poster_warm_done.saturating_add(count);
+                            let still_current = app.poster_tab_preload_gen == preload_gen;
+                            if still_current && any_failed && app.active_queue_id() == tab_id {
+                                app.schedule_poster_retry_wakeup(cx);
+                            }
+                            cx.notify();
+                            still_current
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        return;
+                    }
+                }
+
+                if !tab_had_failure {
+                    let _ = this.update(cx, |app, _| {
+                        if app.poster_tab_preload_gen == preload_gen {
+                            app.poster_warmed_tabs.insert(tab_id.clone());
                         }
-                        app.poster_warm_done = app.poster_warm_done.saturating_add(count);
-                        let still_current = app.poster_tab_preload_gen == preload_gen
-                            && app.active_queue_id() == qid;
-                        if still_current && any_failed {
-                            app.schedule_poster_retry_wakeup(cx);
-                        }
-                        cx.notify();
-                        still_current
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
+                    });
                 }
             }
 
             let _ = this.update(cx, |app, cx| {
                 if app.poster_tab_preload_gen == preload_gen {
                     app.poster_bg_loading_active = false;
+                    app.poster_prewarm_active_qid = None;
                     if app.poster_inflight_keys.is_empty() {
                         app.poster_warm_total = 0;
                         app.poster_warm_done = 0;
@@ -2105,20 +2238,12 @@ impl MediaShackApp {
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            for chunk in to_warm.chunks(6) {
+            for chunk in to_warm.chunks(4) {
                 let batch: Vec<(String, Option<f64>)> = chunk.to_vec();
                 let b = backend.clone();
                 let results: Vec<(String, Option<std::path::PathBuf>)> = cx
                     .background_executor()
-                    .spawn(async move {
-                        batch
-                            .into_iter()
-                            .map(|(src, dur)| {
-                                let p = b.warm_poster_for_source(&src, dur);
-                                (src, p)
-                            })
-                            .collect()
-                    })
+                    .spawn(async move { warm_poster_batch_parallel(&b, batch) })
                     .await;
                 let keep_going = this
                     .update(cx, |app, cx| {
@@ -2764,6 +2889,14 @@ impl MediaShackApp {
             match key {
                 "escape" => {
                     let mut changed = false;
+                    if self.tools_modal_open {
+                        self.tools_modal_open = false;
+                        changed = true;
+                    }
+                    if self.preview_popup_open {
+                        self.preview_popup_open = false;
+                        changed = true;
+                    }
                     if self.preview_compare_open {
                         self.close_preview_compare_modal(cx);
                         changed = true;
@@ -2970,6 +3103,20 @@ impl MediaShackApp {
         n
     }
 
+    fn scroll_tab_strip(&self, direction: f32, cx: &mut Context<Self>) {
+        let max_x = f32::from(self.tab_strip_scroll_handle.max_offset().width);
+        if max_x <= 1.0 {
+            return;
+        }
+        let cur = self.tab_strip_scroll_handle.offset();
+        let viewport_w = f32::from(self.tab_strip_scroll_handle.bounds().size.width);
+        let step = (viewport_w * 0.65).clamp(140.0, 320.0);
+        let next_x = (f32::from(cur.x) + direction * step).clamp(-max_x, 0.0);
+        self.tab_strip_scroll_handle
+            .set_offset(point(px(next_x), cur.y));
+        cx.notify();
+    }
+
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let queues = self
             .meta
@@ -2983,6 +3130,11 @@ impl MediaShackApp {
             .map(|s| s.tab_job_summaries.clone())
             .unwrap_or_default();
         let tab_count = queues.len();
+        let max_scroll_x = f32::from(self.tab_strip_scroll_handle.max_offset().width);
+        let cur_scroll_x = f32::from(self.tab_strip_scroll_handle.offset().x);
+        let tabs_overflowing = max_scroll_x > 1.0;
+        let can_scroll_left = tabs_overflowing && cur_scroll_x < -1.0;
+        let can_scroll_right = tabs_overflowing && (-cur_scroll_x) < (max_scroll_x - 1.0);
 
         div()
             .id("titlebar-tab-strip")
@@ -3031,6 +3183,39 @@ impl MediaShackApp {
                                 .h(px(25.0)),
                             ),
                     )
+                    .when(tabs_overflowing, |el| {
+                        el.child(
+                            div()
+                                .id("btn-tab-scroll-left")
+                                .flex_shrink_0()
+                                .mb(px(4.0))
+                                .mr(px(2.0))
+                                .w(px(24.0))
+                                .h(px(26.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .when(can_scroll_left, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.scroll_tab_strip(1.0, cx);
+                                        }))
+                                })
+                                .when(!can_scroll_left, |btn| btn.opacity(0.35))
+                                .child(lucide_icon(
+                                    IconName::ChevronLeft,
+                                    14.0,
+                                    if can_scroll_left {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .id("tabs-scroll-strip")
@@ -3038,6 +3223,10 @@ impl MediaShackApp {
                             .items_end()
                             .min_w_0()
                             .overflow_x_scroll()
+                            .track_scroll(&self.tab_strip_scroll_handle)
+                            .on_scroll_wheel(cx.listener(|_this, _, _, cx| {
+                                cx.notify();
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .children((0..queues.len()).map(|idx| {
                         let tab = &queues[idx];
@@ -3230,7 +3419,122 @@ impl MediaShackApp {
                                 )
                             })
                     }))
+                            .when(self.settings_tab_mounted, |el| {
+                                let is_active = self.settings_open;
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .id("tab-settings")
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .h(px(36.0))
+                                                .px(px(12.0))
+                                                .rounded_t(px(10.0))
+                                                .whitespace_nowrap()
+                                                .cursor_pointer()
+                                                .bg(if is_active {
+                                                    Palette::active_tab_bg()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .when(is_active && Palette::is_translucent(), |el2| {
+                                                    el2.border_t_1()
+                                                        .border_l_1()
+                                                        .border_r_1()
+                                                        .border_color(Palette::border())
+                                                })
+                                                .text_color(if is_active {
+                                                    Palette::text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .when(!is_active, |el2| {
+                                                    el2.hover(|s| s.bg(Palette::tab_hover()).text_color(Palette::text()))
+                                                })
+                                                .text_size(px(12.5))
+                                                .font_weight(if is_active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings_tab_mounted = true;
+                                                    this.settings_open = true;
+                                                    this.library_view_active = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(lucide_icon(
+                                                    IconName::Settings,
+                                                    13.0,
+                                                    if is_active {
+                                                        Palette::accent_text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    },
+                                                ))
+                                                .child("Settings")
+                                                .child(
+                                                    div()
+                                                        .id("btn-close-settings-tab")
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(16.0))
+                                                        .h(px(16.0))
+                                                        .rounded(px(4.0))
+                                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.settings_open = false;
+                                                            this.settings_tab_mounted = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
+                                                ),
+                                        ),
+                                )
+                            })
                     )
+                    .when(tabs_overflowing, |el| {
+                        el.child(
+                            div()
+                                .id("btn-tab-scroll-right")
+                                .flex_shrink_0()
+                                .mb(px(4.0))
+                                .ml(px(2.0))
+                                .w(px(24.0))
+                                .h(px(26.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .when(can_scroll_right, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.scroll_tab_strip(-1.0, cx);
+                                        }))
+                                })
+                                .when(!can_scroll_right, |btn| btn.opacity(0.35))
+                                .child(lucide_icon(
+                                    IconName::ChevronRight,
+                                    14.0,
+                                    if can_scroll_right {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-new-tab")
@@ -3292,7 +3596,9 @@ impl MediaShackApp {
                                 .border_color(Palette::border())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_open = !this.settings_open;
+                                    this.settings_tab_mounted = true;
+                                    this.settings_open = true;
+                                    this.library_view_active = false;
                                     cx.notify();
                                 }))
                                 .child(lucide_icon(
@@ -3388,6 +3694,9 @@ impl MediaShackApp {
                                                 && this.sort_by == SortBy::Order
                                             {
                                                 this.sort_by = SortBy::SizeDesc;
+                                            }
+                                            if mode == TabType::Organize {
+                                                this.refresh_organize_overview(id);
                                             }
                                             this.reload_meta_only(cx);
                                         }
@@ -4085,6 +4394,7 @@ impl MediaShackApp {
                         app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
                         app.last_from_cache = false;
                         app.rebuild_filtered_cache();
+        app.ensure_posters_warmed_for_active_tab(cx);
                         let mode_tag = if report.is_mock {
                             "Mock delta"
                         } else {
@@ -4734,6 +5044,7 @@ impl MediaShackApp {
                                                     app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
                                                     app.last_from_cache = false;
                                                     app.rebuild_filtered_cache();
+        app.ensure_posters_warmed_for_active_tab(cx);
                                                     app.status_message = Some(format!(
                                                         "Reloaded ffprobe metadata: {} updated{}.",
                                                         format_thousands(ok),
@@ -8421,46 +8732,8 @@ impl MediaShackApp {
             container = container.child(self.render_lineage_bar(cx));
         }
 
-        if active_mode == TabType::Organize {
-            if let Some(groups) = self
-                .meta
-                .as_ref()
-                .and_then(|s| active_tab.and_then(|t| s.tab_dedupe_groups.get(&t.id)))
-            {
-                if !groups.is_empty() {
-                    container = container.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(10.0))
-                            .bg(Palette::surface())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .text_xs()
-                            .child(format!(
-                                "Deduplicate: {} group(s) detected ({}) — Protected sources are locked from trash.",
-                                groups.len(),
-                                groups[0].match_type
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(Palette::ok_soft())
-                                    .text_color(Palette::ok())
-                                    .child(lucide_icon(IconName::ShieldCheck, 12.0, Palette::ok()))
-                                    .child("OS Trash Guard Active"),
-                            ),
-                    );
-                }
-            }
+        if active_mode == TabType::Organize && !self.stats_view_active {
+            return container.child(self.render_organize_workspace(cx));
         }
 
         if total_count == 0 && self.loading_tab_id.is_none() {
@@ -9556,8 +9829,47 @@ impl MediaShackApp {
         self.preview_playing = false;
         self.preview_frame_loading = false;
         self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
+        self.preview_seek_gen = self.preview_seek_gen.wrapping_add(1);
         if let Some(ref mpv) = self.mpv_player {
             mpv.set_paused(true);
+        }
+    }
+
+    fn preview_poll_dimensions(&self) -> (u32, u32) {
+        if self.preview_popup_open {
+            (1280, 720)
+        } else {
+            (640, 360)
+        }
+    }
+
+    fn step_selected_preview_job(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(rows) = self.active_rows().cloned() else {
+            return;
+        };
+        let len = self.cached_filtered_indices.len();
+        if len == 0 {
+            return;
+        }
+        let cur_pos = self.selected_job_id.as_deref().and_then(|sid| {
+            self.cached_filtered_indices
+                .iter()
+                .position(|&ix| rows.get(ix).map(|r| r.id.as_str()) == Some(sid))
+        });
+        let next_pos = match cur_pos {
+            Some(p) => (p as isize + delta).clamp(0, (len - 1) as isize) as usize,
+            None if delta >= 0 => 0,
+            None => len - 1,
+        };
+        if let Some(&job_ix) = self.cached_filtered_indices.get(next_pos) {
+            if let Some(job) = rows.get(job_ix) {
+                let id_nav = job.id.clone();
+                self.selected_job_id = Some(id_nav.clone());
+                self.selected_job_index = Some(job_ix);
+                self.sync_inline_preview_for_selected(cx);
+                self.ensure_detail_job_loaded(&id_nav, cx);
+                cx.notify();
+            }
         }
     }
 
@@ -9565,7 +9877,7 @@ impl MediaShackApp {
         self.ui_settings.preview_player != "external"
     }
 
-    fn sync_inline_preview_for_selected(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_inline_preview_for_selected(&mut self, cx: &mut Context<Self>) {
         if !self.ui_settings.show_inline_preview {
             self.stop_inline_preview();
             return;
@@ -9620,6 +9932,7 @@ impl MediaShackApp {
             if let Some(mpv) = self.mpv_player.clone() {
                 let jid = job.id.clone();
                 let sp = job.source_path.clone();
+                let load_gen = self.preview_playback_gen;
                 self.preview_frame_loading = self.preview_frame_path.is_none();
                 cx.spawn(async move |this, cx| {
                     let mpv_bg = mpv.clone();
@@ -9631,31 +9944,49 @@ impl MediaShackApp {
                             mpv_bg.set_muted(muted_bg);
                         })
                         .await;
-                    // Wait for libmpv to decode a real initial frame (MPV_RENDER_UPDATE_FRAME)
-                    for _ in 0..25 {
+                    // Wait for libmpv to switch to the target file and decode its initial frame
+                    for _ in 0..40 {
                         cx.background_executor()
                             .timer(Duration::from_millis(60))
                             .await;
+                        let (poll_w, poll_h, still_current) = this
+                            .update(cx, |app, _| {
+                                let (w, h) = app.preview_poll_dimensions();
+                                (
+                                    w,
+                                    h,
+                                    app.preview_job_id.as_deref() == Some(jid.as_str())
+                                        && app.preview_playback_gen == load_gen,
+                                )
+                            })
+                            .unwrap_or((640, 360, false));
+                        if !still_current {
+                            break;
+                        }
                         let mpv_poll = mpv.clone();
                         let upd = cx
                             .background_executor()
-                            .spawn(async move { mpv_poll.poll_frame(640, 360, false) })
+                            .spawn(async move { mpv_poll.poll_frame(poll_w, poll_h, false) })
                             .await;
                         let mut got_frame = false;
                         let _ = this.update(cx, |app, cx| {
-                            if app.preview_job_id.as_deref() != Some(jid.as_str()) {
+                            if app.preview_job_id.as_deref() != Some(jid.as_str())
+                                || app.preview_playback_gen != load_gen
+                            {
                                 return;
                             }
                             if let Some(u) = upd {
-                                if u.duration > 0.0 {
-                                    app.preview_duration_secs = u.duration;
-                                }
-                                app.preview_time_secs = u.time_pos;
-                                app.sync_preview_seek_slider(cx);
-                                if let Some(img) = u.frame {
-                                    app.preview_render_image = Some(img);
-                                    app.preview_frame_loading = false;
-                                    got_frame = true;
+                                if u.path_ready {
+                                    if u.duration > 0.0 {
+                                        app.preview_duration_secs = u.duration;
+                                    }
+                                    app.preview_time_secs = u.time_pos;
+                                    app.sync_preview_seek_slider(cx);
+                                    if let Some(img) = u.frame {
+                                        app.preview_render_image = Some(img);
+                                        app.preview_frame_loading = false;
+                                        got_frame = true;
+                                    }
                                 }
                             }
                             cx.notify();
@@ -9665,7 +9996,9 @@ impl MediaShackApp {
                         }
                     }
                     let _ = this.update(cx, |app, cx| {
-                        if app.preview_job_id.as_deref() == Some(jid.as_str()) {
+                        if app.preview_job_id.as_deref() == Some(jid.as_str())
+                            && app.preview_playback_gen == load_gen
+                        {
                             app.preview_frame_loading = false;
                             cx.notify();
                         }
@@ -9797,7 +10130,7 @@ impl MediaShackApp {
                     let mpv_bg = mpv.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            if need_load {
+                            if need_load || !mpv_bg.is_loaded_path(&sp) {
                                 mpv_bg.load_file(&sp, false);
                                 mpv_bg.set_muted(muted);
                             }
@@ -9810,32 +10143,39 @@ impl MediaShackApp {
                     cx.background_executor()
                         .timer(Duration::from_millis(35))
                         .await;
-                    let still_latest = this
+                    let (poll_w, poll_h, still_latest) = this
                         .update(cx, |app, _| {
-                            app.preview_seek_gen == seek_gen
-                                && app.preview_job_id.as_deref() == Some(jid.as_str())
+                            let (w, h) = app.preview_poll_dimensions();
+                            (
+                                w,
+                                h,
+                                app.preview_seek_gen == seek_gen
+                                    && app.preview_job_id.as_deref() == Some(jid.as_str()),
+                            )
                         })
-                        .unwrap_or(false);
+                        .unwrap_or((640, 360, false));
                     if !still_latest {
                         return;
                     }
                     let mpv_poll = mpv.clone();
                     let upd = cx
                         .background_executor()
-                        .spawn(async move { mpv_poll.poll_frame(640, 360, true) })
+                        .spawn(async move { mpv_poll.poll_frame(poll_w, poll_h, true) })
                         .await;
                     let _ = this.update(cx, |app, cx| {
                         if app.preview_seek_gen == seek_gen
                             && app.preview_job_id.as_deref() == Some(jid.as_str())
                         {
                             if let Some(u) = upd {
-                                app.preview_time_secs = u.time_pos;
-                                if u.duration > 0.0 {
-                                    app.preview_duration_secs = u.duration;
-                                }
-                                app.sync_preview_seek_slider(cx);
-                                if let Some(img) = u.frame {
-                                    app.preview_render_image = Some(img);
+                                if u.path_ready {
+                                    app.preview_time_secs = u.time_pos;
+                                    if u.duration > 0.0 {
+                                        app.preview_duration_secs = u.duration;
+                                    }
+                                    app.sync_preview_seek_slider(cx);
+                                    if let Some(img) = u.frame {
+                                        app.preview_render_image = Some(img);
+                                    }
                                 }
                             }
                             cx.notify();
@@ -9897,7 +10237,7 @@ impl MediaShackApp {
                 let muted_start = this.update(cx, |app, _| app.preview_muted).unwrap_or(false);
                 cx.background_executor()
                     .spawn(async move {
-                        if need_load {
+                        if need_load || !mpv_start.is_loaded_path(&sp_start) {
                             mpv_start.load_file(&sp_start, true);
                         } else {
                             mpv_start.set_paused(false);
@@ -9907,10 +10247,25 @@ impl MediaShackApp {
                     .await;
 
                 loop {
+                    let (poll_w, poll_h, still_playing) = this
+                        .update(cx, |app, _| {
+                            let (w, h) = app.preview_poll_dimensions();
+                            (
+                                w,
+                                h,
+                                app.preview_playing
+                                    && app.preview_playback_gen == my_gen
+                                    && app.preview_job_id.as_deref() == Some(job_id.as_str()),
+                            )
+                        })
+                        .unwrap_or((640, 360, false));
+                    if !still_playing {
+                        break;
+                    }
                     let mpv_poll = mpv.clone();
                     let upd = cx
                         .background_executor()
-                        .spawn(async move { mpv_poll.poll_frame(640, 360, false) })
+                        .spawn(async move { mpv_poll.poll_frame(poll_w, poll_h, false) })
                         .await;
                     let mut keep_going = false;
                     let update_res = this.update(cx, |app, cx| {
@@ -9921,16 +10276,20 @@ impl MediaShackApp {
                             return;
                         }
                         if let Some(u) = upd {
-                            app.preview_time_secs = u.time_pos;
-                            if u.duration > 0.0 {
-                                app.preview_duration_secs = u.duration;
-                            }
-                            app.sync_preview_seek_slider(cx);
-                            if let Some(img) = u.frame {
-                                app.preview_render_image = Some(img);
-                            }
-                            if u.eof {
-                                app.preview_playing = false;
+                            if u.path_ready {
+                                app.preview_time_secs = u.time_pos;
+                                if u.duration > 0.0 {
+                                    app.preview_duration_secs = u.duration;
+                                }
+                                app.sync_preview_seek_slider(cx);
+                                if let Some(img) = u.frame {
+                                    app.preview_render_image = Some(img);
+                                }
+                                if u.eof {
+                                    app.preview_playing = false;
+                                } else {
+                                    keep_going = true;
+                                }
                             } else {
                                 keep_going = true;
                             }
@@ -10176,6 +10535,35 @@ impl MediaShackApp {
                                 )),
                         )
                     })
+                    .when(!is_mock, |el| {
+                        el.child(
+                            div()
+                                .id("btn-inline-expand-popup")
+                                .absolute()
+                                .top(px(8.0))
+                                .right(px(8.0))
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded_full()
+                                .bg(rgba(0x0000008C))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF38))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0x000000C4)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.preview_popup_open = true;
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(IconName::Maximize2, 13.0, rgb(0xFFFFFF))),
+                        )
+                    })
                     .when(!has_visual, |el| {
                         let msg = if is_mock {
                             "Synthetic mock video (no disk media to play)."
@@ -10225,8 +10613,8 @@ impl MediaShackApp {
                                 )),
                         )
                     })
-                    // Interactive seekable scrubber bar
-                    .when(use_mpv && !is_mock, |el| {
+                    // Interactive seekable scrubber bar (hosted in popup when expanded)
+                    .when(use_mpv && !is_mock && !self.preview_popup_open, |el| {
                         el.child(self.preview_seek_slider.clone())
                     })
                     // Single-row transport & utility controls
@@ -10456,6 +10844,509 @@ impl MediaShackApp {
                             ),
                     ),
             )
+    }
+
+    fn render_preview_popup_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let job = self
+            .selected_job_index
+            .and_then(|ix| self.active_rows()?.get(ix))
+            .or_else(|| {
+                let first_ix = *self.cached_filtered_indices.first()?;
+                self.active_rows()?.get(first_ix)
+            })
+            .cloned();
+        let Some(job) = job else {
+            return div().into_any_element();
+        };
+
+        let is_same = self.preview_job_id.as_deref() == Some(job.id.as_str());
+        let dur = if is_same && self.preview_duration_secs > 0.0 {
+            self.preview_duration_secs
+        } else {
+            job.duration_secs.unwrap_or(60.0).max(1.0)
+        };
+        let cur_t = if is_same { self.preview_time_secs } else { 0.0 };
+        let playing = is_same && self.preview_playing;
+        let render_img = if is_same {
+            self.preview_render_image.clone()
+        } else {
+            None
+        };
+        let frame_path = if is_same {
+            self.preview_frame_path
+                .clone()
+                .or_else(|| self.poster_cache_paths.get(&job.source_path).cloned())
+        } else {
+            self.poster_cache_paths.get(&job.source_path).cloned()
+        };
+        let frame_err = if is_same {
+            self.preview_frame_error.clone()
+        } else {
+            None
+        };
+        let is_mock = job.source_path.starts_with("mock://");
+        let use_mpv = self.use_internal_mpv_player();
+        let has_visual = render_img.is_some() || frame_path.is_some();
+        let muted = self.preview_muted;
+        let has_multiple = self.cached_filtered_indices.len() > 1;
+
+        let meta_badge = format!(
+            "{} · {} · {}",
+            if job.video_codec.is_empty() {
+                "—"
+            } else {
+                job.video_codec.as_str()
+            },
+            job.resolution_label(),
+            format_bytes_pub(job.input_bytes),
+        );
+
+        let jid_stage = job.id.clone();
+        let sp_stage = job.source_path.clone();
+        let jid_play = job.id.clone();
+        let sp_play = job.source_path.clone();
+        let jid_back = job.id.clone();
+        let sp_back = job.source_path.clone();
+        let jid_fwd = job.id.clone();
+        let sp_fwd = job.source_path.clone();
+        let sp_ext = job.source_path.clone();
+
+        crate::ui::palette::modal_backdrop(
+            "preview-popup-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.preview_popup_open = false;
+                cx.notify();
+            }),
+            div()
+                .id("preview-popup-dialog")
+                .w(px(940.0))
+                .max_w(relative(0.92))
+                .flex()
+                .flex_col()
+                .rounded(px(14.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_2xl()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Header
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .border_b_1()
+                        .border_color(Palette::border())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(lucide_icon(
+                                    IconName::Film,
+                                    14.0,
+                                    Palette::accent_text(),
+                                ))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .truncate()
+                                        .child(job.filename_ref().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .text_size(px(11.0))
+                                        .text_color(Palette::muted())
+                                        .child(meta_badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(4.0))
+                                .when(has_multiple, |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn-popup-prev-video")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .bg(Palette::surface_elevated())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step_selected_preview_job(-1, cx);
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::ChevronLeft,
+                                                14.0,
+                                                Palette::text(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-popup-next-video")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .bg(Palette::surface_elevated())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step_selected_preview_job(1, cx);
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::ChevronRight,
+                                                14.0,
+                                                Palette::text(),
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("btn-popup-close")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preview_popup_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(IconName::X, 14.0, Palette::muted())),
+                                ),
+                        ),
+                )
+                // Expanded video stage
+                .child(
+                    div()
+                        .id("popup-video-stage")
+                        .relative()
+                        .w_full()
+                        .h(px(520.0))
+                        .bg(rgb(0x09090B))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!is_mock, |el| {
+                            el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_inline_preview_play(
+                                    jid_stage.clone(),
+                                    sp_stage.clone(),
+                                    dur,
+                                    cx,
+                                );
+                            }))
+                        })
+                        .when_some(render_img.clone(), |el, rimg| {
+                            el.child(
+                                img(rimg)
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        })
+                        .when(render_img.is_none(), |el| {
+                            el.when_some(frame_path.clone(), |el2, p| {
+                                el2.child(
+                                    img(p)
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            })
+                        })
+                        .when(has_visual && !playing && !is_mock, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .w(px(54.0))
+                                    .h(px(54.0))
+                                    .rounded_full()
+                                    .bg(rgba(0x0000008C))
+                                    .border_1()
+                                    .border_color(rgba(0xFFFFFF38))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(lucide_icon(
+                                        if use_mpv {
+                                            IconName::Play
+                                        } else {
+                                            IconName::ExternalLink
+                                        },
+                                        22.0,
+                                        rgb(0xFFFFFF),
+                                    )),
+                            )
+                        })
+                        .when(!has_visual, |el| {
+                            let msg = if is_mock {
+                                "Synthetic mock video (no disk media to play)."
+                                    .to_string()
+                            } else if let Some(err) = frame_err {
+                                err
+                            } else if is_same && self.preview_frame_loading {
+                                "Loading video frame…".to_string()
+                            } else {
+                                "Click to play".to_string()
+                            };
+                            el.child(
+                                div()
+                                    .px(px(16.0))
+                                    .text_sm()
+                                    .text_color(Palette::muted())
+                                    .child(msg),
+                            )
+                        }),
+                )
+                // Transport deck
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(Palette::border())
+                        .when(use_mpv && !is_mock, |el| {
+                            el.child(self.preview_seek_slider.clone())
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("btn-popup-play-toggle")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.0))
+                                                .when(use_mpv, |b| b.w(px(30.0)).h(px(30.0)))
+                                                .when(!use_mpv, |b| b.h(px(30.0)).px(px(10.0)))
+                                                .rounded(px(7.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::accent())
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::accent_fg())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_inline_preview_play(
+                                                        jid_play.clone(),
+                                                        sp_play.clone(),
+                                                        dur,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(lucide_icon(
+                                                    if !use_mpv {
+                                                        IconName::ExternalLink
+                                                    } else if playing {
+                                                        IconName::Pause
+                                                    } else {
+                                                        IconName::Play
+                                                    },
+                                                    14.0,
+                                                    Palette::accent_fg(),
+                                                ))
+                                                .when(!use_mpv, |b| b.child("Open in Player")),
+                                        )
+                                        .when(use_mpv && !is_mock, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-popup-seek-back")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .h(px(28.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(Palette::hover_bg())
+                                                            .text_color(Palette::text())
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let next =
+                                                            (this.preview_time_secs - 5.0).max(0.0);
+                                                        this.seek_inline_preview(
+                                                            jid_back.clone(),
+                                                            sp_back.clone(),
+                                                            next,
+                                                            dur,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("-5s"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-popup-seek-fwd")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .h(px(28.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(Palette::hover_bg())
+                                                            .text_color(Palette::text())
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let next =
+                                                            (this.preview_time_secs + 5.0).min(dur);
+                                                        this.seek_inline_preview(
+                                                            jid_fwd.clone(),
+                                                            sp_fwd.clone(),
+                                                            next,
+                                                            dur,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("+5s"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .pl(px(4.0))
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .whitespace_nowrap()
+                                                .child(format!(
+                                                    "{} / {}",
+                                                    format_duration(Some(cur_t)),
+                                                    format_duration(Some(dur))
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .when(use_mpv, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-popup-mute")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(if muted {
+                                                        Palette::warn_soft()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.preview_muted = !this.preview_muted;
+                                                        this.ui_settings.preview_muted =
+                                                            this.preview_muted;
+                                                        let _ = this
+                                                            .backend
+                                                            .save_ui_settings(&this.ui_settings);
+                                                        if let Some(ref mpv) = this.mpv_player {
+                                                            mpv.set_muted(this.preview_muted);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        if muted {
+                                                            IconName::VolumeX
+                                                        } else {
+                                                            IconName::Volume2
+                                                        },
+                                                        14.0,
+                                                        if muted {
+                                                            Palette::warn()
+                                                        } else {
+                                                            Palette::muted()
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!is_mock, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("btn-popup-open-ext")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Err(err) = this
+                                                            .backend
+                                                            .open_in_default_player(&sp_ext)
+                                                        {
+                                                            this.status_message = Some(err);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::ExternalLink,
+                                                        13.5,
+                                                        Palette::muted(),
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10873,7 +11764,9 @@ impl MediaShackApp {
                 .text_xs()
                 .text_color(Palette::text())
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_tab_mounted = true;
                     this.settings_open = true;
+                    this.library_view_active = false;
                     cx.notify();
                 }))
                 .child(lucide_icon(IconName::Settings, 12.5, Palette::muted()))
@@ -14159,14 +15052,19 @@ impl MediaShackApp {
         let cached_tabs = self.tab_rows_cache.len();
         let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
 
-        let mut active_tasks: Vec<String> = Vec::new();
+        // (label, optional_percent_0_to_100, accent_tone)
+        let mut active_tasks: Vec<(String, Option<f64>, bool)> = Vec::new();
         if let Some(ref prog) = self.import_progress {
-            let lbl = match prog.phase {
-                ImportPhase::ScanningFiles => format!(
-                    "Scanning files · {} dir(s) · {} found",
-                    format_thousands(prog.dirs_scanned),
-                    format_thousands(prog.files_found),
-                ),
+            match prog.phase {
+                ImportPhase::ScanningFiles => active_tasks.push((
+                    format!(
+                        "Scanning files · {} dir(s) · {} found",
+                        format_thousands(prog.dirs_scanned),
+                        format_thousands(prog.files_found),
+                    ),
+                    None,
+                    true,
+                )),
                 ImportPhase::ProbingMetadata => {
                     let pct = if prog.probed_total > 0 {
                         ((prog.probed_done as f64 / prog.probed_total as f64) * 100.0)
@@ -14174,31 +15072,58 @@ impl MediaShackApp {
                     } else {
                         100.0
                     };
-                    format!(
-                        "Probing metadata · {}/{} ({:.0}%)",
-                        format_thousands(prog.probed_done),
-                        format_thousands(prog.probed_total),
-                        pct,
-                    )
+                    active_tasks.push((
+                        format!(
+                            "Probing {}/{}",
+                            format_thousands(prog.probed_done),
+                            format_thousands(prog.probed_total),
+                        ),
+                        Some(pct),
+                        true,
+                    ));
                 }
-                ImportPhase::SavingCatalog => "Saving catalog…".to_string(),
-            };
-            active_tasks.push(lbl);
+                ImportPhase::SavingCatalog => {
+                    active_tasks.push(("Saving catalog…".to_string(), Some(98.0), true));
+                }
+            }
+        }
+        for kind in [
+            crate::backend_ext::OrganizeOpKind::TabDuplicates,
+            crate::backend_ext::OrganizeOpKind::Watermarks,
+            crate::backend_ext::OrganizeOpKind::TagSuggestions,
+            crate::backend_ext::OrganizeOpKind::Faces,
+            crate::backend_ext::OrganizeOpKind::CatalogDuplicates,
+        ] {
+            if let Some(op) = self.organize_ui.active_ops.get(&kind) {
+                let mut lbl = if op.phase.is_empty() {
+                    op.label.clone()
+                } else {
+                    format!("{}: {}", op.label, op.phase)
+                };
+                if op.total > 0 {
+                    lbl.push_str(&format!(
+                        " {}/{}",
+                        format_thousands(op.done),
+                        format_thousands(op.total)
+                    ));
+                }
+                active_tasks.push((lbl, op.pct, true));
+            }
         }
         if self.is_generating_stress {
-            active_tasks.push("Generating 100k…".to_string());
+            active_tasks.push(("Generating 100k…".to_string(), None, false));
         }
         if self.is_rescanning {
-            active_tasks.push("Rescanning…".to_string());
+            active_tasks.push(("Rescanning…".to_string(), None, true));
         }
         if self.reloading_ffprobe_tab {
-            active_tasks.push("Reloading ffprobe…".to_string());
+            active_tasks.push(("Reloading ffprobe…".to_string(), None, false));
         }
         if self.ocr_downloading {
-            active_tasks.push("Downloading PP-OCRv6…".to_string());
+            active_tasks.push(("Downloading PP-OCRv6…".to_string(), None, false));
         }
         if self.loading_tab_id.is_some() {
-            active_tasks.push("Loading tab…".to_string());
+            active_tasks.push(("Loading tab…".to_string(), None, false));
         }
 
         div()
@@ -14218,6 +15143,7 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
+                    .min_w_0()
                     .child({
                         let loading_previews = self.poster_bg_loading_active || !self.poster_inflight_keys.is_empty();
                         let status_label = if power_active {
@@ -14233,6 +15159,7 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .gap(px(5.0))
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .w(px(6.0))
@@ -14254,31 +15181,87 @@ impl MediaShackApp {
                                     .child(status_label),
                             )
                     })
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
-                    .child(format!(
-                        "{} rows · {} tab(s)",
-                        format_thousands(cached_rows),
-                        cached_tabs
-                    ))
+                    .child(div().w(px(1.0)).h(px(12.0)).flex_shrink_0().bg(Palette::border()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(format!(
+                                "{} rows · {} tab(s)",
+                                format_thousands(cached_rows),
+                                cached_tabs
+                            )),
+                    )
                     .when(power_active, |el| {
                         el.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
+                                .flex_shrink_0()
                                 .text_color(Palette::warn())
                                 .child(lucide_icon(IconName::Sun, 11.5, Palette::warn()))
                                 .child("Keep Awake"),
                         )
                     })
-                    .children(active_tasks.into_iter().map(|lbl| {
+                    .children(active_tasks.into_iter().map(|(lbl, pct_opt, accent)| {
+                        let fg = if accent {
+                            Palette::accent_text()
+                        } else {
+                            Palette::text()
+                        };
                         div()
-                            .px(px(7.0))
-                            .py(px(1.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(8.0))
+                            .py(px(1.5))
                             .rounded_full()
-                            .bg(Palette::accent_soft())
-                            .text_color(Palette::accent_text())
-                            .child(lbl)
+                            .bg(if accent {
+                                Palette::accent_soft()
+                            } else {
+                                Palette::surface_elevated()
+                            })
+                            .border_1()
+                            .border_color(if accent {
+                                Palette::accent_border()
+                            } else {
+                                Palette::border()
+                            })
+                            .text_size(px(11.0))
+                            .text_color(fg)
+                            .child(lucide_icon(IconName::RefreshCw, 10.0, fg))
+                            .child(
+                                div()
+                                    .max_w(px(220.0))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(lbl),
+                            )
+                            .when_some(pct_opt, |d, pct| {
+                                let clamped = pct.clamp(0.0, 100.0);
+                                let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
+                                d.child(
+                                    div()
+                                        .w(px(44.0))
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .bg(Palette::canvas())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(ratio))
+                                                .rounded_full()
+                                                .bg(Palette::accent()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::muted())
+                                        .child(format!("{:.0}%", clamped)),
+                                )
+                            })
                     })),
             )
             .child(
@@ -14348,8 +15331,8 @@ impl MediaShackApp {
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .text_color(Palette::text())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = this.backend.recheck_tools();
-                                this.reload_meta_only(cx);
+                                this.tools_modal_open = true;
+                                cx.notify();
                             }))
                             .child(
                                 div()
@@ -14416,7 +15399,9 @@ impl MediaShackApp {
                             })
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = !this.settings_open;
+                                this.settings_tab_mounted = true;
+                                this.settings_open = true;
+                                this.library_view_active = false;
                                 cx.notify();
                             }))
                             .child(lucide_icon(
@@ -14572,6 +15557,7 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.settings_open = false;
+                                        this.settings_tab_mounted = false;
                                         cx.notify();
                                     }))
                                     .child(lucide_icon(IconName::X, 12.0, Palette::muted()))
@@ -17168,12 +18154,406 @@ impl Render for MediaShackApp {
                     }),
             )
             .children(self.render_phase1_modals(cx))
+            .when(self.tools_modal_open, |el| {
+                el.child(self.render_tools_modal(cx))
+            })
+            .when(self.preview_popup_open, |el| {
+                el.child(self.render_preview_popup_modal(cx))
+            })
             .when(self.preview_compare_open, |el| {
                 el.child(self.render_preview_compare_modal(cx))
             })
             .when(self.tasks_modal_open, |el| {
                 el.child(self.render_tasks_modal(cx))
             })
+    }
+}
+
+impl MediaShackApp {
+    fn render_tools_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tools = self.meta.as_ref().map(|s| s.tools.clone());
+        let tools_ok = tools.as_ref().map(|t| t.discovered).unwrap_or(false);
+        let caps = tools.as_ref().and_then(|t| t.capabilities.clone());
+        let err_msg = tools
+            .as_ref()
+            .and_then(|t| t.error.clone())
+            .unwrap_or_else(|| "Not found".to_string());
+        let repair_hint = tools
+            .as_ref()
+            .and_then(|t| t.repair_hint.clone())
+            .unwrap_or_default();
+
+        crate::ui::palette::modal_backdrop(
+            "tools-modal-backdrop",
+            cx.listener(|this, _, _, cx| {
+                this.tools_modal_open = false;
+                cx.notify();
+            }),
+            div()
+                .id("tools-modal-dialog")
+                .w(px(560.0))
+                .max_w(relative(0.92))
+                .max_h(px(620.0))
+                .flex()
+                .flex_col()
+                .rounded(px(12.0))
+                .bg(Palette::surface())
+                .border_1()
+                .border_color(Palette::border_strong())
+                .shadow_2xl()
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .border_b_1()
+                        .border_color(Palette::border())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(if tools_ok {
+                                            Palette::ok()
+                                        } else {
+                                            Palette::danger()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child("FFmpeg & ffprobe Tools"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-tools-modal-close")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Palette::hover_bg()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tools_modal_open = false;
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(IconName::X, 14.0, Palette::muted())),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("tools-modal-body")
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .p(px(16.0))
+                        .max_h(px(460.0))
+                        .when_some(caps.clone(), |el, c| {
+                            let encoders = if c.available_codecs.is_empty() {
+                                "None (Remux only)".to_string()
+                            } else {
+                                c.available_codecs
+                                    .iter()
+                                    .map(|codec| format!("{codec:?}").to_ascii_uppercase())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
+                            let cap_flags = [
+                                ("libx265", c.has_libx265),
+                                ("libsvtav1", c.has_libsvtav1),
+                                ("AAC", c.has_aac),
+                                ("Matroska", c.has_matroska),
+                                ("MP4", c.has_mp4),
+                                ("mov_text", c.has_mov_text),
+                            ];
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("ffmpeg"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .child(c.ffmpeg_path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::muted())
+                                            .child(c.ffmpeg_version.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("ffprobe"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .child(c.ffprobe_path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::muted())
+                                            .child(c.ffprobe_version.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .child("Available encoders:"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::accent_text())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(encoders),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(cap_flags.into_iter().map(|(label, ok)| {
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(if ok {
+                                                        Palette::ok()
+                                                    } else {
+                                                        Palette::border()
+                                                    })
+                                                    .bg(Palette::canvas())
+                                                    .text_size(px(11.0))
+                                                    .text_color(if ok {
+                                                        Palette::text()
+                                                    } else {
+                                                        Palette::muted()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w(px(5.0))
+                                                            .h(px(5.0))
+                                                            .rounded_full()
+                                                            .bg(if ok {
+                                                                Palette::ok()
+                                                            } else {
+                                                                Palette::muted()
+                                                            }),
+                                                    )
+                                                    .child(label)
+                                            })),
+                                    ),
+                            )
+                            .when(!c.smoke_tests.is_empty(), |el2| {
+                                el2.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child("Verification checks"),
+                                        )
+                                        .children(c.smoke_tests.iter().map(|st| {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .text_size(px(11.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .text_color(Palette::text())
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(if st.passed {
+                                                                    Palette::ok()
+                                                                } else {
+                                                                    Palette::danger()
+                                                                }),
+                                                        )
+                                                        .child(st.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(Palette::muted())
+                                                        .truncate()
+                                                        .child(st.details.clone()),
+                                                )
+                                        })),
+                                )
+                            })
+                        })
+                        .when(caps.is_none(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .p(px(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::danger_soft())
+                                    .border_1()
+                                    .border_color(Palette::danger())
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::danger())
+                                            .child(format!("Status: {err_msg}")),
+                                    )
+                                    .when(!repair_hint.is_empty(), |el2| {
+                                        el2.child(
+                                            div()
+                                                .text_color(Palette::text())
+                                                .child(repair_hint.clone()),
+                                        )
+                                    }),
+                            )
+                        })
+                        .overflow_y_scrollbar(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(Palette::border())
+                        .child(crate::ui::palette::modal_btn(
+                            "btn-tools-select-dir",
+                            "Select tools folder…",
+                            false,
+                            cx.listener(|_this, _, _, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions {
+                                    files: false,
+                                    directories: true,
+                                    multiple: false,
+                                    prompt: Some("Select FFmpeg Tools Folder".into()),
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    let Ok(Ok(Some(paths))) = rx.await else {
+                                        return;
+                                    };
+                                    let Some(p) = paths.first() else {
+                                        return;
+                                    };
+                                    let dir = p.to_string_lossy().to_string();
+                                    let _ = this.update(cx, |app, cx| {
+                                        match app.backend.locate_ffmpeg_tools(None, None, Some(&dir)) {
+                                            Ok(_) => app.reload_meta_only(cx),
+                                            Err(err) => app.set_error(err),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                        .child(crate::ui::palette::modal_btn(
+                            "btn-tools-recheck",
+                            "Recheck",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.backend.recheck_tools();
+                                this.reload_meta_only(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(crate::ui::palette::modal_btn(
+                            "btn-tools-done",
+                            "Done",
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.tools_modal_open = false;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
     }
 }
 
@@ -17289,7 +18669,7 @@ fn format_duration(secs: Option<f64>) -> String {
     }
 }
 
-fn format_bitrate(mbps: Option<f64>) -> String {
+pub(super) fn format_bitrate(mbps: Option<f64>) -> String {
     match mbps {
         Some(v) if v >= 10.0 => format!("{v:.1} Mbps"),
         Some(v) if v > 0.0 => format!("{v:.2} Mbps"),
@@ -17305,7 +18685,7 @@ fn format_compact_count(n: usize) -> String {
     }
 }
 
-fn format_thousands(n: usize) -> String {
+pub(super) fn format_thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().rev().enumerate() {
@@ -17633,6 +19013,55 @@ where
             Err((authoritative, err))
         }
     }
+}
+
+/// Collects unique `(source_path, duration_secs)` pairs not already cached in `poster_cache_paths`.
+fn collect_uncached_poster_candidates<'a>(
+    rows: impl IntoIterator<Item = &'a JobRowSummary>,
+    poster_cache_paths: &HashMap<String, std::path::PathBuf>,
+) -> Vec<(String, Option<f64>)> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for job in rows {
+        if job.source_path.is_empty()
+            || job.source_path.starts_with("mock://")
+            || poster_cache_paths.contains_key(&job.source_path)
+        {
+            continue;
+        }
+        if seen.insert(job.source_path.clone()) {
+            candidates.push((job.source_path.clone(), job.duration_secs));
+        }
+    }
+    candidates
+}
+
+/// Runs a small batch of poster extractions concurrently on bounded scoped worker threads.
+fn warm_poster_batch_parallel(
+    backend: &Backend,
+    batch: Vec<(String, Option<f64>)>,
+) -> Vec<(String, Option<std::path::PathBuf>)> {
+    if batch.len() <= 1 {
+        return batch
+            .into_iter()
+            .map(|(src, dur)| {
+                let p = backend.warm_poster_for_source(&src, dur);
+                (src, p)
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = batch
+            .into_iter()
+            .map(|(src, dur)| {
+                scope.spawn(move || {
+                    let p = backend.warm_poster_for_source(&src, dur);
+                    (src, p)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 /// Returns the earliest retry deadline among visible source paths that are not yet cached or in-flight.
