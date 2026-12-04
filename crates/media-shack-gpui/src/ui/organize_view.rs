@@ -12,6 +12,7 @@ use crate::models::{
 };
 use crate::organize::{FileOpPreviewResult, OperationHistoryRecord, RenameOptions};
 use crate::ui::palette::modal_btn;
+use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
@@ -60,6 +61,7 @@ pub struct OrganizeUiState {
     pub also_sha256: bool,
     pub include_perceptual: bool,
     pub similarity_pct: f64,
+    pub similarity_slider: Entity<MediaSlider>,
     pub busy_scan: bool,
     pub busy_ai: bool,
     pub active_ops: HashMap<OrganizeOpKind, OrganizeOpProgress>,
@@ -130,6 +132,13 @@ impl OrganizeUiState {
         let integrity_target_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("File path for integrity check or PAR2…")
         });
+        let similarity_slider = cx.new(|_| MediaSlider::new(50.0, 99.0, 1.0, 88.0));
+        cx.subscribe(&similarity_slider, |this, _, ev: &MediaSliderEvent, cx| {
+            let MediaSliderEvent::Change(val) = *ev;
+            this.organize_ui.similarity_pct = (val as f64).round().clamp(50.0, 99.0);
+            cx.notify();
+        })
+        .detach();
         Self {
             side_tab: OrganizeSideTab::Largest,
             sidebar_collapsed: false,
@@ -137,6 +146,7 @@ impl OrganizeUiState {
             also_sha256: false,
             include_perceptual: true,
             similarity_pct: 88.0,
+            similarity_slider,
             busy_scan: false,
             busy_ai: false,
             active_ops: HashMap::new(),
@@ -1830,6 +1840,7 @@ impl MediaShackApp {
                                             .child("Watermark Extraction & Tagging"),
                                     )
                                     .when_some(self.ocr_engine.as_ref(), |d, eng| {
+                                        let is_fallback = eng.active_engine == "heuristic_only";
                                         d.child(
                                             div()
                                                 .min_w_0()
@@ -1838,13 +1849,22 @@ impl MediaShackApp {
                                                 .px(px(6.0))
                                                 .py(px(1.5))
                                                 .rounded_full()
-                                                .bg(Palette::ok_soft())
+                                                .bg(if is_fallback {
+                                                    Palette::warn_soft()
+                                                } else {
+                                                    Palette::ok_soft()
+                                                })
                                                 .text_size(px(10.0))
-                                                .text_color(Palette::ok())
-                                                .child(eng.active_engine_label.clone()),
+                                                .text_color(if is_fallback {
+                                                    Palette::warn()
+                                                } else {
+                                                    Palette::ok()
+                                                })
+                                                .child(format!("OCR: {}", eng.active_engine_label)),
                                         )
                                     })
                                     .when_some(self.vision_engine.as_ref(), |d, eng| {
+                                        let is_neural = eng.active_engine == "rust_ai";
                                         d.child(
                                             div()
                                                 .min_w_0()
@@ -1853,10 +1873,21 @@ impl MediaShackApp {
                                                 .px(px(6.0))
                                                 .py(px(1.5))
                                                 .rounded_full()
-                                                .bg(Palette::accent_soft())
+                                                .bg(if is_neural {
+                                                    Palette::accent_soft()
+                                                } else {
+                                                    Palette::surface_elevated()
+                                                })
                                                 .text_size(px(10.0))
-                                                .text_color(Palette::accent_text())
-                                                .child(eng.active_engine_label.clone()),
+                                                .text_color(if is_neural {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .child(format!(
+                                                    "Tag Matching: {}",
+                                                    eng.active_engine_label
+                                                )),
                                         )
                                     }),
                             )
@@ -4422,7 +4453,7 @@ impl MediaShackApp {
                 let cache_db = cache.map(|c| c.cache_bytes_estimate).unwrap_or(0);
                 let qid_scan = qid.clone();
                 let qid_clear = qid.clone();
-                let sim_pct = org.similarity_pct.round().clamp(60.0, 99.0);
+                let sim_pct = org.similarity_pct.round().clamp(50.0, 99.0);
 
                 el = el
                     .child(
@@ -4464,7 +4495,7 @@ impl MediaShackApp {
                                     ))
                                     .child(org_toggle(
                                         "org-sb-perceptual",
-                                        "Perceptual match",
+                                        "Perceptual match (similario 3D-DCT)",
                                         org.include_perceptual,
                                         cx.listener(|this, _, _, cx| {
                                             this.organize_ui.include_perceptual =
@@ -4495,50 +4526,12 @@ impl MediaShackApp {
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            div()
-                                                                .id("org-sb-sim-dec")
-                                                                .px(px(6.0))
-                                                                .py(px(1.5))
-                                                                .rounded(px(5.0))
-                                                                .cursor_pointer()
-                                                                .bg(Palette::surface())
-                                                                .border_1()
-                                                                .border_color(Palette::border())
-                                                                .text_color(Palette::text())
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.organize_ui.similarity_pct =
-                                                                        (this.organize_ui.similarity_pct - 2.0)
-                                                                            .clamp(60.0, 99.0);
-                                                                    cx.notify();
-                                                                }))
-                                                                .child("−"),
-                                                        )
+                                                        .gap(px(6.0))
                                                         .child(
                                                             div()
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(Palette::text())
                                                                 .child(format!("≥{sim_pct:.0}%")),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id("org-sb-sim-inc")
-                                                                .px(px(6.0))
-                                                                .py(px(1.5))
-                                                                .rounded(px(5.0))
-                                                                .cursor_pointer()
-                                                                .bg(Palette::surface())
-                                                                .border_1()
-                                                                .border_color(Palette::border())
-                                                                .text_color(Palette::text())
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.organize_ui.similarity_pct =
-                                                                        (this.organize_ui.similarity_pct + 2.0)
-                                                                            .clamp(60.0, 99.0);
-                                                                    cx.notify();
-                                                                }))
-                                                                .child("+"),
                                                         )
                                                         .when((sim_pct - 88.0).abs() > 0.5, |r| {
                                                             r.child(
@@ -4551,6 +4544,9 @@ impl MediaShackApp {
                                                                     .text_color(Palette::accent_text())
                                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                                         this.organize_ui.similarity_pct = 88.0;
+                                                                        this.organize_ui.similarity_slider.update(cx, |s, cx| {
+                                                                            s.set_value(88.0, cx);
+                                                                        });
                                                                         cx.notify();
                                                                     }))
                                                                     .child("Reset"),
@@ -4558,13 +4554,14 @@ impl MediaShackApp {
                                                         }),
                                                 ),
                                         )
+                                        .child(org.similarity_slider.clone())
                                         .child(
                                             div()
                                                 .flex()
                                                 .justify_between()
                                                 .text_size(px(10.0))
                                                 .text_color(Palette::muted())
-                                                .child("60% (Broader)")
+                                                .child("50% (Broader)")
                                                 .child("Default 88%")
                                                 .child("99% (Strict)"),
                                         ),
