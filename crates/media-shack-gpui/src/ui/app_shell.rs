@@ -44,6 +44,40 @@ enum SearchMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextRuleAction {
+    Include,
+    Exclude,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextRuleTarget {
+    Any,
+    Path,
+    Name,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextRuleMode {
+    Text,
+    Regex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextIncludeMatch {
+    All,
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextFilterRule {
+    id: u64,
+    action: TextRuleAction,
+    target: TextRuleTarget,
+    mode: TextRuleMode,
+    value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodecFilter {
     All,
     H264,
@@ -159,11 +193,21 @@ pub struct MediaShackApp {
     last_filter_ms: f64,
     is_generating_stress: bool,
     is_rescanning: bool,
+    dismissed_paused_banner_tabs: HashSet<String>,
+    lineage_expanded_tabs: HashSet<String>,
     pub(super) sidebar_open: bool,
     pub(super) sidebar_tab: SidebarTab,
     search_mode: SearchMode,
     pub(super) search_query: String,
     pub(super) search_input: Entity<InputState>,
+    text_rules: Vec<TextFilterRule>,
+    text_include_match: TextIncludeMatch,
+    text_rule_seq: u64,
+    text_rule_draft_action: TextRuleAction,
+    text_rule_draft_target: TextRuleTarget,
+    text_rule_draft_mode: TextRuleMode,
+    text_rule_input: Entity<InputState>,
+    text_rule_errors: HashMap<u64, String>,
     filters_drawer_open: bool,
     pub(super) stats_view_active: bool,
     pub(super) queue_view_active: bool,
@@ -576,9 +620,19 @@ impl MediaShackApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Destination output path"));
         let batch_resolve_dest_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional target folder override"));
+        let text_rule_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Include path or text in video (Enter to add)…")
+        });
 
         let organize_ui = OrganizeUiState::new(window, cx);
         let library_ui = LibraryUiState::new(window, cx);
+
+        let sub_text_rule = cx.subscribe_in(&text_rule_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_text_filter_rule(window, cx);
+            }
+        });
 
         let sub_search = cx.subscribe(&search_input, |this, inp, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -668,11 +722,21 @@ impl MediaShackApp {
             last_filter_ms: 0.0,
             is_generating_stress: false,
             is_rescanning: false,
+            dismissed_paused_banner_tabs: HashSet::new(),
+            lineage_expanded_tabs: HashSet::new(),
             sidebar_open: true,
             sidebar_tab: SidebarTab::Setup,
             search_mode: SearchMode::Name,
             search_query: String::new(),
             search_input,
+            text_rules: Vec::new(),
+            text_include_match: TextIncludeMatch::All,
+            text_rule_seq: 1,
+            text_rule_draft_action: TextRuleAction::Include,
+            text_rule_draft_target: TextRuleTarget::Any,
+            text_rule_draft_mode: TextRuleMode::Text,
+            text_rule_input,
+            text_rule_errors: HashMap::new(),
             filters_drawer_open: false,
             stats_view_active: false,
             queue_view_active: false,
@@ -700,7 +764,7 @@ impl MediaShackApp {
             titlebar_alpha_slider,
             bg_alpha_slider,
             preview_seek_slider,
-            _slider_subs: vec![sub_crf, sub_tb, sub_bg, sub_seek, sub_search, sub_pal, sub_ren, sub_lib_search],
+            _slider_subs: vec![sub_crf, sub_tb, sub_bg, sub_seek, sub_search, sub_text_rule, sub_pal, sub_ren, sub_lib_search],
             codec_filter: CodecFilter::All,
             selected_codecs: HashSet::new(),
             status_filter: "all",
@@ -890,6 +954,47 @@ impl MediaShackApp {
                 if let Some(lt) = obj.get("dur_lt").and_then(|v| v.as_bool()) {
                     self.dur_lt = lt;
                 }
+                if let Some(m) = obj.get("text_include_match").and_then(|v| v.as_str()) {
+                    self.text_include_match = if m == "any" {
+                        TextIncludeMatch::Any
+                    } else {
+                        TextIncludeMatch::All
+                    };
+                }
+                if let Some(arr) = obj.get("text_rules").and_then(|v| v.as_array()) {
+                    self.text_rules.clear();
+                    for item in arr {
+                        let Some(val) = item.get("value").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let trimmed = val.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let action = match item.get("action").and_then(|v| v.as_str()) {
+                            Some("exclude") => TextRuleAction::Exclude,
+                            _ => TextRuleAction::Include,
+                        };
+                        let target = match item.get("target").and_then(|v| v.as_str()) {
+                            Some("path") => TextRuleTarget::Path,
+                            Some("name") => TextRuleTarget::Name,
+                            _ => TextRuleTarget::Any,
+                        };
+                        let mode = match item.get("mode").and_then(|v| v.as_str()) {
+                            Some("regex") => TextRuleMode::Regex,
+                            _ => TextRuleMode::Text,
+                        };
+                        let id = self.text_rule_seq;
+                        self.text_rule_seq = self.text_rule_seq.wrapping_add(1);
+                        self.text_rules.push(TextFilterRule {
+                            id,
+                            action,
+                            target,
+                            mode,
+                            value: trimmed.to_string(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -899,6 +1004,32 @@ impl MediaShackApp {
             SearchMode::Name => "name",
             SearchMode::Path => "path",
             SearchMode::Regex => "regex",
+        };
+        let rules_json: Vec<serde_json::Value> = self
+            .text_rules
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "action": match r.action {
+                        TextRuleAction::Include => "include",
+                        TextRuleAction::Exclude => "exclude",
+                    },
+                    "target": match r.target {
+                        TextRuleTarget::Any => "any",
+                        TextRuleTarget::Path => "path",
+                        TextRuleTarget::Name => "name",
+                    },
+                    "mode": match r.mode {
+                        TextRuleMode::Text => "text",
+                        TextRuleMode::Regex => "regex",
+                    },
+                    "value": r.value,
+                })
+            })
+            .collect();
+        let inc_match_str = match self.text_include_match {
+            TextIncludeMatch::All => "all",
+            TextIncludeMatch::Any => "any",
         };
         let _ = self.backend.save_ui_filters(
             "gpui",
@@ -912,8 +1043,69 @@ impl MediaShackApp {
                 "res_lt": self.res_lt,
                 "dur_secs": self.dur_secs,
                 "dur_lt": self.dur_lt,
+                "text_rules": rules_json,
+                "text_include_match": inc_match_str,
             }),
         );
+    }
+
+    fn text_rule_placeholder(&self) -> &'static str {
+        let exc = self.text_rule_draft_action == TextRuleAction::Exclude;
+        if self.text_rule_draft_mode == TextRuleMode::Regex {
+            if exc {
+                "Exclude regex pattern (e.g. sample|trailer)…"
+            } else {
+                "Include regex pattern (e.g. sample|trailer)…"
+            }
+        } else {
+            match (exc, self.text_rule_draft_target) {
+                (true, TextRuleTarget::Path) => "Exclude folder or path text (e.g. /Archive/)…",
+                (false, TextRuleTarget::Path) => "Include folder or path text (e.g. /Archive/)…",
+                (true, TextRuleTarget::Name) => "Exclude text in file name (e.g. 1080p, sample)…",
+                (false, TextRuleTarget::Name) => "Include text in file name (e.g. 1080p, sample)…",
+                (true, TextRuleTarget::Any) => "Exclude path or text in video (Enter to add)…",
+                (false, TextRuleTarget::Any) => "Include path or text in video (Enter to add)…",
+            }
+        }
+    }
+
+    fn sync_text_rule_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let ph = self.text_rule_placeholder();
+        self.text_rule_input.update(cx, |s, cx| {
+            s.set_placeholder(ph, window, cx);
+        });
+    }
+
+    fn add_text_filter_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.text_rule_input.read(cx).value().to_string();
+        let val = raw.trim().to_string();
+        if val.is_empty() {
+            return;
+        }
+        let val_lower = val.to_ascii_lowercase();
+        let dup = self.text_rules.iter().any(|r| {
+            r.action == self.text_rule_draft_action
+                && r.target == self.text_rule_draft_target
+                && r.mode == self.text_rule_draft_mode
+                && r.value.to_ascii_lowercase() == val_lower
+        });
+        if !dup {
+            let id = self.text_rule_seq;
+            self.text_rule_seq = self.text_rule_seq.wrapping_add(1);
+            self.text_rules.push(TextFilterRule {
+                id,
+                action: self.text_rule_draft_action,
+                target: self.text_rule_draft_target,
+                mode: self.text_rule_draft_mode,
+                value: val,
+            });
+        }
+        self.text_rule_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        self.persist_ui_filters();
+        self.rebuild_filtered_cache();
+        cx.notify();
     }
 
     pub(super) fn persist_selected_ids(&self) {
@@ -1496,55 +1688,41 @@ impl MediaShackApp {
         div()
             .relative()
             .child(
-                div()
-                    .id(SharedString::from(format!("{prefix}-metric-bar-btn")))
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .px(px(7.0))
-                    .py(px(4.0))
-                    .rounded(px(7.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if self.metric_bar_menu_open {
-                        Palette::accent_border()
+                toolbar_control_btn(
+                    SharedString::from(format!("{prefix}-metric-bar-btn")),
+                    self.metric_bar_menu_open,
+                )
+                .gap(px(3.0))
+                .px(px(8.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.metric_bar_menu_open = !this.metric_bar_menu_open;
+                    cx.notify();
+                }))
+                .child(lucide_icon(
+                    current_icon,
+                    13.0,
+                    if self.metric_bar_menu_open {
+                        Palette::accent_text()
                     } else {
-                        Palette::border()
-                    })
-                    .bg(if self.metric_bar_menu_open {
-                        Palette::accent_soft()
+                        Palette::text()
+                    },
+                ))
+                .child(lucide_icon(
+                    if self.metric_bar_menu_open {
+                        IconName::ChevronUp
                     } else {
-                        Palette::surface_elevated()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.metric_bar_menu_open = !this.metric_bar_menu_open;
-                        cx.notify();
-                    }))
-                    .child(lucide_icon(
-                        current_icon,
-                        13.0,
-                        if self.metric_bar_menu_open {
-                            Palette::accent_text()
-                        } else {
-                            Palette::text()
-                        },
-                    ))
-                    .child(lucide_icon(
-                        if self.metric_bar_menu_open {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        },
-                        10.5,
-                        Palette::muted(),
-                    )),
+                        IconName::ChevronDown
+                    },
+                    10.5,
+                    Palette::muted(),
+                )),
             )
             .when(self.metric_bar_menu_open, |el| {
                 el.child(
                     deferred(
                         div()
                             .absolute()
-                            .top(px(30.0))
+                            .top(px(CTRL_BAR_HEIGHT + 4.0))
                             .right_0()
                             .w(px(138.0))
                             .p(px(4.0))
@@ -2161,6 +2339,7 @@ impl MediaShackApp {
         self.cached_max_bitrate = 1.0;
         self.cached_max_duration = 1.0;
         self.selected_job_index = None;
+        self.text_rule_errors.clear();
 
         let Some(meta) = self.meta.as_ref() else {
             self.last_filter_ms = 0.0;
@@ -2187,6 +2366,25 @@ impl MediaShackApp {
 
         let active_mode = tab.tab_type;
         let sel_id = self.selected_job_id.as_deref();
+
+        let mut compiled_include_rules: Vec<(TextRuleTarget, crate::queue_ops::CompiledSearchPattern)> = Vec::new();
+        let mut compiled_exclude_rules: Vec<(TextRuleTarget, crate::queue_ops::CompiledSearchPattern)> = Vec::new();
+        for rule in &self.text_rules {
+            match crate::queue_ops::CompiledSearchPattern::compile(
+                &rule.value,
+                rule.mode == TextRuleMode::Regex,
+            ) {
+                Ok(pat) => match rule.action {
+                    TextRuleAction::Include => compiled_include_rules.push((rule.target, pat)),
+                    TextRuleAction::Exclude => compiled_exclude_rules.push((rule.target, pat)),
+                },
+                Err(err) => {
+                    self.text_rule_errors.insert(rule.id, err);
+                }
+            }
+        }
+        let has_text_rules = !compiled_include_rules.is_empty() || !compiled_exclude_rules.is_empty();
+        let include_any = self.text_include_match == TextIncludeMatch::Any;
         let mut indices = Vec::with_capacity(rows.len());
         let mut ready_count = 0usize;
         let mut modern_count = 0usize;
@@ -2365,6 +2563,41 @@ impl MediaShackApp {
                     self.search_mode == SearchMode::Regex,
                 ) {
                     continue;
+                }
+            }
+            if active_mode != TabType::Explore && has_text_rules {
+                let matches_rule = |target: TextRuleTarget, pat: &crate::queue_ops::CompiledSearchPattern| -> bool {
+                    match target {
+                        TextRuleTarget::Name => pat.is_match(j.filename_ref()),
+                        TextRuleTarget::Path => {
+                            pat.is_match(&j.source_path) || pat.is_match(&j.source_rel_path)
+                        }
+                        TextRuleTarget::Any => {
+                            pat.is_match(&j.source_path)
+                                || pat.is_match(&j.source_rel_path)
+                                || pat.is_match(j.filename_ref())
+                        }
+                    }
+                };
+                if compiled_exclude_rules
+                    .iter()
+                    .any(|(target, pat)| matches_rule(*target, pat))
+                {
+                    continue;
+                }
+                if !compiled_include_rules.is_empty() {
+                    let inc_ok = if include_any {
+                        compiled_include_rules
+                            .iter()
+                            .any(|(target, pat)| matches_rule(*target, pat))
+                    } else {
+                        compiled_include_rules
+                            .iter()
+                            .all(|(target, pat)| matches_rule(*target, pat))
+                    };
+                    if !inc_ok {
+                        continue;
+                    }
                 }
             }
             total_bytes = total_bytes.saturating_add(j.input_bytes);
@@ -2707,12 +2940,15 @@ impl MediaShackApp {
         self.dur_secs = 0;
         self.dur_lt = false;
         self.dur_input_text.clear();
+        self.text_rules.clear();
+        self.text_rule_errors.clear();
+        self.text_include_match = TextIncludeMatch::All;
         self.active_filter_input = None;
         self.persist_ui_filters();
     }
 
     fn active_filter_count(&self) -> usize {
-        let mut n = 0;
+        let mut n = self.text_rules.len();
         if self.codec_filter != CodecFilter::All || !self.selected_codecs.is_empty() {
             n += 1;
         }
@@ -3535,12 +3771,24 @@ impl MediaShackApp {
     fn render_lineage_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab();
         let qid_for_rescan = active_tab.map(|t| t.id.clone()).unwrap_or_default();
+        let qid_for_expand = qid_for_rescan.clone();
+        let qid_for_pill = qid_for_rescan.clone();
         let meta_info = self
             .meta
             .as_ref()
             .and_then(|s| active_tab.and_then(|t| s.tab_meta.get(&t.id)));
+        let sources: Vec<crate::models::TabSourceSummary> = self
+            .meta
+            .as_ref()
+            .and_then(|s| active_tab.and_then(|t| s.tab_job_summaries.get(&t.id)))
+            .map(|sum| sum.sources.clone())
+            .unwrap_or_default();
+        let is_expanded = !qid_for_rescan.is_empty()
+            && self.lineage_expanded_tabs.contains(&qid_for_rescan);
+        let source_count = sources.len();
         let source_label = meta_info
             .and_then(|m| m.resource_source.clone())
+            .or_else(|| sources.first().map(|s| s.path.clone()))
             .unwrap_or_else(|| "No folder attached".to_string());
         let forwarded_from = meta_info.and_then(|m| m.forwarded_from.clone());
         let count_summary = if self.loading_tab_id.is_some() {
@@ -3556,52 +3804,128 @@ impl MediaShackApp {
 
         div()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .px(px(10.0))
-            .py(px(5.0))
+            .flex_col()
             .rounded(px(8.0))
             .bg(Palette::surface())
             .border_1()
             .border_color(Palette::border())
             .text_xs()
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .flex_1()
-                    .min_w_0()
-                    .child(lucide_icon(IconName::FolderOpen, 13.0, Palette::muted()))
-                    .when_some(forwarded_from, |el, from| {
-                        el.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(5.0))
-                                .bg(Palette::accent_soft())
-                                .text_color(Palette::accent_text())
-                                .child(format!("← Forwarded from {from}")),
-                        )
-                    })
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
                     .child(
                         div()
-                            .text_color(Palette::muted())
-                            .truncate()
-                            .child(source_label),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .flex_shrink_0()
-                    .child(div().text_color(Palette::muted()).child(count_summary))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w_0()
+                            .when(source_count > 0, |el| {
+                                let qid_btn = qid_for_expand.clone();
+                                el.child(
+                                    div()
+                                        .id("btn-lineage-expand")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.lineage_expanded_tabs.remove(&qid_btn) {
+                                                this.lineage_expanded_tabs.insert(qid_btn.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(
+                                            if is_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
+                                            12.0,
+                                            Palette::muted(),
+                                        )),
+                                )
+                            })
+                            .when(!is_expanded, |el| {
+                                el.child(lucide_icon(IconName::FolderOpen, 13.0, Palette::muted()))
+                                    .when_some(forwarded_from.clone(), |el2, from| {
+                                        el2.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(5.0))
+                                                .bg(Palette::accent_soft())
+                                                .text_color(Palette::accent_text())
+                                                .child(format!("← Forwarded from {from}")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(Palette::muted())
+                                            .truncate()
+                                            .child(source_label),
+                                    )
+                            })
+                            .when(is_expanded, |el| {
+                                el.when_some(forwarded_from.clone(), |el2, from| {
+                                    el2.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(Palette::accent_soft())
+                                            .text_color(Palette::accent_text())
+                                            .child(format!("← Forwarded from {from}")),
+                                    )
+                                })
+                            })
+                            .when(source_count > 1 || is_expanded, |el| {
+                                let qid_p = qid_for_pill.clone();
+                                el.child(
+                                    div()
+                                        .id("btn-lineage-count-pill")
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .text_color(Palette::text())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.lineage_expanded_tabs.remove(&qid_p) {
+                                                this.lineage_expanded_tabs.insert(qid_p.clone());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "{source_count} {}",
+                                            if source_count == 1 { "source" } else { "sources" }
+                                        )),
+                                )
+                            }),
+                    )
                     .child(
                         div()
-                            .id("btn-delta-rescan")
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .flex_shrink_0()
+                            .child(div().text_color(Palette::muted()).child(count_summary))
+                            .child(
+                                div()
+                                    .id("btn-delta-rescan")
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -3687,11 +4011,76 @@ impl MediaShackApp {
                             ))
                             .child(if self.is_rescanning {
                                 "Rescanning…"
+                            } else if source_count > 1 {
+                                "Rescan All"
                             } else {
                                 "Rescan"
                             }),
                     ),
+                ),
             )
+            .when(is_expanded && !sources.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("lineage-sources-drawer")
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .border_t_1()
+                        .border_color(Palette::border())
+                        .children(sources.iter().enumerate().map(|(idx, src)| {
+                            let is_folder = src.kind == "folder";
+                            div()
+                                .id(SharedString::from(format!("lineage-src-{idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(Palette::hover_bg()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(lucide_icon(
+                                            if is_folder {
+                                                IconName::FolderOpen
+                                            } else {
+                                                IconName::Film
+                                            },
+                                            12.0,
+                                            Palette::muted(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(src.path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(Palette::muted())
+                                        .child(format!(
+                                            "{} {} · {}",
+                                            format_thousands(src.count),
+                                            if src.count == 1 { "item" } else { "items" },
+                                            format_bytes(src.bytes)
+                                        )),
+                                )
+                        })),
+                )
+            })
     }
 
     fn render_transcode_controls_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3725,11 +4114,11 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .h(px(28.0))
-                                    .pl(px(8.0))
+                                    .h(px(CTRL_BAR_HEIGHT))
+                                    .pl(px(9.0))
                                     .pr(px(3.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::canvas())
+                                    .rounded(px(CTRL_BAR_RADIUS))
+                                    .bg(Palette::surface())
                                     .border_1()
                                     .border_color(Palette::border())
                                     .child(lucide_icon(IconName::Search, 12.5, Palette::muted()))
@@ -3762,9 +4151,9 @@ impl MediaShackApp {
                                                     .id(SharedString::from(format!("sm-{lbl}")))
                                                     .flex()
                                                     .items_center()
-                                                    .h(px(20.0))
+                                                    .h(px(CTRL_BAR_INNER_HEIGHT))
                                                     .px(px(6.0))
-                                                    .rounded(px(4.0))
+                                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
                                                     .cursor_pointer()
                                                     .text_xs()
                                                     .bg(if on {
@@ -3788,32 +4177,12 @@ impl MediaShackApp {
                                     ),
                             )
                             .child(
-                                div()
-                                    .id("btn-more-filters")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .cursor_pointer()
-                                    .bg(if self.filters_drawer_open || active_filters > 0 {
-                                        Palette::accent_soft()
-                                    } else {
-                                        Palette::surface_elevated()
-                                    })
-                                    .border_1()
-                                    .border_color(if self.filters_drawer_open || active_filters > 0 {
-                                        Palette::accent_border()
-                                    } else {
-                                        Palette::border()
-                                    })
-                                    .text_xs()
-                                    .text_color(if self.filters_drawer_open || active_filters > 0 {
-                                        Palette::accent_text()
-                                    } else {
-                                        Palette::text()
-                                    })
+                                toolbar_control_btn(
+                                    "btn-more-filters",
+                                    self.filters_drawer_open || active_filters > 0,
+                                )
+                                .gap(px(5.0))
+                                .px(px(9.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.filters_drawer_open = !this.filters_drawer_open;
                                         cx.notify();
@@ -3980,7 +4349,58 @@ impl MediaShackApp {
                                         .child(lbl)
                                         .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
                                 )
-                            }),
+                            })
+                            .children(self.text_rules.iter().map(|rule| {
+                                let rid = rule.id;
+                                let is_exc = rule.action == TextRuleAction::Exclude;
+                                let has_err = self.text_rule_errors.contains_key(&rid);
+                                let scope_lbl = match rule.target {
+                                    TextRuleTarget::Path => "Path",
+                                    TextRuleTarget::Name => "Name",
+                                    TextRuleTarget::Any => "Text",
+                                };
+                                let prefix = if is_exc { "Exclude" } else { "Include" };
+                                let val_txt = if rule.mode == TextRuleMode::Regex {
+                                    format!("/{}/", rule.value)
+                                } else {
+                                    format!("\"{}\"", rule.value)
+                                };
+                                let chip_lbl = if has_err {
+                                    format!("{prefix} {scope_lbl}: {val_txt} (invalid regex)")
+                                } else {
+                                    format!("{prefix} {scope_lbl}: {val_txt}")
+                                };
+                                let fg = if has_err || is_exc {
+                                    Palette::danger()
+                                } else {
+                                    Palette::accent_text()
+                                };
+                                let bg = if has_err || is_exc {
+                                    Palette::danger_soft()
+                                } else {
+                                    Palette::accent_soft()
+                                };
+                                div()
+                                    .id(SharedString::from(format!("chip-clr-tr-{rid}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(bg)
+                                    .text_xs()
+                                    .text_color(fg)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.text_rules.retain(|r| r.id != rid);
+                                        this.persist_ui_filters();
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }))
+                                    .child(chip_lbl)
+                                    .child(lucide_icon(IconName::X, 10.5, fg))
+                            })),
                     )
                     .child(
                         div()
@@ -3988,24 +4408,16 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .p(px(2.0))
-                                    .rounded(px(8.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
+                                toolbar_seg_group()
                                     .child(
                                         div()
                                             .id("enc-view-list")
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .h(px(CTRL_BAR_INNER_HEIGHT))
                                             .px(px(7.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
+                                            .rounded(px(CTRL_BAR_INNER_RADIUS))
                                             .cursor_pointer()
                                             .bg(if self.view_display_mode == ViewDisplayMode::List {
                                                 Palette::seg_active()
@@ -4036,9 +4448,9 @@ impl MediaShackApp {
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .h(px(CTRL_BAR_INNER_HEIGHT))
                                             .px(px(7.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
+                                            .rounded(px(CTRL_BAR_INNER_RADIUS))
                                             .cursor_pointer()
                                             .bg(if self.view_display_mode == ViewDisplayMode::Gallery {
                                                 Palette::seg_active()
@@ -4066,26 +4478,8 @@ impl MediaShackApp {
                             )
                             .when(self.view_display_mode == ViewDisplayMode::List, |el| {
                                 el.child(
-                                    div()
-                                        .id("enc-toggle-preview")
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .px(px(7.0))
-                                        .py(px(4.5))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(if self.show_preview_col {
-                                            Palette::accent_border()
-                                        } else {
-                                            Palette::border()
-                                        })
-                                        .bg(if self.show_preview_col {
-                                            Palette::accent_soft()
-                                        } else {
-                                            Palette::surface_elevated()
-                                        })
+                                    toolbar_control_btn("enc-toggle-preview", self.show_preview_col)
+                                        .w(px(CTRL_BAR_HEIGHT))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_preview_col = !this.show_preview_col;
                                             if this.show_preview_col {
@@ -4120,32 +4514,9 @@ impl MediaShackApp {
                                 )
                             })
                             .child(
-                                div()
-                                    .id("btn-enc-actions-menu")
-                                    .flex()
-                                    .items_center()
+                                toolbar_control_btn("btn-enc-actions-menu", self.enc_actions_menu_open)
                                     .gap(px(4.0))
                                     .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .cursor_pointer()
-                                    .bg(if self.enc_actions_menu_open {
-                                        Palette::accent_soft()
-                                    } else {
-                                        Palette::surface_elevated()
-                                    })
-                                    .border_1()
-                                    .border_color(if self.enc_actions_menu_open {
-                                        Palette::accent_border()
-                                    } else {
-                                        Palette::border()
-                                    })
-                                    .text_xs()
-                                    .text_color(if self.enc_actions_menu_open {
-                                        Palette::accent_text()
-                                    } else {
-                                        Palette::text()
-                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.enc_actions_menu_open = !this.enc_actions_menu_open;
                                         cx.notify();
@@ -4743,6 +5114,373 @@ impl MediaShackApp {
                             .child("HEVC / AV1 Only"),
                     ),
             )
+            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+            // Path & Text Rules (ported from Tauri)
+            .child({
+                let include_count = self
+                    .text_rules
+                    .iter()
+                    .filter(|r| r.action == TextRuleAction::Include)
+                    .count();
+                let draft_is_exc = self.text_rule_draft_action == TextRuleAction::Exclude;
+                let draft_is_regex = self.text_rule_draft_mode == TextRuleMode::Regex;
+                let target_lbl = match self.text_rule_draft_target {
+                    TextRuleTarget::Any => "Path & Name",
+                    TextRuleTarget::Path => "Path",
+                    TextRuleTarget::Name => "File Name",
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(lucide_icon(IconName::FolderOpen, 12.5, Palette::muted()))
+                                    .child("Path & Text Rules"),
+                            )
+                            .child(if include_count > 1 {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child("Include match:")
+                                    .child(
+                                        div()
+                                            .id("fr-inc-match-all")
+                                            .cursor_pointer()
+                                            .text_color(if self.text_include_match == TextIncludeMatch::All {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .font_weight(if self.text_include_match == TextIncludeMatch::All {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.text_include_match = TextIncludeMatch::All;
+                                                this.persist_ui_filters();
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("All"),
+                                    )
+                                    .child("·")
+                                    .child(
+                                        div()
+                                            .id("fr-inc-match-any")
+                                            .cursor_pointer()
+                                            .text_color(if self.text_include_match == TextIncludeMatch::Any {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .font_weight(if self.text_include_match == TextIncludeMatch::Any {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.text_include_match = TextIncludeMatch::Any;
+                                                this.persist_ui_filters();
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child("Any"),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child("Stack multiple include & exclude rules")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border_strong())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("fr-rule-action")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_w(px(82.0))
+                                            .h_full()
+                                            .px(px(10.0))
+                                            .cursor_pointer()
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .bg(if draft_is_exc {
+                                                Palette::danger_soft()
+                                            } else {
+                                                Palette::ok_soft()
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if draft_is_exc {
+                                                Palette::danger()
+                                            } else {
+                                                Palette::ok()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.text_rule_draft_action = match this.text_rule_draft_action {
+                                                    TextRuleAction::Include => TextRuleAction::Exclude,
+                                                    TextRuleAction::Exclude => TextRuleAction::Include,
+                                                };
+                                                this.sync_text_rule_placeholder(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(if draft_is_exc { "− Exclude" } else { "+ Include" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-rule-target")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .h_full()
+                                            .px(px(10.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_r_1()
+                                            .border_color(Palette::border())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.text_rule_draft_target = match this.text_rule_draft_target {
+                                                    TextRuleTarget::Any => TextRuleTarget::Path,
+                                                    TextRuleTarget::Path => TextRuleTarget::Name,
+                                                    TextRuleTarget::Name => TextRuleTarget::Any,
+                                                };
+                                                this.sync_text_rule_placeholder(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(target_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Input::new(&self.text_rule_input)
+                                                    .with_size(ComponentSize::XSmall)
+                                                    .appearance(false)
+                                                    .h_full()
+                                                    .w_full()
+                                                    .px(px(8.0))
+                                                    .py_0()
+                                                    .bg(rgba(0x00000000))
+                                                    .border_0(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fr-rule-regex")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_w(px(34.0))
+                                            .h_full()
+                                            .px(px(8.0))
+                                            .cursor_pointer()
+                                            .border_l_1()
+                                            .border_color(Palette::border())
+                                            .bg(if draft_is_regex {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if draft_is_regex {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.text_rule_draft_mode = match this.text_rule_draft_mode {
+                                                    TextRuleMode::Text => TextRuleMode::Regex,
+                                                    TextRuleMode::Regex => TextRuleMode::Text,
+                                                };
+                                                this.sync_text_rule_placeholder(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(".*"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("fr-rule-add")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border_strong())
+                                    .hover(|s| s.bg(Palette::seg_active()))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_text_filter_rule(window, cx);
+                                    }))
+                                    .child("Add Rule"),
+                            ),
+                    )
+                    .when(!self.text_rules.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(self.text_rules.iter().map(|rule| {
+                                    let rid = rule.id;
+                                    let is_exc = rule.action == TextRuleAction::Exclude;
+                                    let has_err = self.text_rule_errors.contains_key(&rid);
+                                    let scope_txt = match rule.target {
+                                        TextRuleTarget::Path => "Path",
+                                        TextRuleTarget::Name => "Name",
+                                        TextRuleTarget::Any => "Path & Name",
+                                    };
+                                    let val_txt = if rule.mode == TextRuleMode::Regex {
+                                        format!("/{}/", rule.value)
+                                    } else {
+                                        format!("\"{}\"", rule.value)
+                                    };
+                                    let val_disp = if has_err {
+                                        format!("{val_txt} (invalid)")
+                                    } else {
+                                        val_txt
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("fr-rule-pill-{rid}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .pl(px(4.0))
+                                        .pr(px(6.0))
+                                        .py(px(3.0))
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(if has_err || is_exc {
+                                            Palette::danger()
+                                        } else {
+                                            Palette::ok()
+                                        })
+                                        .bg(if is_exc {
+                                            Palette::danger_soft()
+                                        } else {
+                                            Palette::ok_soft()
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("fr-rule-flip-{rid}")))
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(if is_exc {
+                                                    Palette::danger_soft()
+                                                } else {
+                                                    Palette::ok_soft()
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_exc {
+                                                    Palette::danger()
+                                                } else {
+                                                    Palette::ok()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(r) = this.text_rules.iter_mut().find(|r| r.id == rid) {
+                                                        r.action = match r.action {
+                                                            TextRuleAction::Include => TextRuleAction::Exclude,
+                                                            TextRuleAction::Exclude => TextRuleAction::Include,
+                                                        };
+                                                        this.persist_ui_filters();
+                                                        this.rebuild_filtered_cache();
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(if is_exc { "− Exclude" } else { "+ Include" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .child(scope_txt),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::text())
+                                                .max_w(px(240.0))
+                                                .truncate()
+                                                .child(val_disp),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("fr-rule-del-{rid}")))
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.text_rules.retain(|r| r.id != rid);
+                                                    this.persist_ui_filters();
+                                                    this.rebuild_filtered_cache();
+                                                    cx.notify();
+                                                }))
+                                                .child(lucide_icon(IconName::X, 10.5, Palette::muted())),
+                                        )
+                                })),
+                        )
+                    })
+            })
             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
             // Encodings in Queue + Job Status
             .child(
@@ -5617,24 +6355,16 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
+                        toolbar_seg_group()
                             .child(
                                 div()
                                     .id("exp-view-list")
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .h(px(CTRL_BAR_INNER_HEIGHT))
                                     .px(px(7.0))
-                                    .py(px(3.5))
-                                    .rounded(px(6.0))
+                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
                                     .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List {
                                         Palette::seg_active()
@@ -5666,9 +6396,9 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .h(px(CTRL_BAR_INNER_HEIGHT))
                                     .px(px(7.0))
-                                    .py(px(3.5))
-                                    .rounded(px(6.0))
+                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
                                     .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery {
                                         Palette::seg_active()
@@ -5699,10 +6429,10 @@ impl MediaShackApp {
                                     .id("exp-view-stats")
                                     .flex()
                                     .items_center()
+                                    .h(px(CTRL_BAR_INNER_HEIGHT))
                                     .gap(px(4.0))
                                     .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(if self.stats_view_active {
@@ -5741,26 +6471,8 @@ impl MediaShackApp {
                     )
                     .when(!self.stats_view_active && self.view_display_mode == ViewDisplayMode::List, |el| {
                         el.child(
-                            div()
-                                .id("exp-toggle-preview")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .px(px(7.0))
-                                .py(px(4.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if self.show_preview_col {
-                                    Palette::accent_border()
-                                } else {
-                                    Palette::border()
-                                })
-                                .bg(if self.show_preview_col {
-                                    Palette::accent_soft()
-                                } else {
-                                    Palette::surface_elevated()
-                                })
+                            toolbar_control_btn("exp-toggle-preview", self.show_preview_col)
+                                .w(px(CTRL_BAR_HEIGHT))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_preview_col = !this.show_preview_col;
                                     if this.show_preview_col {
@@ -7607,41 +8319,68 @@ impl MediaShackApp {
 
         if self.has_paused_waiting_jobs() {
             if let Some(tab) = active_tab {
-                let qid_resume = tab.id.clone();
-                let reason = tab
-                    .waiting_reason
-                    .clone()
-                    .unwrap_or_else(|| "Queue is paused with waiting jobs ready to resume.".to_string());
-                container = container.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .rounded(px(9.0))
-                        .bg(Palette::warn_soft())
-                        .border_1()
-                        .border_color(Palette::warn())
-                        .text_xs()
-                        .child(div().text_color(Palette::warn()).child(reason))
-                        .child(
-                            div()
-                                .id("bn-resume-queue")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .bg(Palette::accent())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::accent_fg())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run_start_queue_with_consent(&qid_resume, None, cx);
-                                }))
-                                .child("Resume Queue"),
-                        ),
-                );
+                if !self.dismissed_paused_banner_tabs.contains(&tab.id) {
+                    let qid_resume = tab.id.clone();
+                    let qid_dismiss = tab.id.clone();
+                    let reason = tab
+                        .waiting_reason
+                        .clone()
+                        .unwrap_or_else(|| "Queue is paused with waiting jobs ready to resume.".to_string());
+                    container = container.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(Palette::warn_soft())
+                            .border_1()
+                            .border_color(Palette::warn())
+                            .text_xs()
+                            .child(div().flex_1().min_w_0().truncate().text_color(Palette::warn()).child(reason))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("bn-resume-queue")
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::accent())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_fg())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_start_queue_with_consent(&qid_resume, None, cx);
+                                            }))
+                                            .child("Resume Queue"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bn-dismiss-paused")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismissed_paused_banner_tabs.insert(qid_dismiss.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(IconName::X, 12.0, Palette::warn())),
+                                    ),
+                            ),
+                    );
+                }
             }
         }
 
@@ -16407,6 +17146,52 @@ impl Render for MediaShackApp {
                 el.child(self.render_tasks_modal(cx))
             })
     }
+}
+
+const CTRL_BAR_HEIGHT: f32 = 30.0;
+const CTRL_BAR_RADIUS: f32 = 8.0;
+const CTRL_BAR_INNER_HEIGHT: f32 = 24.0;
+const CTRL_BAR_INNER_RADIUS: f32 = 6.0;
+
+fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(CTRL_BAR_HEIGHT))
+        .rounded(px(CTRL_BAR_RADIUS))
+        .cursor_pointer()
+        .border_1()
+        .border_color(if active {
+            Palette::accent_border()
+        } else {
+            Palette::border()
+        })
+        .bg(if active {
+            Palette::accent_soft()
+        } else {
+            Palette::surface_elevated()
+        })
+        .text_xs()
+        .text_color(if active {
+            Palette::accent_text()
+        } else {
+            Palette::text()
+        })
+}
+
+fn toolbar_seg_group() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(CTRL_BAR_HEIGHT))
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(CTRL_BAR_RADIUS))
+        .bg(Palette::seg_track())
+        .border_1()
+        .border_color(Palette::border())
 }
 
 pub(super) fn lucide_icon(name: IconName, sz: f32, color: Rgba) -> Icon {
