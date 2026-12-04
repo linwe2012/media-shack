@@ -1,5 +1,6 @@
 use super::app_shell::{
-    format_bitrate, format_bytes_pub, format_thousands, lucide_icon, MediaShackApp, SidebarTab,
+    format_bitrate, format_bytes_pub, format_thousands, lucide_icon, render_toggle_pill,
+    MediaShackApp, SidebarTab,
 };
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
@@ -96,6 +97,10 @@ pub struct OrganizeUiState {
     pub face_label_input: Entity<InputState>,
     pub move_tag_input: Entity<InputState>,
     pub move_dest_input: Entity<InputState>,
+    pub vision_downloading: bool,
+    pub vision_download_error: Option<String>,
+    pub face_downloading: bool,
+    pub face_download_error: Option<String>,
 }
 
 impl OrganizeUiState {
@@ -168,6 +173,10 @@ impl OrganizeUiState {
             face_label_input,
             move_tag_input,
             move_dest_input,
+            vision_downloading: false,
+            vision_download_error: None,
+            face_downloading: false,
+            face_download_error: None,
         }
     }
 }
@@ -468,31 +477,31 @@ impl MediaShackApp {
         let tab_items: Vec<(OrganizeSideTab, &str, IconName, Option<(String, StatusTone)>)> = vec![
             (
                 OrganizeSideTab::Largest,
-                "Largest Files",
+                "Largest",
                 IconName::HardDrive,
                 Some((format_thousands(total_count), StatusTone::Idle)),
             ),
             (
                 OrganizeSideTab::Duplicates,
-                "Duplicates & Similar",
+                "Duplicates",
                 IconName::Copy,
                 Some(dedupe_status),
             ),
             (
                 OrganizeSideTab::Watermarks,
-                "Watermarks & Tags",
+                "Watermarks",
                 IconName::Tag,
                 Some(ocr_status),
             ),
             (
                 OrganizeSideTab::Faces,
-                "People & Faces",
+                "People",
                 IconName::Users,
                 Some(face_status),
             ),
             (
                 OrganizeSideTab::Folder,
-                "Sort to Folder",
+                "Sort Folder",
                 IconName::FolderOpen,
                 Some(folder_status),
             ),
@@ -500,32 +509,32 @@ impl MediaShackApp {
 
         let mut tool_items: Vec<(OrganizeSideTab, &str, IconName, Option<(String, StatusTone)>)> =
             vec![
-                (OrganizeSideTab::Library, "Catalog Library", IconName::Database, None),
+                (OrganizeSideTab::Library, "Library", IconName::Database, None),
                 (
                     OrganizeSideTab::CatalogDups,
-                    "Catalog Duplicates",
+                    "Duplicates",
                     IconName::Layers,
                     Some(cat_dup_status),
                 ),
-                (OrganizeSideTab::Batch, "Batch Rename & AI", IconName::Pencil, None),
+                (OrganizeSideTab::Batch, "Batch Rename", IconName::Pencil, None),
             ];
         if self.ui_settings.faces_enabled {
             tool_items.push((
                 OrganizeSideTab::CatalogPeople,
-                "Catalog People",
+                "People",
                 IconName::Users,
                 None,
             ));
         }
         tool_items.push((
             OrganizeSideTab::Integrity,
-            "Integrity & PAR2",
+            "Integrity",
             IconName::ShieldCheck,
             None,
         ));
         tool_items.push((
             OrganizeSideTab::Tasks,
-            "Tasks & Budgets",
+            "Tasks",
             IconName::ListTodo,
             Some(tasks_status),
         ));
@@ -811,9 +820,6 @@ impl MediaShackApp {
             .and_then(|&i| rows.get(i))
             .map(|r| r.input_bytes.max(1))
             .unwrap_or(1);
-        let total_bytes: u64 = rows.iter().map(|r| r.input_bytes).sum();
-        let total_files = rows.len();
-
         let sel_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
         let sel_bytes: u64 = rows
             .iter()
@@ -823,7 +829,6 @@ impl MediaShackApp {
 
         let qid_trash = qid.to_string();
         let sel_for_trash = sel_ids.clone();
-        let rows_for_fwd = rows.clone();
         let sorted_arc = Arc::new(sorted_indices);
         let job_tags_arc: Arc<HashMap<String, Vec<String>>> = Arc::new(
             ov.map(|o| o.job_tags.clone()).unwrap_or_default(),
@@ -835,96 +840,82 @@ impl MediaShackApp {
             .flex_col()
             .size_full()
             .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .p(px(12.0))
-                    .rounded(px(10.0))
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text())
-                                    .child(format!(
-                                        "Largest Files in Collection · {} Total",
-                                        format_bytes_pub(total_bytes)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child(format!(
-                                        "Sorted largest first across {} items. Click any file to preview, check items to Trash, or forward videos to Transcode.",
-                                        format_thousands(total_files)
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .when(!sel_ids.is_empty(), |d| {
-                                d.child(modal_btn(
-                                    "org-largest-trash-sel",
-                                    format!(
-                                        "Review Trash ({} · {})",
-                                        sel_ids.len(),
-                                        format_bytes_pub(sel_bytes)
-                                    ),
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        match this.backend.preview_tab_trash(
-                                            Some(&qid_trash),
-                                            &sel_for_trash,
-                                            RemovalReason::QueueSpecificItems,
-                                        ) {
-                                            Ok(plan) => {
-                                                this.set_status(format!(
-                                                    "Trash plan ready: {} eligible ({}), {} blocked.",
-                                                    plan.eligible_count,
-                                                    format_bytes_pub(plan.total_bytes),
-                                                    plan.blocked_count
-                                                ));
-                                                this.organize_ui.trash_preview = Some(plan);
-                                            }
-                                            Err(e) => this.set_error(e),
-                                        }
+            .when(!sel_ids.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::accent_border())
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(format!(
+                                    "{} selected · {}",
+                                    format_thousands(sel_ids.len()),
+                                    format_bytes_pub(sel_bytes)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(modal_btn(
+                                    "org-largest-fwd-sel",
+                                    "Forward Selected to Transcode",
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.persist_selected_ids();
+                                        this.forward_menu_open = true;
                                         cx.notify();
                                     }),
                                 ))
-                            })
-                            .child(modal_btn(
-                                "org-largest-fwd",
-                                "Forward Videos → Transcode",
-                                true,
-                                cx.listener(move |this, _, _, cx| {
-                                    for r in rows_for_fwd.iter() {
-                                        if !is_image_path(&r.source_path) {
-                                            this.selected_ids.insert(r.id.clone());
-                                        }
-                                    }
-                                    this.persist_selected_ids();
-                                    this.forward_menu_open = true;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
+                                .child(
+                                    div()
+                                        .id("org-largest-del-sel")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::danger_soft())
+                                        .border_1()
+                                        .border_color(Palette::danger())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::danger())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match this.backend.preview_tab_trash(
+                                                Some(&qid_trash),
+                                                &sel_for_trash,
+                                                RemovalReason::QueueSpecificItems,
+                                            ) {
+                                                Ok(plan) => {
+                                                    this.set_status(format!(
+                                                        "Confirm delete: {} eligible ({}), {} blocked.",
+                                                        plan.eligible_count,
+                                                        format_bytes_pub(plan.total_bytes),
+                                                        plan.blocked_count
+                                                    ));
+                                                    this.organize_ui.trash_preview = Some(plan);
+                                                }
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Delete Selected…"),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.organize_ui.trash_preview.as_ref(), |d, plan| {
                 d.child(self.render_org_trash_preview_card(plan, cx))
             })
@@ -997,7 +988,7 @@ impl MediaShackApp {
                                                 this.sync_inline_preview_for_selected(cx);
                                                 cx.notify();
                                             }))
-                                            // Subtle full-height background fill indicating relative file size
+                                            // Accent-tinted full-height background fill indicating relative file size
                                             .child(
                                                 div()
                                                     .absolute()
@@ -1005,11 +996,7 @@ impl MediaShackApp {
                                                     .bottom_0()
                                                     .left_0()
                                                     .w(relative(ratio))
-                                                    .bg(if is_selected {
-                                                        Palette::accent_soft()
-                                                    } else {
-                                                        rgba(0xFFFFFF0A)
-                                                    }),
+                                                    .bg(Palette::accent_soft()),
                                             )
                                             .child(
                                                 div()
@@ -1076,20 +1063,44 @@ impl MediaShackApp {
                                                         div()
                                                             .flex()
                                                             .items_center()
-                                                            .gap(px(6.0))
+                                                            .justify_between()
+                                                            .gap(px(8.0))
                                                             .min_w_0()
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(Palette::text())
-                                                                    .truncate()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .flex_1()
+                                                                    .min_w_0()
                                                                     .child(
-                                                                        job.filename_ref()
-                                                                            .to_string(),
-                                                                    ),
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(Palette::text())
+                                                                            .truncate()
+                                                                            .child(
+                                                                                job.filename_ref()
+                                                                                    .to_string(),
+                                                                            ),
+                                                                    )
+                                                                    .children(tags.into_iter().take(3).map(
+                                                                        |t| {
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px(px(5.0))
+                                                                                .py(px(1.0))
+                                                                                .rounded_full()
+                                                                                .bg(Palette::accent_soft())
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(
+                                                                                    Palette::accent_text(),
+                                                                                )
+                                                                                .child(t)
+                                                                        },
+                                                                    )),
                                                             )
                                                             .child(
                                                                 div()
@@ -1101,22 +1112,7 @@ impl MediaShackApp {
                                                                     .text_size(px(10.0))
                                                                     .text_color(Palette::muted())
                                                                     .child(codec),
-                                                            )
-                                                            .children(tags.into_iter().take(3).map(
-                                                                |t| {
-                                                                    div()
-                                                                        .flex_shrink_0()
-                                                                        .px(px(5.0))
-                                                                        .py(px(1.0))
-                                                                        .rounded_full()
-                                                                        .bg(Palette::accent_soft())
-                                                                        .text_size(px(10.0))
-                                                                        .text_color(
-                                                                            Palette::accent_text(),
-                                                                        )
-                                                                        .child(t)
-                                                                },
-                                                            )),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
@@ -4374,7 +4370,7 @@ impl MediaShackApp {
     }
 
     // =========================================================================
-    // Right Sidebar Setup & Detail cards (kept for Organize sidebar parity)
+    // Right Sidebar Setup & Detail cards (merged subtab-contextual Tauri parity)
     // =========================================================================
     pub(super) fn render_organize_setup_real(
         &self,
@@ -4382,142 +4378,956 @@ impl MediaShackApp {
         active_tab: Option<QueueTab>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let Some(tab) = active_tab else {
-            return el;
-        };
-        let qid = tab.id.clone();
-        let groups = self
-            .meta
-            .as_ref()
-            .and_then(|m| m.tab_dedupe_groups.get(&tab.id))
-            .cloned()
-            .unwrap_or_default();
+        let qid = active_tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
         let org = &self.organize_ui;
-        let qid_scan = qid.clone();
+        let side_tab = org.side_tab;
+        let ov = org
+            .overview
+            .as_ref()
+            .filter(|_| org.overview_queue_id.as_deref() == Some(qid.as_str()));
+        let tags: Vec<String> = ov.map(|o| o.available_tags.clone()).unwrap_or_default();
 
-        el.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
-                .border_1()
-                .border_color(Palette::border())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
+        let mut el = el;
+
+        match side_tab {
+            OrganizeSideTab::Duplicates | OrganizeSideTab::CatalogDups => {
+                let groups_len = self
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.tab_dedupe_groups.get(&qid))
+                    .map(|g| g.len())
+                    .unwrap_or(0);
+                let cache = ov.map(|o| &o.hash_cache);
+                let cache_entries = cache.map(|c| c.entry_count).unwrap_or(0);
+                let cache_hashed = cache.map(|c| c.total_hashed_bytes).unwrap_or(0);
+                let cache_db = cache.map(|c| c.cache_bytes_estimate).unwrap_or(0);
+                let qid_scan = qid.clone();
+                let qid_clear = qid.clone();
+                let sim_pct = org.similarity_pct.round().clamp(60.0, 99.0);
+
+                el = el
+                    .child(
+                        org_sb_card()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Duplicate & Similar Scan Rules"),
+                                    )
+                                    .when(side_tab == OrganizeSideTab::Duplicates, |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(Palette::accent_text())
+                                                .child(format!("{groups_len} group(s)")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .child(org_toggle(
+                                        "org-sb-sha256",
+                                        "Exact BLAKE3 + SHA-256",
+                                        org.also_sha256,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.organize_ui.also_sha256 =
+                                                !this.organize_ui.also_sha256;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(org_toggle(
+                                        "org-sb-perceptual",
+                                        "Perceptual match",
+                                        org.include_perceptual,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.organize_ui.include_perceptual =
+                                                !this.organize_ui.include_perceptual;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .when(org.include_perceptual, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_color(Palette::muted())
+                                                        .child("Similarity Threshold"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            div()
+                                                                .id("org-sb-sim-dec")
+                                                                .px(px(6.0))
+                                                                .py(px(1.5))
+                                                                .rounded(px(5.0))
+                                                                .cursor_pointer()
+                                                                .bg(Palette::surface())
+                                                                .border_1()
+                                                                .border_color(Palette::border())
+                                                                .text_color(Palette::text())
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.organize_ui.similarity_pct =
+                                                                        (this.organize_ui.similarity_pct - 2.0)
+                                                                            .clamp(60.0, 99.0);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child("−"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Palette::text())
+                                                                .child(format!("≥{sim_pct:.0}%")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("org-sb-sim-inc")
+                                                                .px(px(6.0))
+                                                                .py(px(1.5))
+                                                                .rounded(px(5.0))
+                                                                .cursor_pointer()
+                                                                .bg(Palette::surface())
+                                                                .border_1()
+                                                                .border_color(Palette::border())
+                                                                .text_color(Palette::text())
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.organize_ui.similarity_pct =
+                                                                        (this.organize_ui.similarity_pct + 2.0)
+                                                                            .clamp(60.0, 99.0);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child("+"),
+                                                        )
+                                                        .when((sim_pct - 88.0).abs() > 0.5, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .id("org-sb-sim-reset")
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(5.0))
+                                                                    .cursor_pointer()
+                                                                    .text_color(Palette::accent_text())
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.organize_ui.similarity_pct = 88.0;
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child("Reset"),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .text_size(px(10.0))
+                                                .text_color(Palette::muted())
+                                                .child("60% (Broader)")
+                                                .child("Default 88%")
+                                                .child("99% (Strict)"),
+                                        ),
+                                )
+                            })
+                            .when(side_tab == OrganizeSideTab::Duplicates && !qid.is_empty(), |d| {
+                                d.child(modal_btn(
+                                    "org-sb-run-dedupe",
+                                    if org.active_ops.contains_key(&OrganizeOpKind::TabDuplicates) {
+                                        "Scanning…"
+                                    } else {
+                                        "Run Duplicate Scan"
+                                    },
+                                    true,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if this
+                                            .organize_ui
+                                            .active_ops
+                                            .contains_key(&OrganizeOpKind::TabDuplicates)
+                                        {
+                                            return;
+                                        }
+                                        this.organize_ui.busy_scan = true;
+                                        let (prog_shared, in_flight) = this.start_organize_op_poller(
+                                            OrganizeOpProgress::initial(
+                                                OrganizeOpKind::TabDuplicates,
+                                                "Scanning duplicates",
+                                                "Hashing files",
+                                            ),
+                                            cx,
+                                        );
+                                        this.set_status("Scanning files for exact & perceptual duplicates…");
+                                        cx.notify();
+                                        let backend = this.backend.clone();
+                                        let q = qid_scan.clone();
+                                        let q2 = qid_scan.clone();
+                                        let sha = this.organize_ui.also_sha256;
+                                        let perc = this.organize_ui.include_perceptual;
+                                        let sim = this.organize_ui.similarity_pct;
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    backend.run_tab_dedupe_scan_with_progress(
+                                                        &q,
+                                                        sha,
+                                                        perc,
+                                                        Some(sim),
+                                                        Some(prog_shared),
+                                                    )
+                                                })
+                                                .await;
+                                            in_flight.store(false, Ordering::Relaxed);
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.organize_ui
+                                                    .active_ops
+                                                    .remove(&OrganizeOpKind::TabDuplicates);
+                                                app.organize_ui.busy_scan = app
+                                                    .organize_ui
+                                                    .active_ops
+                                                    .contains_key(&OrganizeOpKind::CatalogDuplicates);
+                                                app.organize_ui.dedupe_completed = true;
+                                                match res {
+                                                    Ok(gs) => {
+                                                        app.set_status(format!(
+                                                            "Duplicate scan complete: {} group(s) found.",
+                                                            gs.len()
+                                                        ));
+                                                        app.refresh_organize_overview(&q2);
+                                                    }
+                                                    Err(e) => app.set_error(e),
+                                                }
+                                                app.reload_meta_only(cx);
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                            })
+                            .when_some(org.active_ops.get(&OrganizeOpKind::TabDuplicates), |d, prog| {
+                                d.child(self.render_org_op_progress_banner(prog))
+                            }),
+                    )
+                    .child(
+                        org_sb_card()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("SQLite Hash Cache"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child(format!(
+                                        "{} cached files · {} indexed ({})",
+                                        format_thousands(cache_entries),
+                                        format_bytes_pub(cache_hashed),
+                                        format_bytes_pub(cache_db)
+                                    )),
+                            )
+                            .child(modal_btn(
+                                "org-sb-clear-hash-cache",
+                                "Delete Hash Cache",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    match this.backend.clear_hash_cache() {
+                                        Ok(n) => {
+                                            this.set_status(format!(
+                                                "Deleted {n} cached SQLite file hash entry(ies)."
+                                            ));
+                                            if !qid_clear.is_empty() {
+                                                this.refresh_organize_overview(&qid_clear);
+                                            }
+                                        }
+                                        Err(e) => this.set_error(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            }
+            OrganizeSideTab::Largest => {
+                let total_cnt = self.cached_active_count;
+                let total_b = self.cached_total_bytes;
+                let sel_cnt = self.selected_ids.len();
+                let exif_ok = self.optional_tools.exiftool_path.is_some();
+                let par2_ok = self.optional_tools.par2_path.is_some();
+
+                el = el
+                    .child(
+                        org_sb_card()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Storage Summary"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(Palette::muted())
+                                    .child(format!(
+                                        "{} item{} · {} total{}",
+                                        format_thousands(total_cnt),
+                                        if total_cnt == 1 { "" } else { "s" },
+                                        format_bytes_pub(total_b),
+                                        if sel_cnt > 0 {
+                                            format!(" · {} selected", format_thousands(sel_cnt))
+                                        } else {
+                                            String::new()
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        org_sb_card()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Media Tools (Global)"),
+                            )
+                            .child(org_sb_status_row(
+                                "ExifTool",
+                                if exif_ok { "Available" } else { "Not installed" },
+                                exif_ok,
+                            ))
+                            .child(org_sb_status_row(
+                                "PAR2 Parity",
+                                if par2_ok { "Available" } else { "Not installed" },
+                                par2_ok,
+                            ))
+                            .child(modal_btn(
+                                "org-sb-recheck-tools",
+                                "Recheck Tools",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    let st = this.backend.recheck_tools();
+                                    this.optional_tools = this.backend.detect_optional_tools();
+                                    this.reload_meta_only(cx);
+                                    this.set_status(if st.discovered {
+                                        "FFmpeg, FFprobe, ExifTool, and PAR2 rechecked."
+                                    } else {
+                                        "FFmpeg not found on PATH."
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            }
+            OrganizeSideTab::Watermarks => {
+                let ocr_eng = self.ocr_engine.clone();
+                let ocr_is_ai = ocr_eng
+                    .as_ref()
+                    .map(|e| e.mode != "heuristic_only")
+                    .unwrap_or(true);
+                let ocr_ai_active = ocr_eng
+                    .as_ref()
+                    .map(|e| e.active_engine == "rust_ai" || e.active_engine == "python_rapidocr")
+                    .unwrap_or(false);
+                let ocr_label = ocr_eng
+                    .as_ref()
+                    .map(|e| e.active_engine_label.clone())
+                    .unwrap_or_else(|| "Checking…".to_string());
+                let ocr_ready = ocr_eng.as_ref().map(|e| e.rust_models_ready).unwrap_or(false);
+                let ocr_bytes = ocr_eng.as_ref().map(|e| e.rust_models_bytes).unwrap_or(0);
+
+                let vis_eng = self.vision_engine.clone();
+                let vis_is_ai = vis_eng
+                    .as_ref()
+                    .map(|e| e.mode != "fast_rust")
+                    .unwrap_or(true);
+                let vis_ai_active = vis_eng
+                    .as_ref()
+                    .map(|e| e.active_engine == "rust_ai")
+                    .unwrap_or(false);
+                let vis_label = vis_eng
+                    .as_ref()
+                    .map(|e| e.active_engine_label.clone())
+                    .unwrap_or_else(|| "Checking…".to_string());
+                let vis_ready = vis_eng.as_ref().map(|e| e.rust_model_ready).unwrap_or(false);
+                let vis_bytes = vis_eng.as_ref().map(|e| e.rust_model_bytes).unwrap_or(0);
+
+                el = el
+                    .child(
+                        org_sb_card()
+                            .child(org_sb_status_row("OCR Engine (Global)", &ocr_label, ocr_ai_active))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child("Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(org_toggle(
+                                        "sb-ocr-mode-ai",
+                                        "AI (PP-OCRv6)",
+                                        ocr_is_ai,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.set_ocr_engine_mode("rust_ai") {
+                                                Ok(st) => {
+                                                    this.ocr_engine = Some(st);
+                                                    this.ocr_download_error = None;
+                                                }
+                                                Err(e) => this.ocr_download_error = Some(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(org_toggle(
+                                        "sb-ocr-mode-classical",
+                                        "Classical",
+                                        !ocr_is_ai,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.set_ocr_engine_mode("heuristic_only") {
+                                                Ok(st) => {
+                                                    this.ocr_engine = Some(st);
+                                                    this.ocr_download_error = None;
+                                                }
+                                                Err(e) => this.ocr_download_error = Some(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .when(ocr_is_ai && !ocr_ready, |card| {
+                                card.child(modal_btn(
+                                    "sb-ocr-download",
+                                    if self.ocr_downloading {
+                                        "Downloading PP-OCRv6…"
+                                    } else {
+                                        "Download AI OCR Models"
+                                    },
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        if this.ocr_downloading {
+                                            return;
+                                        }
+                                        this.ocr_downloading = true;
+                                        this.ocr_download_error = None;
+                                        cx.notify();
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { backend.download_ppocrv6_models() })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.ocr_downloading = false;
+                                                match res {
+                                                    Ok(st) => app.ocr_engine = Some(st),
+                                                    Err(e) => app.ocr_download_error = Some(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                            })
+                            .when(ocr_is_ai && ocr_ready, |card| {
+                                card.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(Palette::ok())
+                                        .child(format!("PP-OCRv6 ready ({})", format_bytes_pub(ocr_bytes))),
+                                )
+                            })
+                            .when_some(self.ocr_download_error.clone(), |card, err| {
+                                card.child(div().text_xs().text_color(Palette::danger()).child(err))
+                            }),
+                    )
+                    .child(
+                        org_sb_card()
+                            .child(org_sb_status_row(
+                                "Visual Tagging Engine (Global)",
+                                &vis_label,
+                                vis_ai_active,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child("Native Rust SigLIP 2 ONNX embeddings or fast zero-download classical vectors."),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(org_toggle(
+                                        "sb-vis-mode-ai",
+                                        "AI (SigLIP 2)",
+                                        vis_is_ai,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.vision_set_engine_mode("rust_ai") {
+                                                Ok(st) => {
+                                                    this.vision_engine = Some(st);
+                                                    this.organize_ui.vision_download_error = None;
+                                                }
+                                                Err(e) => this.organize_ui.vision_download_error = Some(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(org_toggle(
+                                        "sb-vis-mode-classical",
+                                        "Classical",
+                                        !vis_is_ai,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.vision_set_engine_mode("fast_rust") {
+                                                Ok(st) => {
+                                                    this.vision_engine = Some(st);
+                                                    this.organize_ui.vision_download_error = None;
+                                                }
+                                                Err(e) => this.organize_ui.vision_download_error = Some(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .when(vis_is_ai && !vis_ready, |card| {
+                                card.child(modal_btn(
+                                    "sb-vis-download",
+                                    if org.vision_downloading {
+                                        "Downloading SigLIP 2…"
+                                    } else {
+                                        "Download Vision Model"
+                                    },
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        if this.organize_ui.vision_downloading {
+                                            return;
+                                        }
+                                        this.organize_ui.vision_downloading = true;
+                                        this.organize_ui.vision_download_error = None;
+                                        cx.notify();
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { backend.vision_download_model() })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.organize_ui.vision_downloading = false;
+                                                match res {
+                                                    Ok(st) => app.vision_engine = Some(st),
+                                                    Err(e) => app.organize_ui.vision_download_error = Some(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                            })
+                            .when(vis_is_ai && vis_ready, |card| {
+                                card.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(Palette::ok())
+                                        .child(format!("SigLIP 2 ready ({})", format_bytes_pub(vis_bytes))),
+                                )
+                            })
+                            .when_some(org.vision_download_error.clone(), |card, err| {
+                                card.child(div().text_xs().text_color(Palette::danger()).child(err))
+                            }),
+                    )
+                    .child(org_sb_tags_card(&tags));
+            }
+            OrganizeSideTab::Faces | OrganizeSideTab::CatalogPeople => {
+                let face_eng = self.face_engine.clone();
+                let face_is_ai = face_eng
+                    .as_ref()
+                    .map(|f| f.mode != "classical")
+                    .unwrap_or(true);
+                let face_is_quality = face_eng
+                    .as_ref()
+                    .map(|f| f.mode == "ai_quality")
+                    .unwrap_or(false);
+                let face_ai_active = face_eng
+                    .as_ref()
+                    .map(|f| f.active_engine == "ai_fast" || f.active_engine == "ai_quality")
+                    .unwrap_or(false);
+                let face_label = face_eng
+                    .as_ref()
+                    .map(|f| f.active_engine_label.clone())
+                    .unwrap_or_else(|| "Checking…".to_string());
+                let face_ready = face_eng
+                    .as_ref()
+                    .map(|f| {
+                        if face_is_quality {
+                            f.quality_models_ready
+                        } else {
+                            f.fast_models_ready
+                        }
+                    })
+                    .unwrap_or(false);
+                let face_bytes = face_eng
+                    .as_ref()
+                    .map(|f| {
+                        if face_is_quality {
+                            f.quality_models_bytes
+                        } else {
+                            f.fast_models_bytes
+                        }
+                    })
+                    .unwrap_or(0);
+
+                el = el.child(
+                    org_sb_card()
+                        .child(org_sb_status_row(
+                            "People & Face Grouping (Global)",
+                            &face_label,
+                            face_ai_active,
+                        ))
                         .child(
                             div()
+                                .id("sb-org-faces-toggle")
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::text())
-                                .child(lucide_icon(IconName::Copy, 12.5, Palette::accent_text()))
-                                .child("Duplicate Scan Options"),
+                                .justify_between()
+                                .gap(px(8.0))
+                                .p(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::surface())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.ui_settings.faces_enabled;
+                                    this.set_faces_enabled(next, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .child("Anonymous Face Grouping"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .child("Opt-in local face clustering across all tabs"),
+                                        ),
+                                )
+                                .child(render_toggle_pill(self.ui_settings.faces_enabled)),
                         )
                         .child(
                             div()
-                                .text_color(Palette::accent_text())
-                                .child(format!("{} group(s)", groups.len())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(5.0))
-                        .child(org_toggle(
-                            "org-sb-sha256",
-                            "Exact + SHA-256",
-                            org.also_sha256,
-                            cx.listener(|this, _, _, cx| {
-                                this.organize_ui.also_sha256 = !this.organize_ui.also_sha256;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(org_toggle(
-                            "org-sb-perceptual",
-                            &format!("Perceptual ({:.0}%)", org.similarity_pct),
-                            org.include_perceptual,
-                            cx.listener(|this, _, _, cx| {
-                                this.organize_ui.include_perceptual =
-                                    !this.organize_ui.include_perceptual;
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(modal_btn(
-                    "org-sb-run-dedupe",
-                    if org.active_ops.contains_key(&OrganizeOpKind::TabDuplicates) {
-                        "Scanning…"
-                    } else {
-                        "Run Duplicate Scan"
-                    },
-                    true,
-                    cx.listener(move |this, _, _, cx| {
-                        if this.organize_ui.active_ops.contains_key(&OrganizeOpKind::TabDuplicates) {
-                            return;
-                        }
-                        this.organize_ui.busy_scan = true;
-                        let (prog_shared, in_flight) = this.start_organize_op_poller(
-                            OrganizeOpProgress::initial(
-                                OrganizeOpKind::TabDuplicates,
-                                "Scanning duplicates",
-                                "Hashing files",
-                            ),
-                            cx,
-                        );
-                        this.set_status("Scanning files for exact & perceptual duplicates…");
-                        cx.notify();
-                        let backend = this.backend.clone();
-                        let q = qid_scan.clone();
-                        let q2 = qid_scan.clone();
-                        let sha = this.organize_ui.also_sha256;
-                        let perc = this.organize_ui.include_perceptual;
-                        let sim = this.organize_ui.similarity_pct;
-                        cx.spawn(async move |this, cx| {
-                            let res = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    backend.run_tab_dedupe_scan_with_progress(
-                                        &q,
-                                        sha,
-                                        perc,
-                                        Some(sim),
-                                        Some(prog_shared),
-                                    )
-                                })
-                                .await;
-                            in_flight.store(false, Ordering::Relaxed);
-                            let _ = this.update(cx, |app, cx| {
-                                app.organize_ui.active_ops.remove(&OrganizeOpKind::TabDuplicates);
-                                app.organize_ui.busy_scan = app.organize_ui.active_ops.contains_key(&OrganizeOpKind::CatalogDuplicates);
-                                app.organize_ui.dedupe_completed = true;
-                                match res {
-                                    Ok(gs) => {
-                                        app.set_status(format!(
-                                            "Duplicate scan complete: {} group(s) found.",
-                                            gs.len()
-                                        ));
-                                        app.refresh_organize_overview(&q2);
-                                    }
-                                    Err(e) => app.set_error(e),
-                                }
-                                app.reload_meta_only(cx);
-                            });
+                                .flex()
+                                .gap(px(4.0))
+                                .child(org_toggle(
+                                    "sb-face-mode-ai",
+                                    "AI",
+                                    face_is_ai,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let next = if face_is_quality { "ai_quality" } else { "ai_fast" };
+                                        match this.backend.faces_set_engine_mode(next) {
+                                            Ok(st) => {
+                                                this.face_engine = Some(st);
+                                                this.organize_ui.face_download_error = None;
+                                            }
+                                            Err(e) => this.organize_ui.face_download_error = Some(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(org_toggle(
+                                    "sb-face-mode-classical",
+                                    "Classical",
+                                    !face_is_ai,
+                                    cx.listener(|this, _, _, cx| {
+                                        match this.backend.faces_set_engine_mode("classical") {
+                                            Ok(st) => {
+                                                this.face_engine = Some(st);
+                                                this.organize_ui.face_download_error = None;
+                                            }
+                                            Err(e) => this.organize_ui.face_download_error = Some(e),
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when(face_is_ai, |card| {
+                            card.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .child(org_toggle(
+                                        "sb-face-tier-fast",
+                                        "Fast (MobileFaceNet)",
+                                        !face_is_quality,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.faces_set_engine_mode("ai_fast") {
+                                                Ok(st) => {
+                                                    this.face_engine = Some(st);
+                                                    this.organize_ui.face_download_error = None;
+                                                }
+                                                Err(e) => this.organize_ui.face_download_error = Some(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(org_toggle(
+                                        "sb-face-tier-quality",
+                                        "Best (ArcFace)",
+                                        face_is_quality,
+                                        cx.listener(|this, _, _, cx| {
+                                            match this.backend.faces_set_engine_mode("ai_quality") {
+                                                Ok(st) => {
+                                                    this.face_engine = Some(st);
+                                                    this.organize_ui.face_download_error = None;
+                                                }
+                                                Err(e) => this.organize_ui.face_download_error = Some(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .when(!face_ready, |c2| {
+                                c2.child(modal_btn(
+                                    "sb-face-download",
+                                    if org.face_downloading {
+                                        "Downloading…"
+                                    } else if face_is_quality {
+                                        "Download ArcFace Models"
+                                    } else {
+                                        "Download Fast Face Models"
+                                    },
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        if this.organize_ui.face_downloading {
+                                            return;
+                                        }
+                                        this.organize_ui.face_downloading = true;
+                                        this.organize_ui.face_download_error = None;
+                                        cx.notify();
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { backend.faces_download_models() })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                app.organize_ui.face_downloading = false;
+                                                match res {
+                                                    Ok(st) => app.face_engine = Some(st),
+                                                    Err(e) => app.organize_ui.face_download_error = Some(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                            })
+                            .when(face_ready, |c2| {
+                                c2.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(Palette::ok())
+                                        .child(format!(
+                                            "{} ready ({})",
+                                            if face_is_quality {
+                                                "YuNet + ArcFace"
+                                            } else {
+                                                "YuNet + MobileFaceNet"
+                                            },
+                                            format_bytes_pub(face_bytes)
+                                        )),
+                                )
+                            })
                         })
-                        .detach();
-                    }),
-                ))
-                .when_some(org.active_ops.get(&OrganizeOpKind::TabDuplicates), |d, prog| {
-                    d.child(self.render_org_op_progress_banner(prog))
-                }),
+                        .when_some(org.face_download_error.clone(), |card, err| {
+                            card.child(div().text_xs().text_color(Palette::danger()).child(err))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(Palette::muted())
+                                .child("Face embeddings stay strictly on your device. You can purge biometric data anytime."),
+                        ),
+                );
+            }
+            OrganizeSideTab::Folder | OrganizeSideTab::Batch | OrganizeSideTab::Library => {
+                let exif_ok = self.optional_tools.exiftool_path.is_some();
+                let llm_on = self.ui_settings.llm_enabled;
+                let llm_lbl = if llm_on {
+                    if !self.ui_settings.llm_model.is_empty() {
+                        self.ui_settings.llm_model.clone()
+                    } else {
+                        self.ui_settings.llm_provider.clone()
+                    }
+                } else {
+                    "Disabled".to_string()
+                };
+                let ocr_ai_active = self
+                    .ocr_engine
+                    .as_ref()
+                    .map(|e| e.active_engine == "rust_ai" || e.active_engine == "python_rapidocr")
+                    .unwrap_or(false);
+                let ocr_lbl = self
+                    .ocr_engine
+                    .as_ref()
+                    .map(|e| e.active_engine_label.clone())
+                    .unwrap_or_else(|| "Checking…".to_string());
+                let vis_ai_active = self
+                    .vision_engine
+                    .as_ref()
+                    .map(|e| e.active_engine == "rust_ai")
+                    .unwrap_or(false);
+                let vis_lbl = self
+                    .vision_engine
+                    .as_ref()
+                    .map(|e| e.active_engine_label.clone())
+                    .unwrap_or_else(|| "Checking…".to_string());
+
+                el = el.child(
+                    org_sb_card()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Metadata & Local AI (Global)"),
+                        )
+                        .child(org_sb_status_row(
+                            "ExifTool Metadata",
+                            if exif_ok { "Available" } else { "Optional" },
+                            exif_ok,
+                        ))
+                        .child(org_sb_status_row("Local LLM Assistant", &llm_lbl, llm_on))
+                        .child(org_sb_status_row("AI OCR Engine", &ocr_lbl, ocr_ai_active))
+                        .child(org_sb_status_row("Visual Tagging", &vis_lbl, vis_ai_active)),
+                );
+                if side_tab == OrganizeSideTab::Folder {
+                    el = el.child(org_sb_tags_card(&tags));
+                }
+            }
+            OrganizeSideTab::Integrity | OrganizeSideTab::Tasks => {
+                let exif_ok = self.optional_tools.exiftool_path.is_some();
+                let par2_ok = self.optional_tools.par2_path.is_some();
+                el = el.child(
+                    org_sb_card()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child("Archival Tools (Global)"),
+                        )
+                        .child(org_sb_status_row(
+                            "ExifTool",
+                            if exif_ok { "Available" } else { "Optional" },
+                            exif_ok,
+                        ))
+                        .child(org_sb_status_row(
+                            "PAR2 Parity",
+                            if par2_ok { "Available" } else { "Optional" },
+                            par2_ok,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .pt(px(2.0))
+                                .child(modal_btn(
+                                    "org-sb-arch-recheck",
+                                    "Recheck Tools",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        let st = this.backend.recheck_tools();
+                                        this.optional_tools = this.backend.detect_optional_tools();
+                                        this.reload_meta_only(cx);
+                                        this.set_status(if st.discovered {
+                                            "FFmpeg, FFprobe, ExifTool, and PAR2 rechecked."
+                                        } else {
+                                            "FFmpeg not found on PATH."
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(modal_btn(
+                                    "org-sb-arch-backup",
+                                    "Backup Catalog…",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        match this.backend.backup_catalog_snapshot() {
+                                            Ok(path) => this.set_status(format!(
+                                                "Catalog backed up via VACUUM INTO → {path}"
+                                            )),
+                                            Err(err) => this.set_error(err),
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
+            }
+        }
+
+        el.child(
+            div()
+                .id("sb-open-full-settings")
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .hover(|s| s.bg(Palette::hover_bg()))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Palette::text())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_tab_mounted = true;
+                    this.settings_open = true;
+                    this.library_view_active = false;
+                    cx.notify();
+                }))
+                .child(lucide_icon(IconName::Settings, 12.5, Palette::muted()))
+                .child("Open All Global Settings…"),
         )
     }
 
@@ -4592,20 +5402,6 @@ impl MediaShackApp {
     }
 }
 
-fn is_image_path(p: &str) -> bool {
-    let lower = p.to_ascii_lowercase();
-    lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".png")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".bmp")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".tif")
-        || lower.ends_with(".tiff")
-        || lower.ends_with(".heic")
-        || lower.ends_with(".heif")
-}
-
 fn org_toggle(
     id: &'static str,
     label: &str,
@@ -4637,4 +5433,82 @@ fn org_toggle(
         })
         .on_click(on_click)
         .child(label.to_string())
+}
+
+fn org_sb_card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(10.0))
+        .bg(Palette::surface_elevated())
+        .border_1()
+        .border_color(Palette::border())
+}
+
+fn org_sb_status_row(label: &str, badge: &str, ok: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .text_xs()
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Palette::text())
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(if ok {
+                    Palette::ok_soft()
+                } else {
+                    Palette::surface()
+                })
+                .text_size(px(10.5))
+                .text_color(if ok { Palette::ok() } else { Palette::muted() })
+                .child(badge.to_string()),
+        )
+}
+
+fn org_sb_tags_card(tags: &[String]) -> Div {
+    org_sb_card()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Palette::text())
+                .child(format!("Tags in This Tab ({})", tags.len())),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.0))
+                .when(tags.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(Palette::muted())
+                            .child("No tags yet — extract watermarks, group faces, or add tags manually."),
+                    )
+                })
+                .children(tags.iter().map(|t| {
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(Palette::accent_soft())
+                        .text_size(px(10.5))
+                        .text_color(Palette::accent_text())
+                        .child(t.clone())
+                })),
+        )
 }
