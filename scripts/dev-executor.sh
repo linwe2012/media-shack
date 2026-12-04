@@ -31,6 +31,7 @@ CAPABILITIES_FILE="$STATE_DIR/capabilities"
 POLL_INTERVAL=1
 DRY_RUN=0
 ALLOW_RELEASE=0
+START_APPS=0
 MAX_READONLY_JOBS=6
 MAX_BG_JOBS=4
 
@@ -97,6 +98,7 @@ Request file format (.dev-executor/requests/<id>.req or .dev-executor/readonly/<
 
 Options:
   -a, --allow-release      Allow 'release' command (runs ./scripts/release.sh)
+  -s, --start-apps         Start GPUI and Tauri apps in background (--release, auto-restart)
   -i, --interval <sec>     Poll interval in seconds (default: 1)
   -j, --max-readonly <n>   Max concurrent read-only jobs (default: 6)
   -n, --dry-run            Validate and print commands without executing
@@ -108,6 +110,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -a|--allow-release)
       ALLOW_RELEASE=1
+      shift
+      ;;
+    -s|--start|--start-apps)
+      START_APPS=1
+      shift
+      ;;
+    -as|-sa)
+      ALLOW_RELEASE=1
+      START_APPS=1
       shift
       ;;
     -i|--interval)
@@ -528,6 +539,7 @@ process_request_file() {
   local req_cwd=""
   local req_cmd=""
   local req_auto_restart=0
+  local req_pre_build_ui=0
 
   while IFS= read -r line || [[ -n "$line" ]]; do
     local trimmed
@@ -548,6 +560,13 @@ process_request_file() {
         ar_val="$(trim "${trimmed#AUTO_RESTART=}")"
         if [[ "$ar_val" == "1" || "$ar_val" == "true" || "$ar_val" == "yes" ]]; then
           req_auto_restart=1
+        fi
+        ;;
+      PRE_BUILD_UI=*)
+        local pb_val
+        pb_val="$(trim "${trimmed#PRE_BUILD_UI=}")"
+        if [[ "$pb_val" == "1" || "$pb_val" == "true" || "$pb_val" == "yes" ]]; then
+          req_pre_build_ui=1
         fi
         ;;
       *)
@@ -781,6 +800,19 @@ for p in parts:
 
     local status=0
     while true; do
+      if [[ "$req_pre_build_ui" -eq 1 ]]; then
+        local build_ts
+        build_ts="$(date '+%Y-%m-%d %H:%M:%S')"
+        echo "[$build_ts] [background:$req_id] Running npm run build before launch…" >> "$per_log"
+        set +e
+        (cd "$ROOT_DIR" && npm run build) >> "$per_log" 2>&1
+        local build_status=$?
+        set -e
+        if [[ "$build_status" -ne 0 ]]; then
+          status=$build_status
+          break
+        fi
+      fi
       local child_pid=""
       set +e
       (
@@ -962,6 +994,7 @@ echo "$$" > "$PID_FILE"
 printf 'idle\n' > "$STATE_FILE"
 {
   printf 'ALLOW_RELEASE=%s\n' "$ALLOW_RELEASE"
+  printf 'AUTO_START_APPS=%s\n' "$START_APPS"
   printf 'MULTI_AGENT_QUEUE=1\n'
   printf 'READONLY_CONCURRENT_QUEUE=1\n'
   printf 'READONLY_DIAGNOSTICS=1\n'
@@ -982,6 +1015,22 @@ echo "  Background queue : $BG_DIR/<id>.req (long-running, auto-replace by ID, m
 echo "  Responses dir    : $RESPONSES_DIR/<id>.{state,log}"
 echo "  Legacy request   : $REQUEST_FILE"
 echo "  Poll interval    : ${POLL_INTERVAL}s"
+if [[ "$START_APPS" -eq 1 ]]; then
+  echo "  Auto-start apps  : enabled (gpui-release + tauri-release, --release, AUTO_RESTART=1)"
+  cat > "$BG_DIR/gpui-release.req" <<'EOF'
+ID=gpui-release
+CWD=crates/media-shack-gpui
+AUTO_RESTART=1
+CMD=cargo run --release -p media-shack-gpui
+EOF
+  cat > "$BG_DIR/tauri-release.req" <<'EOF'
+ID=tauri-release
+CWD=src-tauri
+AUTO_RESTART=1
+PRE_BUILD_UI=1
+CMD=cargo run --release -p media-shack
+EOF
+fi
 echo "Press Ctrl+C to stop."
 
 INFLIGHT_SEQ=0

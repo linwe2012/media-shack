@@ -13,12 +13,14 @@ Open a terminal in the repo root and run:
 ```bash
 ./scripts/dev-executor.sh        # cargo + npm + gh + safe git + df/du/ls
 ./scripts/dev-executor.sh -a     # also allow 'release' (runs ./scripts/release.sh)
+./scripts/dev-executor.sh -a -s  # also auto-launch GPUI + Tauri apps in background (--release, auto-restart)
 ```
 
 Leave it running while working with an agent. Press `Ctrl+C` to stop.
 
 Optional flags:
 - `-a, --allow-release` — allow the `release` command (invokes `./scripts/release.sh`, sequential queue only)
+- `-s, --start-apps` — auto-launch both GPUI (`cargo run --release -p media-shack-gpui`) and Tauri (`npm run build` + `cargo run --release -p media-shack`) in the background queue with `AUTO_RESTART=1` (can be combined as `-as` / `-sa`)
 - `-i, --interval <sec>` — poll interval in seconds (default: `1`)
 - `-j, --max-readonly <n>` — max concurrent read-only jobs (default: `6`)
 - `-n, --dry-run` — validate requests without running commands
