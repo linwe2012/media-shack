@@ -148,6 +148,9 @@ pub struct MediaShackApp {
     poster_inflight_keys: HashSet<String>,
     poster_retry_after: HashMap<String, std::time::Instant>,
     poster_last_visible_range: std::ops::Range<usize>,
+    poster_scroll_debounce_gen: u64,
+    poster_warm_total: usize,
+    poster_warm_done: usize,
     poster_retry_wake_at: Option<std::time::Instant>,
     poster_retry_wake_gen: u64,
     last_filter_ms: f64,
@@ -624,6 +627,9 @@ impl MediaShackApp {
             poster_inflight_keys: HashSet::new(),
             poster_retry_after: HashMap::new(),
             poster_last_visible_range: 0..0,
+            poster_scroll_debounce_gen: 0,
+            poster_warm_total: 0,
+            poster_warm_done: 0,
             poster_retry_wake_at: None,
             poster_retry_wake_gen: 0,
             last_filter_ms: 0.0,
@@ -1613,9 +1619,39 @@ impl MediaShackApp {
         self.schedule_posters_for_filtered_range(0..total.min(32), cx);
     }
 
-    /// Schedule poster warming for the visible filtered range plus a bounded look-ahead.
-    /// Deduplicates in-flight requests by poster source key and retries transient failures
-    /// after a short backoff instead of permanently caching `None`.
+    /// Debounce scroll-triggered poster warming by 500ms so scrolling stays smooth
+    /// with instant placeholders and zero disk I/O on the UI thread.
+    fn schedule_posters_debounced(
+        &mut self,
+        visible_range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.show_preview_col && self.view_display_mode != ViewDisplayMode::Gallery {
+            return;
+        }
+        if visible_range == self.poster_last_visible_range {
+            return;
+        }
+        self.poster_last_visible_range = visible_range.clone();
+        let gen = self.poster_scroll_debounce_gen.wrapping_add(1);
+        self.poster_scroll_debounce_gen = gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.poster_scroll_debounce_gen == gen {
+                    app.schedule_posters_for_filtered_range(visible_range.clone(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Schedule background poster warming for the visible filtered range plus a bounded look-ahead.
+    /// Performs all disk cache checks and FFmpeg extraction off the UI thread, deduplicates
+    /// in-flight requests by poster source key, tracks progress for the status bar, and retries
+    /// transient failures after a short backoff instead of permanently caching `None`.
     fn schedule_posters_for_filtered_range(
         &mut self,
         visible_range: std::ops::Range<usize>,
@@ -1655,21 +1691,23 @@ impl MediaShackApp {
                     continue;
                 }
             }
-            if let Some(p) = self.backend.cached_poster_path(&job.source_path) {
-                self.poster_retry_after.remove(&job.source_path);
-                self.poster_cache_paths.insert(job.source_path.clone(), p);
-            } else {
-                self.poster_inflight_keys.insert(job.source_path.clone());
-                to_warm.push((job.source_path.clone(), job.duration_secs));
-                if to_warm.len() >= 48 {
-                    break;
-                }
+            self.poster_inflight_keys.insert(job.source_path.clone());
+            to_warm.push((job.source_path.clone(), job.duration_secs));
+            if to_warm.len() >= 48 {
+                break;
             }
         }
         self.schedule_poster_retry_wakeup(cx);
         if to_warm.is_empty() {
             return;
         }
+        if self.poster_inflight_keys.len() == to_warm.len() {
+            self.poster_warm_total = to_warm.len();
+            self.poster_warm_done = 0;
+        } else {
+            self.poster_warm_total = self.poster_warm_total.saturating_add(to_warm.len());
+        }
+        cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             for chunk in to_warm.chunks(6) {
@@ -1691,6 +1729,7 @@ impl MediaShackApp {
                     .update(cx, |app, cx| {
                         let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
                         let mut any_failed = false;
+                        let count = results.len();
                         for (src, path) in results {
                             app.poster_inflight_keys.remove(&src);
                             if let Some(p) = path {
@@ -1700,6 +1739,11 @@ impl MediaShackApp {
                                 app.poster_retry_after.insert(src, retry_until);
                                 any_failed = true;
                             }
+                        }
+                        app.poster_warm_done = app.poster_warm_done.saturating_add(count);
+                        if app.poster_inflight_keys.is_empty() {
+                            app.poster_warm_total = 0;
+                            app.poster_warm_done = 0;
                         }
                         let same_tab = app.active_queue_id() == qid;
                         if same_tab && any_failed {
@@ -1713,6 +1757,10 @@ impl MediaShackApp {
                     let _ = this.update(cx, |app, _| {
                         for (src, _) in &to_warm {
                             app.poster_inflight_keys.remove(src);
+                        }
+                        if app.poster_inflight_keys.is_empty() {
+                            app.poster_warm_total = 0;
+                            app.poster_warm_done = 0;
                         }
                         app.poster_retry_wake_at = None;
                         app.poster_retry_wake_gen = app.poster_retry_wake_gen.wrapping_add(1);
@@ -5997,7 +6045,7 @@ impl MediaShackApp {
                     filtered_count,
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         if this.show_preview_col {
-                            this.schedule_posters_for_filtered_range(range.clone(), cx);
+                            this.schedule_posters_debounced(range.clone(), cx);
                         }
                         let Some(meta) = this.meta.as_ref() else {
                             return Vec::new();
@@ -6059,7 +6107,6 @@ impl MediaShackApp {
                                     this.poster_cache_paths
                                         .get(&job.source_path)
                                         .cloned()
-                                        .or_else(|| this.backend.cached_poster_path(&job.source_path))
                                 } else {
                                     None
                                 };
@@ -7690,7 +7737,7 @@ impl MediaShackApp {
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                             let vis_start = range.start.saturating_mul(cols);
                             let vis_end = range.end.saturating_mul(cols).min(this.cached_filtered_indices.len());
-                            this.schedule_posters_for_filtered_range(vis_start..vis_end, cx);
+                            this.schedule_posters_debounced(vis_start..vis_end, cx);
                             let Some(meta) = this.meta.as_ref() else {
                                 return Vec::new();
                             };
@@ -7739,8 +7786,7 @@ impl MediaShackApp {
                                         let poster_path = this
                                             .poster_cache_paths
                                             .get(&job.source_path)
-                                            .cloned()
-                                            .or_else(|| this.backend.cached_poster_path(&job.source_path));
+                                            .cloned();
                                         let decision = decisions.get(&id).map(String::as_str).unwrap_or("unreviewed");
                                         let id_card = id.clone();
                                         let id_chk = id.clone();
@@ -8939,6 +8985,8 @@ impl MediaShackApp {
         div()
             .flex()
             .flex_col()
+            .min_w_0()
+            .overflow_hidden()
             .gap(px(8.0))
             .p(px(12.0))
             .rounded(px(10.0))
@@ -8948,14 +8996,17 @@ impl MediaShackApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .min_w_0()
                     .gap(px(6.0))
                     .text_xs()
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .min_w_0()
                             .gap(px(6.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Palette::text())
@@ -9007,7 +9058,9 @@ impl MediaShackApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
+                            .min_w_0()
                             .gap(px(8.0))
                             .when(!is_mock, |el| {
                                 el.child(
@@ -9179,14 +9232,18 @@ impl MediaShackApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
+                                .min_w_0()
                                 .gap(px(6.0))
                                 .text_xs()
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
+                                        .min_w_0()
                                         .gap(px(4.0))
                                         .child(
                                             div()
@@ -13102,7 +13159,17 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(
+                    .child({
+                        let loading_previews = !self.poster_inflight_keys.is_empty();
+                        let status_label = if power_active {
+                            "Encoding".to_string()
+                        } else if loading_previews {
+                            let total = self.poster_warm_total.max(self.poster_inflight_keys.len());
+                            let done = self.poster_warm_done.min(total);
+                            format!("Loading previews ({done}/{total})")
+                        } else {
+                            "Idle".to_string()
+                        };
                         div()
                             .flex()
                             .items_center()
@@ -13112,7 +13179,7 @@ impl MediaShackApp {
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .rounded_full()
-                                    .bg(if power_active {
+                                    .bg(if power_active || loading_previews {
                                         Palette::accent()
                                     } else {
                                         Palette::muted()
@@ -13120,10 +13187,14 @@ impl MediaShackApp {
                             )
                             .child(
                                 div()
-                                    .text_color(Palette::text())
-                                    .child(if power_active { "Encoding" } else { "Idle" }),
-                            ),
-                    )
+                                    .text_color(if loading_previews && !power_active {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .child(status_label),
+                            )
+                    })
                     .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     .child(format!(
                         "{} rows · {} tab(s)",
