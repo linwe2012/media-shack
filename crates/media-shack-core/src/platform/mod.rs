@@ -48,6 +48,14 @@ pub use linux::{
     InstanceLock, PowerAssertion, SupervisedChild,
 };
 
+/// Reports a fatal startup error visibly (native dialog on Windows; stderr elsewhere).
+pub fn show_fatal_error(title: &str, message: &str) {
+    #[cfg(target_os = "windows")]
+    windows::show_fatal_error(title, message);
+    #[cfg(not(target_os = "windows"))]
+    eprintln!("{title}: {message}");
+}
+
 pub fn capture_file_identity(path: &Path) -> Result<SourceFingerprint, String> {
     common::capture_file_identity_impl(path)
 }

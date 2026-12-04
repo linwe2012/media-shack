@@ -300,13 +300,21 @@ jobs:
             Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
           }
 
+          Set-Content -Path "$stage/portable.flag" -Value "portable=true`ndata_dir=.\data`n" -Encoding UTF8
           Set-Content -Path "$stage/GPUI_README.txt" -Value @"
           Media Shack GPUI (Alpha v$ver - Windows x64)
           =============================================
 
           - Executable: media-shack-gpui.exe
           - Bundled Libraries: libmpv-2.dll
-          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe
+          - Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe, workers\ml_worker.py
+          - Persistent Data & Cache: .\data\ (isolated from Tauri edition)
+
+          First Launch (Downloaded Zip):
+            Windows marks binaries extracted from browser-downloaded zips with Zone.Identifier
+            (SmartScreen / Mark-of-the-Web). If Windows blocks launching media-shack-gpui.exe,
+            right-click it -> Properties -> check "Unblock", or run in PowerShell inside this folder:
+              Get-ChildItem -Recurse | Unblock-File
           "@ -Encoding UTF8
 
           $outDir = "$relDir/bundle/gpui"

@@ -26,6 +26,8 @@ use windows_sys::Win32::System::Threading::{
     IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
 };
 
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
 fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -88,8 +90,20 @@ impl Drop for InstanceLock {
     }
 }
 
-pub fn acquire_instance_lock(_app_data_dir: &Path) -> Result<InstanceLock, String> {
-    let name = to_wide_null(std::ffi::OsStr::new("Local\\MediaShackSingleInstanceMutex"));
+fn instance_mutex_name(app_data_dir: &Path) -> String {
+    let _ = std::fs::create_dir_all(app_data_dir);
+    let canonical =
+        std::fs::canonicalize(app_data_dir).unwrap_or_else(|_| app_data_dir.to_path_buf());
+    let normalized = canonical.to_string_lossy().to_ascii_lowercase();
+    let digest = blake3::hash(normalized.as_bytes()).to_hex();
+    format!("Local\\MediaShackInstance_{}", &digest[..24])
+}
+
+/// Acquires a single-instance named mutex scoped to `app_data_dir`, so GPUI, Tauri, and
+/// separate portable installs with distinct data directories can run side-by-side.
+pub fn acquire_instance_lock(app_data_dir: &Path) -> Result<InstanceLock, String> {
+    let mutex_name = instance_mutex_name(app_data_dir);
+    let name = to_wide_null(std::ffi::OsStr::new(&mutex_name));
     let h = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
     if h.is_null() {
         return Err(format!(
@@ -102,6 +116,20 @@ pub fn acquire_instance_lock(_app_data_dir: &Path) -> Result<InstanceLock, Strin
         return Err("Another Media Shack instance is already running.".to_string());
     }
     Ok(InstanceLock { mutex_handle: h })
+}
+
+/// Displays a native modal error dialog so GUI-subsystem startup failures are visible.
+pub fn show_fatal_error(title: &str, message: &str) {
+    let w_title = to_wide_null(std::ffi::OsStr::new(title));
+    let w_message = to_wide_null(std::ffi::OsStr::new(message));
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            w_message.as_ptr(),
+            w_title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 pub fn apply_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
@@ -397,4 +425,24 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         supports_trash: false,
         trash_note,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_lock_allows_distinct_data_dirs_and_blocks_duplicate() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+
+        let lock_a = acquire_instance_lock(dir_a.path()).expect("first lock for dir_a");
+        let dup_a = acquire_instance_lock(dir_a.path());
+        assert!(dup_a.is_err(), "second lock on same data dir must fail");
+
+        let lock_b = acquire_instance_lock(dir_b.path())
+            .expect("lock on distinct data dir must succeed concurrently");
+        drop(lock_b);
+        drop(lock_a);
+    }
 }

@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 pub mod backend;
 pub mod backend_ext;
 pub mod mpv_player;
@@ -145,8 +147,19 @@ fn apply_macos_dock_icon() {
     }
 }
 
+fn fatal_exit(context: &str, err: &dyn std::fmt::Display) -> ! {
+    let msg = format!("{context}: {err}");
+    eprintln!("[media-shack-gpui] {msg}");
+    let log_path = std::env::temp_dir().join("media-shack-gpui-startup.log");
+    let _ = std::fs::write(&log_path, format!("{msg}\n"));
+    let dialog_msg = format!("{msg}\n\nLog written to:\n{}", log_path.display());
+    platform::show_fatal_error("Media Shack GPUI — Startup Failed", &dialog_msg);
+    std::process::exit(1);
+}
+
 fn main() {
-    let backend = Backend::start().expect("Failed to initialize Media Shack backend");
+    let backend = Backend::start()
+        .unwrap_or_else(|e| fatal_exit("Failed to initialize Media Shack backend", &e));
 
     gpui_kit::application()
         .with_assets(CombinedAssets)
@@ -191,7 +204,7 @@ fn main() {
                 println!("[media-shack-gpui] window ready");
                 cx.new(|cx| Root::new(view, window, cx))
             })
-            .expect("Failed to open Media Shack GPUI window");
+            .unwrap_or_else(|e| fatal_exit("Failed to open Media Shack GPUI window", &e));
 
             cx.activate(true);
         });
