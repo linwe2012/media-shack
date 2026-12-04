@@ -601,12 +601,18 @@ impl MediaShackApp {
                                 .border_color(Palette::border())
                                 .overflow_hidden()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.preview_time_secs = seek_t;
-                                    if let Some(ref mpv) = this.mpv_player {
-                                        mpv.seek_absolute(seek_t);
+                                .on_click(cx.listener({
+                                    let jid_sb = job_id.clone();
+                                    let sp_sb = source_path.clone();
+                                    move |this, _, _, cx| {
+                                        this.seek_inline_preview(
+                                            jid_sb.clone(),
+                                            sp_sb.clone(),
+                                            seek_t,
+                                            dur_secs,
+                                            cx,
+                                        );
                                     }
-                                    cx.notify();
                                 }))
                                 .when_some(path_opt.as_ref(), |d, p| {
                                     d.child(img(p.clone()).w_full().h_full().object_fit(ObjectFit::Cover))

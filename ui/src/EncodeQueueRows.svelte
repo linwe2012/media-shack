@@ -151,6 +151,13 @@
   }
 
   export function updateVisibility(visibleIds: Set<string>, state: EncodeQueueSurfaceState): void {
+    if (rows.length !== state.rows.length) {
+      update({
+        ...state,
+        rows: state.rows.map((row) => ({ ...row, visible: visibleIds.has(row.id) })),
+      });
+      return;
+    }
     flushSync(() => {
       updateHeader(state);
       for (const row of rows) row.visible = visibleIds.has(row.id);

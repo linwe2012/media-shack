@@ -33,9 +33,6 @@ impl MediaShackApp {
     }
 
     pub(super) fn render_tasks_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tu = &self.tasks_ui;
-        let budgets = tu.budgets.clone().unwrap_or_default();
-
         modal_backdrop(
             "tasks-modal-backdrop",
             cx.listener(|this, _, _, cx| {
@@ -55,39 +52,54 @@ impl MediaShackApp {
                 .border_color(Palette::border_strong())
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(lucide_icon(IconName::ListTodo, 16.0, Palette::accent_text()))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::text())
-                                        .child("Task Manager, Resource Budgets & Cache"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(modal_btn(
-                                    "tm-refresh",
-                                    "Refresh",
-                                    false,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.refresh_tasks_and_cache(cx);
-                                    }),
-                                ))
-                                .child(modal_btn(
+                .child(self.render_tasks_panel_body(true, cx)),
+        )
+    }
+
+    pub(super) fn render_tasks_panel_body(&self, show_close: bool, cx: &mut Context<Self>) -> Div {
+        let tu = &self.tasks_ui;
+        let budgets = tu.budgets.clone().unwrap_or_default();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(lucide_icon(IconName::ListTodo, 16.0, Palette::accent_text()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Task Manager, Resource Budgets & Cache"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(modal_btn(
+                                "tm-refresh",
+                                "Refresh",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_tasks_and_cache(cx);
+                                }),
+                            ))
+                            .when(show_close, |d| {
+                                d.child(modal_btn(
                                     "tm-close",
                                     "Close",
                                     false,
@@ -95,9 +107,10 @@ impl MediaShackApp {
                                         this.tasks_modal_open = false;
                                         cx.notify();
                                     }),
-                                )),
-                        ),
-                )
+                                ))
+                            }),
+                    ),
+            )
                 // Resource Budgets
                 .child({
                     let b_cpu_dec = budgets.clone();

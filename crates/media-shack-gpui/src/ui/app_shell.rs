@@ -3104,7 +3104,7 @@ impl MediaShackApp {
     }
 
     fn scroll_tab_strip(&self, direction: f32, cx: &mut Context<Self>) {
-        let max_x = f32::from(self.tab_strip_scroll_handle.max_offset().width);
+        let max_x = f32::from(self.tab_strip_scroll_handle.max_offset().x).abs();
         if max_x <= 1.0 {
             return;
         }
@@ -3130,7 +3130,7 @@ impl MediaShackApp {
             .map(|s| s.tab_job_summaries.clone())
             .unwrap_or_default();
         let tab_count = queues.len();
-        let max_scroll_x = f32::from(self.tab_strip_scroll_handle.max_offset().width);
+        let max_scroll_x = f32::from(self.tab_strip_scroll_handle.max_offset().x).abs();
         let cur_scroll_x = f32::from(self.tab_strip_scroll_handle.offset().x);
         let tabs_overflowing = max_scroll_x > 1.0;
         let can_scroll_left = tabs_overflowing && cur_scroll_x < -1.0;
@@ -3224,7 +3224,7 @@ impl MediaShackApp {
                             .min_w_0()
                             .overflow_x_scroll()
                             .track_scroll(&self.tab_strip_scroll_handle)
-                            .on_scroll_wheel(cx.listener(|_this, _, _, cx| {
+                            .on_scroll(cx.listener(|_this, _, _, cx| {
                                 cx.notify();
                             }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -16607,6 +16607,8 @@ impl MediaShackApp {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
+                            .overflow_hidden()
                             .gap(px(10.0))
                             .p(px(16.0))
                             .rounded(px(12.0))
@@ -16616,13 +16618,17 @@ impl MediaShackApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(12.0))
+                                    .min_w_0()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
+                                            .flex_1()
+                                            .min_w(px(220.0))
                                             .gap(px(2.0))
                                             .child(
                                                 div()
@@ -16641,7 +16647,9 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
+                                            .flex_shrink_0()
                                             .gap(px(6.0))
                                             .child(
                                                 div()
@@ -16652,6 +16660,7 @@ impl MediaShackApp {
                                                     .px(px(10.0))
                                                     .py(px(5.0))
                                                     .rounded(px(7.0))
+                                                    .whitespace_nowrap()
                                                     .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
@@ -16685,6 +16694,7 @@ impl MediaShackApp {
                                                     .px(px(10.0))
                                                     .py(px(5.0))
                                                     .rounded(px(7.0))
+                                                    .whitespace_nowrap()
                                                     .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
@@ -16719,6 +16729,7 @@ impl MediaShackApp {
                                                     .px(px(10.0))
                                                     .py(px(5.0))
                                                     .rounded(px(7.0))
+                                                    .whitespace_nowrap()
                                                     .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
@@ -17036,6 +17047,8 @@ impl MediaShackApp {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
+                            .overflow_hidden()
                             .gap(px(10.0))
                             .p(px(16.0))
                             .rounded(px(12.0))
@@ -17045,13 +17058,17 @@ impl MediaShackApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .min_w_0()
                                     .gap(px(10.0))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
+                                            .flex_1()
+                                            .min_w(px(220.0))
                                             .gap(px(2.0))
                                             .child(
                                                 div()
@@ -17797,6 +17814,8 @@ impl MediaShackApp {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
+                            .overflow_hidden()
                             .gap(px(10.0))
                             .p(px(16.0))
                             .rounded(px(12.0))
@@ -17806,12 +17825,17 @@ impl MediaShackApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .min_w_0()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
+                                            .flex_1()
+                                            .min_w(px(220.0))
                                             .gap(px(2.0))
                                             .child(
                                                 div()

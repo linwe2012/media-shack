@@ -20,7 +20,7 @@ use media_shack_core::duplicates::{
     compute_file_hashes, compute_frame_phash_dhash, dismiss_similarity_edge,
     get_perceptual_match_threshold, list_duplicate_groups, merge_tags_from_copies,
     run_full_duplicate_scan_with_progress, set_perceptual_match_threshold, DuplicateGroup,
-    DuplicateScanSummary,
+    DuplicateProgressCb, DuplicateScanSummary,
 };
 use media_shack_core::integrity::{
     create_par2_parity_if_available, export_checksum_manifest_file, list_integrity_history,
@@ -71,8 +71,61 @@ use media_shack_core::updater::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrganizeOpKind {
+    TabDuplicates,
+    Watermarks,
+    TagSuggestions,
+    Faces,
+    CatalogDuplicates,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrganizeOpProgress {
+    pub kind: OrganizeOpKind,
+    pub label: String,
+    pub phase: String,
+    pub done: usize,
+    pub total: usize,
+    pub pct: Option<f64>,
+    pub current_file: String,
+}
+
+impl OrganizeOpProgress {
+    pub fn initial(kind: OrganizeOpKind, label: impl Into<String>, phase: impl Into<String>) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            phase: phase.into(),
+            done: 0,
+            total: 0,
+            pct: Some(2.0),
+            current_file: String::new(),
+        }
+    }
+}
+
+fn update_org_progress(
+    prog: &Option<Arc<Mutex<OrganizeOpProgress>>>,
+    phase: impl Into<String>,
+    done: usize,
+    total: usize,
+    pct: Option<f64>,
+    current_file: impl Into<String>,
+) {
+    if let Some(p) = prog {
+        if let Ok(mut g) = p.lock() {
+            g.phase = phase.into();
+            g.done = done;
+            g.total = total;
+            g.pct = pct.map(|v| v.clamp(0.0, 100.0));
+            g.current_file = current_file.into();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedComparisonFrames {
@@ -1059,17 +1112,63 @@ impl Backend {
         include_perceptual: bool,
         min_similarity_pct: Option<f64>,
     ) -> Result<Vec<TabDedupeGroup>, String> {
+        self.run_tab_dedupe_scan_with_progress(
+            queue_id,
+            also_sha256,
+            include_perceptual,
+            min_similarity_pct,
+            None,
+        )
+    }
+
+    pub fn run_tab_dedupe_scan_with_progress(
+        &self,
+        queue_id: &str,
+        also_sha256: bool,
+        include_perceptual: bool,
+        min_similarity_pct: Option<f64>,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+    ) -> Result<Vec<TabDedupeGroup>, String> {
         let threshold_pct = match min_similarity_pct {
             Some(pct) => set_perceptual_match_threshold(&self.scheduler.db, pct)?,
             None => get_perceptual_match_threshold(&self.scheduler.db).unwrap_or(88.0),
         };
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
         let (ffmpeg_opt, _) = self.tool_paths();
+        let total_jobs = jobs.len();
+        let hash_weight = if include_perceptual { 50.0 } else { 96.0 };
 
         let mut by_hash: HashMap<String, Vec<JobRecord>> = HashMap::new();
         let mut cached_perceptual: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
 
-        for j in &jobs {
+        update_org_progress(
+            &progress,
+            "Hashing files",
+            0,
+            total_jobs,
+            Some(2.0),
+            String::new(),
+        );
+
+        for (idx, j) in jobs.iter().enumerate() {
+            let fname = Path::new(&j.source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&j.source_path)
+                .to_string();
+            let pct = if total_jobs > 0 {
+                ((idx + 1) as f64 / total_jobs as f64) * hash_weight
+            } else {
+                hash_weight
+            };
+            update_org_progress(
+                &progress,
+                "Hashing files",
+                idx + 1,
+                total_jobs,
+                Some(pct),
+                fname,
+            );
             let p = Path::new(&j.source_path);
             if j.source_path.starts_with("mock://") {
                 if let Some(b3) = j.source_fingerprint.as_ref().and_then(|fp| fp.full_blake3.clone()) {
@@ -1147,11 +1246,36 @@ impl Backend {
         }
 
         if include_perceptual {
-            let mut sigs: Vec<(JobRecord, Vec<(u64, u64)>)> = Vec::new();
-            for j in jobs
+            let perc_candidates: Vec<JobRecord> = jobs
                 .into_iter()
-                .filter(|j| !grouped_ids.contains(&j.id) && !j.source_path.starts_with("mock://") && Path::new(&j.source_path).is_file())
-            {
+                .filter(|j| {
+                    !grouped_ids.contains(&j.id)
+                        && !j.source_path.starts_with("mock://")
+                        && Path::new(&j.source_path).is_file()
+                })
+                .collect();
+            let perc_total = perc_candidates.len();
+            let mut sigs: Vec<(JobRecord, Vec<(u64, u64)>)> = Vec::new();
+            for (pidx, j) in perc_candidates.into_iter().enumerate() {
+                let fname = Path::new(&j.source_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&j.source_path)
+                    .to_string();
+                let pct = 50.0
+                    + if perc_total > 0 {
+                        ((pidx + 1) as f64 / perc_total as f64) * 44.0
+                    } else {
+                        44.0
+                    };
+                update_org_progress(
+                    &progress,
+                    "Perceptual fingerprints",
+                    pidx + 1,
+                    perc_total,
+                    Some(pct),
+                    fname,
+                );
                 if let Some(cached_sig) = cached_perceptual.remove(&j.id) {
                     sigs.push((j, cached_sig));
                     continue;
@@ -1189,6 +1313,14 @@ impl Backend {
                     sigs.push((j, hashes));
                 }
             }
+            update_org_progress(
+                &progress,
+                "Matching similar groups",
+                sigs.len(),
+                sigs.len(),
+                Some(96.0),
+                String::new(),
+            );
             let mut used = vec![false; sigs.len()];
             for i in 0..sigs.len() {
                 if used[i] {
@@ -1246,6 +1378,7 @@ impl Backend {
             }
         }
 
+        update_org_progress(&progress, "Saving results", total_jobs, total_jobs, Some(99.0), String::new());
         let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = self
             .scheduler
             .db
@@ -1280,11 +1413,31 @@ impl Backend {
     }
 
     pub fn tab_extract_watermarks(&self, queue_id: &str) -> Result<usize, String> {
+        self.tab_extract_watermarks_with_progress(queue_id, None)
+    }
+
+    pub fn tab_extract_watermarks_with_progress(
+        &self,
+        queue_id: &str,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+    ) -> Result<usize, String> {
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
         let (ff_opt, fp_opt) = self.tool_paths();
         let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        let total = jobs.len();
         let mut hits = 0usize;
-        for j in jobs {
+        for (idx, j) in jobs.into_iter().enumerate() {
+            let fname = Path::new(&j.source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&j.source_path)
+                .to_string();
+            let pct = if total > 0 {
+                ((idx + 1) as f64 / total as f64) * 98.0
+            } else {
+                98.0
+            };
+            update_org_progress(&progress, "Running watermark OCR", idx + 1, total, Some(pct), fname);
             let p = Path::new(&j.source_path);
             if !p.is_file() {
                 continue;
@@ -1304,10 +1457,37 @@ impl Backend {
         queue_id: &str,
         auto_index_visual: bool,
     ) -> Result<Vec<TagSuggestionRecord>, String> {
-        let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        self.tab_suggest_tags_with_progress(queue_id, auto_index_visual, None)
+    }
+
+    pub fn tab_suggest_tags_with_progress(
+        &self,
+        queue_id: &str,
+        auto_index_visual: bool,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+    ) -> Result<Vec<TagSuggestionRecord>, String> {
+        let jobs: Vec<JobRecord> = self
+            .scheduler
+            .db
+            .list_jobs_for_queue(queue_id)?
+            .into_iter()
+            .take(120)
+            .collect();
         let (ff_opt, fp_opt) = self.tool_paths();
+        let total = jobs.len();
         let mut fkeys = Vec::new();
-        for j in jobs.into_iter().take(120) {
+        for (idx, j) in jobs.into_iter().enumerate() {
+            let fname = Path::new(&j.source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&j.source_path)
+                .to_string();
+            let pct = if total > 0 {
+                ((idx + 1) as f64 / total as f64) * 65.0
+            } else {
+                65.0
+            };
+            update_org_progress(&progress, "Preparing files", idx + 1, total, Some(pct), fname);
             let p = Path::new(&j.source_path);
             if !p.is_file() {
                 continue;
@@ -1319,6 +1499,14 @@ impl Backend {
         if fkeys.is_empty() {
             return Ok(Vec::new());
         }
+        update_org_progress(
+            &progress,
+            "Scoring learned tag suggestions",
+            fkeys.len(),
+            total,
+            Some(82.0),
+            format!("{} file(s)", fkeys.len()),
+        );
         suggest_tags_from_user_history(
             &self.scheduler.db,
             ff_opt.as_deref(),
@@ -1363,6 +1551,14 @@ impl Backend {
     }
 
     pub fn tab_run_face_grouping(&self, queue_id: &str) -> Result<usize, String> {
+        self.tab_run_face_grouping_with_progress(queue_id, None)
+    }
+
+    pub fn tab_run_face_grouping_with_progress(
+        &self,
+        queue_id: &str,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+    ) -> Result<usize, String> {
         if !is_face_grouping_enabled(&self.scheduler.db)? {
             return Err(
                 "Anonymous Face Grouping is disabled. Enable opt-in Face Grouping in Settings first."
@@ -1372,8 +1568,20 @@ impl Backend {
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
         let (ff_opt, fp_opt) = self.tool_paths();
         let ff = ff_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        let total = jobs.len();
         let mut fkeys = Vec::new();
-        for j in jobs {
+        for (idx, j) in jobs.into_iter().enumerate() {
+            let fname = Path::new(&j.source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&j.source_path)
+                .to_string();
+            let pct = if total > 0 {
+                ((idx + 1) as f64 / total as f64) * 45.0
+            } else {
+                45.0
+            };
+            update_org_progress(&progress, "Preparing files", idx + 1, total, Some(pct), fname);
             let p = Path::new(&j.source_path);
             if p.is_file() {
                 if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
@@ -1384,6 +1592,14 @@ impl Backend {
         if fkeys.is_empty() {
             return Ok(0);
         }
+        update_org_progress(
+            &progress,
+            "Detecting & clustering faces",
+            fkeys.len(),
+            total,
+            Some(65.0),
+            format!("{} file(s)", fkeys.len()),
+        );
         let obs = run_face_grouping_for_files(&self.scheduler.db, &ff, &fkeys)?;
         self.scheduler.emit_snapshot_changed();
         Ok(obs)
@@ -1655,6 +1871,15 @@ impl Backend {
         also_sha256: bool,
         include_perceptual: bool,
     ) -> Result<DuplicateScanSummary, String> {
+        self.duplicates_run_scan_with_progress(also_sha256, include_perceptual, None)
+    }
+
+    pub fn duplicates_run_scan_with_progress(
+        &self,
+        also_sha256: bool,
+        include_perceptual: bool,
+        progress: Option<Arc<Mutex<OrganizeOpProgress>>>,
+    ) -> Result<DuplicateScanSummary, String> {
         let (ff, _) = self.tool_paths();
         let task = self.task_manager.enqueue_task(
             "duplicate_scan",
@@ -1684,18 +1909,30 @@ impl Backend {
             &tid,
             attempt_gen,
             "running",
-            10.0,
+            5.0,
             Some("Scanning catalog for duplicates…"),
             None,
         );
         self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        let prog_cb: Option<DuplicateProgressCb> = progress.as_ref().map(|p| {
+            let p_cl = p.clone();
+            Arc::new(move |phase: &str, pct: f64, done: usize, total: usize, cur: &str| {
+                if let Ok(mut g) = p_cl.lock() {
+                    g.phase = phase.to_string();
+                    g.done = done;
+                    g.total = total;
+                    g.pct = Some(pct.clamp(0.0, 100.0));
+                    g.current_file = cur.to_string();
+                }
+            }) as DuplicateProgressCb
+        });
         let res = run_full_duplicate_scan_with_progress(
             &self.scheduler.db,
             ff.as_deref(),
             also_sha256,
             include_perceptual,
             &cancel,
-            None,
+            prog_cb.as_ref(),
         );
         match &res {
             Ok(sum) => {

@@ -65,6 +65,18 @@ CWD=src-tauri
 CMD=cargo check --all-targets
 ```
 
+**Background queue (preferred way to launch or relaunch the GPUI app):**
+Write `.dev-executor/background/gpui-dev.req`:
+
+```text
+ID=gpui-dev
+CWD=crates/media-shack-gpui
+AUTO_RESTART=1
+CMD=cargo run -p media-shack-gpui
+```
+
+Re-submitting `ID=gpui-dev` cleanly replaces the previous window. Check `.dev-executor/responses/gpui-dev.state` (`running id=gpui-dev pid=...`) and `.dev-executor/responses/gpui-dev.log` for `[media-shack-gpui] window ready`. With `AUTO_RESTART=1`, closing the window cleanly (`exit 0`) restarts it automatically in 1s, while compile errors or panics (`exit != 0`) stop without looping.
+
 Defaults:
 - `ID`: filename stem (for `.req` files) or auto-generated timestamp if omitted.
 - `CWD`: `src-tauri` for `cargo`, repo root (`.`) for `npm`, `gh`, `git`, `df`, `du`, `ls`, and `release`. Any `CWD` must be a directory inside the repository root.
@@ -100,7 +112,9 @@ EXIT_CODE=0
 
 ### Concurrent Read-Only Queue (`.dev-executor/readonly/`)
 Enforces a strict read-only allowlist (mutating or build commands are rejected with `EXIT_CODE=126` and redirected to `.dev-executor/requests/`):
-- **Filesystem inspection:** `df`, `du`, `ls`
+- **Filesystem & text inspection:** `df`, `du`, `ls`, `stat`, `file`, `wc`, `head`, `tail` (blocks `-f`/`-F`/`--follow`), `grep`, `rg`
+- **Process, mount & OS diagnostics:** `ps`, `pgrep`, `lsof`, `uptime`, `uname`, `sw_vers`, `mount` (no arguments only), `smbutil` (`statshares` or `status` only)
+- **Media inspection:** `ffprobe` (blocks `-report`)
 - **Read-only `git`:** `status`, `log`, `diff`, `show`, `rev-parse`, `describe`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, read-only `branch` (listing flags only), `remote` (no-arg / `-v` / `show` / `get-url`), `tag` (no-arg / `-l` / `--list`), and `stash list|show`.
 - **Read-only `gh`:** `status`, `auth status`, `search`, `run list|view`, `release list|view`, `workflow list|view`, `pr list|view|checks|diff|status`, `issue list|view|status`, `repo list|view`, and GET-only `gh api` (blocks `-X`/`--method` other than `GET` and `-f`/`-F`/`--field`/`--raw-field`/`--input`).
 
@@ -123,6 +137,6 @@ Enforces a strict read-only allowlist (mutating or build commands are rejected w
 | Run a single unit test | `.dev-executor/requests/<id>.req` | `cargo test --lib bundled_theme_icons_decode_to_rgba` |
 | Run Clippy | `.dev-executor/requests/<id>.req` | `cargo clippy --all-targets -- -D unused-imports -D unreachable-code -D unused-mut` |
 | Pull/rebase from remote | `.dev-executor/requests/<id>.req` | `git pull --rebase origin main` |
-| Launch/relaunch GPUI alpha app in background | `.dev-executor/background/gpui-dev.req` | `CWD=crates/media-shack-gpui` + `CMD=cargo run -p media-shack-gpui` |
+| Launch/relaunch GPUI app in background | `.dev-executor/background/gpui-dev.req` | `ID=gpui-dev` + `CWD=crates/media-shack-gpui` + `AUTO_RESTART=1` + `CMD=cargo run -p media-shack-gpui` |
 | Stop a running background task | `.dev-executor/background/gpui-dev.req` | `CMD=stop` |
 | Cut & push a scoped patch release (`-a` only) | `.dev-executor/requests/<id>.req` | `release -m "Fix Windows CI build" --files path/to/file.rs` |

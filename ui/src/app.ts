@@ -120,6 +120,7 @@ export function startApp() {
   let encodeRowsController: { update: (next: EncodeQueueSurfaceState) => void; updateVisibility: (visibleIds: Set<string>, state: EncodeQueueSurfaceState) => void; updateSelection: (id: string, checked: boolean) => void; updateMasterSelection: (all: boolean, some: boolean) => void; updateSelected: (id: string) => void; updateRow: (id: string, patch: Partial<EncodeQueueRow>) => void; getTable: () => HTMLTableElement | null; updateProgress: (id: string, progress: EncodeQueueRow['progress']) => void } | null = null;
   let encodeRowsQueueId: string | null = null;
   let encodeRowsCompact: boolean | null = null;
+  let encodeRowsIsVirtual = false;
   let encodeRowsCache: { snapshotJobs: JobRecord[] | null; queueId: string; compact: boolean; sortKey: string; rows: EncodeQueueRow[] } | null = null;
   let selectedJobId: string | null = null;
   let sidebarOpen = true;
@@ -5303,6 +5304,8 @@ export function startApp() {
       activeFilters, allChecked: selectableVisible.length > 0 && checkedVisible === selectableVisible.length,
       someChecked: checkedVisible > 0 && checkedVisible < selectableVisible.length,
       virtualTotalPx: 0,
+      virtualTopPx: 0,
+      virtualBottomPx: 0,
       virtualOffsetPx: 0,
     };
     if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol) {
@@ -5383,6 +5386,7 @@ export function startApp() {
       encodeRowsCompact = compact;
       encodeRowsViewMode = encodeViewMode;
       encodeRowsShowPreview = showEncodePreviewCol;
+      encodeRowsIsVirtual = false;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
       const encCols = showEncodePreviewCol
@@ -5390,8 +5394,9 @@ export function startApp() {
         : ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"];
       if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v5", (next) => { encodeColWidths = next; });
     } else {
-      if (cacheMatches) encodeRowsController.updateVisibility(visibleIds, surfaceState);
+      if (cacheMatches && !encodeRowsIsVirtual) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
+      encodeRowsIsVirtual = false;
     }
   }
 
@@ -5427,6 +5432,8 @@ export function startApp() {
     if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol) {
       renderEncodeRowsSurface(q, loadedJobs, loadedJobs, false);
     }
+    encodeRowsCache = null;
+    encodeRowsIsVirtual = true;
     encodeRowsController?.update(surfaceState);
   }
 

@@ -1875,6 +1875,40 @@ pub fn matches_search_pattern(haystack: &str, pattern: &str, is_regex: bool) -> 
     }
 }
 
+/// Pre-compiled case-insensitive substring or regex matcher for stacked Path & Text filter rules.
+pub enum CompiledSearchPattern {
+    Substring(String),
+    Regex(regex::Regex),
+}
+
+impl CompiledSearchPattern {
+    pub fn compile(pattern: &str, is_regex: bool) -> Result<Self, String> {
+        let trimmed = pattern.trim();
+        if is_regex {
+            regex::RegexBuilder::new(trimmed)
+                .case_insensitive(true)
+                .build()
+                .map(Self::Regex)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(Self::Substring(trimmed.to_ascii_lowercase()))
+        }
+    }
+
+    pub fn is_match(&self, haystack: &str) -> bool {
+        match self {
+            Self::Substring(needle) => {
+                if needle.is_empty() {
+                    true
+                } else {
+                    haystack.to_ascii_lowercase().contains(needle.as_str())
+                }
+            }
+            Self::Regex(re) => re.is_match(haystack),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

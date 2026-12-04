@@ -1283,7 +1283,7 @@ pub fn modal_backdrop(
 
 pub fn modal_btn(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1312,5 +1312,5 @@ pub fn modal_btn(
             Palette::text()
         })
         .on_click(on_click)
-        .child(label)
+        .child(label.into())
 }

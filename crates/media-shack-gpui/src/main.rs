@@ -36,6 +36,7 @@ icon_assets!(
         PanelRight,
         SlidersHorizontal,
         Eye,
+        EyeOff,
         Star,
         ShieldCheck,
         Trash,
@@ -44,6 +45,7 @@ icon_assets!(
         Database,
         Sun,
         ChevronDown,
+        ChevronLeft,
         ChevronUp,
         ChevronRight,
         Clock,
@@ -62,8 +64,11 @@ icon_assets!(
         FileCheck,
         FileText,
         HardDrive,
+        Image,
         Layers,
+        LayoutGrid,
         ListTodo,
+        Maximize2,
         Pencil,
         RefreshCw,
         Save,
@@ -73,7 +78,9 @@ icon_assets!(
         Terminal,
         TriangleAlert,
         Undo2,
-        Users
+        Users,
+        Volume2,
+        VolumeX
     ]
 );
 
@@ -188,4 +195,104 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod icon_asset_tests {
+    use super::CombinedAssets;
+    use gpui_kit::assets::IconName;
+    use gpui_kit::AssetSource;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn toolbar_view_and_preview_icons_load_from_combined_assets() {
+        let required = [
+            IconName::List,
+            IconName::LayoutGrid,
+            IconName::Image,
+            IconName::Database,
+            IconName::Activity,
+            IconName::Clock,
+            IconName::X,
+            IconName::ChevronDown,
+            IconName::Eye,
+            IconName::EyeOff,
+            IconName::Volume2,
+            IconName::VolumeX,
+        ];
+        for icon in required {
+            let path = icon.path();
+            let loaded = CombinedAssets
+                .load(path.as_ref())
+                .expect("asset load should not error");
+            assert!(
+                loaded.as_ref().is_some_and(|b| !b.is_empty()),
+                "Missing bundled SVG icon asset for {icon:?} ({path})"
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn every_used_icon_name_is_bundled_in_app_lucide_icons() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let main_rs = std::fs::read_to_string(src_dir.join("main.rs"))
+            .expect("failed to read src/main.rs");
+        let start = main_rs
+            .find("icon_assets!(")
+            .expect("icon_assets! macro not found in main.rs");
+        let open_bracket = main_rs[start..]
+            .find('[')
+            .map(|i| start + i + 1)
+            .expect("opening '[' not found in icon_assets!");
+        let close_bracket = main_rs[open_bracket..]
+            .find(']')
+            .map(|i| open_bracket + i)
+            .expect("closing ']' not found in icon_assets!");
+        let bundled: BTreeSet<String> = main_rs[open_bracket..close_bracket]
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|tok| !tok.is_empty() && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+            .map(str::to_string)
+            .collect();
+
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files);
+        let mut missing = BTreeSet::new();
+        for file in rs_files {
+            let content = std::fs::read_to_string(&file).expect("failed to read source file");
+            let mut rest = content.as_str();
+            while let Some(idx) = rest.find("IconName::") {
+                rest = &rest[idx + "IconName::".len()..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(rest.len());
+                let variant = &rest[..end];
+                if !variant.is_empty()
+                    && variant.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && !bundled.contains(variant)
+                {
+                    missing.insert(variant.to_string());
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "IconName variants used in GPUI src/ but missing from icon_assets!(AppLucideIcons, [...]) in main.rs: {:?}",
+            missing
+        );
+    }
 }

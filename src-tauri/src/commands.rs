@@ -5380,9 +5380,6 @@ pub fn warm_tab_posters(
         let mut pending: std::collections::VecDeque<JobRecord> = candidates.into_iter().collect();
         let mut done_count: usize = 0;
         let mut extracted_count: usize = 0;
-        let mut last_emit = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(1))
-            .unwrap_or_else(std::time::Instant::now);
 
         let is_encode_active = || {
             sched
@@ -5415,20 +5412,17 @@ pub fn warm_tab_posters(
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| job.source_rel_path.clone());
 
-            if !guard.emitted || last_emit.elapsed() >= std::time::Duration::from_millis(180) {
-                guard.emitted = true;
-                let _ = app.emit(
-                    "poster_warm_progress",
-                    PosterWarmProgress {
-                        queue_id: queue_id.clone(),
-                        done: done_count,
-                        total: count,
-                        current_file: fname,
-                        active: true,
-                    },
-                );
-                last_emit = std::time::Instant::now();
-            }
+            guard.emitted = true;
+            let _ = app.emit(
+                "poster_warm_progress",
+                PosterWarmProgress {
+                    queue_id: queue_id.clone(),
+                    done: done_count,
+                    total: count,
+                    current_file: fname,
+                    active: true,
+                },
+            );
 
             let should_prune = extracted_count > 0 && extracted_count % 40 == 0;
             let should_cancel = || {

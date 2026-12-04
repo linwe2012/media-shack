@@ -1385,6 +1385,82 @@ pub fn prune_poster_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u
     }
 }
 
+const POSTER_EXTRACT_TIMEOUT: Duration = Duration::from_secs(12);
+const POSTER_STDERR_CAP_BYTES: usize = 8192;
+const POSTER_TIMEOUT_ERR: &str = "FFmpeg poster extraction timed out.";
+
+fn wait_child_with_cancel_and_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<(std::process::ExitStatus, String), String> {
+    // Drain stderr concurrently so noisy/corrupt files emitting >64 KiB of decoder
+    // errors cannot fill the OS pipe buffer and deadlock FFmpeg in write(2).
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut tail = Vec::with_capacity(POSTER_STDERR_CAP_BYTES);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match se.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if n >= POSTER_STDERR_CAP_BYTES {
+                            tail.clear();
+                            tail.extend_from_slice(&chunk[n - POSTER_STDERR_CAP_BYTES..n]);
+                        } else {
+                            let overflow = (tail.len() + n).saturating_sub(POSTER_STDERR_CAP_BYTES);
+                            if overflow > 0 {
+                                tail.drain(..overflow);
+                            }
+                            tail.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&tail).into_owned()
+        })
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if should_cancel() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(POSTER_PREEMPTED_ERR.to_string());
+                }
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(POSTER_TIMEOUT_ERR.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("Failed waiting for FFmpeg poster: {e}"));
+            }
+        }
+    };
+
+    let stderr_buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((status, stderr_buf))
+}
+
 fn extract_poster_jpeg_ffmpeg(
     ffmpeg_path: &Path,
     source_path: &Path,
@@ -1408,6 +1484,9 @@ fn extract_poster_jpeg_ffmpeg(
     args.extend([
         "-i".into(),
         source_path.to_string_lossy().to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-dn".into(),
         "-frames:v".into(),
         "1".into(),
         "-vf".into(),
@@ -1427,34 +1506,14 @@ fn extract_poster_jpeg_ffmpeg(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("Failed launching FFmpeg for poster: {e}"))?;
 
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if should_cancel() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(POSTER_PREEMPTED_ERR.to_string());
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed waiting for FFmpeg poster: {e}"));
-            }
-        }
-    };
+    let (status, stderr_buf) =
+        wait_child_with_cancel_and_timeout(child, POSTER_EXTRACT_TIMEOUT, should_cancel)?;
 
     if !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = se.read_to_string(&mut stderr_buf);
-        }
         let tail = stderr_buf
             .lines()
             .rev()
@@ -1566,7 +1625,11 @@ pub fn ensure_smart_poster_cached(
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&cand_path);
+                let timed_out = err == POSTER_TIMEOUT_ERR;
                 last_err = Some(err);
+                if timed_out {
+                    break;
+                }
             }
         }
     }
@@ -1905,5 +1968,40 @@ mod poster_tests {
         let hit = try_get_cached_poster_for_path(dir.path(), &src);
         assert!(hit.is_none(), "corrupt cached poster must not be returned as a cache hit");
         assert!(!final_path.exists(), "corrupt cached poster must be evicted on decode failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_drains_large_stderr_without_deadlocking() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 2500 ]; do echo '[h264] Invalid NAL unit size (0 > 53874) missing picture in access unit' >&2; i=$((i+1)); done; echo 'FINAL_ERR_LINE' >&2; exit 1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let (status, stderr) = wait_child_with_cancel_and_timeout(child, Duration::from_secs(5), &|| false)
+            .expect("must drain >64 KiB stderr without deadlocking");
+        assert!(!status.success());
+        assert!(stderr.len() <= POSTER_STDERR_CAP_BYTES);
+        assert!(stderr.contains("FINAL_ERR_LINE"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_enforces_timeout_and_kills_hung_process() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let err = wait_child_with_cancel_and_timeout(child, Duration::from_millis(200), &|| false)
+            .expect_err("hung process must time out");
+        assert_eq!(err, POSTER_TIMEOUT_ERR);
     }
 }

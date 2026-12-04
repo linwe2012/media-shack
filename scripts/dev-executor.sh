@@ -8,6 +8,12 @@ if [[ -z "${CARGO_TARGET_DIR:-}" && "$(uname -s)" == "Darwin" ]]; then
   export CARGO_TARGET_DIR="$HOME/Library/Caches/media-shack/target"
 fi
 
+# Never hang on interactive editors or credential prompts inside queued commands
+export GIT_EDITOR=true
+export EDITOR=true
+export VISUAL=true
+export GIT_TERMINAL_PROMPT=0
+
 STATE_DIR="$ROOT_DIR/.dev-executor"
 REQUEST_FILE="$STATE_DIR/request"
 REQUESTS_DIR="$STATE_DIR/requests"
@@ -57,11 +63,16 @@ Allowed executables (sequential queue):
   - npm        (default CWD: repo root)
   - gh         (default CWD: repo root)
   - git        (safe subcommands only; default CWD: repo root)
-  - df, du, ls (read-only filesystem inspection; default CWD: repo root)
+  - read-only diagnostics: df, du, ls, stat, file, wc, head, tail (non-follow),
+    grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount (no args),
+    smbutil (statshares|status), ffprobe
   - release    (runs ./scripts/release.sh; requires -a / --allow-release)
 
 Allowed executables (concurrent read-only queue):
-  - df, du, ls
+  - Filesystem & text: df, du, ls, stat, file, wc, head, tail (non-follow), grep, rg
+  - Process & OS     : ps, pgrep, lsof, uptime, uname, sw_vers, mount (no args),
+                       smbutil (statshares|status)
+  - Media            : ffprobe (no -report)
   - git        (read-only subcommands only: status, log, diff, show, rev-parse,
                 describe, ls-files, shortlog, blame, cat-file, ls-tree, rev-list,
                 merge-base, read-only branch/remote/tag/stash)
@@ -260,11 +271,77 @@ validate_readonly_argv() {
   local argc="${#args[@]}"
 
   case "$bin" in
-    df|du|ls)
+    df|du|ls|stat|file|wc|head|grep|rg|ps|pgrep|lsof|uptime|uname|sw_vers)
       if ! command -v "$bin" >/dev/null 2>&1; then
         VALIDATE_ERR="Executable '$bin' not found in host PATH."
         return 1
       fi
+      return 0
+      ;;
+    tail)
+      if ! command -v tail >/dev/null 2>&1; then
+        VALIDATE_ERR="Executable 'tail' not found in host PATH."
+        return 1
+      fi
+      local i arg
+      for (( i = 0; i < argc; i++ )); do
+        arg="${args[$i]}"
+        case "$arg" in
+          -f|-F|--follow|--follow=*)
+            VALIDATE_ERR="Follow flag '$arg' is not allowed on 'tail' in the read-only queue."
+            return 1
+            ;;
+          -[a-zA-Z]*[fF]*)
+            VALIDATE_ERR="Follow flag '$arg' is not allowed on 'tail' in the read-only queue."
+            return 1
+            ;;
+        esac
+      done
+      return 0
+      ;;
+    mount)
+      if ! command -v mount >/dev/null 2>&1; then
+        VALIDATE_ERR="Executable 'mount' not found in host PATH."
+        return 1
+      fi
+      if (( argc > 0 )); then
+        VALIDATE_ERR="'mount' is only allowed with no arguments (to list mounts)."
+        return 1
+      fi
+      return 0
+      ;;
+    smbutil)
+      if ! command -v smbutil >/dev/null 2>&1; then
+        VALIDATE_ERR="Executable 'smbutil' not found in host PATH."
+        return 1
+      fi
+      if (( argc < 1 )); then
+        VALIDATE_ERR="smbutil requires a read-only subcommand (statshares or status)."
+        return 1
+      fi
+      case "${args[0]}" in
+        statshares|status)
+          return 0
+          ;;
+        *)
+          VALIDATE_ERR="smbutil subcommand '${args[0]}' is not allowed (only statshares, status)."
+          return 1
+          ;;
+      esac
+      ;;
+    ffprobe)
+      if ! command -v ffprobe >/dev/null 2>&1; then
+        VALIDATE_ERR="Executable 'ffprobe' not found in host PATH."
+        return 1
+      fi
+      local i arg
+      for (( i = 0; i < argc; i++ )); do
+        arg="${args[$i]}"
+        if [[ "$arg" == "-report" ]]; then
+          VALIDATE_ERR="'ffprobe -report' writes a log file and is not allowed on the read-only queue."
+          return 1
+        fi
+      done
       return 0
       ;;
     git)
@@ -427,7 +504,7 @@ validate_readonly_argv() {
       return 1
       ;;
     *)
-      VALIDATE_ERR="Executable '$bin' is not allowed on the read-only queue (allowed: df, du, ls, read-only git, read-only gh). Submit builds/writes/releases to .dev-executor/requests/."
+      VALIDATE_ERR="Executable '$bin' is not allowed on the read-only queue (allowed: df, du, ls, stat, file, wc, head, tail, grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount, smbutil, ffprobe, read-only git, read-only gh). Submit builds/writes/releases to .dev-executor/requests/."
       return 1
       ;;
   esac
@@ -560,9 +637,15 @@ for p in parts:
     fi
   else
     case "$bin" in
-      cargo|gh|npm|df|du|ls)
+      cargo|gh|npm)
         if ! command -v "$bin" >/dev/null 2>&1; then
           write_error_response "$req_id" "$req_cmd" "Executable '$bin' not found in host PATH." "$queue_mode"
+          return 0
+        fi
+        ;;
+      df|du|ls|stat|file|wc|head|tail|grep|rg|ps|pgrep|lsof|uptime|uname|sw_vers|mount|smbutil|ffprobe)
+        if ! validate_readonly_argv "${argv[@]}"; then
+          write_error_response "$req_id" "$req_cmd" "$VALIDATE_ERR" "$queue_mode"
           return 0
         fi
         ;;
@@ -624,8 +707,8 @@ for p in parts:
         req_cwd="."
         ;;
       *)
-        local allowed_list="cargo, npm, gh, git, df, du, ls"
-        [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="cargo, npm, gh, git, df, du, ls, release"
+        local allowed_list="cargo, npm, gh, git, read-only diagnostics (df/du/ls/stat/file/wc/head/tail/grep/rg/ps/pgrep/lsof/uptime/uname/sw_vers/mount/smbutil/ffprobe)"
+        [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="$allowed_list, release"
         write_error_response "$req_id" "$req_cmd" "Executable '$bin' is not on the allowlist (allowed: $allowed_list)." "$queue_mode"
         return 0
         ;;
@@ -881,6 +964,7 @@ printf 'idle\n' > "$STATE_FILE"
   printf 'ALLOW_RELEASE=%s\n' "$ALLOW_RELEASE"
   printf 'MULTI_AGENT_QUEUE=1\n'
   printf 'READONLY_CONCURRENT_QUEUE=1\n'
+  printf 'READONLY_DIAGNOSTICS=1\n'
   printf 'BACKGROUND_QUEUE=1\n'
   printf 'AUTO_RESTART_SUPPORTED=1\n'
   printf 'MAX_READONLY_JOBS=%s\n' "$MAX_READONLY_JOBS"
@@ -888,8 +972,8 @@ printf 'idle\n' > "$STATE_FILE"
 } > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
 
-ALLOWED_DISPLAY="cargo, npm, gh, git, df, du, ls"
-[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, df, du, ls, release"
+ALLOWED_DISPLAY="cargo, npm, gh, git, read-only diagnostics"
+[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, read-only diagnostics, release"
 
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Sequential queue : $REQUESTS_DIR/<id>.req ($ALLOWED_DISPLAY)"

@@ -1,11 +1,12 @@
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use libloading::Library;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 // libmpv C API constants (ABI v2, mpv/client.h & mpv/render.h)
+const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
@@ -39,6 +40,9 @@ pub struct MpvFrameUpdate {
     pub paused: bool,
     pub muted: bool,
     pub eof: bool,
+    /// True only once libmpv has finished switching to the requested `load_file` path
+    /// and configured its video output, preventing stale frames from a previous video.
+    pub path_ready: bool,
 }
 
 pub fn candidate_libmpv_paths() -> Vec<PathBuf> {
@@ -142,6 +146,7 @@ type FnMpvSetPropertyString =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
 type FnMpvGetProperty =
     unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvFree = unsafe extern "C" fn(*mut c_void);
 type FnMpvCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
 type FnMpvRenderContextCreate =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut MpvRenderParam) -> c_int;
@@ -156,6 +161,7 @@ struct MpvCore {
     fn_terminate: FnMpvTerminateDestroy,
     fn_set_prop_str: FnMpvSetPropertyString,
     fn_get_prop: FnMpvGetProperty,
+    fn_free: FnMpvFree,
     fn_command: FnMpvCommand,
     fn_render_render: FnMpvRenderContextRender,
     fn_render_update: FnMpvRenderContextUpdate,
@@ -163,6 +169,8 @@ struct MpvCore {
     pixel_buf: Vec<u8>,
     last_w: u32,
     last_h: u32,
+    expected_path: Option<String>,
+    file_ready: bool,
 }
 
 unsafe impl Send for MpvCore {}
@@ -221,6 +229,9 @@ impl MpvCore {
             let fn_get_prop: FnMpvGetProperty = *lib
                 .get::<FnMpvGetProperty>(b"mpv_get_property\0")
                 .map_err(|e| format!("libmpv missing mpv_get_property: {e}"))?;
+            let fn_free: FnMpvFree = *lib
+                .get::<FnMpvFree>(b"mpv_free\0")
+                .map_err(|e| format!("libmpv missing mpv_free: {e}"))?;
             let fn_command: FnMpvCommand = *lib
                 .get::<FnMpvCommand>(b"mpv_command\0")
                 .map_err(|e| format!("libmpv missing mpv_command: {e}"))?;
@@ -290,6 +301,7 @@ impl MpvCore {
                 fn_terminate,
                 fn_set_prop_str,
                 fn_get_prop,
+                fn_free,
                 fn_command,
                 fn_render_render,
                 fn_render_update,
@@ -297,6 +309,8 @@ impl MpvCore {
                 pixel_buf: Vec::new(),
                 last_w: 0,
                 last_h: 0,
+                expected_path: None,
+                file_ready: false,
             })
         }
     }
@@ -343,6 +357,25 @@ impl MpvCore {
         rc >= 0 && val != 0
     }
 
+    fn get_string(&self, name: &str) -> Option<String> {
+        let cn = CString::new(name).ok()?;
+        let mut ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            (self.fn_get_prop)(
+                self.handle,
+                cn.as_ptr(),
+                MPV_FORMAT_STRING,
+                (&mut ptr as *mut *mut c_char).cast::<c_void>(),
+            )
+        };
+        if rc < 0 || ptr.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { (self.fn_free)(ptr.cast::<c_void>()) };
+        Some(s)
+    }
+
     fn run_command(&self, args: &[&str]) {
         let c_args: Vec<CString> = args
             .iter()
@@ -359,7 +392,33 @@ impl MpvCore {
         let w = width.clamp(160, 1280);
         let h = height.clamp(90, 720);
         let flags = unsafe { (self.fn_render_update)(self.render_ctx) };
-        let should_render = force_render || (flags & MPV_RENDER_UPDATE_FRAME) != 0;
+
+        // Verify libmpv has actually finished switching to `expected_path` and configured its VO
+        // so we never render a buffered frame from the previous video during a rapid track switch.
+        let current_path = self.get_string("path");
+        let idle_active = self.get_flag("idle-active");
+        let vo_configured = self.get_flag("vo-configured");
+        let time_pos_opt = self.get_double("time-pos");
+        let path_matches = match self.expected_path.as_deref() {
+            Some(expected) => current_path.as_deref() == Some(expected),
+            None => current_path.is_some(),
+        };
+        let path_ready = path_matches && !idle_active && vo_configured && time_pos_opt.is_some();
+        if !path_ready {
+            return MpvFrameUpdate {
+                frame: None,
+                time_pos: 0.0,
+                duration: 0.0,
+                paused: self.get_flag("pause"),
+                muted: self.get_flag("mute"),
+                eof: false,
+                path_ready: false,
+            };
+        }
+
+        let just_became_ready = !self.file_ready;
+        self.file_ready = true;
+        let should_render = force_render || just_became_ready || (flags & MPV_RENDER_UPDATE_FRAME) != 0;
 
         let frame = if should_render {
             let stride = (w as usize) * 4;
@@ -368,6 +427,8 @@ impl MpvCore {
                 self.pixel_buf.resize(needed, 0);
                 self.last_w = w;
                 self.last_h = h;
+            } else {
+                self.pixel_buf.fill(0);
             }
             let mut size = [w as c_int, h as c_int];
             let format = CString::new("bgra").unwrap();
@@ -395,7 +456,7 @@ impl MpvCore {
                 },
             ];
             let rc = unsafe { (self.fn_render_render)(self.render_ctx, params.as_mut_ptr()) };
-            if rc >= 0 {
+            if rc >= 0 && self.pixel_buf.iter().any(|&b| b != 0) {
                 RgbaImage::from_raw(w, h, self.pixel_buf.clone()).map(|img_buf| {
                     Arc::new(RenderImage::new(vec![Frame::new(img_buf)]))
                 })
@@ -408,11 +469,12 @@ impl MpvCore {
 
         MpvFrameUpdate {
             frame,
-            time_pos: self.get_double("time-pos").unwrap_or(0.0).max(0.0),
+            time_pos: time_pos_opt.unwrap_or(0.0).max(0.0),
             duration: self.get_double("duration").unwrap_or(0.0).max(0.0),
             paused: self.get_flag("pause"),
             muted: self.get_flag("mute"),
             eof: self.get_flag("eof-reached"),
+            path_ready: true,
         }
     }
 }
@@ -431,10 +493,24 @@ impl MpvPlayer {
     }
 
     pub fn load_file(&self, path: &str, autoplay: bool) {
-        if let Ok(core) = self.core.lock() {
+        if let Ok(mut core) = self.core.lock() {
+            core.pixel_buf.fill(0);
+            core.expected_path = Some(path.to_string());
+            core.file_ready = false;
             core.set_prop_str("pause", if autoplay { "no" } else { "yes" });
             core.run_command(&["loadfile", path, "replace"]);
+            // Flush any pending render-update flag left over from the previous file.
+            let _ = unsafe { (core.fn_render_update)(core.render_ctx) };
         }
+    }
+
+    pub fn is_loaded_path(&self, path: &str) -> bool {
+        let Ok(core) = self.core.lock() else {
+            return false;
+        };
+        core.expected_path.as_deref() == Some(path)
+            && core.get_string("path").as_deref() == Some(path)
+            && !core.get_flag("idle-active")
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -464,9 +540,13 @@ impl MpvPlayer {
     }
 
     pub fn stop(&self) {
-        if let Ok(core) = self.core.lock() {
+        if let Ok(mut core) = self.core.lock() {
+            core.pixel_buf.fill(0);
+            core.expected_path = None;
+            core.file_ready = false;
             core.set_prop_str("pause", "yes");
             core.run_command(&["stop"]);
+            let _ = unsafe { (core.fn_render_update)(core.render_ctx) };
         }
     }
 

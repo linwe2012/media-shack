@@ -16,6 +16,7 @@ pub struct MediaSlider {
     max: f32,
     step: f32,
     value: f32,
+    compact: bool,
     dragging: Rc<Cell<bool>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     focus_handle: Option<FocusHandle>,
@@ -30,10 +31,25 @@ impl MediaSlider {
             max,
             step: step.max(0.0001),
             value: value.clamp(min, max),
+            compact: false,
             dragging: Rc::new(Cell::new(false)),
             bounds: Rc::new(Cell::new(Bounds::default())),
             focus_handle: None,
         }
+    }
+
+    pub fn new_compact(min: f32, max: f32, step: f32, value: f32) -> Self {
+        let mut s = Self::new(min, max, step, value);
+        s.compact = true;
+        s
+    }
+
+    fn thumb_diameter(&self) -> f32 {
+        if self.compact { 11.0 } else { 15.0 }
+    }
+
+    fn container_height(&self) -> f32 {
+        if self.compact { 16.0 } else { 20.0 }
     }
 
     fn nudge(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -62,6 +78,25 @@ impl MediaSlider {
         cx.notify();
     }
 
+    pub fn sync_range_and_value(&mut self, min: f32, max: f32, value: f32, cx: &mut Context<Self>) {
+        let next_max = max.max(min + 0.1);
+        let range_changed = (self.min - min).abs() > f32::EPSILON
+            || (self.max - next_max).abs() > f32::EPSILON;
+        self.min = min;
+        self.max = next_max;
+        if self.dragging.get() {
+            if range_changed {
+                cx.notify();
+            }
+            return;
+        }
+        let clamped = value.clamp(self.min, self.max);
+        if range_changed || (self.value - clamped).abs() > 0.02 {
+            self.value = clamped;
+            cx.notify();
+        }
+    }
+
     fn ratio(&self) -> f32 {
         let span = (self.max - self.min).max(f32::EPSILON);
         ((self.value - self.min) / span).clamp(0.0, 1.0)
@@ -69,12 +104,13 @@ impl MediaSlider {
 
     fn update_from_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let b = self.bounds.get();
-        let thumb_d = px(15.0);
+        let td = self.thumb_diameter();
+        let thumb_d = px(td);
         let usable = b.size.width - thumb_d;
         if usable <= px(1.0) {
             return;
         }
-        let raw_ratio = ((x - b.origin.x - px(7.5)) / usable).clamp(0.0, 1.0);
+        let raw_ratio = ((x - b.origin.x - px(td * 0.5)) / usable).clamp(0.0, 1.0);
         let raw_val = self.min + raw_ratio * (self.max - self.min);
         let stepped = ((raw_val - self.min) / self.step).round() * self.step + self.min;
         let clamped = stepped.clamp(self.min, self.max);
@@ -93,13 +129,16 @@ impl Render for MediaSlider {
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
         let ratio = self.ratio();
-        let track_h = if Palette::is_high_contrast() {
+        let track_h = if self.compact {
+            px(4.0)
+        } else if Palette::is_high_contrast() {
             px(6.0)
         } else {
             px(5.0)
         };
-        let thumb_d = 15.0_f32;
+        let thumb_d = self.thumb_diameter();
         let thumb_r = thumb_d * 0.5;
+        let container_h = self.container_height();
         let accent = Palette::accent();
         let track_bg = Palette::slider_track();
         let thumb_bg = Palette::slider_thumb();
@@ -118,7 +157,7 @@ impl Render for MediaSlider {
         div()
             .relative()
             .w_full()
-            .h(px(20.0))
+            .h(px(container_h))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -198,7 +237,7 @@ impl Render for MediaSlider {
             .child(if has_bounds {
                 div()
                     .absolute()
-                    .top(px((20.0 - thumb_d) * 0.5))
+                    .top(px((container_h - thumb_d) * 0.5))
                     .left(px(thumb_left_px))
                     .w(px(thumb_d))
                     .h(px(thumb_d))
@@ -210,7 +249,7 @@ impl Render for MediaSlider {
             } else {
                 div()
                     .absolute()
-                    .top(px((20.0 - thumb_d) * 0.5))
+                    .top(px((container_h - thumb_d) * 0.5))
                     .left(relative(ratio))
                     .ml(px(-thumb_r))
                     .w(px(thumb_d))

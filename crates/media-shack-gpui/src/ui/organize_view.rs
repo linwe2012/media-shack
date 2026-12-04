@@ -970,8 +970,10 @@ impl MediaShackApp {
                                     out.push(
                                         div()
                                             .id(SharedString::from(format!("org-lg-row-{pos}")))
+                                            .relative()
+                                            .overflow_hidden()
                                             .w_full()
-                                            .h(px(62.0))
+                                            .h(px(52.0))
                                             .px(px(12.0))
                                             .flex()
                                             .items_center()
@@ -995,6 +997,20 @@ impl MediaShackApp {
                                                 this.sync_inline_preview_for_selected(cx);
                                                 cx.notify();
                                             }))
+                                            // Subtle full-height background fill indicating relative file size
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .w(relative(ratio))
+                                                    .bg(if is_selected {
+                                                        Palette::accent_soft()
+                                                    } else {
+                                                        rgba(0xFFFFFF0A)
+                                                    }),
+                                            )
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -1129,21 +1145,6 @@ impl MediaShackApp {
                                                                             job.bitrate_mbps()
                                                                         )
                                                                     )),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .h(px(3.0))
-                                                            .w_full()
-                                                            .rounded_full()
-                                                            .bg(Palette::canvas())
-                                                            .overflow_hidden()
-                                                            .child(
-                                                                div()
-                                                                    .h_full()
-                                                                    .w(relative(ratio))
-                                                                    .rounded_full()
-                                                                    .bg(Palette::accent()),
                                                             ),
                                                     ),
                                             )
