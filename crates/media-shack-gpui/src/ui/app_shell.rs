@@ -149,6 +149,8 @@ pub struct MediaShackApp {
     poster_retry_after: HashMap<String, std::time::Instant>,
     poster_last_visible_range: std::ops::Range<usize>,
     poster_scroll_debounce_gen: u64,
+    poster_tab_preload_gen: u64,
+    poster_bg_loading_active: bool,
     poster_warm_total: usize,
     poster_warm_done: usize,
     poster_retry_wake_at: Option<std::time::Instant>,
@@ -628,6 +630,8 @@ impl MediaShackApp {
             poster_retry_after: HashMap::new(),
             poster_last_visible_range: 0..0,
             poster_scroll_debounce_gen: 0,
+            poster_tab_preload_gen: 0,
+            poster_bg_loading_active: false,
             poster_warm_total: 0,
             poster_warm_done: 0,
             poster_retry_wake_at: None,
@@ -1611,16 +1615,198 @@ impl MediaShackApp {
         }
     }
 
+    /// Background full-tab poster preloader:
+    /// Phase 1 hydrates all already-cached disk posters into `poster_cache_paths` off the UI thread
+    /// so scrolling hits RAM immediately without placeholder flashes.
+    /// Phase 2 warms any remaining uncached posters in small background chunks while reporting
+    /// progress in the bottom-left status indicator, while letting visible-range scrolls jump ahead.
     fn ensure_posters_warmed_for_active_tab(&mut self, cx: &mut Context<Self>) {
-        let total = self.cached_filtered_indices.len();
-        if total == 0 {
+        if !self.show_preview_col && self.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
-        self.schedule_posters_for_filtered_range(0..total.min(32), cx);
+        let qid = self.active_queue_id();
+        let total = self.cached_filtered_indices.len();
+        if qid.is_empty() || total == 0 {
+            return;
+        }
+        let Some(rows) = self.active_rows().cloned() else {
+            return;
+        };
+        let mut candidates: Vec<(String, Option<f64>)> = Vec::with_capacity(total);
+        let mut seen: HashSet<String> = HashSet::with_capacity(total);
+        for &ix in &self.cached_filtered_indices {
+            let Some(job) = rows.get(ix) else { continue };
+            if job.source_path.is_empty()
+                || job.source_path.starts_with("mock://")
+                || self.poster_cache_paths.contains_key(&job.source_path)
+            {
+                continue;
+            }
+            if seen.insert(job.source_path.clone()) {
+                candidates.push((job.source_path.clone(), job.duration_secs));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let preload_gen = self.poster_tab_preload_gen.wrapping_add(1);
+        self.poster_tab_preload_gen = preload_gen;
+        self.poster_bg_loading_active = true;
+        self.poster_warm_total = candidates.len();
+        self.poster_warm_done = 0;
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            // Phase 1: Fast disk-cache hydration across the whole tab in chunks of 128.
+            let mut missing: Vec<(String, Option<f64>)> = Vec::new();
+            for chunk in candidates.chunks(128) {
+                let batch: Vec<(String, Option<f64>)> = chunk.to_vec();
+                let b = backend.clone();
+                let checked: Vec<(String, Option<f64>, Option<std::path::PathBuf>)> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        batch
+                            .into_iter()
+                            .map(|(src, dur)| {
+                                let p = b.cached_poster_path(&src);
+                                (src, dur, p)
+                            })
+                            .collect()
+                    })
+                    .await;
+                let mut chunk_missing = Vec::new();
+                let mut chunk_hits: Vec<(String, std::path::PathBuf)> = Vec::new();
+                for (src, dur, p) in checked {
+                    if let Some(path) = p {
+                        chunk_hits.push((src, path));
+                    } else {
+                        chunk_missing.push((src, dur));
+                    }
+                }
+                missing.extend(chunk_missing);
+                let hits_count = chunk_hits.len();
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.poster_tab_preload_gen != preload_gen || app.active_queue_id() != qid {
+                            return false;
+                        }
+                        for (src, path) in chunk_hits {
+                            app.poster_retry_after.remove(&src);
+                            app.poster_cache_paths.insert(src, path);
+                        }
+                        app.poster_warm_done = app.poster_warm_done.saturating_add(hits_count);
+                        if hits_count > 0 {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+
+            // Phase 2: Background FFmpeg extraction for uncached posters in small chunks of 4.
+            for chunk in missing.chunks(4) {
+                let candidates_chunk: Vec<(String, Option<f64>)> = chunk.to_vec();
+                let to_run: Option<Vec<(String, Option<f64>)>> = this
+                    .update(cx, |app, _| {
+                        if app.poster_tab_preload_gen != preload_gen || app.active_queue_id() != qid {
+                            return None;
+                        }
+                        let now = std::time::Instant::now();
+                        let mut run_batch = Vec::new();
+                        let mut skipped = 0usize;
+                        for (src, dur) in candidates_chunk {
+                            if app.poster_cache_paths.contains_key(&src)
+                                || app.poster_inflight_keys.contains(&src)
+                            {
+                                skipped += 1;
+                                continue;
+                            }
+                            if let Some(until) = app.poster_retry_after.get(&src) {
+                                if now < *until {
+                                    skipped += 1;
+                                    continue;
+                                }
+                            }
+                            app.poster_inflight_keys.insert(src.clone());
+                            run_batch.push((src, dur));
+                        }
+                        if skipped > 0 {
+                            app.poster_warm_done = app.poster_warm_done.saturating_add(skipped);
+                        }
+                        Some(run_batch)
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some(batch) = to_run else {
+                    return;
+                };
+                if batch.is_empty() {
+                    continue;
+                }
+                let b = backend.clone();
+                let results: Vec<(String, Option<std::path::PathBuf>)> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        batch
+                            .into_iter()
+                            .map(|(src, dur)| {
+                                let p = b.warm_poster_for_source(&src, dur);
+                                (src, p)
+                            })
+                            .collect()
+                    })
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        let mut any_failed = false;
+                        let count = results.len();
+                        for (src, path) in results {
+                            app.poster_inflight_keys.remove(&src);
+                            if let Some(p) = path {
+                                app.poster_retry_after.remove(&src);
+                                app.poster_cache_paths.insert(src, p);
+                            } else {
+                                app.poster_retry_after.insert(src, retry_until);
+                                any_failed = true;
+                            }
+                        }
+                        app.poster_warm_done = app.poster_warm_done.saturating_add(count);
+                        let still_current = app.poster_tab_preload_gen == preload_gen
+                            && app.active_queue_id() == qid;
+                        if still_current && any_failed {
+                            app.schedule_poster_retry_wakeup(cx);
+                        }
+                        cx.notify();
+                        still_current
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+
+            let _ = this.update(cx, |app, cx| {
+                if app.poster_tab_preload_gen == preload_gen {
+                    app.poster_bg_loading_active = false;
+                    if app.poster_inflight_keys.is_empty() {
+                        app.poster_warm_total = 0;
+                        app.poster_warm_done = 0;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
-    /// Debounce scroll-triggered poster warming by 500ms so scrolling stays smooth
-    /// with instant placeholders and zero disk I/O on the UI thread.
+    /// Prioritize visible-range poster warming after a brief 250ms scroll settle
+    /// so scrolling stays smooth while jumping ahead of the background full-tab pass.
     fn schedule_posters_debounced(
         &mut self,
         visible_range: std::ops::Range<usize>,
@@ -1637,7 +1823,7 @@ impl MediaShackApp {
         self.poster_scroll_debounce_gen = gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(500))
+                .timer(Duration::from_millis(250))
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.poster_scroll_debounce_gen == gen {
@@ -13160,7 +13346,7 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(10.0))
                     .child({
-                        let loading_previews = !self.poster_inflight_keys.is_empty();
+                        let loading_previews = self.poster_bg_loading_active || !self.poster_inflight_keys.is_empty();
                         let status_label = if power_active {
                             "Encoding".to_string()
                         } else if loading_previews {
