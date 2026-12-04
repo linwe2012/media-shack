@@ -1211,6 +1211,14 @@ impl Backend {
     }
 
     pub fn delta_rescan_tab(&self, queue_id: &str) -> Result<DeltaScanReport, String> {
+        self.delta_rescan_tab_source(queue_id, None)
+    }
+
+    pub fn delta_rescan_tab_source(
+        &self,
+        queue_id: &str,
+        target_source: Option<&str>,
+    ) -> Result<DeltaScanReport, String> {
         let started = std::time::Instant::now();
         let queue = self
             .scheduler
@@ -1223,10 +1231,14 @@ impl Backend {
             .db
             .get_workspace_json("ws_tab_meta")
             .unwrap_or_default();
-        let source_str = meta_map
-            .get(queue_id)
-            .and_then(|m| m.resource_source.clone())
-            .unwrap_or_default();
+        let source_str = target_source
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                meta_map
+                    .get(queue_id)
+                    .and_then(|m| m.resource_source.clone())
+                    .unwrap_or_default()
+            });
 
         // Real folder delta scan path
         let real_root = if !source_str.is_empty() && !source_str.starts_with("mock://") {
@@ -1245,6 +1257,9 @@ impl Backend {
             let mut existing_by_path: HashMap<String, (String, u64)> =
                 HashMap::with_capacity(existing_rows.len());
             for r in &existing_rows {
+                if target_source.is_some() && !Path::new(&r.source_path).starts_with(&root_dir) {
+                    continue;
+                }
                 existing_by_path.insert(r.source_path.clone(), (r.id.clone(), r.input_bytes));
             }
 

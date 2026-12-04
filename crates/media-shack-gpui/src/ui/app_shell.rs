@@ -3856,7 +3856,9 @@ impl MediaShackApp {
                                         )),
                                 )
                             })
-                            .child(lucide_icon(IconName::FolderOpen, 13.0, Palette::muted()))
+                            .when(!is_expanded, |el| {
+                                el.child(lucide_icon(IconName::FolderOpen, 13.0, Palette::muted()))
+                            })
                             .when_some(forwarded_from.clone(), |el2, from| {
                                 el2.child(
                                     div()
@@ -3868,12 +3870,14 @@ impl MediaShackApp {
                                         .child(format!("← Forwarded from {from}")),
                                 )
                             })
-                            .child(
-                                div()
-                                    .text_color(Palette::muted())
-                                    .truncate()
-                                    .child(source_label),
-                            ),
+                            .when(!is_expanded, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(Palette::muted())
+                                        .truncate()
+                                        .child(source_label),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -3919,60 +3923,7 @@ impl MediaShackApp {
                                 Palette::text()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.is_rescanning || qid_for_rescan.is_empty() {
-                                    return;
-                                }
-                                this.is_rescanning = true;
-                                this.status_message =
-                                    Some("Running incremental delta rescan…".to_string());
-                                cx.notify();
-                                let backend = this.backend.clone();
-                                let qid = qid_for_rescan.clone();
-                                cx.spawn(async move |this, cx| {
-                                    let qid_bg = qid.clone();
-                                    let res = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            let report = backend.delta_rescan_tab(&qid_bg)?;
-                                            let meta = backend.ui_meta_snapshot()?;
-                                            let rows = backend.load_tab_rows(&qid_bg)?;
-                                            Ok::<_, String>((report, meta, rows))
-                                        })
-                                        .await;
-                                    let _ = this.update(cx, |app, cx| {
-                                        app.is_rescanning = false;
-                                        match res {
-                                            Ok((report, meta, rows)) => {
-                                                app.active_progress = meta.active_progress.clone();
-                                                app.meta = Some(meta);
-                                                app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
-                                                app.last_from_cache = false;
-                                                app.rebuild_filtered_cache();
-                                                let mode_tag = if report.is_mock {
-                                                    "Mock delta"
-                                                } else {
-                                                    "Delta rescan"
-                                                };
-                                                app.status_message = Some(format!(
-                                                    "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
-                                                    report.elapsed_ms,
-                                                    report.added,
-                                                    report.modified,
-                                                    report.removed,
-                                                    format_thousands(report.unchanged_files),
-                                                    report.probed_files,
-                                                    report.unchanged_dirs,
-                                                    report.scanned_dirs
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                app.status_message = Some(err);
-                                            }
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
+                                this.start_delta_rescan(qid_for_rescan.clone(), None, cx);
                             }))
                             .child(lucide_icon(
                                 IconName::RotateCcw,
@@ -3994,6 +3945,8 @@ impl MediaShackApp {
                 ),
             )
             .when(is_expanded && !sources.is_empty(), |el| {
+                let qid_drawer = active_tab.map(|t| t.id.clone()).unwrap_or_default();
+                let is_rescanning = self.is_rescanning;
                 el.child(
                     div()
                         .id("lineage-sources-drawer")
@@ -4008,6 +3961,8 @@ impl MediaShackApp {
                         .border_color(Palette::border())
                         .children(sources.iter().enumerate().map(|(idx, src)| {
                             let is_folder = src.kind == "folder";
+                            let src_path = src.path.clone();
+                            let qid_row = qid_drawer.clone();
                             div()
                                 .id(SharedString::from(format!("lineage-src-{idx}")))
                                 .flex()
@@ -4043,18 +3998,118 @@ impl MediaShackApp {
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .flex_shrink_0()
-                                        .text_color(Palette::muted())
-                                        .child(format!(
-                                            "{} {} · {}",
-                                            format_thousands(src.count),
-                                            if src.count == 1 { "item" } else { "items" },
-                                            format_bytes(src.bytes)
-                                        )),
+                                        .child(
+                                            div()
+                                                .text_color(Palette::muted())
+                                                .child(format!(
+                                                    "{} {} · {}",
+                                                    format_thousands(src.count),
+                                                    if src.count == 1 { "item" } else { "items" },
+                                                    format_bytes(src.bytes)
+                                                )),
+                                        )
+                                        .when(is_folder, |b| {
+                                            b.child(
+                                                div()
+                                                    .id(SharedString::from(format!("lineage-src-rescan-{idx}")))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(4.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(Palette::surface_elevated()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.start_delta_rescan(
+                                                            qid_row.clone(),
+                                                            Some(src_path.clone()),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::RotateCcw,
+                                                        11.5,
+                                                        if is_rescanning {
+                                                            Palette::accent_text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        },
+                                                    )),
+                                            )
+                                        }),
                                 )
                         })),
                 )
             })
+    }
+
+    fn start_delta_rescan(
+        &mut self,
+        qid: String,
+        target_source: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_rescanning || qid.is_empty() {
+            return;
+        }
+        self.is_rescanning = true;
+        self.status_message = Some(match target_source.as_deref() {
+            Some(p) => format!("Rescanning {p}…"),
+            None => "Running incremental delta rescan…".to_string(),
+        });
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let qid_bg = qid.clone();
+            let src_bg = target_source.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = backend.delta_rescan_tab_source(&qid_bg, src_bg.as_deref())?;
+                    let meta = backend.ui_meta_snapshot()?;
+                    let rows = backend.load_tab_rows(&qid_bg)?;
+                    Ok::<_, String>((report, meta, rows))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.is_rescanning = false;
+                match res {
+                    Ok((report, meta, rows)) => {
+                        app.active_progress = meta.active_progress.clone();
+                        app.meta = Some(meta);
+                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.last_from_cache = false;
+                        app.rebuild_filtered_cache();
+                        let mode_tag = if report.is_mock {
+                            "Mock delta"
+                        } else {
+                            "Delta rescan"
+                        };
+                        app.status_message = Some(format!(
+                            "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
+                            report.elapsed_ms,
+                            report.added,
+                            report.modified,
+                            report.removed,
+                            format_thousands(report.unchanged_files),
+                            report.probed_files,
+                            report.unchanged_dirs,
+                            report.scanned_dirs
+                        ));
+                    }
+                    Err(err) => {
+                        app.status_message = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_transcode_controls_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
