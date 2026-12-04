@@ -828,6 +828,20 @@
         {#if settingsView.showStatusBar}
           <span class="status-bar-sep" aria-hidden="true"></span>
           <button
+            id="btn-open-palette"
+            class="status-bar-btn"
+            type="button"
+            title="Open Command Palette (Cmd/Ctrl+P)"
+            aria-label="Open Command Palette"
+            onclick={() => window.dispatchEvent(new CustomEvent("ms-open-command-palette"))}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3" />
+            </svg>
+            <span>Command</span>
+          </button>
+          <span class="status-bar-sep" aria-hidden="true"></span>
+          <button
             id="btn-open-settings-tab"
             class="status-bar-icon-btn"
             class:active={Boolean(chromeState.settings?.active)}

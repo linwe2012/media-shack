@@ -190,6 +190,7 @@ pub struct MediaShackApp {
     crf_slider: Entity<MediaSlider>,
     titlebar_alpha_slider: Entity<MediaSlider>,
     bg_alpha_slider: Entity<MediaSlider>,
+    preview_seek_slider: Entity<MediaSlider>,
     _slider_subs: Vec<Subscription>,
     codec_filter: CodecFilter,
     selected_codecs: HashSet<&'static str>,
@@ -229,6 +230,7 @@ pub struct MediaShackApp {
     preview_frame_loading: bool,
     preview_frame_error: Option<String>,
     preview_playback_gen: u64,
+    preview_seek_gen: u64,
     setup_advanced_open: bool,
     setup_help_open: HashSet<&'static str>,
     import_progress: Option<ImportProgressSnapshot>,
@@ -344,6 +346,8 @@ impl MediaShackApp {
             cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.titlebar_alpha as f32));
         let bg_alpha_slider =
             cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32));
+        let preview_seek_slider =
+            cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
 
         let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
             let MediaSliderEvent::Change(val) = *event;
@@ -395,6 +399,30 @@ impl MediaShackApp {
                 }
             },
         );
+        let sub_seek = cx.subscribe(&preview_seek_slider, |this, _, event: &MediaSliderEvent, cx| {
+            let MediaSliderEvent::Change(val) = *event;
+            let target_secs = f64::from(val);
+            let job = this
+                .selected_job_index
+                .and_then(|ix| this.active_rows()?.get(ix))
+                .or_else(|| {
+                    let first_ix = *this.cached_filtered_indices.first()?;
+                    this.active_rows()?.get(first_ix)
+                })
+                .cloned();
+            if let Some(job) = job {
+                if !job.source_path.starts_with("mock://") {
+                    let dur = if this.preview_job_id.as_deref() == Some(job.id.as_str())
+                        && this.preview_duration_secs > 0.0
+                    {
+                        this.preview_duration_secs
+                    } else {
+                        job.duration_secs.unwrap_or(60.0).max(1.0)
+                    };
+                    this.seek_inline_preview(job.id, job.source_path, target_secs, dur, cx);
+                }
+            }
+        });
         let initial_progress = initial_meta
             .as_ref()
             .and_then(|s| s.active_progress.clone());
@@ -671,7 +699,8 @@ impl MediaShackApp {
             crf_slider,
             titlebar_alpha_slider,
             bg_alpha_slider,
-            _slider_subs: vec![sub_crf, sub_tb, sub_bg, sub_search, sub_pal, sub_ren, sub_lib_search],
+            preview_seek_slider,
+            _slider_subs: vec![sub_crf, sub_tb, sub_bg, sub_seek, sub_search, sub_pal, sub_ren, sub_lib_search],
             codec_filter: CodecFilter::All,
             selected_codecs: HashSet::new(),
             status_filter: "all",
@@ -710,6 +739,7 @@ impl MediaShackApp {
             preview_frame_loading: false,
             preview_frame_error: None,
             preview_playback_gen: 0,
+            preview_seek_gen: 0,
             setup_advanced_open: false,
             setup_help_open: HashSet::new(),
             import_progress: None,
@@ -3239,22 +3269,6 @@ impl MediaShackApp {
                     )
                     .child(
                         div()
-                            .id("btn-open-palette")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Palette::surface_elevated()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_palette(window, cx);
-                            }))
-                            .child(lucide_icon(IconName::Command, 14.0, Palette::muted())),
-                    )
-                    .child(
-                        div()
                             .id("btn-open-library")
                             .flex()
                             .items_center()
@@ -3711,8 +3725,9 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
+                                    .h(px(28.0))
+                                    .pl(px(8.0))
+                                    .pr(px(3.0))
                                     .rounded(px(7.0))
                                     .bg(Palette::canvas())
                                     .border_1()
@@ -3720,8 +3735,21 @@ impl MediaShackApp {
                                     .child(lucide_icon(IconName::Search, 12.5, Palette::muted()))
                                     .child(
                                         div()
-                                            .w(px(170.0))
-                                            .child(Input::new(&self.search_input).with_size(ComponentSize::XSmall)),
+                                            .w(px(176.0))
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Input::new(&self.search_input)
+                                                    .with_size(ComponentSize::XSmall)
+                                                    .appearance(false)
+                                                    .h_full()
+                                                    .w_full()
+                                                    .px_0()
+                                                    .py_0()
+                                                    .bg(rgba(0x00000000))
+                                                    .border_0(),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -3732,8 +3760,10 @@ impl MediaShackApp {
                                                 let on = self.search_mode == m;
                                                 div()
                                                     .id(SharedString::from(format!("sm-{lbl}")))
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .h(px(20.0))
+                                                    .px(px(6.0))
                                                     .rounded(px(4.0))
                                                     .cursor_pointer()
                                                     .text_xs()
@@ -8796,18 +8826,33 @@ impl MediaShackApp {
         self.preview_time_secs = 0.0;
         self.preview_duration_secs = job.duration_secs.unwrap_or(0.0);
         self.preview_render_image = None;
-        self.preview_frame_path = None;
+        self.preview_frame_path = self.poster_cache_paths.get(&job.source_path).cloned();
         self.preview_frame_error = None;
+        let init_dur = self.preview_duration_secs.max(1.0) as f32;
+        self.preview_seek_slider.update(cx, |s, cx| {
+            s.set_range_and_value(0.0, init_dur, 0.0, cx);
+        });
 
         if job.source_path.starts_with("mock://") {
             return;
+        }
+
+        // Always ensure a poster preview image is available immediately (or extracted in background)
+        // so the stage never stays blank while libmpv opens or if a file cannot be decoded.
+        if self.preview_frame_path.is_none() {
+            self.load_inline_poster_preview(
+                job.id.clone(),
+                job.source_path.clone(),
+                job.duration_secs,
+                cx,
+            );
         }
 
         if self.use_internal_mpv_player() {
             if let Some(mpv) = self.mpv_player.clone() {
                 let jid = job.id.clone();
                 let sp = job.source_path.clone();
-                self.preview_frame_loading = true;
+                self.preview_frame_loading = self.preview_frame_path.is_none();
                 cx.spawn(async move |this, cx| {
                     let mpv_bg = mpv.clone();
                     let sp_bg = sp.clone();
@@ -8818,15 +8863,15 @@ impl MediaShackApp {
                             mpv_bg.set_muted(muted_bg);
                         })
                         .await;
-                    // Poll briefly for the initial poster frame from libmpv
-                    for _ in 0..12 {
+                    // Wait for libmpv to decode a real initial frame (MPV_RENDER_UPDATE_FRAME)
+                    for _ in 0..25 {
                         cx.background_executor()
                             .timer(Duration::from_millis(60))
                             .await;
                         let mpv_poll = mpv.clone();
                         let upd = cx
                             .background_executor()
-                            .spawn(async move { mpv_poll.poll_frame(640, 360, true) })
+                            .spawn(async move { mpv_poll.poll_frame(640, 360, false) })
                             .await;
                         let mut got_frame = false;
                         let _ = this.update(cx, |app, cx| {
@@ -8838,6 +8883,7 @@ impl MediaShackApp {
                                     app.preview_duration_secs = u.duration;
                                 }
                                 app.preview_time_secs = u.time_pos;
+                                app.sync_preview_seek_slider(cx);
                                 if let Some(img) = u.frame {
                                     app.preview_render_image = Some(img);
                                     app.preview_frame_loading = false;
@@ -8861,8 +8907,6 @@ impl MediaShackApp {
                 return;
             }
         }
-
-        self.load_inline_poster_preview(job.id, job.source_path, job.duration_secs, cx);
     }
 
     fn load_inline_poster_preview(
@@ -8948,7 +8992,15 @@ impl MediaShackApp {
         .detach();
     }
 
-    fn seek_inline_preview(
+    pub(super) fn sync_preview_seek_slider(&self, cx: &mut Context<Self>) {
+        let dur = self.preview_duration_secs.max(1.0) as f32;
+        let pos = self.preview_time_secs.clamp(0.0, dur as f64) as f32;
+        self.preview_seek_slider.update(cx, |s, cx| {
+            s.sync_range_and_value(0.0, dur, pos, cx);
+        });
+    }
+
+    pub(super) fn seek_inline_preview(
         &mut self,
         job_id: String,
         source_path: String,
@@ -8956,30 +9008,64 @@ impl MediaShackApp {
         duration_secs: f64,
         cx: &mut Context<Self>,
     ) {
-        let clamped = target_secs.clamp(0.0, duration_secs.max(1.0));
+        let dur = duration_secs.max(1.0);
+        let clamped = target_secs.clamp(0.0, dur);
+        let need_load = self.preview_job_id.as_deref() != Some(job_id.as_str());
+        if need_load {
+            self.preview_job_id = Some(job_id.clone());
+            self.preview_duration_secs = dur;
+        }
         self.preview_time_secs = clamped;
+        self.sync_preview_seek_slider(cx);
         if self.use_internal_mpv_player() {
             if let Some(mpv) = self.mpv_player.clone() {
                 let jid = job_id.clone();
+                let sp = source_path.clone();
+                let is_playing = self.preview_playing;
+                let muted = self.preview_muted;
+                self.preview_seek_gen = self.preview_seek_gen.wrapping_add(1);
+                let seek_gen = self.preview_seek_gen;
                 cx.spawn(async move |this, cx| {
                     let mpv_bg = mpv.clone();
                     cx.background_executor()
                         .spawn(async move {
+                            if need_load {
+                                mpv_bg.load_file(&sp, false);
+                                mpv_bg.set_muted(muted);
+                            }
                             mpv_bg.seek_absolute(clamped);
                         })
                         .await;
+                    if is_playing {
+                        return;
+                    }
                     cx.background_executor()
-                        .timer(Duration::from_millis(45))
+                        .timer(Duration::from_millis(35))
                         .await;
+                    let still_latest = this
+                        .update(cx, |app, _| {
+                            app.preview_seek_gen == seek_gen
+                                && app.preview_job_id.as_deref() == Some(jid.as_str())
+                        })
+                        .unwrap_or(false);
+                    if !still_latest {
+                        return;
+                    }
                     let mpv_poll = mpv.clone();
                     let upd = cx
                         .background_executor()
                         .spawn(async move { mpv_poll.poll_frame(640, 360, true) })
                         .await;
                     let _ = this.update(cx, |app, cx| {
-                        if app.preview_job_id.as_deref() == Some(jid.as_str()) {
+                        if app.preview_seek_gen == seek_gen
+                            && app.preview_job_id.as_deref() == Some(jid.as_str())
+                        {
                             if let Some(u) = upd {
                                 app.preview_time_secs = u.time_pos;
+                                if u.duration > 0.0 {
+                                    app.preview_duration_secs = u.duration;
+                                }
+                                app.sync_preview_seek_slider(cx);
                                 if let Some(img) = u.frame {
                                     app.preview_render_image = Some(img);
                                 }
@@ -9071,6 +9157,7 @@ impl MediaShackApp {
                             if u.duration > 0.0 {
                                 app.preview_duration_secs = u.duration;
                             }
+                            app.sync_preview_seek_slider(cx);
                             if let Some(img) = u.frame {
                                 app.preview_render_image = Some(img);
                             }
@@ -9126,6 +9213,7 @@ impl MediaShackApp {
                         return;
                     }
                     app.preview_time_secs = t_req;
+                    app.sync_preview_seek_slider(cx);
                     match res {
                         Ok(path) => {
                             app.preview_frame_path = Some(path);
@@ -9174,9 +9262,11 @@ impl MediaShackApp {
             None
         };
         let frame_path = if is_same {
-            self.preview_frame_path.clone()
+            self.preview_frame_path
+                .clone()
+                .or_else(|| self.poster_cache_paths.get(&job.source_path).cloned())
         } else {
-            None
+            self.poster_cache_paths.get(&job.source_path).cloned()
         };
         let frame_err = if is_same {
             self.preview_frame_error.clone()
@@ -9186,449 +9276,418 @@ impl MediaShackApp {
         let is_mock = job.source_path.starts_with("mock://");
         let use_mpv = self.use_internal_mpv_player();
         let mpv_ready = self.mpv_player.is_some();
-        let ratio = ((cur_t / dur.max(1.0)) as f32).clamp(0.0, 1.0);
+        let has_visual = render_img.is_some() || frame_path.is_some();
 
+        let jid_stage = job.id.clone();
+        let sp_stage = job.source_path.clone();
         let jid_play = job.id.clone();
         let sp_play = job.source_path.clone();
         let jid_back = job.id.clone();
         let sp_back = job.source_path.clone();
         let jid_fwd = job.id.clone();
         let sp_fwd = job.source_path.clone();
-        let jid_reprobe = job.id.clone();
         let sp_ext = job.source_path.clone();
 
         let show_preview = self.ui_settings.show_inline_preview;
+        if !show_preview {
+            return div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .text_xs()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_color(Palette::muted())
+                        .child(lucide_icon(IconName::Film, 12.5, Palette::muted()))
+                        .child("Preview hidden"),
+                )
+                .child(
+                    div()
+                        .id("btn-toggle-inline-preview")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .text_color(Palette::accent_text())
+                        .hover(|s| s.bg(Palette::hover_bg()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ui_settings.show_inline_preview = true;
+                            this.persist_settings();
+                            this.sync_inline_preview_for_selected(cx);
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(IconName::Eye, 12.0, Palette::accent_text()))
+                        .child("Show"),
+                );
+        }
+
+        let muted = self.preview_muted;
         div()
             .flex()
             .flex_col()
             .min_w_0()
             .overflow_hidden()
-            .gap(px(8.0))
-            .p(px(12.0))
             .rounded(px(10.0))
             .bg(Palette::surface_elevated())
             .border_1()
             .border_color(Palette::border())
+            // Edge-to-edge 16:9 video stage (clickable to play/pause)
             .child(
                 div()
+                    .id("inline-video-stage")
+                    .relative()
+                    .w_full()
+                    .h(px(192.0))
+                    .bg(rgb(0x09090B))
+                    .overflow_hidden()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .min_w_0()
-                    .gap(px(6.0))
-                    .text_xs()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .min_w_0()
-                            .gap(px(6.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::text())
-                            .child(lucide_icon(IconName::Film, 12.5, Palette::accent_text()))
-                            .child("Preview")
-                            .child(
-                                div()
-                                    .id("btn-inline-player-mode")
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(if use_mpv && mpv_ready {
-                                        Palette::ok_soft()
-                                    } else if use_mpv {
-                                        Palette::warn_soft()
-                                    } else {
-                                        Palette::accent_soft()
-                                    })
-                                    .text_color(if use_mpv && mpv_ready {
-                                        Palette::ok()
-                                    } else if use_mpv {
-                                        Palette::warn()
-                                    } else {
-                                        Palette::accent_text()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.ui_settings.preview_player == "external" {
-                                            this.ui_settings.preview_player =
-                                                "internal_mpv".to_string();
-                                        } else {
-                                            this.ui_settings.preview_player =
-                                                "external".to_string();
-                                            this.stop_inline_preview();
-                                        }
-                                        this.persist_settings();
-                                        this.sync_inline_preview_for_selected(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(if !use_mpv {
-                                        "External"
-                                    } else if mpv_ready {
-                                        "MPV"
-                                    } else {
-                                        "MPV (fallback)"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .min_w_0()
-                            .gap(px(8.0))
-                            .when(!is_mock, |el| {
-                                el.child(
-                                    div()
-                                        .id("btn-inline-reload-ffprobe")
-                                        .cursor_pointer()
-                                        .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let backend = this.backend.clone();
-                                            let jid = jid_reprobe.clone();
-                                            this.status_message =
-                                                Some("Reloading ffprobe data…".to_string());
-                                            cx.notify();
-                                            cx.spawn(async move |this, cx| {
-                                                let res = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        backend.reload_ffprobe_for_job(&jid)
-                                                    })
-                                                    .await;
-                                                let _ = this.update(cx, |app, cx| {
-                                                    match res {
-                                                        Ok(()) => {
-                                                            app.status_message = Some(
-                                                                "Reloaded ffprobe metadata."
-                                                                    .to_string(),
-                                                            );
-                                                            let qid = app.active_queue_id();
-                                                            app.reload_meta_only(cx);
-                                                            if !qid.is_empty() {
-                                                                app.ensure_tab_rows_loaded(
-                                                                    &qid, true, cx,
-                                                                );
-                                                            }
-                                                        }
-                                                        Err(err) => {
-                                                            app.status_message = Some(err)
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        }))
-                                        .child("Reload ffprobe"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("btn-toggle-inline-preview")
-                                    .cursor_pointer()
-                                    .text_color(Palette::muted())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ui_settings.show_inline_preview =
-                                            !this.ui_settings.show_inline_preview;
-                                        this.persist_settings();
-                                        this.sync_inline_preview_for_selected(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(if show_preview {
-                                        "Hide Preview"
-                                    } else {
-                                        "Show Preview"
-                                    }),
-                            ),
-                    ),
-            )
-            .when(!show_preview, |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(Palette::muted())
-                        .child("Inline preview hidden (click Show Preview to re-enable)."),
-                )
-            })
-            .when(show_preview, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .when(use_mpv && !mpv_ready && !is_mock, |box_el| {
-                            box_el.child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(Palette::warn_soft())
-                                    .text_xs()
-                                    .text_color(Palette::warn())
-                                    .child(format!(
-                                        "libmpv not detected ({}) — using frame fallback. Click pill above to use External Player.",
-                                        self.mpv_status.install_hint
-                                    )),
+                    .justify_center()
+                    .when(!is_mock, |el| {
+                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_inline_preview_play(
+                                jid_stage.clone(),
+                                sp_stage.clone(),
+                                dur,
+                                cx,
+                            );
+                        }))
+                    })
+                    .when_some(render_img.clone(), |el, rimg| {
+                        el.child(
+                            img(rimg)
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .when(render_img.is_none(), |el| {
+                        el.when_some(frame_path.clone(), |el2, p| {
+                            el2.child(
+                                img(p)
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
                             )
                         })
-                        // Inline 16:9 video stage (native RenderImage from libmpv or poster frame)
-                        .child(
+                    })
+                    .when(has_visual && !playing && !is_mock, |el| {
+                        el.child(
                             div()
-                                .relative()
-                                .w_full()
-                                .h(px(174.0))
-                                .rounded(px(8.0))
-                                .bg(rgb(0x09090B))
+                                .absolute()
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .rounded_full()
+                                .bg(rgba(0x0000008C))
                                 .border_1()
-                                .border_color(Palette::border())
-                                .overflow_hidden()
+                                .border_color(rgba(0xFFFFFF38))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when_some(render_img.clone(), |el, rimg| {
-                                    el.child(
-                                        img(rimg)
-                                            .w_full()
-                                            .h_full()
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                })
-                                .when(render_img.is_none(), |el| {
-                                    el.when_some(frame_path.clone(), |el2, p| {
-                                        el2.child(
-                                            img(p)
-                                                .w_full()
-                                                .h_full()
-                                                .object_fit(ObjectFit::Contain),
-                                        )
-                                    })
-                                })
-                                .when(render_img.is_none() && frame_path.is_none(), |el| {
-                                    let msg = if is_mock {
-                                        "Synthetic mock video (virtual filesystem — no disk media to play)."
-                                            .to_string()
-                                    } else if let Some(err) = frame_err {
-                                        err
-                                    } else if is_same && self.preview_frame_loading {
-                                        "Loading video frame…".to_string()
-                                    } else if !use_mpv {
-                                        "External Player mode — click Open in Player below."
-                                            .to_string()
+                                .child(lucide_icon(
+                                    if use_mpv {
+                                        IconName::Play
                                     } else {
-                                        "Click Play to play inline".to_string()
-                                    };
-                                    el.child(
-                                        div()
-                                            .px(px(12.0))
-                                            .text_xs()
-                                            .text_color(Palette::muted())
-                                            .child(msg),
-                                    )
-                                }),
+                                        IconName::ExternalLink
+                                    },
+                                    15.0,
+                                    rgb(0xFFFFFF),
+                                )),
                         )
-                        // Progress bar
-                        .child(
+                    })
+                    .when(!has_visual, |el| {
+                        let msg = if is_mock {
+                            "Synthetic mock video (no disk media to play)."
+                                .to_string()
+                        } else if let Some(err) = frame_err {
+                            err
+                        } else if is_same && self.preview_frame_loading {
+                            "Loading video frame…".to_string()
+                        } else if !use_mpv {
+                            "External Player mode — click to open.".to_string()
+                        } else {
+                            "Click to play".to_string()
+                        };
+                        el.child(
                             div()
-                                .h(px(5.0))
-                                .w_full()
-                                .rounded_full()
-                                .bg(Palette::canvas())
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(ratio))
-                                        .rounded_full()
-                                        .bg(Palette::accent()),
-                                ),
-                        )
-                        // Playback controls
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .min_w_0()
-                                .gap(px(6.0))
+                                .px(px(12.0))
                                 .text_xs()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .min_w_0()
-                                        .gap(px(4.0))
-                                        .child(
+                                .text_color(Palette::muted())
+                                .child(msg),
+                        )
+                    }),
+            )
+            // Integrated sleek control deck
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(8.0))
+                    .border_t_1()
+                    .border_color(Palette::border())
+                    .when(use_mpv && !mpv_ready && !is_mock, |box_el| {
+                        box_el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(Palette::warn_soft())
+                                .text_size(px(11.0))
+                                .text_color(Palette::warn())
+                                .child(format!(
+                                    "libmpv not detected ({}) — using frame fallback.",
+                                    self.mpv_status.install_hint
+                                )),
+                        )
+                    })
+                    // Interactive seekable scrubber bar
+                    .when(use_mpv && !is_mock, |el| {
+                        el.child(self.preview_seek_slider.clone())
+                    })
+                    // Single-row transport & utility controls
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .min_w_0()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w_0()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .id("btn-inline-play-toggle")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(4.0))
+                                            .when(use_mpv, |b| b.w(px(26.0)).h(px(26.0)))
+                                            .when(!use_mpv, |b| b.h(px(26.0)).px(px(9.0)))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::accent())
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_fg())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_inline_preview_play(
+                                                    jid_play.clone(),
+                                                    sp_play.clone(),
+                                                    dur,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                if !use_mpv {
+                                                    IconName::ExternalLink
+                                                } else if playing {
+                                                    IconName::Pause
+                                                } else {
+                                                    IconName::Play
+                                                },
+                                                12.0,
+                                                Palette::accent_fg(),
+                                            ))
+                                            .when(!use_mpv, |b| b.child("Open in Player")),
+                                    )
+                                    .when(use_mpv && !is_mock, |el| {
+                                        el.child(
                                             div()
-                                                .id("btn-inline-play-toggle")
+                                                .id("btn-inline-seek-back")
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(4.0))
-                                                .px(px(9.0))
-                                                .py(px(4.0))
-                                                .rounded(px(6.0))
+                                                .justify_center()
+                                                .h(px(24.0))
+                                                .px(px(5.0))
+                                                .rounded(px(5.0))
                                                 .cursor_pointer()
-                                                .bg(Palette::accent())
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Palette::accent_fg())
+                                                .hover(|s| {
+                                                    s.bg(Palette::hover_bg())
+                                                        .text_color(Palette::text())
+                                                })
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::muted())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_inline_preview_play(
-                                                        jid_play.clone(),
-                                                        sp_play.clone(),
+                                                    let next =
+                                                        (this.preview_time_secs - 5.0).max(0.0);
+                                                    this.seek_inline_preview(
+                                                        jid_back.clone(),
+                                                        sp_back.clone(),
+                                                        next,
                                                         dur,
                                                         cx,
                                                     );
                                                 }))
-                                                .child(lucide_icon(
-                                                    if playing {
-                                                        IconName::Pause
-                                                    } else {
-                                                        IconName::Play
-                                                    },
-                                                    11.5,
-                                                    Palette::accent_fg(),
-                                                ))
-                                                .child(if !use_mpv {
-                                                    "Open in Player"
-                                                } else if playing {
-                                                    "Pause"
-                                                } else {
-                                                    "Play"
-                                                }),
+                                                .child("-5s"),
                                         )
-                                        .when(use_mpv, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("btn-inline-seek-back")
-                                                    .px(px(6.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .bg(Palette::surface())
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .hover(|s| s.bg(Palette::hover_bg()))
-                                                    .text_color(Palette::text())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let next =
-                                                            (this.preview_time_secs - 5.0).max(0.0);
-                                                        this.seek_inline_preview(
-                                                            jid_back.clone(),
-                                                            sp_back.clone(),
-                                                            next,
-                                                            dur,
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child("-5s"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("btn-inline-seek-fwd")
-                                                    .px(px(6.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .bg(Palette::surface())
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .hover(|s| s.bg(Palette::hover_bg()))
-                                                    .text_color(Palette::text())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let next = (this.preview_time_secs + 5.0)
-                                                            .min(dur);
-                                                        this.seek_inline_preview(
-                                                            jid_fwd.clone(),
-                                                            sp_fwd.clone(),
-                                                            next,
-                                                            dur,
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child("+5s"),
-                                            )
-                                        })
-                                        .child({
-                                            let muted = self.preview_muted;
+                                        .child(
+                                            div()
+                                                .id("btn-inline-seek-fwd")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(24.0))
+                                                .px(px(5.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(Palette::hover_bg())
+                                                        .text_color(Palette::text())
+                                                })
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::muted())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let next =
+                                                        (this.preview_time_secs + 5.0).min(dur);
+                                                    this.seek_inline_preview(
+                                                        jid_fwd.clone(),
+                                                        sp_fwd.clone(),
+                                                        next,
+                                                        dur,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("+5s"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .pl(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::muted())
+                                            .whitespace_nowrap()
+                                            .child(format!(
+                                                "{} / {}",
+                                                format_duration(Some(cur_t)),
+                                                format_duration(Some(dur))
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap(px(2.0))
+                                    .when(use_mpv, |el| {
+                                        el.child(
                                             div()
                                                 .id("btn-inline-mute")
-                                                .px(px(7.0))
-                                                .py(px(4.0))
-                                                .rounded(px(6.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(24.0))
+                                                .h(px(24.0))
+                                                .rounded(px(5.0))
                                                 .cursor_pointer()
                                                 .bg(if muted {
                                                     Palette::warn_soft()
                                                 } else {
-                                                    Palette::surface()
-                                                })
-                                                .border_1()
-                                                .border_color(if muted {
-                                                    Palette::warn()
-                                                } else {
-                                                    Palette::border()
+                                                    rgba(0x00000000)
                                                 })
                                                 .hover(|s| s.bg(Palette::hover_bg()))
-                                                .text_color(if muted {
-                                                    Palette::warn()
-                                                } else {
-                                                    Palette::muted()
-                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.preview_muted = !this.preview_muted;
-                                                    this.ui_settings.preview_muted = this.preview_muted;
-                                                    let _ = this.backend.save_ui_settings(&this.ui_settings);
+                                                    this.ui_settings.preview_muted =
+                                                        this.preview_muted;
+                                                    let _ = this
+                                                        .backend
+                                                        .save_ui_settings(&this.ui_settings);
                                                     if let Some(ref mpv) = this.mpv_player {
                                                         mpv.set_muted(this.preview_muted);
                                                     }
                                                     cx.notify();
                                                 }))
-                                                .child(if muted { "Muted (All)" } else { "Mute All" })
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_color(Palette::muted())
-                                                .child(format!(
-                                                    "{} / {}",
-                                                    format_duration(Some(cur_t)),
-                                                    format_duration(Some(dur))
+                                                .child(lucide_icon(
+                                                    if muted {
+                                                        IconName::VolumeX
+                                                    } else {
+                                                        IconName::Volume2
+                                                    },
+                                                    13.0,
+                                                    if muted {
+                                                        Palette::warn()
+                                                    } else {
+                                                        Palette::muted()
+                                                    },
                                                 )),
                                         )
-                                        .when(!is_mock, |el| {
-                                            el.child(
-                                                div()
-                                                    .id("btn-inline-open-ext")
-                                                    .p(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(Palette::surface()))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Err(err) =
-                                                            this.backend.open_in_default_player(&sp_ext)
-                                                        {
-                                                            this.status_message = Some(err);
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child(lucide_icon(
-                                                        IconName::ExternalLink,
-                                                        11.5,
-                                                        Palette::muted(),
-                                                    )),
-                                            )
-                                        }),
-                                ),
-                        ),
-                )
-            })
+                                    })
+                                    .when(!is_mock, |el| {
+                                        el.child(
+                                            div()
+                                                .id("btn-inline-open-ext")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(24.0))
+                                                .h(px(24.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Err(err) = this
+                                                        .backend
+                                                        .open_in_default_player(&sp_ext)
+                                                    {
+                                                        this.status_message = Some(err);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(lucide_icon(
+                                                    IconName::ExternalLink,
+                                                    12.5,
+                                                    Palette::muted(),
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("btn-toggle-inline-preview")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ui_settings.show_inline_preview = false;
+                                                this.persist_settings();
+                                                this.sync_inline_preview_for_selected(cx);
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::EyeOff,
+                                                12.5,
+                                                Palette::muted(),
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -13056,10 +13115,8 @@ impl MediaShackApp {
             job.video_codec.clone()
         };
 
-        let mut out = el;
-        if active_mode != TabType::Repair {
-            out = out.child(self.render_inline_video_player_card(&job, cx));
-        }
+        let mut out = el.child(self.render_inline_video_player_card(&job, cx));
+        let show_rel_path = !job.source_rel_path.is_empty() && job.source_rel_path != fname;
         out = out.child(
             div()
                 .flex()
@@ -13077,12 +13134,14 @@ impl MediaShackApp {
                         .text_color(Palette::text())
                         .child(fname),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(Palette::muted())
-                        .child(job.source_rel_path.clone()),
-                )
+                .when(show_rel_path, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child(job.source_rel_path.clone()),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
@@ -13526,6 +13585,41 @@ impl MediaShackApp {
                                     }),
                             )
                             .child(tools_label),
+                    )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    .child(
+                        div()
+                            .id("btn-open-palette")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(10.0))
+                            .h_full()
+                            .cursor_pointer()
+                            .bg(if self.palette_open {
+                                Palette::accent_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .text_color(if self.palette_open {
+                                Palette::accent_text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_palette(window, cx);
+                            }))
+                            .child(lucide_icon(
+                                IconName::Command,
+                                12.0,
+                                if self.palette_open {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::muted()
+                                },
+                            ))
+                            .child("Command"),
                     )
                     .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     .child(
