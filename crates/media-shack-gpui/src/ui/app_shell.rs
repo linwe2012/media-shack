@@ -3793,13 +3793,13 @@ impl MediaShackApp {
         let forwarded_from = meta_info.and_then(|m| m.forwarded_from.clone());
         let count_summary = if self.loading_tab_id.is_some() {
             "Loading…".to_string()
-        } else {
+        } else if source_count > 1 {
             format!(
-                "{} / {} videos · {}",
-                format_thousands(self.cached_filtered_indices.len()),
-                format_thousands(self.cached_active_count),
+                "{source_count} sources · {}",
                 format_bytes(self.cached_total_bytes),
             )
+        } else {
+            format_bytes(self.cached_total_bytes)
         };
 
         div()
@@ -3816,9 +3816,9 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .h(px(30.0))
                     .gap(px(8.0))
                     .px(px(10.0))
-                    .py(px(5.0))
                     .child(
                         div()
                             .flex()
@@ -3834,8 +3834,8 @@ impl MediaShackApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .w(px(18.0))
-                                        .h(px(18.0))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
                                         .rounded(px(4.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(Palette::surface_elevated()))
@@ -3856,65 +3856,24 @@ impl MediaShackApp {
                                         )),
                                 )
                             })
-                            .when(!is_expanded, |el| {
-                                el.child(lucide_icon(IconName::FolderOpen, 13.0, Palette::muted()))
-                                    .when_some(forwarded_from.clone(), |el2, from| {
-                                        el2.child(
-                                            div()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(5.0))
-                                                .bg(Palette::accent_soft())
-                                                .text_color(Palette::accent_text())
-                                                .child(format!("← Forwarded from {from}")),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_color(Palette::muted())
-                                            .truncate()
-                                            .child(source_label),
-                                    )
-                            })
-                            .when(is_expanded, |el| {
-                                el.when_some(forwarded_from.clone(), |el2, from| {
-                                    el2.child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(5.0))
-                                            .bg(Palette::accent_soft())
-                                            .text_color(Palette::accent_text())
-                                            .child(format!("← Forwarded from {from}")),
-                                    )
-                                })
-                            })
-                            .when(source_count > 1 || is_expanded, |el| {
-                                let qid_p = qid_for_pill.clone();
-                                el.child(
+                            .child(lucide_icon(IconName::FolderOpen, 13.0, Palette::muted()))
+                            .when_some(forwarded_from.clone(), |el2, from| {
+                                el2.child(
                                     div()
-                                        .id("btn-lineage-count-pill")
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .bg(Palette::surface_elevated())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .text_color(Palette::text())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !this.lineage_expanded_tabs.remove(&qid_p) {
-                                                this.lineage_expanded_tabs.insert(qid_p.clone());
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(format!(
-                                            "{source_count} {}",
-                                            if source_count == 1 { "source" } else { "sources" }
-                                        )),
+                                        .px(px(5.0))
+                                        .py(px(0.5))
+                                        .rounded(px(4.0))
+                                        .bg(Palette::accent_soft())
+                                        .text_color(Palette::accent_text())
+                                        .child(format!("← Forwarded from {from}")),
                                 )
-                            }),
+                            })
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .truncate()
+                                    .child(source_label),
+                            ),
                     )
                     .child(
                         div()
@@ -3922,7 +3881,22 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(10.0))
                             .flex_shrink_0()
-                            .child(div().text_color(Palette::muted()).child(count_summary))
+                            .child(
+                                div()
+                                    .id("btn-lineage-summary")
+                                    .cursor_pointer()
+                                    .text_color(Palette::muted())
+                                    .hover(|s| s.text_color(Palette::text()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if source_count > 0 {
+                                            if !this.lineage_expanded_tabs.remove(&qid_for_pill) {
+                                                this.lineage_expanded_tabs.insert(qid_for_pill.clone());
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(count_summary),
+                            )
                             .child(
                                 div()
                                     .id("btn-delta-rescan")
@@ -8331,9 +8305,9 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .h(px(30.0))
                             .gap(px(8.0))
                             .px(px(10.0))
-                            .py(px(5.0))
                             .rounded(px(8.0))
                             .bg(Palette::warn_soft())
                             .border_1()
