@@ -186,6 +186,8 @@ pub struct MediaShackApp {
     columns_menu_open: bool,
     metric_bar_kind: MetricBarKind,
     metric_bar_menu_open: bool,
+    tune_menu_open: bool,
+    aq_menu_open: bool,
     gallery_scroll_handle: UniformListScrollHandle,
     poster_cache_paths: HashMap<String, std::path::PathBuf>,
     poster_inflight_keys: HashSet<String>,
@@ -745,6 +747,8 @@ impl MediaShackApp {
             columns_menu_open: false,
             metric_bar_kind: MetricBarKind::Size,
             metric_bar_menu_open: false,
+            tune_menu_open: false,
+            aq_menu_open: false,
             gallery_scroll_handle: UniformListScrollHandle::new(),
             poster_cache_paths: HashMap::new(),
             poster_inflight_keys: HashSet::new(),
@@ -3177,6 +3181,14 @@ impl MediaShackApp {
                         self.metric_bar_menu_open = false;
                         changed = true;
                     }
+                    if self.tune_menu_open {
+                        self.tune_menu_open = false;
+                        changed = true;
+                    }
+                    if self.aq_menu_open {
+                        self.aq_menu_open = false;
+                        changed = true;
+                    }
                     if self.filters_drawer_open {
                         self.filters_drawer_open = false;
                         changed = true;
@@ -3361,7 +3373,102 @@ impl MediaShackApp {
         cx.notify();
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_window_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_maximized = window.is_maximized();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_stretch()
+            .h(px(40.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("btn-win-minimize")
+                    .window_control_area(WindowControlArea::Min)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(46.0))
+                    .h(px(40.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Palette::surface_elevated()))
+                    .on_click(cx.listener(|_this, _, window, _cx| {
+                        window.minimize_window();
+                    }))
+                    .child(div().w(px(10.0)).h(px(1.0)).bg(Palette::text())),
+            )
+            .child(
+                div()
+                    .id("btn-win-maximize")
+                    .window_control_area(WindowControlArea::Max)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(46.0))
+                    .h(px(40.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Palette::surface_elevated()))
+                    .on_click(cx.listener(|_this, _, window, _cx| {
+                        window.zoom_window();
+                    }))
+                    .child(if is_maximized {
+                        div()
+                            .relative()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .border_1()
+                                    .border_color(Palette::text())
+                                    .rounded(px(1.0)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .bg(Palette::tab_strip())
+                                    .border_1()
+                                    .border_color(Palette::text())
+                                    .rounded(px(1.0)),
+                            )
+                    } else {
+                        div()
+                            .w(px(9.0))
+                            .h(px(9.0))
+                            .border_1()
+                            .border_color(Palette::text())
+                            .rounded(px(1.0))
+                    }),
+            )
+            .child(
+                div()
+                    .id("btn-win-close")
+                    .window_control_area(WindowControlArea::Close)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(46.0))
+                    .h(px(40.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0xE81123)).text_color(rgb(0xFFFFFF)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.handle_window_should_close(cx) {
+                            window.remove_window();
+                        }
+                    }))
+                    .child(lucide_icon(IconName::X, 14.0, Palette::text())),
+            )
+    }
+
+    fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let queues = self
             .meta
             .as_ref()
@@ -3386,9 +3493,8 @@ impl MediaShackApp {
             .items_end()
             .justify_between()
             .h(px(40.0))
-            .pl(px(78.0))
-            .pr(px(12.0))
-            .pt(px(4.0))
+            .pl(px(if cfg!(target_os = "macos") { 78.0 } else { 10.0 }))
+            .pr(px(if cfg!(target_os = "macos") { 12.0 } else { 0.0 }))
             .bg(Palette::tab_strip())
             .when(self.settings_open || self.library_view_active, |el| {
                 el.border_b_1().border_color(Palette::border())
@@ -3403,6 +3509,7 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .items_end()
+                    .pt(px(4.0))
                     .gap(px(0.0))
                     .flex_1()
                     .min_w_0()
@@ -3879,6 +3986,9 @@ impl MediaShackApp {
                                 )),
                         ),
                 )
+            })
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.child(self.render_window_controls(window, cx))
             })
     }
 
@@ -12351,7 +12461,11 @@ impl MediaShackApp {
                 } else {
                     Palette::muted()
                 })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     if !this.setup_help_open.remove(key) {
                         this.setup_help_open.insert(key);
                     }
@@ -12761,7 +12875,7 @@ impl MediaShackApp {
                             (Some("fastdecode"), "Fast Decode"),
                         ];
                         let aq_opts: [(Option<u8>, &str); 3] = [
-                            (None, "Default"),
+                            (None, "AQ: Default"),
                             (Some(3), "AQ 3: Dark/Flat"),
                             (Some(1), "AQ 1: Uniform"),
                         ];
@@ -13410,114 +13524,268 @@ impl MediaShackApp {
                                         )
                                     })
                                     .when(!is_av1, |d| {
+                                        let current_tune_lbl = tune_opts
+                                            .iter()
+                                            .find(|(v, _)| recipe.tune.as_deref() == *v)
+                                            .map(|(_, l)| *l)
+                                            .unwrap_or("Default");
+                                        let current_aq_lbl = aq_opts
+                                            .iter()
+                                            .find(|(v, _)| recipe.aq_mode == *v)
+                                            .map(|(_, l)| *l)
+                                            .unwrap_or("AQ: Default");
+                                        let tune_open = self.tune_menu_open;
+                                        let aq_open = self.aq_menu_open;
+                                        let tab_for_tune = tab.clone();
+                                        let tab_for_aq = tab.clone();
                                         d.child(
                                             div()
                                                 .flex()
-                                                .flex_wrap()
-                                                .gap(px(4.0))
-                                                .children(tune_opts.into_iter().map(
-                                                    |(val, lbl)| {
-                                                        let on = recipe.tune.as_deref() == val;
-                                                        let tab_t = tab.clone();
-                                                        let val_o = val.map(str::to_string);
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "tune-{}",
-                                                                val.unwrap_or("default")
-                                                            )))
-                                                            .px(px(7.0))
-                                                            .py(px(3.0))
-                                                            .rounded(px(6.0))
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .bg(if on {
-                                                                Palette::accent_soft()
-                                                            } else {
-                                                                Palette::surface()
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if on {
-                                                                Palette::accent_border()
-                                                            } else {
-                                                                Palette::border()
-                                                            })
-                                                            .text_color(if on {
-                                                                Palette::accent_text()
-                                                            } else {
-                                                                Palette::muted()
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let mut next = tab_t.clone();
-                                                                    next.recipe.tune =
-                                                                        val_o.clone();
-                                                                    if this
-                                                                        .backend
-                                                                        .update_queue_tab(&next)
-                                                                        .is_ok()
-                                                                    {
-                                                                        this.reload_meta_only(cx);
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .w_full()
+                                                // Content Tune dropdown
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .id("btn-tune-dropdown")
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .h(px(30.0))
+                                                                .w_full()
+                                                                .px(px(10.0))
+                                                                .rounded(px(8.0))
+                                                                .cursor_pointer()
+                                                                .bg(Palette::surface())
+                                                                .border_1()
+                                                                .border_color(if tune_open {
+                                                                    Palette::accent_border()
+                                                                } else {
+                                                                    Palette::border_strong()
+                                                                })
+                                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.tune_menu_open = !this.tune_menu_open;
+                                                                    if this.tune_menu_open {
+                                                                        this.aq_menu_open = false;
                                                                     }
-                                                                },
-                                                            ))
-                                                            .child(format!("Tune: {lbl}"))
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap(px(4.0))
-                                                .children(aq_opts.into_iter().map(
-                                                    |(val, lbl)| {
-                                                        let on = recipe.aq_mode == val;
-                                                        let tab_a = tab.clone();
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "aq-{}",
-                                                                val.map(|v| v.to_string())
-                                                                    .unwrap_or_else(|| {
-                                                                        "default".to_string()
-                                                                    })
-                                                            )))
-                                                            .px(px(7.0))
-                                                            .py(px(3.0))
-                                                            .rounded(px(6.0))
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .bg(if on {
-                                                                Palette::accent_soft()
-                                                            } else {
-                                                                Palette::surface()
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if on {
-                                                                Palette::accent_border()
-                                                            } else {
-                                                                Palette::border()
-                                                            })
-                                                            .text_color(if on {
-                                                                Palette::accent_text()
-                                                            } else {
-                                                                Palette::muted()
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let mut next = tab_a.clone();
-                                                                    next.recipe.aq_mode = val;
-                                                                    if this
-                                                                        .backend
-                                                                        .update_queue_tab(&next)
-                                                                        .is_ok()
-                                                                    {
-                                                                        this.reload_meta_only(cx);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(Palette::text())
+                                                                        .truncate()
+                                                                        .child(format!("Tune: {current_tune_lbl}")),
+                                                                )
+                                                                .child(lucide_icon(
+                                                                    if tune_open {
+                                                                        IconName::ChevronUp
+                                                                    } else {
+                                                                        IconName::ChevronDown
+                                                                    },
+                                                                    12.0,
+                                                                    Palette::muted(),
+                                                                )),
+                                                        )
+                                                        .when(tune_open, |el| {
+                                                            el.child(
+                                                                deferred(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .top(px(34.0))
+                                                                        .left_0()
+                                                                        .min_w(px(172.0))
+                                                                        .p(px(4.0))
+                                                                        .rounded(px(10.0))
+                                                                        .bg(Palette::surface_elevated())
+                                                                        .border_1()
+                                                                        .border_color(Palette::border_strong())
+                                                                        .shadow_md()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap(px(2.0))
+                                                                        .children(tune_opts.into_iter().map(|(val, lbl)| {
+                                                                            let on = recipe.tune.as_deref() == val;
+                                                                            let tab_t = tab_for_tune.clone();
+                                                                            let val_o = val.map(str::to_string);
+                                                                            div()
+                                                                                .id(SharedString::from(format!(
+                                                                                    "tune-opt-{}",
+                                                                                    val.unwrap_or("default")
+                                                                                )))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_between()
+                                                                                .gap(px(10.0))
+                                                                                .px(px(9.0))
+                                                                                .py(px(6.0))
+                                                                                .rounded(px(7.0))
+                                                                                .cursor_pointer()
+                                                                                .text_xs()
+                                                                                .font_weight(if on {
+                                                                                    FontWeight::MEDIUM
+                                                                                } else {
+                                                                                    FontWeight::NORMAL
+                                                                                })
+                                                                                .text_color(Palette::text())
+                                                                                .bg(if on {
+                                                                                    Palette::hover_bg()
+                                                                                } else {
+                                                                                    rgba(0x00000000)
+                                                                                })
+                                                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.tune_menu_open = false;
+                                                                                    let mut next = tab_t.clone();
+                                                                                    next.recipe.tune = val_o.clone();
+                                                                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                                                                        this.reload_meta_only(cx);
+                                                                                    }
+                                                                                    cx.notify();
+                                                                                }))
+                                                                                .child(format!("Tune: {lbl}"))
+                                                                                .when(on, |row| {
+                                                                                    row.child(lucide_icon(
+                                                                                        IconName::Check,
+                                                                                        13.0,
+                                                                                        Palette::text(),
+                                                                                    ))
+                                                                                })
+                                                                        })),
+                                                                )
+                                                                .with_priority(1),
+                                                            )
+                                                        }),
+                                                )
+                                                // AQ Mode dropdown
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .id("btn-aq-dropdown")
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .h(px(30.0))
+                                                                .w_full()
+                                                                .px(px(10.0))
+                                                                .rounded(px(8.0))
+                                                                .cursor_pointer()
+                                                                .bg(Palette::surface())
+                                                                .border_1()
+                                                                .border_color(if aq_open {
+                                                                    Palette::accent_border()
+                                                                } else {
+                                                                    Palette::border_strong()
+                                                                })
+                                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.aq_menu_open = !this.aq_menu_open;
+                                                                    if this.aq_menu_open {
+                                                                        this.tune_menu_open = false;
                                                                     }
-                                                                },
-                                                            ))
-                                                            .child(lbl)
-                                                    },
-                                                )),
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(Palette::text())
+                                                                        .truncate()
+                                                                        .child(current_aq_lbl),
+                                                                )
+                                                                .child(lucide_icon(
+                                                                    if aq_open {
+                                                                        IconName::ChevronUp
+                                                                    } else {
+                                                                        IconName::ChevronDown
+                                                                    },
+                                                                    12.0,
+                                                                    Palette::muted(),
+                                                                )),
+                                                        )
+                                                        .when(aq_open, |el| {
+                                                            el.child(
+                                                                deferred(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .top(px(34.0))
+                                                                        .right_0()
+                                                                        .min_w(px(164.0))
+                                                                        .p(px(4.0))
+                                                                        .rounded(px(10.0))
+                                                                        .bg(Palette::surface_elevated())
+                                                                        .border_1()
+                                                                        .border_color(Palette::border_strong())
+                                                                        .shadow_md()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap(px(2.0))
+                                                                        .children(aq_opts.into_iter().map(|(val, lbl)| {
+                                                                            let on = recipe.aq_mode == val;
+                                                                            let tab_a = tab_for_aq.clone();
+                                                                            div()
+                                                                                .id(SharedString::from(format!(
+                                                                                    "aq-opt-{}",
+                                                                                    val.map(|v| v.to_string())
+                                                                                        .unwrap_or_else(|| "default".to_string())
+                                                                                )))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_between()
+                                                                                .gap(px(10.0))
+                                                                                .px(px(9.0))
+                                                                                .py(px(6.0))
+                                                                                .rounded(px(7.0))
+                                                                                .cursor_pointer()
+                                                                                .text_xs()
+                                                                                .font_weight(if on {
+                                                                                    FontWeight::MEDIUM
+                                                                                } else {
+                                                                                    FontWeight::NORMAL
+                                                                                })
+                                                                                .text_color(Palette::text())
+                                                                                .bg(if on {
+                                                                                    Palette::hover_bg()
+                                                                                } else {
+                                                                                    rgba(0x00000000)
+                                                                                })
+                                                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    this.aq_menu_open = false;
+                                                                                    let mut next = tab_a.clone();
+                                                                                    next.recipe.aq_mode = val;
+                                                                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                                                                        this.reload_meta_only(cx);
+                                                                                    }
+                                                                                    cx.notify();
+                                                                                }))
+                                                                                .child(lbl)
+                                                                                .when(on, |row| {
+                                                                                    row.child(lucide_icon(
+                                                                                        IconName::Check,
+                                                                                        13.0,
+                                                                                        Palette::text(),
+                                                                                    ))
+                                                                                })
+                                                                        })),
+                                                                )
+                                                                .with_priority(1),
+                                                            )
+                                                        }),
+                                                ),
                                         )
                                     })
                                     .when(help_tune, |d| {
@@ -18582,7 +18850,7 @@ pub(crate) fn reorder_visible_swap(
 }
 
 impl Render for MediaShackApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .relative()
             .flex()
@@ -18628,7 +18896,7 @@ impl Render for MediaShackApp {
                     .flex_col()
                     .size_full()
                     .when(self.palette_open, |el| el.opacity(0.32))
-                    .child(self.render_tab_bar(cx))
+                    .child(self.render_tab_bar(window, cx))
                     .when(!self.settings_open && !self.library_view_active, |el| {
                         el.child(self.render_action_bar(cx))
                     })
