@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack"
-version = "0.3.123"
+version = "0.3.124"
 dependencies = [
  "blake3",
  "chrono",
@@ -5464,7 +5464,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-core"
-version = "0.3.123"
+version = "0.3.124"
 dependencies = [
  "blake3",
  "chrono",
@@ -5489,7 +5489,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-gpui"
-version = "0.3.123"
+version = "0.3.124"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -5503,6 +5503,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tauri-winres",
  "uuid",
 ]
 

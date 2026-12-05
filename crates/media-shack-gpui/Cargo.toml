@@ -1,6 +1,6 @@
 [package]
 name = "media-shack-gpui"
-version = "0.3.123"
+version = "0.3.124"
 description = "Media Shack (GPUI) — native GPU-accelerated local video archiving, triage, and repair desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"
@@ -23,3 +23,6 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAppearance", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSObjCRuntime", "NSProcessInfo", "NSString", "std"] }
 raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+tauri-winres = "0.3"
