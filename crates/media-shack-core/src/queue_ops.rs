@@ -327,11 +327,24 @@ pub fn enqueue_jobs_in_db(
         let Some(existing) = selected_map.get(jid) else {
             continue;
         };
-        let is_done_clone = matches!(
+        let is_done = matches!(
             existing.status,
             JobStatus::Completed | JobStatus::BelowSavingsTarget
         );
-        if !is_done_clone
+        let is_running = matches!(
+            existing.status,
+            JobStatus::Probing
+                | JobStatus::Encoding
+                | JobStatus::Verifying
+                | JobStatus::Publishing
+        );
+        let is_queued_diff_setup = matches!(existing.status, JobStatus::Ready | JobStatus::Queued)
+            && existing.destination_path != existing.source_path
+            && (existing.recipe != q.recipe
+                || existing.output_mode != q.output_config.mode
+                || existing.replace_behavior != q.output_config.replace_behavior);
+        let should_clone = is_done || is_running || is_queued_diff_setup;
+        if !should_clone
             && !matches!(
                 existing.status,
                 JobStatus::Listed
@@ -346,7 +359,7 @@ pub fn enqueue_jobs_in_db(
             continue;
         }
         let mut updated = existing.clone();
-        if is_done_clone {
+        if should_clone {
             if !Path::new(&existing.source_path).is_file() {
                 blocked_reasons.push(format!(
                     "Source file missing: {} (cannot re-queue without original).",
@@ -380,7 +393,7 @@ pub fn enqueue_jobs_in_db(
             &mut reserved,
             ffprobe_opt,
             true,
-            is_done_clone,
+            should_clone,
         )?;
         if updated.status == JobStatus::Ready && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
             staged_candidates.push((jid.clone(), updated));
@@ -2335,6 +2348,56 @@ mod tests {
         assert!(repair_aliased_template_destinations(&db, &q, &mut jobs2).unwrap());
         assert_eq!(jobs2[0].output_mode, OutputMode::ReplaceOriginal);
         assert!(validate_preflight_before_run(&q, &[&jobs2[0]]).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_clones_running_and_reconfigured_queued_jobs_without_disturbing_originals() {
+        let dir = temp_test_dir("requeue_running");
+        let db = Database::open(&dir).unwrap();
+        let mut q = seed_queue(&db, &dir);
+
+        let running = seed_job(&db, &dir, &q.id, "active.mp4", JobStatus::Encoding);
+        let queued = seed_job(&db, &dir, &q.id, "waiting.mp4", JobStatus::Queued);
+
+        // Switch queue setup to AV1 before re-adding the running and queued items.
+        q.recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Av1,
+            ContainerFormat::Mkv,
+        );
+        db.upsert_queue(&q).unwrap();
+
+        let (resp, new_ids) = enqueue_jobs_in_db(
+            &db,
+            None,
+            &q.id,
+            &[running.id.clone(), queued.id.clone()],
+            Some(true),
+        )
+        .expect("running and reconfigured queued jobs must be clone-enqueued");
+        assert!(resp.started);
+        assert_eq!(new_ids.len(), 2);
+        assert!(!new_ids.contains(&running.id));
+        assert!(!new_ids.contains(&queued.id));
+
+        // Originals remain intact with their running/queued states and original HEVC recipe.
+        let running_after = db.get_job(&running.id).unwrap().unwrap();
+        assert_eq!(running_after.status, JobStatus::Encoding);
+        assert_eq!(running_after.recipe.codec, VideoCodec::Hevc);
+
+        let queued_after = db.get_job(&queued.id).unwrap().unwrap();
+        assert_eq!(queued_after.status, JobStatus::Queued);
+        assert_eq!(queued_after.recipe.codec, VideoCodec::Hevc);
+
+        // Cloned jobs are Ready with the new AV1 recipe and distinct non-colliding destinations.
+        for new_id in &new_ids {
+            let cloned = db.get_job(new_id).unwrap().unwrap();
+            assert_eq!(cloned.status, JobStatus::Ready);
+            assert_eq!(cloned.recipe.codec, VideoCodec::Av1);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

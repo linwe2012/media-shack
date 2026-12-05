@@ -630,9 +630,20 @@ impl Backend {
         let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
 
         let existing = self.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
-        let mut existing_paths: HashSet<String> = existing
+        let dest_recipe_json = serde_json::to_string(&dest_tab.recipe).unwrap_or_default();
+        let mut existing_keys: HashSet<String> = existing
             .iter()
-            .map(|j| j.source_path.to_ascii_lowercase())
+            .map(|j| {
+                if dest_tab.tab_type == TabType::Encode {
+                    format!(
+                        "{}|{}",
+                        j.source_path.to_ascii_lowercase(),
+                        serde_json::to_string(&j.recipe).unwrap_or_default()
+                    )
+                } else {
+                    j.source_path.to_ascii_lowercase()
+                }
+            })
             .collect();
         let mut next_pos = self.scheduler.db.next_job_position(&dest_tab.id)?;
         let now = Utc::now().timestamp();
@@ -643,7 +654,16 @@ impl Backend {
             let Some(src_job) = self.scheduler.db.get_job(jid)? else {
                 continue;
             };
-            if !existing_paths.insert(src_job.source_path.to_ascii_lowercase()) {
+            let dedup_key = if dest_tab.tab_type == TabType::Encode {
+                format!(
+                    "{}|{}",
+                    src_job.source_path.to_ascii_lowercase(),
+                    dest_recipe_json
+                )
+            } else {
+                src_job.source_path.to_ascii_lowercase()
+            };
+            if !existing_keys.insert(dedup_key) {
                 continue;
             }
             let mut cloned = src_job.clone();
