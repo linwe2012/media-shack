@@ -1,7 +1,7 @@
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 const MODE_DARK: u8 = 0;
 const MODE_LIGHT: u8 = 1;
@@ -17,6 +17,7 @@ const GLASS_CLEAR: u8 = 1;
 
 static THEME_MODE: AtomicU8 = AtomicU8::new(MODE_DARK);
 static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x5FA78E);
+static ACCENT_IS_NEUTRAL: AtomicBool = AtomicBool::new(false);
 static WINDOW_MATERIAL: AtomicU8 = AtomicU8::new(MAT_OPAQUE);
 static GLASS_STYLE: AtomicU8 = AtomicU8::new(GLASS_REGULAR);
 static TITLEBAR_TRANSPARENCY: AtomicU8 = AtomicU8::new(65);
@@ -234,6 +235,7 @@ impl Palette {
     }
 
     pub fn set_accent_key(key: &str, cx: Option<&mut App>) {
+        ACCENT_IS_NEUTRAL.store(key == "neutral", Ordering::Relaxed);
         let hex = match key {
             "neutral" => 0x71717A,
             "amber" => 0xF59E0B,
@@ -496,6 +498,19 @@ impl Palette {
         let base = ACCENT_RGB.load(Ordering::Relaxed);
         let alpha = if Self::mode() == MODE_LIGHT { 0x22 } else { 0x26 };
         rgba((base << 8) | alpha)
+    }
+
+    /// Background size-bar fill for Largest Files rows: 75% opacity (middle ground)
+    /// when using a colored accent, keeping full `accent_soft` opacity for neutral.
+    pub fn accent_bar_fill() -> Rgba {
+        let base = ACCENT_RGB.load(Ordering::Relaxed);
+        let alpha = if Self::mode() == MODE_LIGHT { 0x22 } else { 0x26 };
+        let final_alpha = if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
+            alpha
+        } else {
+            (alpha * 3 + 2) / 4
+        };
+        rgba((base << 8) | final_alpha)
     }
 
     pub fn accent_border() -> Rgba {
