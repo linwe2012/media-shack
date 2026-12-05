@@ -2624,6 +2624,13 @@ body {
   gap: 8px;
 }
 
+.sidebar-body .setup-card,
+:root[data-backdrop="blur"] .sidebar-body .setup-card,
+:root[data-backdrop="liquid_glass"] .sidebar-body .setup-card {
+  background: transparent;
+  box-shadow: none;
+}
+
 .setup-card-head,
 .setup-row-between {
   display: flex;
