@@ -2794,6 +2794,7 @@ impl MediaShackApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
@@ -2804,22 +2805,13 @@ impl MediaShackApp {
                     .border_color(Palette::border())
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text())
-                                    .child(format!("People & Faces ({})", groups.len())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Local-only face clustering. Label a person to tag all matching clips, merge duplicates, or split/exclude individual observations."),
-                            ),
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .truncate()
+                            .child(format!("People & Faces ({})", groups.len())),
                     )
                     .child(
                         div()
