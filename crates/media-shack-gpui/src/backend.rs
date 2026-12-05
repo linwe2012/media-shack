@@ -382,8 +382,10 @@ impl Backend {
     }
 
     pub fn select_queue_tab(&self, queue_id: &str) -> Result<(), String> {
+        // Persist active_queue_id without broadcasting SnapshotChanged: callers update
+        // `meta.active_queue_id` locally and load rows via `ensure_tab_rows_loaded`, so
+        // broadcasting would trigger a redundant 100k-row summary scan and forced reload.
         self.scheduler.db.set_setting("active_queue_id", &queue_id)?;
-        self.scheduler.emit_snapshot_changed();
         Ok(())
     }
 

@@ -56,6 +56,14 @@ pub fn show_fatal_error(title: &str, message: &str) {
     eprintln!("{title}: {message}");
 }
 
+/// Installs an OS-level unhandled crash logger writing diagnostic details to `log_path`.
+pub fn install_unhandled_exception_logger(log_path: &Path) {
+    #[cfg(target_os = "windows")]
+    windows::install_unhandled_exception_logger(log_path);
+    #[cfg(not(target_os = "windows"))]
+    let _ = log_path;
+}
+
 pub fn capture_file_identity(path: &Path) -> Result<SourceFingerprint, String> {
     common::capture_file_identity_impl(path)
 }
@@ -517,15 +525,16 @@ pub fn is_mount_root_online(mount_root: &str) -> bool {
     true
 }
 
-/// Inspect a tab's source paths by deduplicating their external/network mount roots
-/// and checking whether each mount is currently online.
-pub fn check_paths_drive_status<S: AsRef<str>>(paths: &[S]) -> TabDriveStatus {
+/// Inspects an iterator of source paths by deduplicating their external/network mount
+/// roots and checking whether each mount is currently online.
+pub fn check_paths_drive_status_iter<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> TabDriveStatus {
     let mut counts_by_mount: std::collections::BTreeMap<String, (usize, bool)> =
         std::collections::BTreeMap::new();
     let mut total_checked = 0usize;
 
-    for raw in paths {
-        let s = raw.as_ref();
+    for s in paths {
         if s.is_empty() || s.starts_with("mock://") {
             continue;
         }
@@ -556,6 +565,12 @@ pub fn check_paths_drive_status<S: AsRef<str>>(paths: &[S]) -> TabDriveStatus {
         total_checked,
         offline_count,
     }
+}
+
+/// Inspect a tab's source paths by deduplicating their external/network mount roots
+/// and checking whether each mount is currently online.
+pub fn check_paths_drive_status<S: AsRef<str>>(paths: &[S]) -> TabDriveStatus {
+    check_paths_drive_status_iter(paths.iter().map(|s| s.as_ref()))
 }
 
 #[cfg(test)]

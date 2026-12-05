@@ -263,13 +263,22 @@ impl Backend {
         Ok(removed)
     }
 
+    /// Computes external/network drive availability directly from already-loaded row summaries
+    /// without re-querying SQLite or cloning 100k path vectors.
+    pub fn check_rows_drive_status(
+        rows: &[crate::db::JobRowSummary],
+    ) -> media_shack_core::platform::TabDriveStatus {
+        media_shack_core::platform::check_paths_drive_status_iter(
+            rows.iter().map(|r| r.source_path.as_str()),
+        )
+    }
+
     pub fn check_tab_drive_status(
         &self,
         queue_id: &str,
     ) -> Result<media_shack_core::platform::TabDriveStatus, String> {
         let rows = self.scheduler.db.list_job_rows_for_queue(queue_id)?;
-        let paths: Vec<String> = rows.into_iter().map(|r| r.source_path).collect();
-        Ok(media_shack_core::platform::check_paths_drive_status(&paths))
+        Ok(Self::check_rows_drive_status(&rows))
     }
 
     pub fn start_all_ready_queues(
@@ -2791,5 +2800,34 @@ mod tests {
         assert_eq!(dn, vec!["a", "h1", "c", "h2", "b"]);
         assert!(crate::ui::app_shell::reorder_visible_swap(&all, &vis, "a", true).is_none());
         assert!(crate::ui::app_shell::reorder_visible_swap(&all, &vis, "c", false).is_none());
+    }
+
+    #[test]
+    fn gpui_check_rows_drive_status_skips_mock_and_matches_path_check() {
+        let make_row = |src: &str| crate::db::JobRowSummary {
+            id: "id".to_string(),
+            queue_id: "q".to_string(),
+            position: 0,
+            source_path: src.to_string(),
+            source_rel_path: "rel.mp4".to_string(),
+            status: JobStatus::Listed,
+            input_bytes: 1,
+            output_bytes: None,
+            video_codec: "H264".to_string(),
+            video_width: None,
+            video_height: None,
+            duration_secs: None,
+            bitrate_bps: None,
+        };
+        let rows = vec![
+            make_row("mock://demo-library/a.mp4"),
+            make_row(""),
+            make_row("/Volumes/__media_shack_nonexistent_test_vol__/b.mp4"),
+        ];
+        let st = Backend::check_rows_drive_status(&rows);
+        assert_eq!(st.total_checked, 1);
+        assert_eq!(st.offline_count, 1);
+        assert!(st.all_offline);
+        assert_eq!(st.offline_mounts.len(), 1);
     }
 }

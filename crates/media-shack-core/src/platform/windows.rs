@@ -26,6 +26,9 @@ use windows_sys::Win32::System::Threading::{
     IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
 };
 
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -129,6 +132,53 @@ pub fn show_fatal_error(title: &str, message: &str) {
             w_title.as_ptr(),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+static CRASH_LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SEH_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn unhandled_exception_filter(
+    exception_info: *const EXCEPTION_POINTERS,
+) -> i32 {
+    const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+    let (code, flags, addr) = if !exception_info.is_null() {
+        let rec = (*exception_info).ExceptionRecord;
+        if !rec.is_null() {
+            (
+                (*rec).ExceptionCode as u32,
+                (*rec).ExceptionFlags,
+                (*rec).ExceptionAddress as usize,
+            )
+        } else {
+            (0, 0, 0)
+        }
+    } else {
+        (0, 0, 0)
+    };
+
+    let msg = format!(
+        "Unhandled Windows native exception: code=0x{code:08X} flags=0x{flags:08X} address=0x{addr:016X}\n"
+    );
+    eprintln!("[media-shack] {msg}");
+    if let Some(log_path) = CRASH_LOG_PATH.get() {
+        let _ = std::fs::write(log_path, &msg);
+        if !SEH_DIALOG_SHOWN.swap(true, Ordering::SeqCst) {
+            let dialog = format!("{msg}\nCrash log written to:\n{}", log_path.display());
+            show_fatal_error("Media Shack GPUI — Native Crash", &dialog);
+        }
+    } else if !SEH_DIALOG_SHOWN.swap(true, Ordering::SeqCst) {
+        show_fatal_error("Media Shack GPUI — Native Crash", &msg);
+    }
+    EXCEPTION_EXECUTE_HANDLER
+}
+
+/// Registers a Windows top-level unhandled exception filter that logs native crashes and
+/// displays a modal dialog so GUI-subsystem crashes never disappear silently.
+pub fn install_unhandled_exception_logger(log_path: &Path) {
+    let _ = CRASH_LOG_PATH.set(log_path.to_path_buf());
+    unsafe {
+        SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
     }
 }
 

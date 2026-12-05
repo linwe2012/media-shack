@@ -538,7 +538,11 @@ impl MediaShackApp {
                         .get(&active_qid)
                         .map(|s| s.active_count > 0)
                         .unwrap_or(false);
-                    // Only invalidate the active tab cache if its count changed or it's actively encoding
+                    // Only invalidate the active tab cache if its count changed or it's actively encoding.
+                    // If the active tab is currently loading asynchronously, let that load finish
+                    // instead of spawning a duplicate `force = true` 100k SQLite query.
+                    let already_loading =
+                        app.loading_tab_id.as_deref() == Some(active_qid.as_str());
                     let count_changed = app
                         .tab_rows_cache
                         .get(&active_qid)
@@ -550,14 +554,16 @@ impl MediaShackApp {
                                 .unwrap_or(0);
                             rows.len() != expected
                         })
-                        .unwrap_or(true);
+                        .unwrap_or(!already_loading);
                     app.active_progress = m.active_progress.clone();
                     app.meta = Some(m);
                     if count_changed || active_is_encoding {
                         app.ensure_tab_rows_loaded(&active_qid, true, cx);
-                    } else {
+                    } else if !already_loading {
                         app.rebuild_filtered_cache();
-        app.ensure_posters_warmed_for_active_tab(cx);
+                        if !app.poster_warmed_tabs.contains(&active_qid) {
+                            app.ensure_posters_warmed_for_active_tab(cx);
+                        }
                     }
                 }
                 if let Some(prog) = latest_progress {
@@ -897,7 +903,9 @@ impl MediaShackApp {
         let init_qid = app.active_queue_id();
         if !init_qid.is_empty() {
             app.selected_ids = app.backend.load_checked_jobs(&init_qid);
-            app.refresh_organize_overview(&init_qid);
+            if app.active_tab().is_some_and(|t| t.tab_type == TabType::Organize) {
+                app.refresh_organize_overview(&init_qid);
+            }
             app.refresh_tab_drive_status(&init_qid, cx);
         }
         app.rebuild_filtered_cache();
@@ -1168,12 +1176,19 @@ impl MediaShackApp {
         let qid = queue_id.to_string();
         self.tab_drive_checking = true;
         self.tab_drive_status_queue_id = Some(qid.clone());
+        let cached_rows = self.tab_rows_cache.get(&qid).cloned();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let qid_bg = qid.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.check_tab_drive_status(&qid_bg) })
+                .spawn(async move {
+                    if let Some(rows) = cached_rows {
+                        Ok(Backend::check_rows_drive_status(&rows))
+                    } else {
+                        backend.check_tab_drive_status(&qid_bg)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.active_queue_id() == qid {
@@ -1740,7 +1755,7 @@ impl MediaShackApp {
                         app.last_from_cache = false;
                         if app.active_queue_id() == qid {
                             app.rebuild_filtered_cache();
-        app.ensure_posters_warmed_for_active_tab(cx);
+                            app.refresh_tab_drive_status(&qid, cx);
                             app.ensure_posters_warmed_for_active_tab(cx);
                         }
                     }
@@ -2058,43 +2073,37 @@ impl MediaShackApp {
             return;
         }
         let qid = self.active_queue_id();
-        let active_candidates = if let Some(rows) = self.active_rows() {
-            collect_uncached_poster_candidates(
-                self.cached_filtered_indices
-                    .iter()
-                    .filter_map(|&ix| rows.get(ix))
-                    .chain(rows.iter()),
-                &self.poster_cache_paths,
-            )
-        } else {
-            Vec::new()
-        };
+        let active_rows_arc = self.active_rows().cloned();
+        let active_already_warmed = !qid.is_empty() && self.poster_warmed_tabs.contains(&qid);
 
-        if !active_candidates.is_empty() {
-            self.poster_warmed_tabs.remove(&qid);
-        } else if !qid.is_empty() && self.tab_rows_cache.contains_key(&qid) {
-            self.poster_warmed_tabs.insert(qid.clone());
-        }
-
-        let other_tabs: Vec<String> = self
+        let other_tabs: Vec<(String, bool)> = self
             .meta
             .as_ref()
             .map(|m| {
                 m.queues
                     .iter()
-                    .filter(|t| t.id != qid && !self.poster_warmed_tabs.contains(&t.id))
-                    .map(|t| t.id.clone())
+                    .filter(|t| {
+                        t.id != qid
+                            && !self.poster_warmed_tabs.contains(&t.id)
+                            // Avoid silently loading large unvisited tabs (e.g. 100k stress tabs)
+                            // from SQLite into RAM during background poster prewarming.
+                            && (self.tab_rows_cache.contains_key(&t.id)
+                                || m.tab_job_summaries
+                                    .get(&t.id)
+                                    .map(|s| s.total_count <= 5_000)
+                                    .unwrap_or(true))
+                    })
+                    .map(|t| (t.id.clone(), self.tab_rows_cache.contains_key(&t.id)))
                     .collect()
             })
             .unwrap_or_default();
 
-        if self.poster_bg_loading_active
-            && self.poster_prewarm_active_qid.as_deref() == Some(qid.as_str())
-            && active_candidates.is_empty()
-        {
+        if (active_rows_arc.is_none() || active_already_warmed) && other_tabs.is_empty() {
             return;
         }
-        if active_candidates.is_empty() && other_tabs.is_empty() {
+        if self.poster_bg_loading_active
+            && self.poster_prewarm_active_qid.as_deref() == Some(qid.as_str())
+        {
             return;
         }
 
@@ -2102,50 +2111,48 @@ impl MediaShackApp {
         self.poster_tab_preload_gen = preload_gen;
         self.poster_bg_loading_active = true;
         self.poster_prewarm_active_qid = (!qid.is_empty()).then(|| qid.clone());
-        self.poster_warm_total = active_candidates.len();
+        self.poster_warm_total = 0;
         self.poster_warm_done = 0;
-        cx.notify();
 
+        let active_priority_indices: Vec<usize> = if active_rows_arc.is_some()
+            && !active_already_warmed
+            && self.cached_filtered_indices.len() <= 5_000
+        {
+            self.cached_filtered_indices.clone()
+        } else {
+            Vec::new()
+        };
+        let cached_keys: HashSet<String> = self.poster_cache_paths.keys().cloned().collect();
         let backend = self.backend.clone();
+
         cx.spawn(async move |this, cx| {
-            let mut tab_queue: Vec<(String, Option<Vec<(String, Option<f64>)>>)> = Vec::new();
-            if !qid.is_empty() && !active_candidates.is_empty() {
-                tab_queue.push((qid.clone(), Some(active_candidates)));
+            let mut tab_queue: Vec<(String, Option<Arc<Vec<JobRowSummary>>>)> = Vec::new();
+            if !qid.is_empty() && !active_already_warmed {
+                if let Some(rows_arc) = active_rows_arc {
+                    tab_queue.push((qid.clone(), Some(rows_arc)));
+                }
             }
-            for other_qid in other_tabs {
+            for (other_qid, _) in other_tabs {
                 tab_queue.push((other_qid, None));
             }
 
-            for (tab_id, precollected) in tab_queue {
-                let candidates = match precollected {
-                    Some(c) => c,
+            for (tab_id, preloaded_rows) in tab_queue {
+                let rows_opt = match preloaded_rows {
+                    Some(r) => Some(r),
                     None => {
                         let cached_or_need_load = this
-                            .update(cx, |app, cx| {
+                            .update(cx, |app, _| {
                                 if app.poster_tab_preload_gen != preload_gen {
                                     return Err(());
                                 }
-                                if let Some(rows) = app.tab_rows_cache.get(&tab_id) {
-                                    let c = collect_uncached_poster_candidates(
-                                        rows.iter(),
-                                        &app.poster_cache_paths,
-                                    );
-                                    if !c.is_empty() {
-                                        app.poster_warm_total =
-                                            app.poster_warm_total.saturating_add(c.len());
-                                        cx.notify();
-                                    }
-                                    Ok(Some(c))
-                                } else {
-                                    Ok(None)
-                                }
+                                Ok(app.tab_rows_cache.get(&tab_id).cloned())
                             })
                             .unwrap_or(Err(()));
-                        let Ok(maybe_c) = cached_or_need_load else {
+                        let Ok(maybe_r) = cached_or_need_load else {
                             return;
                         };
-                        match maybe_c {
-                            Some(c) => c,
+                        match maybe_r {
+                            Some(r) => Some(r),
                             None => {
                                 let b = backend.clone();
                                 let tid = tab_id.clone();
@@ -2156,36 +2163,72 @@ impl MediaShackApp {
                                 let Ok(rows) = loaded else {
                                     continue;
                                 };
-                                let loaded_c = this
-                                    .update(cx, |app, cx| {
+                                let stored = this
+                                    .update(cx, |app, _| {
                                         if app.poster_tab_preload_gen != preload_gen {
                                             return None;
                                         }
                                         let arc_rows = Arc::new(rows);
-                                        app.tab_rows_cache
-                                            .entry(tab_id.clone())
-                                            .or_insert_with(|| arc_rows.clone());
-                                        let c = collect_uncached_poster_candidates(
-                                            arc_rows.iter(),
-                                            &app.poster_cache_paths,
-                                        );
-                                        if !c.is_empty() {
-                                            app.poster_warm_total =
-                                                app.poster_warm_total.saturating_add(c.len());
-                                            cx.notify();
-                                        }
-                                        Some(c)
+                                        Some(
+                                            app.tab_rows_cache
+                                                .entry(tab_id.clone())
+                                                .or_insert_with(|| arc_rows)
+                                                .clone(),
+                                        )
                                     })
                                     .ok()
                                     .flatten();
-                                let Some(c) = loaded_c else {
+                                if stored.is_none() {
                                     return;
-                                };
-                                c
+                                }
+                                stored
                             }
                         }
                     }
                 };
+
+                let Some(rows_arc) = rows_opt else {
+                    continue;
+                };
+                let priority_ix = if tab_id == qid {
+                    active_priority_indices.clone()
+                } else {
+                    Vec::new()
+                };
+                let cached_snapshot = cached_keys.clone();
+                let candidates = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if priority_ix.is_empty() {
+                            collect_uncached_poster_candidates(rows_arc.iter(), &cached_snapshot)
+                        } else {
+                            collect_uncached_poster_candidates(
+                                priority_ix
+                                    .iter()
+                                    .filter_map(|&ix| rows_arc.get(ix))
+                                    .chain(rows_arc.iter()),
+                                &cached_snapshot,
+                            )
+                        }
+                    })
+                    .await;
+
+                if !candidates.is_empty() {
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if app.poster_tab_preload_gen != preload_gen {
+                                return false;
+                            }
+                            app.poster_warm_total =
+                                app.poster_warm_total.saturating_add(candidates.len());
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        return;
+                    }
+                }
 
                 if candidates.is_empty() {
                     let _ = this.update(cx, |app, _| {
@@ -3509,14 +3552,28 @@ impl MediaShackApp {
                                 })
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                // Save outgoing tab's selection before switching tabs.
-                                this.persist_selected_ids();
-                                // Instant in-memory switch: update active_queue_id locally, persist in DB,
-                                // and hit `tab_rows_cache` directly (zero SQLite query on cache hit!).
+                                // Persist outgoing selection & active_queue_id asynchronously so
+                                // tab switches never stall the UI thread on SQLite locks.
+                                let prev_qid = this.active_queue_id();
+                                let prev_selected = if prev_qid.is_empty() {
+                                    None
+                                } else {
+                                    Some((prev_qid, this.selected_ids.clone()))
+                                };
+                                let next_qid_bg = qid_select.clone();
+                                let backend_bg = this.backend.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        if let Some((pqid, sel)) = prev_selected {
+                                            backend_bg.save_checked_jobs(&pqid, &sel);
+                                        }
+                                        let _ = backend_bg.select_queue_tab(&next_qid_bg);
+                                    })
+                                    .detach();
+
                                 if let Some(ref mut meta) = this.meta {
                                     meta.active_queue_id = qid_select.clone();
                                 }
-                                let _ = this.backend.select_queue_tab(&qid_select);
                                 this.settings_open = false;
                                 this.library_view_active = false;
                                 this.selected_job_id = None;
@@ -3527,10 +3584,14 @@ impl MediaShackApp {
                                 this.queue_checked_ids.clear();
                                 this.tab_drive_status = None;
                                 this.selected_ids = this.backend.load_checked_jobs(&qid_select);
-                                this.refresh_tab_drive_status(&qid_select, cx);
+                                if this.tab_rows_cache.contains_key(&qid_select) {
+                                    this.refresh_tab_drive_status(&qid_select, cx);
+                                }
                                 this.forward_menu_open = false;
                                 this.enc_actions_menu_open = false;
+                                let mut next_is_organize = false;
                                 if let Some(next_tab) = this.active_tab().cloned() {
+                                    next_is_organize = next_tab.tab_type == TabType::Organize;
                                     let tmpl = next_tab.output_config.path_template.unwrap_or_default();
                                     let rxf = next_tab.output_config.regex_find.unwrap_or_default();
                                     let rxr = next_tab.output_config.regex_replace.unwrap_or_default();
@@ -3538,7 +3599,9 @@ impl MediaShackApp {
                                     this.regex_find_input.update(cx, |s, cx| s.set_value(rxf, window, cx));
                                     this.regex_replace_input.update(cx, |s, cx| s.set_value(rxr, window, cx));
                                 }
-                                this.refresh_organize_overview(&qid_select);
+                                if next_is_organize {
+                                    this.refresh_organize_overview(&qid_select);
+                                }
                                 this.ensure_tab_rows_loaded(&qid_select, false, cx);
                             }))
                             .child(lucide_icon(
@@ -19745,17 +19808,17 @@ where
     }
 }
 
-/// Collects unique `(source_path, duration_secs)` pairs not already cached in `poster_cache_paths`.
+/// Collects unique `(source_path, duration_secs)` pairs not already present in `cached_paths`.
 fn collect_uncached_poster_candidates<'a>(
     rows: impl IntoIterator<Item = &'a JobRowSummary>,
-    poster_cache_paths: &HashMap<String, std::path::PathBuf>,
+    cached_paths: &HashSet<String>,
 ) -> Vec<(String, Option<f64>)> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for job in rows {
         if job.source_path.is_empty()
             || job.source_path.starts_with("mock://")
-            || poster_cache_paths.contains_key(&job.source_path)
+            || cached_paths.contains(&job.source_path)
         {
             continue;
         }

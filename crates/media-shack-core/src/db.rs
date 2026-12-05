@@ -812,7 +812,8 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_cache_entries_owner ON cache_entries(owner_kind, owner_id);
              CREATE INDEX IF NOT EXISTS idx_cache_entry_owners_owner ON cache_entry_owners(owner_kind, owner_id);
              CREATE INDEX IF NOT EXISTS idx_jobs_queue_bytes ON jobs(queue_id, input_bytes DESC);
-             CREATE INDEX IF NOT EXISTS idx_jobs_queue_pending_pos ON jobs(queue_id, position) WHERE status IN ('ready', 'queued');",
+             CREATE INDEX IF NOT EXISTS idx_jobs_queue_pending_pos ON jobs(queue_id, position) WHERE status IN ('ready', 'queued');
+             CREATE INDEX IF NOT EXISTS idx_jobs_queue_summary ON jobs(queue_id, status, input_bytes, source_root, source_path);",
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;
 

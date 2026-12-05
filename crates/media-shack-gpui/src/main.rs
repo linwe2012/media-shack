@@ -147,17 +147,66 @@ fn apply_macos_dock_icon() {
     }
 }
 
+fn crash_log_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("media-shack-gpui-crash.log")
+}
+
+fn install_crash_handlers() {
+    static CRASH_DIALOG_SHOWN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let log_path = crash_log_path();
+    platform::install_unhandled_exception_logger(&log_path);
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        prev_hook(info);
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!(
+            "Panic on thread '{thread_name}' at {location}: {payload}\n\nBacktrace:\n{bt}\n"
+        );
+        eprintln!("[media-shack-gpui] {report}");
+        let log_path = crash_log_path();
+        let _ = std::fs::write(&log_path, &report);
+        if !CRASH_DIALOG_SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let dialog_msg = format!(
+                "Panic on thread '{thread_name}' at {location}:\n{payload}\n\nCrash log written to:\n{}",
+                log_path.display()
+            );
+            platform::show_fatal_error("Media Shack GPUI — Fatal Error", &dialog_msg);
+        }
+    }));
+}
+
 fn fatal_exit(context: &str, err: &dyn std::fmt::Display) -> ! {
     let msg = format!("{context}: {err}");
     eprintln!("[media-shack-gpui] {msg}");
-    let log_path = std::env::temp_dir().join("media-shack-gpui-startup.log");
+    let log_path = crash_log_path();
     let _ = std::fs::write(&log_path, format!("{msg}\n"));
+    let _ = std::fs::write(
+        std::env::temp_dir().join("media-shack-gpui-startup.log"),
+        format!("{msg}\n"),
+    );
     let dialog_msg = format!("{msg}\n\nLog written to:\n{}", log_path.display());
     platform::show_fatal_error("Media Shack GPUI — Startup Failed", &dialog_msg);
     std::process::exit(1);
 }
 
 fn main() {
+    install_crash_handlers();
+
     let backend = Backend::start()
         .unwrap_or_else(|e| fatal_exit("Failed to initialize Media Shack backend", &e));
 
