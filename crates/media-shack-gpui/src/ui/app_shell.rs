@@ -1902,7 +1902,7 @@ impl MediaShackApp {
                     self.columns_menu_open,
                 )
                 .gap(px(4.0))
-                .px(px(8.0))
+                .px(px(7.0))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.columns_menu_open = !this.columns_menu_open;
                     if this.columns_menu_open {
@@ -1919,7 +1919,6 @@ impl MediaShackApp {
                         Palette::text()
                     },
                 ))
-                .child("Columns")
                 .child(lucide_icon(
                     if self.columns_menu_open {
                         IconName::ChevronUp
@@ -1937,29 +1936,30 @@ impl MediaShackApp {
                             .absolute()
                             .top(px(CTRL_BAR_HEIGHT + 4.0))
                             .right_0()
-                            .w(px(156.0))
+                            .w(px(164.0))
                             .p(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::surface())
+                            .rounded(px(9.0))
+                            .bg(Palette::seg_track())
                             .border_1()
                             .border_color(Palette::border_strong())
                             .shadow_md()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(4.0))
                             .children(cols.into_iter().map(|(key, label, active)| {
                                 div()
                                     .id(SharedString::from(format!("{prefix}-col-opt-{key}")))
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
+                                    .gap(px(7.0))
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .border_1()
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(if active {
-                                        FontWeight::SEMIBOLD
+                                        FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
                                     })
@@ -1968,10 +1968,15 @@ impl MediaShackApp {
                                     } else {
                                         rgba(0x00000000)
                                     })
-                                    .text_color(if active {
-                                        Palette::accent_text()
+                                    .border_color(if active {
+                                        Palette::accent_border()
                                     } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if active {
                                         Palette::text()
+                                    } else {
+                                        Palette::muted()
                                     })
                                     .when(!active, |b| b.hover(|s| s.bg(Palette::hover_bg())))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1994,14 +1999,20 @@ impl MediaShackApp {
                                         }
                                         cx.notify();
                                     }))
+                                    .child(lucide_icon(
+                                        if active {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Plus
+                                        },
+                                        11.5,
+                                        if active {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    ))
                                     .child(label)
-                                    .when(active, |b| {
-                                        b.child(lucide_icon(
-                                            IconName::Check,
-                                            11.5,
-                                            Palette::accent_text(),
-                                        ))
-                                    })
                             })),
                     )
                     .with_priority(1),
@@ -5010,26 +5021,6 @@ impl MediaShackApp {
                             )
                             .when(self.view_display_mode == ViewDisplayMode::List, |el| {
                                 el.child(self.render_columns_picker("enc", cx))
-                                .child(
-                                    toolbar_control_btn("enc-toggle-preview", self.show_preview_col)
-                                        .w(px(CTRL_BAR_HEIGHT))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_preview_col = !this.show_preview_col;
-                                            if this.show_preview_col {
-                                                this.ensure_posters_warmed_for_active_tab(cx);
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(lucide_icon(
-                                            IconName::Image,
-                                            13.0,
-                                            if self.show_preview_col {
-                                                Palette::accent_text()
-                                            } else {
-                                                Palette::muted()
-                                            },
-                                        )),
-                                )
                             })
                             .when(self.view_display_mode == ViewDisplayMode::Gallery, |el| {
                                 el.child(self.render_metric_bar_dropdown("enc", cx))
@@ -7005,26 +6996,6 @@ impl MediaShackApp {
                     )
                     .when(!self.stats_view_active && self.view_display_mode == ViewDisplayMode::List, |el| {
                         el.child(self.render_columns_picker("exp", cx))
-                        .child(
-                            toolbar_control_btn("exp-toggle-preview", self.show_preview_col)
-                                .w(px(CTRL_BAR_HEIGHT))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_preview_col = !this.show_preview_col;
-                                    if this.show_preview_col {
-                                        this.ensure_posters_warmed_for_active_tab(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon(
-                                    IconName::Image,
-                                    13.0,
-                                    if self.show_preview_col {
-                                        Palette::accent_text()
-                                    } else {
-                                        Palette::muted()
-                                    },
-                                )),
-                        )
                     })
                     .when(!self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery, |el| {
                         el.child(self.render_metric_bar_dropdown("exp", cx))
@@ -9539,75 +9510,91 @@ impl MediaShackApp {
                                                 )
                                                 .child(
                                                     div()
+                                                        .relative()
+                                                        .overflow_hidden()
                                                         .flex()
                                                         .flex_col()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .px(px(8.0))
                                                         .py(px(6.0))
-                                                        .gap(px(3.0))
+                                                        .when_some(metric_bar, |el, (ratio, mut col)| {
+                                                            if ratio > 0.0 {
+                                                                col.a = 0.18;
+                                                                el.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .top_0()
+                                                                        .bottom_0()
+                                                                        .left_0()
+                                                                        .w(relative(ratio))
+                                                                        .bg(col),
+                                                                )
+                                                            } else {
+                                                                el
+                                                            }
+                                                        })
                                                         .child(
                                                             div()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(Palette::text())
-                                                                .truncate()
-                                                                .child(fname),
-                                                        )
-                                                        .child(
-                                                            div()
+                                                                .relative()
                                                                 .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .text_size(px(10.5))
-                                                                .text_color(Palette::muted())
-                                                                .child(format!("{size_str} · {br_str}")),
-                                                        )
-                                                        .when(active_mode == TabType::Explore, |el| {
-                                                            let mk_tag = |tag_id: &'static str, lbl: &'static str, job_id_str: String| {
-                                                                let on = decision == tag_id;
-                                                                div()
-                                                                    .id(SharedString::from(format!("gtag-{job_id_str}-{tag_id}")))
-                                                                    .flex_1()
-                                                                    .flex()
-                                                                    .justify_center()
-                                                                    .py(px(2.0))
-                                                                    .rounded(px(4.0))
-                                                                    .border_1()
-                                                                    .border_color(if on { Palette::accent_border() } else { Palette::border() })
-                                                                    .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                                                    .text_size(px(10.0))
-                                                                    .text_color(if on { Palette::accent_text() } else { Palette::muted() })
-                                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        let next = if on { "unreviewed" } else { tag_id };
-                                                                        let _ = this.backend.set_job_decision(&job_id_str, next);
-                                                                        this.reload_meta_only(cx);
-                                                                    }))
-                                                                    .child(lbl)
-                                                            };
-                                                            el.child(
-                                                                div()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(4.0))
-                                                                    .mt(px(2.0))
-                                                                    .child(mk_tag("protected", "Keep", id_p))
-                                                                    .child(mk_tag("compress_balanced", "Bal", id_b))
-                                                                    .child(mk_tag("compress_compact", "Cmp", id_c))
-                                                                    .child(mk_tag("repair", "Rep", id_r)),
-                                                            )
-                                                        }),
-                                                )
-                                                .when_some(metric_bar, |el, (ratio, col)| {
-                                                    el.child(
-                                                        div()
-                                                            .w_full()
-                                                            .h(px(4.0))
-                                                            .bg(Palette::surface_elevated())
-                                                            .child(div().h_full().w(relative(ratio)).bg(col)),
-                                                    )
-                                                }),
+                                                                .flex_col()
+                                                                .gap(px(3.0))
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(Palette::text())
+                                                                        .truncate()
+                                                                        .child(fname),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(Palette::muted())
+                                                                        .child(format!("{size_str} · {br_str}")),
+                                                                )
+                                                                .when(active_mode == TabType::Explore, |el| {
+                                                                    let mk_tag = |tag_id: &'static str, lbl: &'static str, job_id_str: String| {
+                                                                        let on = decision == tag_id;
+                                                                        div()
+                                                                            .id(SharedString::from(format!("gtag-{job_id_str}-{tag_id}")))
+                                                                            .flex_1()
+                                                                            .flex()
+                                                                            .justify_center()
+                                                                            .py(px(2.0))
+                                                                            .rounded(px(4.0))
+                                                                            .border_1()
+                                                                            .border_color(if on { Palette::accent_border() } else { Palette::border() })
+                                                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                                                            .text_size(px(10.0))
+                                                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                let next = if on { "unreviewed" } else { tag_id };
+                                                                                let _ = this.backend.set_job_decision(&job_id_str, next);
+                                                                                this.reload_meta_only(cx);
+                                                                            }))
+                                                                            .child(lbl)
+                                                                    };
+                                                                    el.child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap(px(4.0))
+                                                                            .mt(px(2.0))
+                                                                            .child(mk_tag("protected", "Keep", id_p))
+                                                                            .child(mk_tag("compress_balanced", "Bal", id_b))
+                                                                            .child(mk_tag("compress_compact", "Cmp", id_c))
+                                                                            .child(mk_tag("repair", "Rep", id_r)),
+                                                                    )
+                                                                }),
+                                                        ),
+                                                ),
                                         );
                                     }
                                     line
@@ -19462,6 +19449,186 @@ pub(super) fn sidebar_seg_pair(
                 })
                 .on_click(on_right)
                 .child(right_label.to_string()),
+        )
+}
+
+/// Shared outer track for stacked multi-select rows inside a sidebar card.
+pub(super) fn sidebar_multi_select_stack() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(4.0))
+        .p(px(4.0))
+        .rounded(px(9.0))
+        .bg(Palette::seg_track())
+        .border_1()
+        .border_color(Palette::border())
+}
+
+/// Shared multi-select row inside `sidebar_multi_select_stack()` with left check/plus icon and right tag.
+pub(super) fn sidebar_multi_select_row(
+    id: &'static str,
+    label: &str,
+    tag: &str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(7.0))
+        .border_1()
+        .cursor_pointer()
+        .bg(if active {
+            Palette::accent_soft()
+        } else {
+            rgba(0x00000000)
+        })
+        .border_color(if active {
+            Palette::accent_border()
+        } else {
+            rgba(0x00000000)
+        })
+        .when(!active, |d| {
+            d.hover(|s| s.bg(Palette::hover_bg()))
+        })
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .flex_1()
+                .min_w_0()
+                .child(lucide_icon(
+                    if active {
+                        IconName::Check
+                    } else {
+                        IconName::Plus
+                    },
+                    12.0,
+                    if active {
+                        Palette::accent_text()
+                    } else {
+                        Palette::muted()
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            Palette::text()
+                        } else {
+                            Palette::muted()
+                        })
+                        .truncate()
+                        .child(label.to_string()),
+                ),
+        )
+        .when(!tag.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        Palette::accent_text()
+                    } else {
+                        Palette::muted()
+                    })
+                    .child(tag.to_string()),
+            )
+        })
+}
+
+/// Shared outer track for side-by-side multi-select chips inside a sidebar card.
+pub(super) fn sidebar_multi_select_row_group() -> Div {
+    div()
+        .flex()
+        .w_full()
+        .gap(px(4.0))
+        .p(px(3.0))
+        .rounded(px(8.0))
+        .bg(Palette::seg_track())
+        .border_1()
+        .border_color(Palette::border())
+}
+
+/// Shared multi-select chip inside `sidebar_multi_select_row_group()`.
+pub(super) fn sidebar_multi_select_chip(
+    id: &'static str,
+    label: &str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .border_1()
+        .cursor_pointer()
+        .bg(if active {
+            Palette::accent_soft()
+        } else {
+            rgba(0x00000000)
+        })
+        .border_color(if active {
+            Palette::accent_border()
+        } else {
+            rgba(0x00000000)
+        })
+        .when(!active, |d| {
+            d.hover(|s| s.bg(Palette::hover_bg()))
+        })
+        .on_click(on_click)
+        .child(lucide_icon(
+            if active {
+                IconName::Check
+            } else {
+                IconName::Plus
+            },
+            11.0,
+            if active {
+                Palette::accent_text()
+            } else {
+                Palette::muted()
+            },
+        ))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    Palette::text()
+                } else {
+                    Palette::muted()
+                })
+                .truncate()
+                .child(label.to_string()),
         )
 }
 

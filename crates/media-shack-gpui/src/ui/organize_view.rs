@@ -1,6 +1,8 @@
 use super::app_shell::{
     format_bitrate, format_bytes_pub, format_thousands, lucide_icon, render_toggle_pill,
-    sidebar_card, sidebar_seg_pair, MediaShackApp, SidebarTab,
+    sidebar_card, sidebar_multi_select_chip, sidebar_multi_select_row,
+    sidebar_multi_select_row_group, sidebar_multi_select_stack, sidebar_seg_pair, MediaShackApp,
+    SidebarTab,
 };
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
@@ -1201,7 +1203,7 @@ impl MediaShackApp {
                                                     .bottom_0()
                                                     .left_0()
                                                     .w(relative(ratio))
-                                                    .bg(Palette::accent_soft()),
+                                                    .bg(Palette::accent_bar_fill()),
                                             )
                                             .child(
                                                 div()
@@ -4843,11 +4845,36 @@ impl MediaShackApp {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .child(org_toggle(
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(Palette::seg_track())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .child(if org.include_perceptual {
+                                                if org.also_sha256 {
+                                                    "2-pass: Exact BLAKE3 + SHA-256 + Perceptual 3D-DCT"
+                                                } else {
+                                                    "2-pass: Exact BLAKE3 + Perceptual 3D-DCT"
+                                                }
+                                            } else if org.also_sha256 {
+                                                "1-pass: Exact BLAKE3 + SHA-256"
+                                            } else {
+                                                "1-pass: Exact BLAKE3"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                sidebar_multi_select_stack()
+                                    .child(sidebar_multi_select_row(
                                         "org-sb-sha256",
                                         "Exact BLAKE3 + SHA-256",
+                                        "Hash cache",
                                         org.also_sha256,
                                         cx.listener(|this, _, _, cx| {
                                             this.organize_ui.also_sha256 =
@@ -4855,9 +4882,10 @@ impl MediaShackApp {
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(org_toggle(
+                                    .child(sidebar_multi_select_row(
                                         "org-sb-perceptual",
                                         "Perceptual match (similario 3D-DCT)",
+                                        "Near-match",
                                         org.include_perceptual,
                                         cx.listener(|this, _, _, cx| {
                                             this.organize_ui.include_perceptual =
@@ -4945,11 +4973,8 @@ impl MediaShackApp {
                                                         .child("SIMILARIO 3D-DCT ENGINE"),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_wrap()
-                                                        .gap(px(5.0))
-                                                        .child(org_toggle(
+                                                    sidebar_multi_select_row_group()
+                                                        .child(sidebar_multi_select_chip(
                                                             "org-sb-sim-crop",
                                                             "Letterbox Crop Detect",
                                                             org.similario_settings.cropdetect,
@@ -4962,7 +4987,7 @@ impl MediaShackApp {
                                                                 cx.notify();
                                                             }),
                                                         ))
-                                                        .child(org_toggle(
+                                                        .child(sidebar_multi_select_chip(
                                                             "org-sb-sim-audio",
                                                             "Audio Fingerprint",
                                                             org.similario_settings.use_audio,
