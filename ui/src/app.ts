@@ -1851,6 +1851,7 @@ export function startApp() {
       actions.startLabel = busy ? "Repairing…" : count ? `Repair ${count} Clip${count > 1 ? "s" : ""}` : "All Clips Repaired";
     }
     chromeState.actions = actions;
+    renderEncodeStrip(q, jobs);
   }
 
   const statsProgressByQueue = new Map<string, StatsProgress>(); // queueId -> { done, total, current_file }
@@ -2014,7 +2015,7 @@ export function startApp() {
       renderStatsProgressBanner(null, []);
       return;
     }
-    if (activeMode(q) === "encode" && activeEncodeSubView(q) === "queue") {
+    if (!settingsView.showStatusBar && activeMode(q) === "encode" && activeEncodeSubView(q) === "queue") {
       chromeState.lineage = null;
       renderStatsProgressBanner(q, jobs);
       return;
@@ -2079,14 +2080,20 @@ export function startApp() {
       };
     });
 
+    const firstPath = rawSources[0]?.path || meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`;
+    const totalBytesLabel = fmtBytes(totalBytes);
     chromeState.lineage = {
       queueId: q.id,
       forwardedFrom: meta.forwarded_from,
       source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
-      summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,
+      firstPath,
+      totalBytesLabel,
+      summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${totalBytesLabel}`,
       rescanning: tabRescanning,
       rescanPercent: tabRescanProg ? tabRescanProg.percent : null,
       rescan: () => { void rescanTabFolders(q); },
+      addFolder: () => { void pickFolder(); },
+      addFiles: () => { void pickFiles(); },
       sources,
       expanded: lineageExpandedByQueue.has(q.id),
       toggleExpanded: () => {
@@ -2634,19 +2641,119 @@ export function startApp() {
       if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
       if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
     });
+    queryHtmlAll(document, "[data-encode-strip-progress]").forEach((strip) => {
+      const cFill = queryHtml(strip, "[data-strip-cur-fill]");
+      const cStat = queryHtml(strip, "[data-strip-cur-stat]");
+      const tOk = queryHtml(strip, "[data-strip-tot-ok]");
+      const tAct = queryHtml(strip, "[data-strip-tot-active]");
+      const tErr = queryHtml(strip, "[data-strip-tot-err]");
+      const tWarn = queryHtml(strip, "[data-strip-tot-warn]");
+      const tStat = queryHtml(strip, "[data-strip-tot-stat]");
+      if (cFill) {
+        cFill.style.width = `${m.curPct.toFixed(1)}%`;
+        cFill.className = `encode-strip-fill ${m.curTone}`.trim();
+      }
+      if (cStat) cStat.textContent = m.curStat;
+      if (tOk) tOk.style.width = `${m.totOkPct.toFixed(2)}%`;
+      if (tAct) tAct.style.width = `${m.totActivePct.toFixed(2)}%`;
+      if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
+      if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
+      if (tStat) tStat.textContent = m.totStat;
+    });
+  }
+
+  function renderEncodeStrip(q: QueueTab | null, jobs: JobRecord[]) {
+    if (!q || !snapshot || activeMode(q) !== "encode" || (jobs.length === 0 && !jobs.some(isQueuedJob))) {
+      chromeState.encodeStrip = null;
+      return;
+    }
+    const subView = activeEncodeSubView(q);
+    const summary = snapshot.tab_job_summaries?.[q.id];
+    const isPaged = Boolean(snapshot.jobs_paged && q.id === snapshot.active_queue_id && summary);
+    const videosCount = isPaged && summary ? summary.total_count : jobs.length;
+    const allQueued = jobs.filter(isQueuedJob);
+    const activeList = allQueued.filter((j) =>
+      ["ready", "queued", "probing", "encoding", "verifying", "publishing"].includes(j.status)
+    );
+    const isEncodingNow = allQueued.find((j) => ["encoding", "verifying", "publishing"].includes(j.status));
+    const hasPausedWaiting = Boolean(q.is_paused) && allQueued.some((j) =>
+      ["ready", "queued", "interrupted"].includes(j.status)
+    );
+    const activeProg = snapshot.active_progress && snapshot.active_progress.queue_id === q.id
+      ? snapshot.active_progress
+      : null;
+    const m = computeDualProgressMetrics(q, jobs, activeProg);
+    const doneCount = allQueued.filter((j) =>
+      j.status === "completed" || j.status === "below_savings_target"
+    ).length;
+    const completedJobs = allQueued.filter((j) => j.status === "completed");
+    const reviewCount = completedJobs.filter((j) => j.cleanup_outcome !== "trashed").length;
+    let savedLabel = "";
+    if (completedJobs.length > 0) {
+      const sumIn = completedJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
+      const sumOut = completedJobs.reduce((s, j) => s + (j.output_bytes || 0), 0);
+      if (sumIn > 0 && sumOut > 0) {
+        const delta = sumIn - sumOut;
+        savedLabel = delta >= 0 ? `${fmtBytes(delta)} saved` : `+${fmtBytes(Math.abs(delta))}`;
+      }
+    }
+    chromeState.encodeStrip = {
+      videosCount,
+      queueCount: allQueued.length,
+      doneCount,
+      activeCount: activeList.length,
+      subView,
+      isRunning: Boolean(isEncodingNow),
+      pauseScheduled: Boolean(q.pause_after_current),
+      hasPausedWaiting,
+      curPct: m?.curPct ?? 0,
+      curTitle: m?.curTitle ?? "",
+      curStat: m?.curStat ?? "0%",
+      curTone: m?.curTone ?? "",
+      totPct: m?.totPct ?? 0,
+      totOkPct: m?.totOkPct ?? 0,
+      totActivePct: m?.totActivePct ?? 0,
+      totErrPct: m?.totErrPct ?? 0,
+      totWarnPct: m?.totWarnPct ?? 0,
+      totStat: m?.totStat ?? "0.0%",
+      savedLabel,
+      reviewCount,
+      selectVideos: () => {
+        if (activeEncodeSubView(q) === "list") return;
+        setActiveEncodeSubView(q, "list");
+        renderWorkspace();
+        renderActionBar();
+        renderLineageBar();
+      },
+      selectQueue: () => {
+        if (activeEncodeSubView(q) === "queue") return;
+        setActiveEncodeSubView(q, "queue");
+        renderWorkspace();
+        renderActionBar();
+        renderLineageBar();
+      },
+      pauseAfter: () => {
+        if (isEncodingNow) void invoke("pause_after_current", { queueId: isEncodingNow.queue_id });
+      },
+      stopAll: () => {
+        void (async () => {
+          const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
+          await refreshSnapshot();
+          showToast(stopped > 0 ? `Stopped ${stopped} queued/active job${stopped === 1 ? "" : "s"}.` : "No active jobs to stop.", "info");
+        })();
+      },
+      resumeQueue: () => {
+        void resumeQueueWithConsent(q);
+      },
+      openReview: () => {
+        void openReviewOriginalsModal(q.id);
+      },
+    };
   }
 
   function renderBanners(q, jobs) {
     const area = $("banner-area");
     area.innerHTML = "";
-    const activeProg = snapshot?.active_progress && snapshot.active_progress.queue_id === q.id
-      ? snapshot.active_progress
-      : null;
-    const dualHtml = buildDualProgressCardHtml(q, jobs, activeProg, { inQueuePage: false });
-    if (dualHtml) {
-      area.innerHTML = dualHtml;
-      wireDualProgressCardActions(area, q, jobs, activeProg);
-    }
 
     const otherRunning = snapshot.queues.find((oq) =>
       oq.id !== q.id && oq.is_running && !oq.is_paused && snapshot.jobs.some((j) => j.queue_id === oq.id && ["encoding", "verifying"].includes(j.status))
@@ -6485,29 +6592,41 @@ export function startApp() {
       ? snapshot.active_progress
       : null;
     const curParallel = Math.max(1, Math.min(8, Number(snapshot.parallel_encode_limit ?? 1)));
+    const parallelOpts = [1, 2, 3, 4, 6, 8];
+    if (!parallelOpts.includes(curParallel)) {
+      parallelOpts.push(curParallel);
+      parallelOpts.sort((a, b) => a - b);
+    }
+    const curParallelLabel = curParallel === 1 ? "1 video" : `${curParallel} videos`;
     const prioShortLabel = q.priority === "normal" ? "Normal CPU" : q.priority === "below_normal" ? "Quiet CPU" : "Low CPU";
 
     el.innerHTML = `
       <div class="queue-page-header">
         <div class="queue-page-header-left">
-          <button type="button" id="qp-back-videos" class="btn btn-sm btn-secondary" title="Return to Video List">← Back</button>
+          <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
+            <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${allQueued.length}</span></button>
+            <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
+            <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
+            <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
+          </div>
         </div>
         <div class="queue-page-header-right">
           <div class="qp-row-menu-wrap">
-            <button type="button" id="qp-perf-btn" class="btn btn-sm btn-secondary qp-perf-trigger ${qpPerfMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpPerfMenuOpen}" title="Parallel encodes and CPU priority">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
-              <span class="tabular-nums" style="font-weight:600;">${curParallel}×</span>
+            <button type="button" id="qp-perf-btn" class="btn btn-sm btn-secondary qp-perf-trigger ${qpPerfMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpPerfMenuOpen}" title="Concurrent videos and CPU priority">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
+              <span class="tabular-nums" style="font-weight:600;">${curParallelLabel}</span>
               <span class="qp-perf-dot" aria-hidden="true">·</span>
               <span class="muted">${prioShortLabel}</span>
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
             <div id="qp-perf-menu" class="qp-row-menu qp-perf-menu ${qpPerfMenuOpen ? "" : "hidden"}" role="menu">
-              <div class="qp-perf-section-label">Parallel Encodes</div>
-              <div class="qp-perf-stepper">
-                <button type="button" id="qp-par-dec" class="btn btn-sm btn-secondary qp-step-btn" ${curParallel <= 1 ? "disabled" : ""} aria-label="Decrease parallel encodes">−</button>
-                <span class="qp-step-val tabular-nums">${curParallel}×</span>
-                <button type="button" id="qp-par-inc" class="btn btn-sm btn-secondary qp-step-btn" ${curParallel >= 8 ? "disabled" : ""} aria-label="Increase parallel encodes">+</button>
-              </div>
+              <div class="qp-perf-section-label">Concurrent Videos</div>
+              <div class="qp-perf-section-hint">Each video uses multiple CPU cores</div>
+              ${parallelOpts.map((count) => {
+                const active = curParallel === count;
+                const lbl = count === 1 ? "1 video at a time (Default)" : `${count} videos at once`;
+                return `<button type="button" class="qp-row-menu-item qp-prio-opt ${active ? "active" : ""}" data-qp-par="${count}" role="menuitemradio" aria-checked="${active}"><span>${lbl}</span><span class="qp-prio-chk">${active ? "✓" : ""}</span></button>`;
+              }).join("")}
               <div class="enc-actions-menu-sep" role="separator"></div>
               <div class="qp-perf-section-label">CPU Priority</div>
               <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "background" ? "active" : ""}" data-qp-prio="background" role="menuitemradio" aria-checked="${q.priority === "background"}"><span>Low CPU (Background)</span><span class="qp-prio-chk">${q.priority === "background" ? "✓" : ""}</span></button>
@@ -6515,9 +6634,6 @@ export function startApp() {
               <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "normal" ? "active" : ""}" data-qp-prio="normal" role="menuitemradio" aria-checked="${q.priority === "normal"}"><span>Normal CPU (Full Speed)</span><span class="qp-prio-chk">${q.priority === "normal" ? "✓" : ""}</span></button>
             </div>
           </div>
-          ${isEncodingNow ? `<button type="button" id="qp-pause" class="btn btn-sm btn-warn-outline">Pause After File</button>` : ""}
-          ${activeList.length > 0 ? `<button type="button" id="qp-stop-all" class="btn btn-sm btn-danger-outline" title="Stop all active and queued jobs in this queue">Stop All</button>` : ""}
-          ${(!isEncodingNow && hasPausedWaiting) ? `<button type="button" id="qp-resume" class="btn btn-sm btn-primary">Resume Queue</button>` : ""}
           ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
           ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Retry Failed (${retryableIds.length})</span></button>` : ""}
           <div class="qp-row-menu-wrap">
@@ -6530,17 +6646,6 @@ export function startApp() {
           </div>
         </div>
       </div>
-
-      <div class="queue-page-subbar">
-        <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
-          <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${allQueued.length}</span></button>
-          <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
-          <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
-          <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
-        </div>
-      </div>
-
-      ${buildDualProgressCardHtml(q, tabJobs, activeProg, { inQueuePage: true })}
 
       ${isEncodingNow ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(isEncodingNow, activeProg, liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`}
 
@@ -6673,21 +6778,25 @@ export function startApp() {
       queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
       queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
     });
-    queryHtml(el, "#qp-par-dec")?.addEventListener("click", async (ev) => {
-      ev.stopPropagation();
-      const limit = Math.max(1, curParallel - 1);
-      if (limit === curParallel) return;
-      await invoke("set_parallel_encode_limit", { limit });
-      await refreshSnapshot();
-      showToast(`Parallel queue encodes set to ${limit}×.`, "success");
-    });
-    queryHtml(el, "#qp-par-inc")?.addEventListener("click", async (ev) => {
-      ev.stopPropagation();
-      const limit = Math.min(8, curParallel + 1);
-      if (limit === curParallel) return;
-      await invoke("set_parallel_encode_limit", { limit });
-      await refreshSnapshot();
-      showToast(`Parallel queue encodes set to ${limit}×.`, "success");
+    queryHtmlAll(el, "[data-qp-par]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const limit = Number(btn.getAttribute("data-qp-par"));
+        if (!Number.isFinite(limit) || limit < 1 || limit > 8) return;
+        qpPerfMenuOpen = false;
+        if (limit === curParallel) {
+          queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
+          queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
+          queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
+          return;
+        }
+        await invoke("set_parallel_encode_limit", { limit });
+        await refreshSnapshot();
+        showToast(
+          limit === 1 ? "Concurrent videos set to 1 at a time." : `Concurrent videos set to ${limit} at once.`,
+          "success"
+        );
+      });
     });
     queryHtmlAll(el, "[data-qp-prio]").forEach((btn) => {
       btn.addEventListener("click", async (ev) => {
@@ -7115,7 +7224,7 @@ export function startApp() {
         const tag = rest.join("::");
         if (!jobId || !tag) return;
         try {
-          await invoke("remove_job_tag", { jobId, tag });
+          await invoke("tab_untag_resource", { jobId, tagName: tag });
           await loadOrganizeOverview(q.id, true);
         } catch (err) {
           showToast(String(err), "warn");
@@ -7128,8 +7237,14 @@ export function startApp() {
         const jobId = btn.getAttribute("data-add-tag-job");
         if (!jobId) return;
         openPromptModal("Add Tag", "Tag name (e.g. creator, vacation, favorite):", "", async (tag: string) => {
-          await invoke("add_job_tag", { jobId, tag });
-          await loadOrganizeOverview(q.id, true);
+          const val = tag.trim();
+          if (!val) return;
+          try {
+            await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [val] });
+            await loadOrganizeOverview(q.id, true);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
         });
       };
     });

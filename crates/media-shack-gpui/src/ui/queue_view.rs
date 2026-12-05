@@ -1324,6 +1324,16 @@ impl MediaShackApp {
             ProcessPriority::BelowNormal,
             ProcessPriority::Normal,
         ];
+        let mut parallel_opts: Vec<usize> = vec![1, 2, 3, 4, 6, 8];
+        if !parallel_opts.contains(&cur_parallel) {
+            parallel_opts.push(cur_parallel);
+            parallel_opts.sort_unstable();
+        }
+        let trigger_parallel_label = if cur_parallel == 1 {
+            "1 video".to_string()
+        } else {
+            format!("{cur_parallel} videos")
+        };
         div()
             .relative()
             .child(
@@ -1372,7 +1382,7 @@ impl MediaShackApp {
                             } else {
                                 Palette::text()
                             })
-                            .child(format!("{cur_parallel}×")),
+                            .child(trigger_parallel_label),
                     )
                     .child(div().text_color(Palette::muted()).opacity(0.6).child("·"))
                     .child(
@@ -1401,7 +1411,7 @@ impl MediaShackApp {
                             .absolute()
                             .top(px(34.0))
                             .right_0()
-                            .w(px(214.0))
+                            .w(px(236.0))
                             .p(px(6.0))
                             .rounded(px(9.0))
                             .bg(Palette::surface())
@@ -1410,97 +1420,85 @@ impl MediaShackApp {
                             .shadow_md()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::muted())
-                                    .child("PARALLEL ENCODES"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(4.0))
-                                    .pb(px(4.0))
-                                    .child(
-                                        div()
-                                            .id("qp-par-dec")
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(28.0))
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(Palette::surface_elevated())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(Palette::text())
-                                            .when(cur_parallel <= 1, |d| d.opacity(0.45))
-                                            .when(cur_parallel > 1, |d| {
-                                                d.cursor_pointer()
-                                                    .hover(|s| s.bg(Palette::hover_bg()))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let next = cur_parallel.saturating_sub(1).max(1);
-                                                        if this.backend.set_parallel_encode_limit(next).is_ok() {
-                                                            this.set_status(format!(
-                                                                "Parallel queue encodes set to {next}×."
-                                                            ));
-                                                            this.reload_meta_only(cx);
-                                                        }
-                                                    }))
-                                            })
-                                            .child("−"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .child(format!("{cur_parallel}×")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("qp-par-inc")
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(28.0))
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(Palette::surface_elevated())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(Palette::text())
-                                            .when(cur_parallel >= 8, |d| d.opacity(0.45))
-                                            .when(cur_parallel < 8, |d| {
-                                                d.cursor_pointer()
-                                                    .hover(|s| s.bg(Palette::hover_bg()))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let next = (cur_parallel + 1).min(8);
-                                                        if this.backend.set_parallel_encode_limit(next).is_ok() {
-                                                            this.set_status(format!(
-                                                                "Parallel queue encodes set to {next}×."
-                                                            ));
-                                                            this.reload_meta_only(cx);
-                                                        }
-                                                    }))
-                                            })
-                                            .child("+"),
-                                    ),
-                            )
-                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .px(px(6.0))
                                     .pt(px(2.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("CONCURRENT VIDEOS"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .pb(px(3.0))
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::muted())
+                                    .opacity(0.85)
+                                    .child("Each video uses multiple CPU cores"),
+                            )
+                            .children(parallel_opts.into_iter().map(|count| {
+                                let active = count == cur_parallel;
+                                let lbl = if count == 1 {
+                                    "1 video at a time (Default)".to_string()
+                                } else {
+                                    format!("{count} videos at once")
+                                };
+                                div()
+                                    .id(SharedString::from(format!("qp-par-opt-{count}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if active {
+                                        Palette::accent_soft()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_color(if active {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .when(!active, |b| b.hover(|s| s.bg(Palette::hover_bg())))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.queue_ui.priority_menu_open = false;
+                                        if count == cur_parallel {
+                                            cx.notify();
+                                            return;
+                                        }
+                                        if this.backend.set_parallel_encode_limit(count).is_ok() {
+                                            let msg = if count == 1 {
+                                                "Concurrent videos set to 1 at a time.".to_string()
+                                            } else {
+                                                format!("Concurrent videos set to {count} at once.")
+                                            };
+                                            this.set_status(msg);
+                                            this.reload_meta_only(cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(lbl)
+                                    .when(active, |b| {
+                                        b.child(lucide_icon(
+                                            IconName::Check,
+                                            11.0,
+                                            Palette::accent_text(),
+                                        ))
+                                    })
+                            }))
+                            .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .pt(px(2.0))
+                                    .pb(px(2.0))
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::muted())
