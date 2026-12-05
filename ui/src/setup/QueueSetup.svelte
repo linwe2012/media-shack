@@ -80,7 +80,25 @@
     return update(({ recipe }) => {
       recipe.tune = null;
       recipe.aq_mode = null;
+      recipe.film_grain = null;
+      recipe.film_grain_denoise = true;
+      recipe.hevc_denoise = null;
       applyCodecDefaults(recipe);
+    });
+  }
+
+  function setFilmGrain(value: number) {
+    const clamped = Math.min(50, Math.max(0, Math.round(value) || 0));
+    return update(({ recipe }) => {
+      recipe.film_grain = clamped > 0 ? clamped : null;
+      if (recipe.film_grain_denoise === undefined) recipe.film_grain_denoise = true;
+    });
+  }
+
+  function setHevcDenoise(value: number) {
+    const clamped = Math.min(2000, Math.max(0, Math.round(value) || 0));
+    return update(({ recipe }) => {
+      recipe.hevc_denoise = clamped > 0 ? clamped : null;
     });
   }
 
@@ -247,6 +265,51 @@
         </div>
         <div id="help-tune-box" class="help-tip-box" class:hidden={!help["help-tune-box"]}>
           <strong>HEVC Fine-Tuning (libx265):</strong><br>• <strong>Animation</strong> (`-tune animation`): tunes deblocking and B-frames for flat cel colors and crisp line art.<br>• <strong>AQ 3</strong> (`aq-mode=3`): shifts extra bits into dark shadows &amp; smooth areas where banding shows up first.<br>• <strong>Film / Grain</strong> retains organic noise; <strong>Fast Playback</strong> eases decode load.
+        </div>
+      </div>
+
+      <div class="field-block" class:hidden={!av1}>
+        <div class="setup-row-between" style="gap:6px;">
+          <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
+            <label for="inp-film-grain" style="cursor:pointer;">Film Grain Synthesis (FGS)</label>
+            <button type="button" class="help-q-btn" data-help-toggle="help-fgs-box" aria-expanded={Boolean(help["help-fgs-box"])} class:active={help["help-fgs-box"]} onclick={() => help["help-fgs-box"] = !help["help-fgs-box"]} title="What does AV1 Film Grain Synthesis do?">?</button>
+          </span>
+          <input id="inp-film-grain" class="crf-num-pill" type="number" min="0" max="50" step="1" value={recipe?.film_grain ?? 0} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
+        </div>
+        <div class="seg-grid-4" role="group" aria-label="AV1 Film Grain Synthesis presets">
+          {#each [{ v: 0, l: "Off" }, { v: 8, l: "Light (8)" }, { v: 15, l: "Med (15)" }, { v: 25, l: "Heavy (25)" }] as opt (opt.v)}
+            <button type="button" class="seg-btn" class:active={(recipe?.film_grain ?? 0) === opt.v} aria-pressed={(recipe?.film_grain ?? 0) === opt.v} onclick={() => setFilmGrain(opt.v)}>{opt.l}</button>
+          {/each}
+        </div>
+        {#if (recipe?.film_grain ?? 0) > 0}
+          <label class="check-row-card" style="padding-top:4px;cursor:pointer;">
+            <div class="min-w-0">
+              <div class="check-title">Denoise before encoding</div>
+              <div class="check-sub">SVT-AV1 MCTF denoise + re-synthesize grain on decode</div>
+            </div>
+            <input id="chk-fgs-denoise" type="checkbox" class="switch-chk" checked={recipe?.film_grain_denoise ?? true} onchange={(event) => setRecipe("film_grain_denoise", event.currentTarget.checked)} />
+          </label>
+        {/if}
+        <div id="help-fgs-box" class="help-tip-box" class:hidden={!help["help-fgs-box"]}>
+          <strong>AV1 Film Grain Synthesis (<code>-svtav1-params</code>):</strong><br>Ideal for older or noisy video. SVT-AV1 denoises the source (<code>film-grain-denoise=1</code>), encodes a clean picture at much lower bitrate, and re-synthesizes natural grain on playback (<code>film-grain=1..50</code>).<br>• <strong>8:</strong> subtle modern/digital grain · <strong>15:</strong> older DVD/TV noise · <strong>25+:</strong> heavy vintage film grain.
+        </div>
+      </div>
+
+      <div class="field-block" class:hidden={av1}>
+        <div class="setup-row-between" style="gap:6px;">
+          <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
+            <label for="inp-hevc-denoise" style="cursor:pointer;">Noise Reduction (Denoise)</label>
+            <button type="button" class="help-q-btn" data-help-toggle="help-hevc-nr-box" aria-expanded={Boolean(help["help-hevc-nr-box"])} class:active={help["help-hevc-nr-box"]} onclick={() => help["help-hevc-nr-box"] = !help["help-hevc-nr-box"]} title="What does H.265 Noise Reduction do?">?</button>
+          </span>
+          <input id="inp-hevc-denoise" class="crf-num-pill" style="width:56px;" type="number" min="0" max="2000" step="50" value={recipe?.hevc_denoise ?? 0} onchange={(event) => setHevcDenoise(Number(event.currentTarget.value))} aria-label="HEVC Noise Reduction strength (0 to 2000)" />
+        </div>
+        <div class="seg-grid-4" role="group" aria-label="H.265 Noise Reduction presets">
+          {#each [{ v: 0, l: "Off" }, { v: 150, l: "Light" }, { v: 300, l: "Medium" }, { v: 600, l: "Strong" }] as opt (opt.v)}
+            <button type="button" class="seg-btn" class:active={(recipe?.hevc_denoise ?? 0) === opt.v} aria-pressed={(recipe?.hevc_denoise ?? 0) === opt.v} onclick={() => setHevcDenoise(opt.v)}>{opt.l}</button>
+          {/each}
+        </div>
+        <div id="help-hevc-nr-box" class="help-tip-box" class:hidden={!help["help-hevc-nr-box"]}>
+          <strong>H.265 Noise Reduction (<code>-x265-params nr-inter / nr-intra</code>):</strong><br>HEVC equivalent for noisy or older video. Uses libx265's built-in DCT denoiser (0–2000) to suppress grain and save bitrate with minimal speed cost.<br>• <strong>150:</strong> light cleanup · <strong>300:</strong> moderate older footage · <strong>600+:</strong> strong denoising.
         </div>
       </div>
 

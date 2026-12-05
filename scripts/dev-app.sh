@@ -95,10 +95,9 @@ BIN_PATH="$CARGO_TARGET_DIR/$PROFILE/$BIN_NAME"
 
 if [[ "$FORCE_BUILD" -eq 1 || ! -x "$BIN_PATH" ]]; then
   if [[ "$TARGET_APP" == "tauri" && "$PROFILE" == "release" ]]; then
-    echo "Building frontend (npm run build)..."
-    npm run build
-  fi
-  if [[ "$PROFILE" == "release" ]]; then
+    echo "Building Tauri release binary with embedded UI (cargo tauri build --no-bundle)..."
+    cargo tauri build --no-bundle
+  elif [[ "$PROFILE" == "release" ]]; then
     echo "Building release binary (cargo build --release -p $PKG_NAME)..."
     cargo build --release -p "$PKG_NAME"
   else

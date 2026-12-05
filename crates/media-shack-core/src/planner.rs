@@ -993,9 +993,18 @@ fn assemble_ffmpeg_argv(
                         args.push(t.to_string());
                     }
                 }
+                let mut x265_params: Vec<String> = Vec::new();
                 if let Some(aq) = recipe.aq_mode {
+                    x265_params.push(format!("aq-mode={aq}"));
+                }
+                if let Some(nr) = recipe.hevc_denoise.filter(|&n| n > 0) {
+                    let nr = nr.min(2000);
+                    x265_params.push(format!("nr-inter={nr}"));
+                    x265_params.push(format!("nr-intra={nr}"));
+                }
+                if !x265_params.is_empty() {
                     args.push("-x265-params".to_string());
-                    args.push(format!("aq-mode={aq}"));
+                    args.push(x265_params.join(":"));
                 }
                 if recipe.container == ContainerFormat::Mp4 {
                     args.push(format!("-tag:{v_spec}"));
@@ -1007,6 +1016,12 @@ fn assemble_ffmpeg_argv(
                 args.push(recipe.effort.clone());
                 args.push(format!("-crf:{v_spec}"));
                 args.push(recipe.crf.to_string());
+                if let Some(fg) = recipe.film_grain.filter(|&n| n > 0) {
+                    let fg = fg.min(50);
+                    let denoise = if recipe.film_grain_denoise { 1 } else { 0 };
+                    args.push("-svtav1-params".to_string());
+                    args.push(format!("film-grain={fg}:film-grain-denoise={denoise}"));
+                }
             }
         }
 
@@ -1473,5 +1488,132 @@ pub fn sanitize_path_segment(seg: &str) -> String {
         format!("_{cleaned}")
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod fgs_denoise_tests {
+    use super::*;
+    use crate::models::{
+        ContainerFormat, DispositionInfo, FormatInfo, PresetFamily, PresetVariant, ProbeResult,
+        StreamInfo, VideoCodec,
+    };
+    use std::collections::HashMap;
+
+    fn sample_probe() -> ProbeResult {
+        ProbeResult {
+            format: FormatInfo {
+                format_name: "mov,mp4".to_string(),
+                format_long_name: Some("QuickTime / MOV".to_string()),
+                duration_secs: Some(60.0),
+                size_bytes: Some(10_000_000),
+                bit_rate: Some(1_300_000),
+                tags: HashMap::new(),
+            },
+            streams: vec![StreamInfo {
+                index: 0,
+                codec_type: "video".to_string(),
+                codec_name: "h264".to_string(),
+                codec_long_name: None,
+                profile: Some("High".to_string()),
+                width: Some(1920),
+                height: Some(1080),
+                sample_aspect_ratio: None,
+                display_aspect_ratio: None,
+                pix_fmt: Some("yuv420p".to_string()),
+                bit_depth: Some(8),
+                color_range: Some("tv".to_string()),
+                color_space: Some("bt709".to_string()),
+                color_transfer: Some("bt709".to_string()),
+                color_primaries: Some("bt709".to_string()),
+                field_order: Some("progressive".to_string()),
+                r_frame_rate: Some("24/1".to_string()),
+                avg_frame_rate: Some("24/1".to_string()),
+                is_vfr: false,
+                time_base: None,
+                duration_secs: Some(60.0),
+                bit_rate: Some(1_200_000),
+                channels: None,
+                channel_layout: None,
+                sample_rate: None,
+                nb_frames: None,
+                language: None,
+                title: None,
+                rotation: None,
+                side_data_types: Vec::new(),
+                disposition: DispositionInfo::default(),
+                tags: HashMap::new(),
+            }],
+            chapters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn av1_fgs_emits_svtav1_params() {
+        let probe = sample_probe();
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Av1,
+            ContainerFormat::Mkv,
+        );
+        recipe.film_grain = Some(15);
+        recipe.film_grain_denoise = true;
+        let plan = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        let idx = plan
+            .argv
+            .iter()
+            .position(|a| a == "-svtav1-params")
+            .expect("expected -svtav1-params");
+        assert_eq!(plan.argv[idx + 1], "film-grain=15:film-grain-denoise=1");
+
+        recipe.film_grain = Some(8);
+        recipe.film_grain_denoise = false;
+        let plan2 = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        let idx2 = plan2
+            .argv
+            .iter()
+            .position(|a| a == "-svtav1-params")
+            .expect("expected -svtav1-params");
+        assert_eq!(plan2.argv[idx2 + 1], "film-grain=8:film-grain-denoise=0");
+    }
+
+    #[test]
+    fn hevc_denoise_combines_with_aq_mode() {
+        let probe = sample_probe();
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Hevc,
+            ContainerFormat::Mkv,
+        );
+        recipe.aq_mode = Some(3);
+        recipe.hevc_denoise = Some(300);
+        let plan = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        let idx = plan
+            .argv
+            .iter()
+            .position(|a| a == "-x265-params")
+            .expect("expected -x265-params");
+        assert_eq!(plan.argv[idx + 1], "aq-mode=3:nr-inter=300:nr-intra=300");
+        assert_eq!(
+            plan.argv.iter().filter(|a| *a == "-x265-params").count(),
+            1
+        );
     }
 }

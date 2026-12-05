@@ -11739,6 +11739,8 @@ impl MediaShackApp {
         let help_effort = self.setup_help_open.contains("effort");
         let help_tune = self.setup_help_open.contains("tune");
         let help_tenbit = self.setup_help_open.contains("tenbit");
+        let help_fgs = self.setup_help_open.contains("fgs");
+        let help_hevc_nr = self.setup_help_open.contains("hevc_nr");
         let help_flags = self.setup_help_open.contains("flags");
         let help_tmpl = self.setup_help_open.contains("tmpl");
 
@@ -11793,6 +11795,8 @@ impl MediaShackApp {
         let tab_best = tab.clone();
         let tab_anime = tab.clone();
         let tab_10bit = tab.clone();
+        let tab_fgs = tab.clone();
+        let tab_hevc_nr = tab.clone();
         let tab_clr_flags = tab.clone();
         let tab_out_folder = tab.clone();
         let tab_out_replace = tab.clone();
@@ -13102,6 +13106,284 @@ impl MediaShackApp {
                                                 .child("HEVC Fine-Tuning: Animation (-tune animation) preserves flat cel art & crisp lines; AQ 3 (aq-mode=3) allocates extra bits to dark shadows to prevent banding; Film/Grain keeps organic grain."),
                                         )
                                     }),
+                                )
+                            })
+                            // AV1 Film Grain Synthesis (FGS)
+                            .when(is_av1, |d| {
+                                let fg_val = recipe.film_grain.unwrap_or(0);
+                                let fg_denoise = recipe.film_grain_denoise;
+                                let fgs_presets: [(u8, &str); 4] = [
+                                    (0, "Off"),
+                                    (8, "Light (8)"),
+                                    (15, "Med (15)"),
+                                    (25, "Heavy (25)"),
+                                ];
+                                let tab_fgs_toggle = tab_fgs.clone();
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Palette::muted())
+                                                        .child("Film Grain Synthesis (FGS)")
+                                                        .child(help_btn(
+                                                            "help-btn-fgs",
+                                                            "fgs",
+                                                            help_fgs,
+                                                            cx,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if fg_val > 0 {
+                                                            Palette::accent_text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .child(if fg_val > 0 {
+                                                            format!("Level {fg_val}")
+                                                        } else {
+                                                            "Off".to_string()
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(3.0))
+                                                .p(px(2.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .children(fgs_presets.into_iter().map(|(val, lbl)| {
+                                                    let on = fg_val == val;
+                                                    let tab_fg = tab_fgs.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!("fgs-opt-{val}")))
+                                                        .flex_1()
+                                                        .py(px(4.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if on {
+                                                            Palette::seg_active()
+                                                        } else {
+                                                            rgba(0x00000000)
+                                                        })
+                                                        .text_color(if on {
+                                                            Palette::text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_fg.clone();
+                                                                next.recipe.film_grain = if val > 0 {
+                                                                    Some(val)
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                })),
+                                        )
+                                        .when(fg_val > 0, |d| {
+                                            d.child(
+                                                div()
+                                                    .id("toggle-fgs-denoise")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .pt(px(2.0))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let mut next = tab_fgs_toggle.clone();
+                                                        next.recipe.film_grain_denoise =
+                                                            !next.recipe.film_grain_denoise;
+                                                        if this
+                                                            .backend
+                                                            .update_queue_tab(&next)
+                                                            .is_ok()
+                                                        {
+                                                            this.reload_meta_only(cx);
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(Palette::text())
+                                                                    .child("Denoise before encoding"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(Palette::muted())
+                                                                    .child("MCTF denoise + re-synthesize grain on decode"),
+                                                            ),
+                                                    )
+                                                    .child(render_toggle_pill(fg_denoise)),
+                                            )
+                                        })
+                                        .when(help_fgs, |d| {
+                                            d.child(
+                                                div()
+                                                    .p(px(8.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(Palette::canvas())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("AV1 Film Grain Synthesis (-svtav1-params film-grain=N:film-grain-denoise=1): denoises older/noisy video before encoding and re-synthesizes natural grain on playback."),
+                                            )
+                                        }),
+                                )
+                            })
+                            // H.265 Noise Reduction (HEVC equivalent for noisy/older video)
+                            .when(!is_av1, |d| {
+                                let nr_val = recipe.hevc_denoise.unwrap_or(0);
+                                let nr_presets: [(u16, &str); 4] = [
+                                    (0, "Off"),
+                                    (150, "Light"),
+                                    (300, "Medium"),
+                                    (600, "Strong"),
+                                ];
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Palette::muted())
+                                                        .child("Noise Reduction (Denoise)")
+                                                        .child(help_btn(
+                                                            "help-btn-hevc-nr",
+                                                            "hevc_nr",
+                                                            help_hevc_nr,
+                                                            cx,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if nr_val > 0 {
+                                                            Palette::accent_text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .child(if nr_val > 0 {
+                                                            format!("NR {nr_val}")
+                                                        } else {
+                                                            "Off".to_string()
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(3.0))
+                                                .p(px(2.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .children(nr_presets.into_iter().map(|(val, lbl)| {
+                                                    let on = nr_val == val;
+                                                    let tab_nr = tab_hevc_nr.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!("hevc-nr-opt-{val}")))
+                                                        .flex_1()
+                                                        .py(px(4.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if on {
+                                                            Palette::seg_active()
+                                                        } else {
+                                                            rgba(0x00000000)
+                                                        })
+                                                        .text_color(if on {
+                                                            Palette::text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let mut next = tab_nr.clone();
+                                                                next.recipe.hevc_denoise = if val > 0 {
+                                                                    Some(val)
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                if this
+                                                                    .backend
+                                                                    .update_queue_tab(&next)
+                                                                    .is_ok()
+                                                                {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(lbl)
+                                                })),
+                                        )
+                                        .when(help_hevc_nr, |d| {
+                                            d.child(
+                                                div()
+                                                    .p(px(8.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(Palette::canvas())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("H.265 Noise Reduction (-x265-params nr-inter/nr-intra): built-in libx265 DCT denoiser for noisy or older footage (Light=150, Medium=300, Strong=600)."),
+                                            )
+                                        }),
                                 )
                             })
                             // 10-bit Color Depth toggle
@@ -18294,6 +18576,7 @@ impl MediaShackApp {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn reorder_visible_swap(
     all_ids: &[String],
     visible_ids: &[String],

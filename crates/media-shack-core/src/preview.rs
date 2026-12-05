@@ -231,13 +231,29 @@ impl PreviewManager {
                         args.push(t.to_string());
                     }
                 }
+                let mut x265_params: Vec<String> = Vec::new();
                 if let Some(aq) = job.recipe.aq_mode {
+                    x265_params.push(format!("aq-mode={aq}"));
+                }
+                if let Some(nr) = job.recipe.hevc_denoise.filter(|&n| n > 0) {
+                    let nr = nr.min(2000);
+                    x265_params.push(format!("nr-inter={nr}"));
+                    x265_params.push(format!("nr-intra={nr}"));
+                }
+                if !x265_params.is_empty() {
                     args.push("-x265-params".to_string());
-                    args.push(format!("aq-mode={aq}"));
+                    args.push(x265_params.join(":"));
                 }
                 if job.recipe.container == ContainerFormat::Mp4 {
                     args.push("-tag:v:0".to_string());
                     args.push("hvc1".to_string());
+                }
+            } else if job.recipe.codec == VideoCodec::Av1 {
+                if let Some(fg) = job.recipe.film_grain.filter(|&n| n > 0) {
+                    let fg = fg.min(50);
+                    let denoise = if job.recipe.film_grain_denoise { 1 } else { 0 };
+                    args.push("-svtav1-params".to_string());
+                    args.push(format!("film-grain={fg}:film-grain-denoise={denoise}"));
                 }
             }
             let effective_pix = if job.recipe.ten_bit {

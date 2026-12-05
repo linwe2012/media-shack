@@ -88,6 +88,10 @@ fn default_ten_bit() -> bool {
     true
 }
 
+fn default_film_grain_denoise() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodeRecipe {
     pub schema_version: u32,
@@ -103,6 +107,12 @@ pub struct EncodeRecipe {
     pub ten_bit: bool,
     #[serde(default)]
     pub aq_mode: Option<u8>,
+    #[serde(default)]
+    pub film_grain: Option<u8>,
+    #[serde(default = "default_film_grain_denoise")]
+    pub film_grain_denoise: bool,
+    #[serde(default)]
+    pub hevc_denoise: Option<u16>,
     #[serde(default)]
     pub custom_flags: Option<String>,
     pub is_custom: bool,
@@ -142,6 +152,9 @@ impl EncodeRecipe {
             tune: None,
             ten_bit: family == PresetFamily::Archive,
             aq_mode: None,
+            film_grain: None,
+            film_grain_denoise: true,
+            hevc_denoise: None,
             custom_flags: None,
             is_custom: false,
             preset_name: None,
@@ -164,6 +177,8 @@ impl EncodeRecipe {
             && self.tune.as_deref().unwrap_or("").is_empty()
             && self.ten_bit == base.ten_bit
             && self.aq_mode.is_none()
+            && self.film_grain.unwrap_or(0) == 0
+            && self.hevc_denoise.unwrap_or(0) == 0
             && self.custom_flags.as_deref().map(str::trim).unwrap_or("").is_empty()
     }
 

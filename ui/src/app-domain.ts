@@ -29,6 +29,9 @@ export interface EncodeRecipe {
   tune: string | null;
   ten_bit: boolean;
   aq_mode: number | null;
+  film_grain?: number | null;
+  film_grain_denoise?: boolean;
+  hevc_denoise?: number | null;
   custom_flags?: string | null;
   is_custom: boolean;
   preset_name: string | null;
