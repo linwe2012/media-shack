@@ -67,6 +67,7 @@ Allowed executables (sequential queue):
   - read-only diagnostics: df, du, ls, stat, file, wc, head, tail (non-follow),
     grep, rg, ps, pgrep, lsof, uptime, uname, sw_vers, mount (no args),
     smbutil (statshares|status), ffprobe
+  - dev-app    (runs ./scripts/dev-app.sh; wraps/launches ~/Applications/Media Shack Dev.app)
   - release    (runs ./scripts/release.sh; requires -a / --allow-release)
 
 Allowed executables (concurrent read-only queue):
@@ -713,6 +714,14 @@ for p in parts:
           fi
         done
         ;;
+      dev-app)
+        if [[ "$queue_mode" == "background" ]]; then
+          write_error_response "$req_id" "$req_cmd" "'dev-app' must be submitted to the sequential queue (.dev-executor/requests/), not the background queue." "$queue_mode"
+          return 0
+        fi
+        argv=("$ROOT_DIR/scripts/dev-app.sh" "${argv[@]:1}")
+        req_cwd="."
+        ;;
       release)
         if [[ "$queue_mode" == "background" ]]; then
           write_error_response "$req_id" "$req_cmd" "'release' must be submitted to the sequential queue (.dev-executor/requests/), not the background queue." "$queue_mode"
@@ -726,7 +735,7 @@ for p in parts:
         req_cwd="."
         ;;
       *)
-        local allowed_list="cargo, npm, gh, git, read-only diagnostics (df/du/ls/stat/file/wc/head/tail/grep/rg/ps/pgrep/lsof/uptime/uname/sw_vers/mount/smbutil/ffprobe)"
+        local allowed_list="cargo, npm, gh, git, dev-app, read-only diagnostics (df/du/ls/stat/file/wc/head/tail/grep/rg/ps/pgrep/lsof/uptime/uname/sw_vers/mount/smbutil/ffprobe)"
         [[ "$ALLOW_RELEASE" -eq 1 ]] && allowed_list="$allowed_list, release"
         write_error_response "$req_id" "$req_cmd" "Executable '$bin' is not on the allowlist (allowed: $allowed_list)." "$queue_mode"
         return 0
@@ -1005,8 +1014,8 @@ printf 'idle\n' > "$STATE_FILE"
 } > "$CAPABILITIES_FILE"
 date '+%s' > "$HEARTBEAT_FILE"
 
-ALLOWED_DISPLAY="cargo, npm, gh, git, read-only diagnostics"
-[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, read-only diagnostics, release"
+ALLOWED_DISPLAY="cargo, npm, gh, git, dev-app, read-only diagnostics"
+[[ "$ALLOW_RELEASE" -eq 1 ]] && ALLOWED_DISPLAY="cargo, npm, gh, git, dev-app, read-only diagnostics, release"
 
 echo "Media Shack dev-executor started (PID $$)"
 echo "  Sequential queue : $REQUESTS_DIR/<id>.req ($ALLOWED_DISPLAY)"
