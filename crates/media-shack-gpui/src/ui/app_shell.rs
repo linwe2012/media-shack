@@ -3636,7 +3636,7 @@ impl MediaShackApp {
             .pl(px(if cfg!(target_os = "macos") { 78.0 } else { 10.0 }))
             .pr(px(if cfg!(target_os = "macos") { 12.0 } else { 0.0 }))
             .bg(Palette::tab_strip())
-            .when(self.settings_open || self.library_view_active, |el| {
+            .when(self.library_view_active && !self.settings_open, |el| {
                 el.border_b_1().border_color(Palette::border())
             })
             .window_control_area(WindowControlArea::Drag)
@@ -3765,12 +3765,7 @@ impl MediaShackApp {
                             } else {
                                 rgba(0x00000000)
                             })
-                            .when(is_active && Palette::is_translucent(), |el| {
-                                el.border_t_1()
-                                    .border_l_1()
-                                    .border_r_1()
-                                    .border_color(Palette::border())
-                            })
+
                             .text_color(if is_active {
                                 Palette::text()
                             } else {
@@ -3863,7 +3858,7 @@ impl MediaShackApp {
                                 mode_icon,
                                 13.0,
                                 if is_active {
-                                    Palette::accent_text()
+                                    Palette::text()
                                 } else {
                                     Palette::muted()
                                 },
@@ -3965,12 +3960,6 @@ impl MediaShackApp {
                                                 } else {
                                                     rgba(0x00000000)
                                                 })
-                                                .when(is_active && Palette::is_translucent(), |el2| {
-                                                    el2.border_t_1()
-                                                        .border_l_1()
-                                                        .border_r_1()
-                                                        .border_color(Palette::border())
-                                                })
                                                 .text_color(if is_active {
                                                     Palette::text()
                                                 } else {
@@ -3996,7 +3985,7 @@ impl MediaShackApp {
                                                     IconName::Settings,
                                                     13.0,
                                                     if is_active {
-                                                        Palette::accent_text()
+                                                        Palette::text()
                                                     } else {
                                                         Palette::muted()
                                                     },
@@ -5467,7 +5456,6 @@ impl MediaShackApp {
             format_bytes(total_bytes)
         };
         let extra_count = sources.len().saturating_sub(1);
-        let qid_rescan = qid.clone();
 
         Some(
             div()
@@ -5532,30 +5520,6 @@ impl MediaShackApp {
                                         .flex_shrink_0()
                                         .child(size_label),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-status-lineage-rescan")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(28.0))
-                                .h_full()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(Palette::surface_elevated()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_delta_rescan(qid_rescan.clone(), None, cx);
-                                }))
-                                .child(lucide_icon(
-                                    IconName::RotateCcw,
-                                    11.5,
-                                    if self.is_rescanning {
-                                        Palette::accent_text()
-                                    } else {
-                                        Palette::muted()
-                                    },
-                                )),
                         ),
                 )
                 .into_any_element(),
@@ -16880,17 +16844,77 @@ impl MediaShackApp {
         let par2_ok = self.optional_tools.par2_path.is_some();
 
         div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
+            // Top Settings Action Bar (matches Tauri UI)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(44.0))
+                    .px(px(14.0))
+                    .flex_shrink_0()
+                    .bg(Palette::surface())
+                    .border_b_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(Palette::muted())
+                                    .child("Appearance, backdrop, updates, local tools, and privacy"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-settings-back")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .hover(|s| s.bg(Palette::hover_bg()))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                this.settings_tab_mounted = false;
+                                cx.notify();
+                            }))
+                            .child("← Back to Resource Tabs"),
+                    ),
+            )
             .child(
         div()
             .id("settings-scroll")
             .flex()
             .flex_col()
             .items_center()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .p(px(20.0))
             .child(
                 div()
@@ -16900,51 +16924,6 @@ impl MediaShackApp {
                     .max_w(px(900.0))
                     .gap(px(14.0))
                     .pb(px(28.0))
-                    // Header Row
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text())
-                                    .child(lucide_icon(
-                                        IconName::Settings,
-                                        16.0,
-                                        Palette::accent_text(),
-                                    ))
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-settings-back")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .cursor_pointer()
-                                    .bg(Palette::surface_elevated())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_xs()
-                                    .text_color(Palette::text())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_open = false;
-                                        this.settings_tab_mounted = false;
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(IconName::X, 12.0, Palette::muted()))
-                                    .child("Back to Workspace"),
-                            ),
-                    )
                     .when_some(self.settings_banner.clone(), |el, msg| {
                         el.child(
                             div()

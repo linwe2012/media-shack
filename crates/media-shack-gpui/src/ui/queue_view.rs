@@ -1221,11 +1221,7 @@ impl MediaShackApp {
             parallel_opts.push(cur_parallel);
             parallel_opts.sort_unstable();
         }
-        let trigger_parallel_label = if cur_parallel == 1 {
-            "1 video".to_string()
-        } else {
-            format!("{cur_parallel} videos")
-        };
+        let trigger_parallel_label = format!("{cur_parallel} parallel");
         div()
             .relative()
             .child(
@@ -1320,7 +1316,7 @@ impl MediaShackApp {
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::muted())
-                                    .child("CONCURRENT VIDEOS"),
+                                    .child("PARALLEL ENCODES"),
                             )
                             .child(
                                 div()
@@ -1329,14 +1325,14 @@ impl MediaShackApp {
                                     .text_size(px(10.5))
                                     .text_color(Palette::muted())
                                     .opacity(0.85)
-                                    .child("Each video uses multiple CPU cores"),
+                                    .child("Each encode uses multiple CPU cores"),
                             )
                             .children(parallel_opts.into_iter().map(|count| {
                                 let active = count == cur_parallel;
                                 let lbl = if count == 1 {
-                                    "1 video at a time (Default)".to_string()
+                                    "1 parallel (Default)".to_string()
                                 } else {
-                                    format!("{count} videos at once")
+                                    format!("{count} in parallel")
                                 };
                                 div()
                                     .id(SharedString::from(format!("qp-par-opt-{count}")))
@@ -1366,11 +1362,7 @@ impl MediaShackApp {
                                             return;
                                         }
                                         if this.backend.set_parallel_encode_limit(count).is_ok() {
-                                            let msg = if count == 1 {
-                                                "Concurrent videos set to 1 at a time.".to_string()
-                                            } else {
-                                                format!("Concurrent videos set to {count} at once.")
-                                            };
+                                            let msg = format!("Parallel encodes set to {count}.");
                                             this.set_status(msg);
                                             this.reload_meta_only(cx);
                                         }

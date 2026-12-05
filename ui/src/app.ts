@@ -6597,7 +6597,7 @@ export function startApp() {
       parallelOpts.push(curParallel);
       parallelOpts.sort((a, b) => a - b);
     }
-    const curParallelLabel = curParallel === 1 ? "1 video" : `${curParallel} videos`;
+    const curParallelLabel = `${curParallel} parallel`;
     const prioShortLabel = q.priority === "normal" ? "Normal CPU" : q.priority === "below_normal" ? "Quiet CPU" : "Low CPU";
 
     el.innerHTML = `
@@ -6612,7 +6612,7 @@ export function startApp() {
         </div>
         <div class="queue-page-header-right">
           <div class="qp-row-menu-wrap">
-            <button type="button" id="qp-perf-btn" class="btn btn-sm btn-secondary qp-perf-trigger ${qpPerfMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpPerfMenuOpen}" title="Concurrent videos and CPU priority">
+            <button type="button" id="qp-perf-btn" class="btn btn-sm btn-secondary qp-perf-trigger ${qpPerfMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpPerfMenuOpen}" title="Parallel encodes and CPU priority">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
               <span class="tabular-nums" style="font-weight:600;">${curParallelLabel}</span>
               <span class="qp-perf-dot" aria-hidden="true">·</span>
@@ -6620,11 +6620,11 @@ export function startApp() {
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
             <div id="qp-perf-menu" class="qp-row-menu qp-perf-menu ${qpPerfMenuOpen ? "" : "hidden"}" role="menu">
-              <div class="qp-perf-section-label">Concurrent Videos</div>
-              <div class="qp-perf-section-hint">Each video uses multiple CPU cores</div>
+              <div class="qp-perf-section-label">Parallel Encodes</div>
+              <div class="qp-perf-section-hint">Each encode uses multiple CPU cores</div>
               ${parallelOpts.map((count) => {
                 const active = curParallel === count;
-                const lbl = count === 1 ? "1 video at a time (Default)" : `${count} videos at once`;
+                const lbl = count === 1 ? "1 parallel (Default)" : `${count} in parallel`;
                 return `<button type="button" class="qp-row-menu-item qp-prio-opt ${active ? "active" : ""}" data-qp-par="${count}" role="menuitemradio" aria-checked="${active}"><span>${lbl}</span><span class="qp-prio-chk">${active ? "✓" : ""}</span></button>`;
               }).join("")}
               <div class="enc-actions-menu-sep" role="separator"></div>
@@ -6793,7 +6793,7 @@ export function startApp() {
         await invoke("set_parallel_encode_limit", { limit });
         await refreshSnapshot();
         showToast(
-          limit === 1 ? "Concurrent videos set to 1 at a time." : `Concurrent videos set to ${limit} at once.`,
+          limit === 1 ? "Parallel encodes set to 1." : `Parallel encodes set to ${limit}.`,
           "success"
         );
       });

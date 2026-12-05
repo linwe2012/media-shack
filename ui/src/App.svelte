@@ -965,22 +965,6 @@
               {/if}
               <span class="status-bar-lineage-size tabular-nums">{chromeState.lineage.totalBytesLabel}</span>
             </button>
-            <button
-              id="btn-status-lineage-rescan"
-              type="button"
-              class="status-bar-icon-btn status-bar-lineage-rescan"
-              class:is-rescanning={chromeState.lineage.rescanning}
-              disabled={chromeState.lineage.rescanning}
-              title={chromeState.lineage.sources.length > 1 ? "Rescan all attached folders" : "Rescan attached folder"}
-              aria-label="Rescan sources"
-              onclick={(e) => { e.stopPropagation(); chromeState.lineage?.rescan(); }}
-            >
-              {#if chromeState.lineage.rescanning}
-                <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
-              {:else}
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
-              {/if}
-            </button>
             {#if lineagePopoverOpen}
               <div
                 id="status-lineage-popover"
