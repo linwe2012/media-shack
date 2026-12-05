@@ -40,6 +40,10 @@
   - Mark experimental/test builds as GitHub **prereleases** (or `-rc.1` tags) so the in-app updater ignores them.
 - **GitHub Actions workflow edits:** Pushing changes to `.github/workflows/*.yml` requires a token with `workflow` scope (`gh auth refresh -s workflow`) or SSH push access.
 
+## Git Sync & Release Autonomy
+- **NEVER ask the user whether to pull, sync, merge, commit, push, or cut a release — ALWAYS do it automatically.**
+- Whenever `origin/main` is ahead or diverged (or a push/release is rejected with `fetch first`), immediately fetch, pull/merge (or rebase) `origin/main`, resolve any conflicts, re-verify builds, and push/release without pausing to ask for permission.
+
 ## Host-Side Dev Executor & Release Watcher
 - **Sandboxed agents only:** If `cargo` or `gh` is unavailable in your shell, use the host-side allowlisted executor (`scripts/dev-executor.sh`, or `./scripts/dev-executor.sh -a` to also allow `release`). See `task_mode.md` and `scripts/DEV_EXECUTOR.md` for the multi-agent queue directories (`.dev-executor/requests/<id>.req`, `.dev-executor/readonly/<id>.req`, `.dev-executor/background/<id>.req` → `.dev-executor/responses/<id>.{state,log}`).
 - **Launching / relaunching the GPUI app (preferred pattern):**

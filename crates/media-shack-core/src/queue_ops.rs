@@ -335,6 +335,8 @@ pub fn enqueue_jobs_in_db(
             && !matches!(
                 existing.status,
                 JobStatus::Listed
+                    | JobStatus::Ready
+                    | JobStatus::Queued
                     | JobStatus::Canceled
                     | JobStatus::Failed
                     | JobStatus::Interrupted
@@ -449,6 +451,7 @@ pub fn enqueue_jobs_in_db(
         .map(|(_, j)| j)
         .collect();
     validate_preflight_before_run(&q, &preflight_targets)?;
+    let _ = repair_aliased_template_destinations(db, &q, &mut jobs)?;
 
     let mut updated_ids = Vec::with_capacity(staged_candidates.len());
     for (_, mut updated) in staged_candidates {
@@ -2257,6 +2260,81 @@ mod tests {
 
         assert!(revert_single_job_in_db(&db, &legacy.id).is_err());
         assert_eq!(std::fs::read(&dst4).unwrap(), b"legacy output bytes preserved");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_selected_job_not_blocked_by_unselected_aliased_ready_job() {
+        let db = Database::in_memory().unwrap();
+        let q = db.list_queues().unwrap().remove(0);
+        let dir = std::env::temp_dir().join(format!("ms_preflight_sel_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Both jobs start as Ready with placeholder destination_path == source_path (matching GPUI import)
+        let mut unselected = seed_job(&db, &dir, &q.id, "unselected.wmv", JobStatus::Ready);
+        unselected.destination_path = unselected.source_path.clone();
+        unselected.output_mode = OutputMode::TemplateFolder;
+        db.upsert_job(&unselected).unwrap();
+
+        let mut selected = seed_job(&db, &dir, &q.id, "selected.mp4", JobStatus::Ready);
+        selected.destination_path = selected.source_path.clone();
+        selected.output_mode = OutputMode::TemplateFolder;
+        db.upsert_job(&selected).unwrap();
+
+        let (resp, updated_ids) = enqueue_jobs_in_db(
+            &db,
+            None,
+            &q.id,
+            std::slice::from_ref(&selected.id),
+            Some(true),
+        )
+        .expect("enqueue of selected job must not be blocked by unselected aliased job");
+        assert!(resp.started);
+        assert!(updated_ids.contains(&selected.id));
+
+        // Selected job got a real non-aliasing output path
+        let sel_after = db.get_job(&selected.id).unwrap().unwrap();
+        assert_ne!(sel_after.destination_path, sel_after.source_path);
+        assert!(sel_after.destination_path.ends_with(".hevc.mkv"));
+
+        // Unselected Ready job was also healed so scheduler will not trip on it
+        let unsel_after = db.get_job(&unselected.id).unwrap().unwrap();
+        assert_ne!(unsel_after.destination_path, unsel_after.source_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_aliased_destinations_handles_template_and_replace_modes() {
+        let db = Database::in_memory().unwrap();
+        let mut q = db.list_queues().unwrap().remove(0);
+        let dir = std::env::temp_dir().join(format!("ms_preflight_rep_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. TemplateFolder mode repairs placeholder destination_path == source_path
+        let mut j1 = seed_job(&db, &dir, &q.id, "clip_a.mp4", JobStatus::Ready);
+        j1.destination_path = j1.source_path.clone();
+        j1.output_mode = OutputMode::TemplateFolder;
+        db.upsert_job(&j1).unwrap();
+
+        let mut jobs = vec![j1.clone()];
+        assert!(repair_aliased_template_destinations(&db, &q, &mut jobs).unwrap());
+        assert_ne!(jobs[0].destination_path, jobs[0].source_path);
+        assert!(validate_preflight_before_run(&q, &[&jobs[0]]).is_ok());
+
+        // 2. ReplaceOriginal mode syncs stale TemplateFolder output_mode instead of failing preflight
+        q.output_config.mode = OutputMode::ReplaceOriginal;
+        db.upsert_queue(&q).unwrap();
+        let mut j2 = seed_job(&db, &dir, &q.id, "clip_b.mp4", JobStatus::Ready);
+        j2.destination_path = j2.source_path.clone();
+        j2.output_mode = OutputMode::TemplateFolder;
+        db.upsert_job(&j2).unwrap();
+
+        let mut jobs2 = vec![j2.clone()];
+        assert!(repair_aliased_template_destinations(&db, &q, &mut jobs2).unwrap());
+        assert_eq!(jobs2[0].output_mode, OutputMode::ReplaceOriginal);
+        assert!(validate_preflight_before_run(&q, &[&jobs2[0]]).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

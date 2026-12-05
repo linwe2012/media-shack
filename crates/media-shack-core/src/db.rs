@@ -831,6 +831,20 @@ impl Database {
         let _ = conn.execute("ALTER TABLE media_files ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 1", []);
         let _ = conn.execute("ALTER TABLE media_files ADD COLUMN analysis_unverified INTEGER NOT NULL DEFAULT 0", []);
 
+        // Demote any legacy GPUI-imported rows that were mistakenly inserted as `ready` with
+        // placeholder `destination_path == source_path` in TemplateFolder mode back to `listed`
+        // so unselected files are never auto-queued or block encoding selected files.
+        let _ = conn.execute(
+            "UPDATE jobs
+             SET status = 'listed', cleanup_outcome = 'none'
+             WHERE status = 'ready'
+               AND output_mode = 'template_folder'
+               AND destination_path = source_path
+               AND current_attempt_id IS NULL
+               AND completed_at IS NULL",
+            [],
+        );
+
         Ok(())
     }
 

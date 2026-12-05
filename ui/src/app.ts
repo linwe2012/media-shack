@@ -1063,6 +1063,21 @@ export function startApp() {
   let posterRev = 0;
   let encodeRowsViewMode: "list" | "gallery" | null = null;
   let encodeRowsShowPreview: boolean | null = null;
+  let encodeRowsColsSig: string | null = null;
+  function getVisibleEncodeColKeys(): string[] {
+    const cols: string[] = ["chk"];
+    if (encodeTableCols.rowNum) cols.push("rowNum");
+    if (showEncodePreviewCol && encodeTableCols.preview) cols.push("preview");
+    cols.push("file");
+    if (encodeTableCols.codec) cols.push("codec");
+    if (encodeTableCols.res) cols.push("res");
+    if (encodeTableCols.duration) cols.push("duration");
+    if (encodeTableCols.size) cols.push("size");
+    if (encodeTableCols.bitrate) cols.push("bitrate");
+    if (encodeTableCols.status) cols.push("status");
+    cols.push("actions");
+    return cols;
+  }
   function jobPosterUrl(jobId: string): string {
     return `preview://localhost/poster/${encodeURIComponent(jobId)}?v=${posterRev}`;
   }
@@ -1089,7 +1104,7 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 132 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, rowNum: 42, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 132 };
   const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
@@ -4085,6 +4100,7 @@ export function startApp() {
 
     const MIN_COL_WIDTHS: Record<string, number> = {
       chk: 36,
+      rowNum: 42,
       preview: 84,
       rank: 54,
       file: 160,
@@ -4107,7 +4123,7 @@ export function startApp() {
       const raw: Record<string, number> = {};
       let totalRaw = 0;
       for (const k of colKeys) {
-        raw[k] = k === "chk" ? 36 : k === "preview" ? 84 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
+        raw[k] = k === "chk" ? 36 : k === "rowNum" ? 42 : k === "preview" ? 84 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
         totalRaw += raw[k];
       }
       if (avail <= 240) {
@@ -4121,7 +4137,7 @@ export function startApp() {
 
       // Keep compact metadata columns at their full default widths so Codec, Resolution,
       // Duration, Size, and Bitrate never truncate with ellipses; let File and Status flex.
-      const fixedKeys = new Set<string>(["chk", "preview", "codec", "res", "duration", "size", "bitrate", "actions"]);
+      const fixedKeys = new Set<string>(["chk", "rowNum", "preview", "codec", "res", "duration", "size", "bitrate", "actions"]);
       if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
       let fixedSum = 0;
       for (const k of fixedKeys) {
@@ -5406,7 +5422,9 @@ export function startApp() {
       virtualBottomPx: 0,
       virtualOffsetPx: 0,
     };
-    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol) {
+    const encCols = getVisibleEncodeColKeys();
+    const colsSig = encCols.join(",");
+    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol || encodeRowsColsSig !== colsSig) {
       if (encodeRowsController) unmount(encodeRowsController);
       rowsEl.replaceChildren();
       encodeRowsController = mount(EncodeQueueRows, {
@@ -5505,12 +5523,10 @@ export function startApp() {
       encodeRowsCompact = compact;
       encodeRowsViewMode = encodeViewMode;
       encodeRowsShowPreview = showEncodePreviewCol;
+      encodeRowsColsSig = colsSig;
       encodeRowsIsVirtual = false;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      const encCols = showEncodePreviewCol
-        ? ["chk", "preview", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"]
-        : ["chk", "file", "codec", "res", "duration", "size", "bitrate", "status", "actions"];
       if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v5", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches && !encodeRowsIsVirtual) encodeRowsController.updateVisibility(visibleIds, surfaceState);
@@ -5549,7 +5565,8 @@ export function startApp() {
       virtualBottomPx,
       galleryCols,
     };
-    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol) {
+    const virtualColsSig = getVisibleEncodeColKeys().join(",");
+    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol || encodeRowsColsSig !== virtualColsSig) {
       renderEncodeRowsSurface(q, loadedJobs, loadedJobs, false);
     }
     encodeRowsCache = null;

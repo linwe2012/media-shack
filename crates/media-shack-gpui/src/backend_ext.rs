@@ -2935,4 +2935,113 @@ mod tests {
         assert!(st.all_offline);
         assert_eq!(st.offline_mounts.len(), 1);
     }
+
+    #[test]
+    fn gpui_import_stays_listed_and_only_enqueues_selected_plus_startup_repair() {
+        let base = std::env::temp_dir().join(format!("ms_gpui_listed_e2e_{}", Uuid::new_v4()));
+        let app_dir = base.join("app_data");
+        let media_dir = base.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let f1 = media_dir.join("01_selected.mp4");
+        let f2 = media_dir.join("02_unselected.wmv");
+        let f3 = media_dir.join("03_unselected.mkv");
+        for p in [&f1, &f2, &f3] {
+            std::fs::write(p, b"dummy video payload").unwrap();
+        }
+
+        let backend = Backend::new_for_test(app_dir.clone()).expect("init test backend");
+        let q = backend.scheduler.db.list_queues().unwrap().remove(0);
+
+        // 1. Real GPUI folder import MUST leave all imported files as Listed (0 in Encode Queue)
+        //    and MUST NOT leave placeholder destination_path == source_path.
+        let report = backend
+            .import_real_paths_to_tab(&q.id, std::slice::from_ref(&media_dir))
+            .expect("import folder");
+        assert_eq!(report.added, 3);
+
+        let imported = backend.scheduler.db.list_jobs_for_queue(&q.id).unwrap();
+        assert_eq!(imported.len(), 3);
+        for j in &imported {
+            assert_eq!(
+                j.status,
+                JobStatus::Listed,
+                "Imported file '{}' must start as Listed, not auto-queued as Ready",
+                j.source_rel_path
+            );
+            assert_ne!(
+                j.destination_path, j.source_path,
+                "Imported file '{}' must not alias source_path",
+                j.source_rel_path
+            );
+        }
+
+        // Seed ready probe+plan on the 3 dummy files so enqueue_jobs can plan without external ffprobe
+        for mut j in imported {
+            let dummy = make_test_job(
+                &j.id,
+                &q.id,
+                j.position,
+                Path::new(&j.source_path),
+                Path::new(&j.destination_path),
+                JobStatus::Listed,
+            );
+            j.probe = dummy.probe;
+            j.plan = dummy.plan;
+            backend.scheduler.db.upsert_job(&j).unwrap();
+        }
+
+        // 2. Select ONLY 01_selected.mp4 and enqueue it — ONLY that 1 file becomes Ready;
+        //    02_unselected.wmv and 03_unselected.mkv MUST remain Listed (NOT in queue).
+        let all_before = backend.scheduler.db.list_jobs_for_queue(&q.id).unwrap();
+        let selected_id = all_before
+            .iter()
+            .find(|j| j.source_rel_path.contains("01_selected.mp4"))
+            .unwrap()
+            .id
+            .clone();
+
+        let resp = backend
+            .enqueue_jobs(&q.id, std::slice::from_ref(&selected_id), Some(true))
+            .expect("enqueue only selected video");
+        assert!(resp.started);
+
+        let all_after = backend.scheduler.db.list_jobs_for_queue(&q.id).unwrap();
+        let ready_items: Vec<&JobRecord> = all_after
+            .iter()
+            .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued))
+            .collect();
+        let listed_items: Vec<&JobRecord> = all_after
+            .iter()
+            .filter(|j| j.status == JobStatus::Listed)
+            .collect();
+        assert_eq!(ready_items.len(), 1, "Only the 1 selected video should be in the Encode Queue");
+        assert_eq!(ready_items[0].id, selected_id);
+        assert_eq!(listed_items.len(), 2, "The 2 unselected videos must remain Listed");
+
+        // 3. Startup DB repair demotes legacy polluted rows (status='ready' & dest==src in TemplateFolder)
+        //    back to Listed without touching the genuinely queued selected video.
+        let mut polluted = listed_items[0].clone();
+        polluted.status = JobStatus::Ready;
+        polluted.output_mode = OutputMode::TemplateFolder;
+        polluted.destination_path = polluted.source_path.clone();
+        backend.scheduler.db.upsert_job(&polluted).unwrap();
+        drop(backend);
+
+        let reopened = Database::open(&app_dir).expect("reopen db runs startup repair");
+        let repaired_polluted = reopened.get_job(&polluted.id).unwrap().unwrap();
+        let kept_selected = reopened.get_job(&selected_id).unwrap().unwrap();
+        assert_eq!(
+            repaired_polluted.status,
+            JobStatus::Listed,
+            "Legacy auto-queued placeholder row must be demoted back to Listed on startup"
+        );
+        assert_eq!(
+            kept_selected.status,
+            JobStatus::Ready,
+            "Genuinely queued video with valid destination_path must remain Ready"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

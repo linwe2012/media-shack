@@ -1123,6 +1123,36 @@ impl Backend {
                         p.current_item = fname;
                     }
                 }
+                let dest_root = queue
+                    .destination_root
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        path.parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    });
+                let mut local_reserved = std::collections::HashSet::new();
+                let computed_dest = media_shack_core::planner::resolve_destination_path_with_config(
+                    path,
+                    Path::new(&rel),
+                    &dest_root,
+                    &queue.recipe,
+                    &queue.output_config,
+                    &mut local_reserved,
+                )
+                .unwrap_or_else(|_| {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("video");
+                    dest_root.join(format!(
+                        "{stem}.{}.{}",
+                        queue.recipe.filename_tag(),
+                        queue.recipe.container.ext()
+                    ))
+                });
                 let job = JobRecord {
                     id: Uuid::new_v4().to_string(),
                     queue_id: queue_id.to_string(),
@@ -1132,7 +1162,7 @@ impl Backend {
                     source_rel_path: rel,
                     source_root: root_opt.as_ref().map(|r| r.to_string_lossy().to_string()),
                     source_fingerprint: crate::platform::capture_file_identity(path).ok(),
-                    destination_path: path.to_string_lossy().to_string(),
+                    destination_path: computed_dest.to_string_lossy().to_string(),
                     dest_volume_id: None,
                     output_mode: queue.output_config.mode,
                     replace_behavior: queue.output_config.replace_behavior,
@@ -1140,7 +1170,7 @@ impl Backend {
                     staged_bytes: None,
                     recipe: queue.recipe.clone(),
                     compat_overrides: CompatOverrides::default(),
-                    status: JobStatus::Ready,
+                    status: JobStatus::Listed,
                     status_reason: None,
                     probe,
                     plan,
@@ -1151,7 +1181,7 @@ impl Backend {
                     error_message: None,
                     diagnostics: None,
                     cleanup_policy: queue.cleanup_policy,
-                    cleanup_outcome: CleanupOutcome::Pending,
+                    cleanup_outcome: CleanupOutcome::None,
                     cleanup_error: None,
                     consent_id: None,
                     full_decode_verified: false,
@@ -1454,6 +1484,36 @@ impl Backend {
                     .get(&path.to_string_lossy().to_string())
                     .map(|(id, _)| id.clone())
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let dest_root = queue
+                    .destination_root
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        path.parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    });
+                let mut local_reserved = std::collections::HashSet::new();
+                let computed_dest = media_shack_core::planner::resolve_destination_path_with_config(
+                    path,
+                    Path::new(&rel),
+                    &dest_root,
+                    &queue.recipe,
+                    &queue.output_config,
+                    &mut local_reserved,
+                )
+                .unwrap_or_else(|_| {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("video");
+                    dest_root.join(format!(
+                        "{stem}.{}.{}",
+                        queue.recipe.filename_tag(),
+                        queue.recipe.container.ext()
+                    ))
+                });
                 new_jobs.push(JobRecord {
                     id: job_id,
                     queue_id: queue_id.to_string(),
@@ -1463,7 +1523,7 @@ impl Backend {
                     source_rel_path: rel,
                     source_root: Some(root_dir.to_string_lossy().to_string()),
                     source_fingerprint: crate::platform::capture_file_identity(path).ok(),
-                    destination_path: path.to_string_lossy().to_string(),
+                    destination_path: computed_dest.to_string_lossy().to_string(),
                     dest_volume_id: None,
                     output_mode: queue.output_config.mode,
                     replace_behavior: queue.output_config.replace_behavior,
@@ -1471,7 +1531,7 @@ impl Backend {
                     staged_bytes: None,
                     recipe: queue.recipe.clone(),
                     compat_overrides: CompatOverrides::default(),
-                    status: JobStatus::Ready,
+                    status: JobStatus::Listed,
                     status_reason: None,
                     probe,
                     plan,
@@ -1482,7 +1542,7 @@ impl Backend {
                     error_message: None,
                     diagnostics: None,
                     cleanup_policy: queue.cleanup_policy,
-                    cleanup_outcome: CleanupOutcome::Pending,
+                    cleanup_outcome: CleanupOutcome::None,
                     cleanup_error: None,
                     consent_id: None,
                     full_decode_verified: false,
