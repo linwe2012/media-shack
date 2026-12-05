@@ -55,7 +55,7 @@
 Run this end-to-end validation workflow via **Computer Use** against the **`media-shack` dev instance** (never the installed `/Applications/Media Shack.app`) to verify tab loading, inline preview playback, and selective queue addition:
 
 1. **Launch / focus the `media-shack` dev instance & open a new tab:**
-   - Ensure the `media-shack` dev instance is running (via `.dev-executor/background/tauri-release.req` with `ID=tauri-release`, `CWD=src-tauri`, `AUTO_RESTART=1`, `PRE_BUILD_UI=1`, `CMD=cargo run --release -p media-shack`, or `cargo run --release -p media-shack` on host) and focus its window via Computer Use (`client:open_app("media-shack")`). Do **not** run tests against the installed `/Applications/Media Shack.app`.
+   - Ensure the dev `.app` bundle is created and running via `./scripts/dev-app.sh` (or `./scripts/dev-app.sh --release --build` for a self-contained bundle), which wraps the local `media-shack` binary into `~/Applications/Media Shack Dev.app` (`com.mediashack.desktop.dev`), then focus it via Computer Use (`client:open_app("Media Shack Dev")`). Do **not** run tests against the installed `/Applications/Media Shack.app`.
    - Open a **new tab** (do not modify or inspect existing tabs) and open the folder `/Volumes/MEDIA/tmp/数学漫步之旅`.
 2. **Verify Transcode inline Preview:**
    - Switch to the **Transcode** tab.
