@@ -4,8 +4,8 @@ fn main() {
         let icon_path = "../../src-tauri/icons/icon.ico";
         println!("cargo:rerun-if-changed={icon_path}");
         let mut res = tauri_winres::WindowsResource::new();
+        // `set_icon` already embeds the icon under ID 32512 (IDI_APPLICATION).
         res.set_icon(icon_path);
-        res.set_icon_with_id(icon_path, "32512");
         res.set("ProductName", "Media Shack (GPUI)");
         res.set(
             "FileDescription",
