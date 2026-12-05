@@ -1851,7 +1851,6 @@ export function startApp() {
       actions.startLabel = busy ? "Repairing…" : count ? `Repair ${count} Clip${count > 1 ? "s" : ""}` : "All Clips Repaired";
     }
     chromeState.actions = actions;
-    renderEncodeStrip(q, jobs);
   }
 
   const statsProgressByQueue = new Map<string, StatsProgress>(); // queueId -> { done, total, current_file }
@@ -2015,7 +2014,7 @@ export function startApp() {
       renderStatsProgressBanner(null, []);
       return;
     }
-    if (!settingsView.showStatusBar && activeMode(q) === "encode" && activeEncodeSubView(q) === "queue") {
+    if (activeMode(q) === "encode" && activeEncodeSubView(q) === "queue") {
       chromeState.lineage = null;
       renderStatsProgressBanner(q, jobs);
       return;
@@ -2080,20 +2079,14 @@ export function startApp() {
       };
     });
 
-    const firstPath = rawSources[0]?.path || meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`;
-    const totalBytesLabel = fmtBytes(totalBytes);
     chromeState.lineage = {
       queueId: q.id,
       forwardedFrom: meta.forwarded_from,
       source: meta.resource_source || `${totalCount.toLocaleString()} attached resource${totalCount === 1 ? "" : "s"}`,
-      firstPath,
-      totalBytesLabel,
-      summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${totalBytesLabel}`,
+      summary: `${MODE_META[activeMode(q)].fullLabel} · ${totalCount.toLocaleString()} items · ${fmtBytes(totalBytes)}`,
       rescanning: tabRescanning,
       rescanPercent: tabRescanProg ? tabRescanProg.percent : null,
       rescan: () => { void rescanTabFolders(q); },
-      addFolder: () => { void pickFolder(); },
-      addFiles: () => { void pickFiles(); },
       sources,
       expanded: lineageExpandedByQueue.has(q.id),
       toggleExpanded: () => {
@@ -2641,119 +2634,19 @@ export function startApp() {
       if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
       if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
     });
-    queryHtmlAll(document, "[data-encode-strip-progress]").forEach((strip) => {
-      const cFill = queryHtml(strip, "[data-strip-cur-fill]");
-      const cStat = queryHtml(strip, "[data-strip-cur-stat]");
-      const tOk = queryHtml(strip, "[data-strip-tot-ok]");
-      const tAct = queryHtml(strip, "[data-strip-tot-active]");
-      const tErr = queryHtml(strip, "[data-strip-tot-err]");
-      const tWarn = queryHtml(strip, "[data-strip-tot-warn]");
-      const tStat = queryHtml(strip, "[data-strip-tot-stat]");
-      if (cFill) {
-        cFill.style.width = `${m.curPct.toFixed(1)}%`;
-        cFill.className = `encode-strip-fill ${m.curTone}`.trim();
-      }
-      if (cStat) cStat.textContent = m.curStat;
-      if (tOk) tOk.style.width = `${m.totOkPct.toFixed(2)}%`;
-      if (tAct) tAct.style.width = `${m.totActivePct.toFixed(2)}%`;
-      if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
-      if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
-      if (tStat) tStat.textContent = m.totStat;
-    });
-  }
-
-  function renderEncodeStrip(q: QueueTab | null, jobs: JobRecord[]) {
-    if (!q || !snapshot || activeMode(q) !== "encode" || (jobs.length === 0 && !jobs.some(isQueuedJob))) {
-      chromeState.encodeStrip = null;
-      return;
-    }
-    const subView = activeEncodeSubView(q);
-    const summary = snapshot.tab_job_summaries?.[q.id];
-    const isPaged = Boolean(snapshot.jobs_paged && q.id === snapshot.active_queue_id && summary);
-    const videosCount = isPaged && summary ? summary.total_count : jobs.length;
-    const allQueued = jobs.filter(isQueuedJob);
-    const activeList = allQueued.filter((j) =>
-      ["ready", "queued", "probing", "encoding", "verifying", "publishing"].includes(j.status)
-    );
-    const isEncodingNow = allQueued.find((j) => ["encoding", "verifying", "publishing"].includes(j.status));
-    const hasPausedWaiting = Boolean(q.is_paused) && allQueued.some((j) =>
-      ["ready", "queued", "interrupted"].includes(j.status)
-    );
-    const activeProg = snapshot.active_progress && snapshot.active_progress.queue_id === q.id
-      ? snapshot.active_progress
-      : null;
-    const m = computeDualProgressMetrics(q, jobs, activeProg);
-    const doneCount = allQueued.filter((j) =>
-      j.status === "completed" || j.status === "below_savings_target"
-    ).length;
-    const completedJobs = allQueued.filter((j) => j.status === "completed");
-    const reviewCount = completedJobs.filter((j) => j.cleanup_outcome !== "trashed").length;
-    let savedLabel = "";
-    if (completedJobs.length > 0) {
-      const sumIn = completedJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
-      const sumOut = completedJobs.reduce((s, j) => s + (j.output_bytes || 0), 0);
-      if (sumIn > 0 && sumOut > 0) {
-        const delta = sumIn - sumOut;
-        savedLabel = delta >= 0 ? `${fmtBytes(delta)} saved` : `+${fmtBytes(Math.abs(delta))}`;
-      }
-    }
-    chromeState.encodeStrip = {
-      videosCount,
-      queueCount: allQueued.length,
-      doneCount,
-      activeCount: activeList.length,
-      subView,
-      isRunning: Boolean(isEncodingNow),
-      pauseScheduled: Boolean(q.pause_after_current),
-      hasPausedWaiting,
-      curPct: m?.curPct ?? 0,
-      curTitle: m?.curTitle ?? "",
-      curStat: m?.curStat ?? "0%",
-      curTone: m?.curTone ?? "",
-      totPct: m?.totPct ?? 0,
-      totOkPct: m?.totOkPct ?? 0,
-      totActivePct: m?.totActivePct ?? 0,
-      totErrPct: m?.totErrPct ?? 0,
-      totWarnPct: m?.totWarnPct ?? 0,
-      totStat: m?.totStat ?? "0.0%",
-      savedLabel,
-      reviewCount,
-      selectVideos: () => {
-        if (activeEncodeSubView(q) === "list") return;
-        setActiveEncodeSubView(q, "list");
-        renderWorkspace();
-        renderActionBar();
-        renderLineageBar();
-      },
-      selectQueue: () => {
-        if (activeEncodeSubView(q) === "queue") return;
-        setActiveEncodeSubView(q, "queue");
-        renderWorkspace();
-        renderActionBar();
-        renderLineageBar();
-      },
-      pauseAfter: () => {
-        if (isEncodingNow) void invoke("pause_after_current", { queueId: isEncodingNow.queue_id });
-      },
-      stopAll: () => {
-        void (async () => {
-          const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
-          await refreshSnapshot();
-          showToast(stopped > 0 ? `Stopped ${stopped} queued/active job${stopped === 1 ? "" : "s"}.` : "No active jobs to stop.", "info");
-        })();
-      },
-      resumeQueue: () => {
-        void resumeQueueWithConsent(q);
-      },
-      openReview: () => {
-        void openReviewOriginalsModal(q.id);
-      },
-    };
   }
 
   function renderBanners(q, jobs) {
     const area = $("banner-area");
     area.innerHTML = "";
+    const activeProg = snapshot?.active_progress && snapshot.active_progress.queue_id === q.id
+      ? snapshot.active_progress
+      : null;
+    const dualHtml = buildDualProgressCardHtml(q, jobs, activeProg, { inQueuePage: false });
+    if (dualHtml) {
+      area.innerHTML = dualHtml;
+      wireDualProgressCardActions(area, q, jobs, activeProg);
+    }
 
     const otherRunning = snapshot.queues.find((oq) =>
       oq.id !== q.id && oq.is_running && !oq.is_paused && snapshot.jobs.some((j) => j.queue_id === oq.id && ["encoding", "verifying"].includes(j.status))
@@ -6603,12 +6496,7 @@ export function startApp() {
     el.innerHTML = `
       <div class="queue-page-header">
         <div class="queue-page-header-left">
-          <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${allQueued.length}</span></button>
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
-          </div>
+          <button type="button" id="qp-back-videos" class="btn btn-sm btn-secondary" title="Return to Video List">← Back</button>
         </div>
         <div class="queue-page-header-right">
           <div class="qp-row-menu-wrap">
@@ -6634,6 +6522,9 @@ export function startApp() {
               <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "normal" ? "active" : ""}" data-qp-prio="normal" role="menuitemradio" aria-checked="${q.priority === "normal"}"><span>Normal CPU (Full Speed)</span><span class="qp-prio-chk">${q.priority === "normal" ? "✓" : ""}</span></button>
             </div>
           </div>
+          ${isEncodingNow ? `<button type="button" id="qp-pause" class="btn btn-sm btn-warn-outline">Pause After File</button>` : ""}
+          ${activeList.length > 0 ? `<button type="button" id="qp-stop-all" class="btn btn-sm btn-danger-outline" title="Stop all active and queued jobs in this queue">Stop All</button>` : ""}
+          ${(!isEncodingNow && hasPausedWaiting) ? `<button type="button" id="qp-resume" class="btn btn-sm btn-primary">Resume Queue</button>` : ""}
           ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
           ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Retry Failed (${retryableIds.length})</span></button>` : ""}
           <div class="qp-row-menu-wrap">
@@ -6646,6 +6537,17 @@ export function startApp() {
           </div>
         </div>
       </div>
+
+      <div class="queue-page-subbar">
+        <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${allQueued.length}</span></button>
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
+        </div>
+      </div>
+
+      ${buildDualProgressCardHtml(q, tabJobs, activeProg, { inQueuePage: true })}
 
       ${isEncodingNow ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(isEncodingNow, activeProg, liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`}
 
@@ -7224,7 +7126,7 @@ export function startApp() {
         const tag = rest.join("::");
         if (!jobId || !tag) return;
         try {
-          await invoke("tab_untag_resource", { jobId, tagName: tag });
+          await invoke("remove_job_tag", { jobId, tag });
           await loadOrganizeOverview(q.id, true);
         } catch (err) {
           showToast(String(err), "warn");
@@ -7237,14 +7139,8 @@ export function startApp() {
         const jobId = btn.getAttribute("data-add-tag-job");
         if (!jobId) return;
         openPromptModal("Add Tag", "Tag name (e.g. creator, vacation, favorite):", "", async (tag: string) => {
-          const val = tag.trim();
-          if (!val) return;
-          try {
-            await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [val] });
-            await loadOrganizeOverview(q.id, true);
-          } catch (err) {
-            showToast(String(err), "warn");
-          }
+          await invoke("add_job_tag", { jobId, tag });
+          await loadOrganizeOverview(q.id, true);
         });
       };
     });
