@@ -59,6 +59,7 @@ pub(super) struct QueuePageState {
     pub open_menu_job_id: Option<String>,
     pub open_log_job_ids: HashSet<String>,
     pub priority_menu_open: bool,
+    pub more_menu_open: bool,
     pub col_widths: QueuePageColWidths,
     pub resizing_col: Option<(&'static str, f32, f32)>,
     pub scroll_handle: ScrollHandle,
@@ -78,6 +79,7 @@ impl Default for QueuePageState {
             open_menu_job_id: None,
             open_log_job_ids: HashSet::new(),
             priority_menu_open: false,
+            more_menu_open: false,
             col_widths: QueuePageColWidths::default(),
             resizing_col: None,
             scroll_handle: ScrollHandle::new(),
@@ -252,9 +254,17 @@ fn status_label_str(status: JobStatus) -> &'static str {
 
 fn priority_label(p: ProcessPriority) -> &'static str {
     match p {
-        ProcessPriority::Background => "Background (Low)",
-        ProcessPriority::BelowNormal => "Quiet / Below Normal",
-        ProcessPriority::Normal => "Normal (Full Speed)",
+        ProcessPriority::Background => "Low CPU (Background)",
+        ProcessPriority::BelowNormal => "Quiet CPU (Below Normal)",
+        ProcessPriority::Normal => "Normal CPU (Full Speed)",
+    }
+}
+
+fn priority_short_label(p: ProcessPriority) -> &'static str {
+    match p {
+        ProcessPriority::Background => "Low CPU",
+        ProcessPriority::BelowNormal => "Quiet CPU",
+        ProcessPriority::Normal => "Normal CPU",
     }
 }
 
@@ -422,16 +432,17 @@ impl MediaShackApp {
 
     pub(super) fn render_queue_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab().cloned();
-        let tab_name = active_tab
-            .as_ref()
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| "Queue".to_string());
         let qid = active_tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
         let tab_is_paused = active_tab.as_ref().map(|t| t.is_paused).unwrap_or(false);
         let tab_priority = active_tab
             .as_ref()
             .map(|t| t.priority)
             .unwrap_or(ProcessPriority::Background);
+        let cur_parallel = self
+            .meta
+            .as_ref()
+            .map(|m| m.parallel_encode_limit.clamp(1, 8))
+            .unwrap_or(1);
 
         let all_queued: Vec<JobRecord> = self
             .queue_ui
@@ -596,31 +607,6 @@ impl MediaShackApp {
             })
             .cloned();
 
-        let is_finished_delta_candidate = |j: &JobRecord| -> bool {
-            !j.source_path.starts_with("mock://")
-                && ((j.status == JobStatus::Completed
-                    && j.cleanup_outcome != CleanupOutcome::Trashed
-                    && !j.destination_path.is_empty()
-                    && j.destination_path != j.source_path)
-                    || j.staged_path.is_some())
-        };
-        let live_delta_header_target: Option<(String, bool)> = encoding_now_job
-            .as_ref()
-            .map(|j| (j.id.clone(), true))
-            .or_else(|| {
-                self.selected_job_id
-                    .as_deref()
-                    .and_then(|sid| all_queued.iter().find(|j| j.id == sid))
-                    .filter(|j| is_finished_delta_candidate(j))
-                    .map(|j| (j.id.clone(), false))
-            })
-            .or_else(|| {
-                all_queued
-                    .iter()
-                    .find(|j| is_finished_delta_candidate(j))
-                    .map(|j| (j.id.clone(), false))
-            });
-
         let has_paused_waiting = tab_is_paused
             && all_queued.iter().any(|j| {
                 matches!(
@@ -668,11 +654,11 @@ impl MediaShackApp {
         let total_queued = all_queued.len();
         let visible_count = visible_jobs.len();
 
-        let filter_pills: [(&'static str, String); 4] = [
-            ("all", format!("All ({total_queued})")),
-            ("active", format!("Queued & Active ({active_cnt})")),
-            ("completed", format!("Completed ({completed_cnt})")),
-            ("failed", format!("Failed / Interrupted ({failed_cnt})")),
+        let filter_pills: [(&'static str, &'static str, usize, bool); 4] = [
+            ("all", "All", total_queued, false),
+            ("active", "Active", active_cnt, false),
+            ("completed", "Done", completed_cnt, false),
+            ("failed", "Stopped", failed_cnt, failed_cnt > 0),
         ];
 
         let qid_pause = qid.clone();
@@ -724,151 +710,62 @@ impl MediaShackApp {
                     }),
                 )
             })
-            // 1. Header Card
+            // 1. Compact Single-Row Queue Header (Back + Parallel/CPU Priority + CTAs + Hamburger Menu)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .flex_wrap()
-                    .gap(px(10.0))
-                    .p(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(Palette::surface())
-                    .border_1()
+                    .gap(px(8.0))
+                    .pb(px(6.0))
+                    .border_b_1()
                     .border_color(Palette::border())
                     .child(
                         div()
+                            .id("qp-back-btn")
                             .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("qp-back-btn")
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::surface_elevated())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .hover(|s| s.bg(Palette::hover_bg()))
-                                            .text_xs()
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.queue_view_active = false;
-                                                this.queue_ui.open_menu_job_id = None;
-                                                this.queue_ui.priority_menu_open = false;
-                                                cx.notify();
-                                            }))
-                                            .child("← Back"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .child(format!("{tab_name} · Queue")),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded_full()
-                                            .bg(Palette::surface_elevated())
-                                            .text_xs()
-                                            .text_color(Palette::muted())
-                                            .child(format!(
-                                                "{active_cnt} active/waiting · {completed_cnt} completed{}",
-                                                if failed_cnt > 0 {
-                                                    format!(" · {failed_cnt} failed")
-                                                } else {
-                                                    String::new()
-                                                }
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Showing queued & active jobs for this tab. Removing an item takes it off the Queue while keeping it in this tab's Video List."),
-                            ),
+                            .items_center()
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(Palette::surface_elevated())
+                            .border_1()
+                            .border_color(Palette::border())
+                            .hover(|s| s.bg(Palette::hover_bg()))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::text())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.queue_view_active = false;
+                                this.queue_ui.open_menu_job_id = None;
+                                this.queue_ui.priority_menu_open = false;
+                                this.queue_ui.more_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child("← Back"),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .flex_wrap()
                             .gap(px(6.0))
-                            .when_some(live_delta_header_target.clone(), |el, (jid_hdr, is_live)| {
-                                el.child(
-                                    div()
-                                        .id("qp-live-delta-btn")
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(if is_live {
-                                            Palette::accent_soft()
-                                        } else {
-                                            Palette::surface_elevated()
-                                        })
-                                        .border_1()
-                                        .border_color(if is_live {
-                                            Palette::accent_border()
-                                        } else {
-                                            Palette::border()
-                                        })
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_live {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::text()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_preview_compare_for_job(&jid_hdr, cx);
-                                        }))
-                                        .when(is_live, |d| {
-                                            d.child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(Palette::accent()),
-                                            )
-                                        })
-                                        .child(lucide_icon(
-                                            IconName::Columns2,
-                                            12.0,
-                                            Palette::accent_text(),
-                                        ))
-                                        .child("Live Delta Window"),
-                                )
-                            })
+                            .child(self.render_queue_perf_dropdown(cur_parallel, tab_priority, cx))
                             .when(encoding_now_job.is_some(), |el| {
                                 el.child(
                                     div()
                                         .id("qp-pause-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
                                         .cursor_pointer()
                                         .bg(Palette::warn_soft())
                                         .border_1()
                                         .border_color(Palette::warn())
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(Palette::warn())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !qid_pause.is_empty() {
@@ -883,14 +780,17 @@ impl MediaShackApp {
                                 el.child(
                                     div()
                                         .id("qp-stop-all-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
                                         .cursor_pointer()
                                         .bg(Palette::danger_soft())
                                         .border_1()
                                         .border_color(Palette::danger())
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(Palette::danger())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !qid_stop_all.is_empty() {
@@ -913,11 +813,15 @@ impl MediaShackApp {
                                 el.child(
                                     div()
                                         .id("qp-resume-btn")
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(8.0))
                                         .cursor_pointer()
                                         .bg(Palette::accent())
+                                        .border_1()
+                                        .border_color(Palette::accent())
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::accent_fg())
@@ -941,11 +845,15 @@ impl MediaShackApp {
                                     el.child(
                                         div()
                                             .id("qp-resolve-all-btn")
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(7.0))
+                                            .flex()
+                                            .items_center()
+                                            .h(px(30.0))
+                                            .px(px(11.0))
+                                            .rounded(px(8.0))
                                             .cursor_pointer()
                                             .bg(Palette::accent())
+                                            .border_1()
+                                            .border_color(Palette::accent())
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_fg())
@@ -962,16 +870,19 @@ impl MediaShackApp {
                                 el.child(
                                     div()
                                         .id("qp-retry-all-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .h(px(30.0))
+                                        .px(px(11.0))
+                                        .rounded(px(8.0))
                                         .cursor_pointer()
-                                        .bg(Palette::surface_elevated())
+                                        .bg(Palette::accent())
                                         .border_1()
-                                        .border_color(Palette::border())
-                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .border_color(Palette::accent())
                                         .text_xs()
-                                        .text_color(Palette::text())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::accent_fg())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             match this.backend.retry_jobs(&ids) {
                                                 Ok(n) => {
@@ -984,161 +895,70 @@ impl MediaShackApp {
                                             }
                                             cx.notify();
                                         }))
+                                        .child(lucide_icon(
+                                            IconName::RotateCcw,
+                                            12.5,
+                                            Palette::accent_fg(),
+                                        ))
                                         .child(format!("Retry Failed ({cnt})")),
                                 )
                             })
-                            .when(!finished_all_ids.is_empty(), |el| {
-                                let ids = finished_all_ids.clone();
-                                let cnt = ids.len();
-                                el.child(
-                                    div()
-                                        .id("qp-clear-finished-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::surface_elevated())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match this.backend.dequeue_jobs(&ids) {
-                                                Ok(n) => {
-                                                    for id in &ids {
-                                                        this.queue_checked_ids.remove(id);
-                                                    }
-                                                    this.set_status(format!(
-                                                        "Cleared {n} finished item(s) from Queue."
-                                                    ));
-                                                    this.reload_active_queue_data(cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Clear Finished ({cnt})")),
-                                )
-                            }),
+                            .child(self.render_queue_more_menu(finished_all_ids, cx)),
                     ),
             )
-            // 2. Subbar: Filter Pills + Parallel & CPU Priority Controls
+            // 2. Clean Filter Bar
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(
+                    .gap(px(4.0))
+                    .children(filter_pills.into_iter().map(|(key, lbl, cnt, warn_cnt)| {
+                        let on = active_filter == key;
                         div()
+                            .id(SharedString::from(format!("qp-flt-{key}")))
                             .flex()
                             .items_center()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .children(filter_pills.into_iter().map(|(key, lbl)| {
-                                let on = active_filter == key;
+                            .gap(px(5.0))
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if on {
+                                Palette::surface_elevated()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .when(!on, |d| d.hover(|s| s.bg(Palette::hover_bg())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_active_queue_page_filter(key);
+                                cx.notify();
+                            }))
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("qp-flt-{key}")))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .bg(if on {
-                                        Palette::accent_soft()
+                                    .font_weight(if on {
+                                        FontWeight::SEMIBOLD
                                     } else {
-                                        Palette::surface_elevated()
-                                    })
-                                    .border_1()
-                                    .border_color(if on {
-                                        Palette::accent_border()
-                                    } else {
-                                        Palette::border()
+                                        FontWeight::MEDIUM
                                     })
                                     .text_color(if on {
-                                        Palette::accent_text()
+                                        Palette::text()
                                     } else {
                                         Palette::muted()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_active_queue_page_filter(key);
-                                        cx.notify();
-                                    }))
-                                    .child(lbl)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child({
-                                let cur_parallel = self
-                                    .meta
-                                    .as_ref()
-                                    .map(|m| m.parallel_encode_limit)
-                                    .unwrap_or(1);
+                                    .child(lbl),
+                            )
+                            .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(7.0))
-                                    .py(px(3.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::surface_elevated())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .text_xs()
-                                    .child(div().text_color(Palette::muted()).child("Parallel:"))
-                                    .child(
-                                        div()
-                                            .id("qp-par-dec")
-                                            .px(px(5.0))
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(Palette::hover_bg()))
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let next = cur_parallel.saturating_sub(1).max(1);
-                                                if this.backend.set_parallel_encode_limit(next).is_ok() {
-                                                    this.set_status(format!(
-                                                        "Parallel queue encodes set to {next}."
-                                                    ));
-                                                    this.reload_meta_only(cx);
-                                                }
-                                            }))
-                                            .child("−"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .child(format!("{cur_parallel}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("qp-par-inc")
-                                            .px(px(5.0))
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(Palette::hover_bg()))
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let next = (cur_parallel + 1).min(8);
-                                                if this.backend.set_parallel_encode_limit(next).is_ok() {
-                                                    this.set_status(format!(
-                                                        "Parallel queue encodes set to {next}."
-                                                    ));
-                                                    this.reload_meta_only(cx);
-                                                }
-                                            }))
-                                            .child("+"),
-                                    )
-                            })
-                            .child(self.render_queue_priority_dropdown(tab_priority, cx)),
-                    ),
+                                    .text_size(px(11.5))
+                                    .text_color(if warn_cnt {
+                                        Palette::warn()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .child(format!("{cnt}")),
+                            )
+                    })),
             )
             // 3. Dual Progress Summary Card
             .when(!all_queued.is_empty(), |el| {
@@ -1492,8 +1312,9 @@ impl MediaShackApp {
             })
     }
 
-    fn render_queue_priority_dropdown(
+    fn render_queue_perf_dropdown(
         &self,
+        cur_parallel: usize,
         current: ProcessPriority,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1507,13 +1328,13 @@ impl MediaShackApp {
             .relative()
             .child(
                 div()
-                    .id("qp-priority-btn")
+                    .id("qp-perf-btn")
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(7.0))
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
                     .cursor_pointer()
                     .bg(if open {
                         Palette::accent_soft()
@@ -1526,22 +1347,42 @@ impl MediaShackApp {
                     } else {
                         Palette::border()
                     })
+                    .hover(|s| s.bg(Palette::hover_bg()))
                     .text_xs()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.queue_ui.priority_menu_open = !this.queue_ui.priority_menu_open;
+                        this.queue_ui.more_menu_open = false;
                         this.queue_ui.open_menu_job_id = None;
                         cx.notify();
                     }))
-                    .child(div().text_color(Palette::muted()).child("CPU Priority:"))
+                    .child(lucide_icon(
+                        IconName::SlidersHorizontal,
+                        12.5,
+                        if open {
+                            Palette::accent_text()
+                        } else {
+                            Palette::muted()
+                        },
+                    ))
                     .child(
                         div()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if open {
                                 Palette::accent_text()
                             } else {
                                 Palette::text()
                             })
-                            .child(priority_label(current)),
+                            .child(format!("{cur_parallel}×")),
+                    )
+                    .child(div().text_color(Palette::muted()).opacity(0.6).child("·"))
+                    .child(
+                        div()
+                            .text_color(if open {
+                                Palette::accent_text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .child(priority_short_label(current)),
                     )
                     .child(lucide_icon(
                         if open {
@@ -1558,18 +1399,113 @@ impl MediaShackApp {
                     deferred(
                         div()
                             .absolute()
-                            .top(px(28.0))
+                            .top(px(34.0))
                             .right_0()
-                            .w(px(184.0))
-                            .p(px(4.0))
-                            .rounded(px(8.0))
+                            .w(px(214.0))
+                            .p(px(6.0))
+                            .rounded(px(9.0))
                             .bg(Palette::surface())
                             .border_1()
                             .border_color(Palette::border_strong())
                             .shadow_md()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("PARALLEL ENCODES"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(4.0))
+                                    .pb(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("qp-par-dec")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(28.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(Palette::text())
+                                            .when(cur_parallel <= 1, |d| d.opacity(0.45))
+                                            .when(cur_parallel > 1, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let next = cur_parallel.saturating_sub(1).max(1);
+                                                        if this.backend.set_parallel_encode_limit(next).is_ok() {
+                                                            this.set_status(format!(
+                                                                "Parallel queue encodes set to {next}×."
+                                                            ));
+                                                            this.reload_meta_only(cx);
+                                                        }
+                                                    }))
+                                            })
+                                            .child("−"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(format!("{cur_parallel}×")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("qp-par-inc")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(28.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(Palette::text())
+                                            .when(cur_parallel >= 8, |d| d.opacity(0.45))
+                                            .when(cur_parallel < 8, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let next = (cur_parallel + 1).min(8);
+                                                        if this.backend.set_parallel_encode_limit(next).is_ok() {
+                                                            this.set_status(format!(
+                                                                "Parallel queue encodes set to {next}×."
+                                                            ));
+                                                            this.reload_meta_only(cx);
+                                                        }
+                                                    }))
+                                            })
+                                            .child("+"),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .pt(px(2.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("CPU PRIORITY"),
+                            )
                             .children(opts.into_iter().map(|prio| {
                                 let active = prio == current;
                                 let lbl = priority_label(prio);
@@ -1619,6 +1555,113 @@ impl MediaShackApp {
                                         ))
                                     })
                             })),
+                    )
+                    .with_priority(2),
+                )
+            })
+    }
+
+    fn render_queue_more_menu(
+        &self,
+        finished_all_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.queue_ui.more_menu_open;
+        let cnt = finished_all_ids.len();
+        let bar_color = if open {
+            Palette::accent_text()
+        } else {
+            Palette::text()
+        };
+        div()
+            .relative()
+            .child(
+                div()
+                    .id("qp-more-btn")
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .bg(if open {
+                        Palette::accent_soft()
+                    } else {
+                        Palette::surface_elevated()
+                    })
+                    .border_1()
+                    .border_color(if open {
+                        Palette::accent_border()
+                    } else {
+                        Palette::border()
+                    })
+                    .hover(|s| s.bg(Palette::hover_bg()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_ui.more_menu_open = !this.queue_ui.more_menu_open;
+                        this.queue_ui.priority_menu_open = false;
+                        this.queue_ui.open_menu_job_id = None;
+                        cx.notify();
+                    }))
+                    .child(div().w(px(13.0)).h(px(1.5)).rounded_full().bg(bar_color))
+                    .child(div().w(px(13.0)).h(px(1.5)).rounded_full().bg(bar_color))
+                    .child(div().w(px(13.0)).h(px(1.5)).rounded_full().bg(bar_color)),
+            )
+            .when(open, |el| {
+                el.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top(px(34.0))
+                            .right_0()
+                            .w(px(184.0))
+                            .p(px(4.0))
+                            .rounded(px(9.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .shadow_md()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("qp-clear-finished-btn")
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .text_xs()
+                                    .text_color(if cnt > 0 {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    })
+                                    .when(cnt == 0, |d| d.opacity(0.45))
+                                    .when(cnt > 0, |d| {
+                                        let ids = finished_all_ids.clone();
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.queue_ui.more_menu_open = false;
+                                                match this.backend.dequeue_jobs(&ids) {
+                                                    Ok(n) => {
+                                                        for id in &ids {
+                                                            this.queue_checked_ids.remove(id);
+                                                        }
+                                                        this.set_status(format!(
+                                                            "Cleared {n} finished item(s) from Queue."
+                                                        ));
+                                                        this.reload_active_queue_data(cx);
+                                                    }
+                                                    Err(e) => this.set_error(e),
+                                                }
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child(format!("Clear Finished ({cnt})")),
+                            ),
                     )
                     .with_priority(2),
                 )
@@ -3333,6 +3376,7 @@ impl MediaShackApp {
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.queue_ui.open_menu_job_id = None;
                         this.queue_ui.priority_menu_open = false;
+                        this.queue_ui.more_menu_open = false;
                         if !is_busy && ev.modifiers().shift {
                             this.toggle_queue_selection_with_shift(
                                 &jid_select,
@@ -3870,6 +3914,7 @@ impl MediaShackApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.queue_ui.priority_menu_open = false;
+                                                    this.queue_ui.more_menu_open = false;
                                                     if this.queue_ui.open_menu_job_id.as_deref()
                                                         == Some(jid_menu_toggle.as_str())
                                                     {

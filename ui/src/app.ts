@@ -1144,11 +1144,17 @@ export function startApp() {
     return (q && encodeSubViewByTab.get(q.id)) || "list";
   }
 
+  let qpPerfMenuOpen = false;
+  let qpMoreMenuOpen = false;
+
   function setActiveEncodeSubView(q: QueueTab | null, subView: "list" | "stats" | "queue") {
     if (!q) return;
     saveCurrentSubtabScroll();
     const next = ["queue", "stats"].includes(subView) ? subView : "list";
     encodeSubViewByTab.set(q.id, next);
+    qpPerfMenuOpen = false;
+    qpMoreMenuOpen = false;
+    renderLineageBar();
   }
   let queueJobsById = new Map<string, JobRecord>();
   const storyboardCache = new Map<string, string[]>();
@@ -2006,6 +2012,11 @@ export function startApp() {
     if (!q || jobs.length === 0) {
       chromeState.lineage = null;
       renderStatsProgressBanner(null, []);
+      return;
+    }
+    if (activeMode(q) === "encode" && activeEncodeSubView(q) === "queue") {
+      chromeState.lineage = null;
+      renderStatsProgressBanner(q, jobs);
       return;
     }
     const meta = activeTabMeta(q);
@@ -6459,15 +6470,6 @@ export function startApp() {
     const someChecked = removableVisible.some((j) => queueCheckedIds.has(j.id)) && !allChecked;
 
     const isEncodingNow = allQueued.find((j) => ["encoding", "verifying", "publishing"].includes(j.status));
-    const isFinishedDeltaCandidate = (j: JobRecord | undefined) => Boolean(
-      j &&
-      !String(j.source_path || "").startsWith("mock://") &&
-      ((j.status === "completed" && j.cleanup_outcome !== "trashed" && Boolean(j.destination_path) && j.destination_path !== j.source_path) || Boolean(j.staged_path))
-    );
-    const selectedQueueJob = selectedJobId ? allQueued.find((j) => j.id === selectedJobId) : undefined;
-    const liveDeltaHeaderJob = isEncodingNow
-      || (isFinishedDeltaCandidate(selectedQueueJob) ? selectedQueueJob : undefined)
-      || allQueued.find((j) => isFinishedDeltaCandidate(j));
     const hasPausedWaiting = Boolean(q.is_paused) && allQueued.some((j) =>
       ["ready", "queued", "interrupted"].includes(j.status)
     );
@@ -6482,50 +6484,59 @@ export function startApp() {
     const activeProg = snapshot.active_progress && snapshot.active_progress.queue_id === q.id
       ? snapshot.active_progress
       : null;
+    const curParallel = Math.max(1, Math.min(8, Number(snapshot.parallel_encode_limit ?? 1)));
+    const prioShortLabel = q.priority === "normal" ? "Normal CPU" : q.priority === "below_normal" ? "Quiet CPU" : "Low CPU";
 
     el.innerHTML = `
       <div class="queue-page-header">
-        <div>
-          <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
-            <button type="button" id="qp-back-videos" class="btn btn-sm btn-secondary" title="Return to Video List">← Back</button>
-            <h2 style="margin:0;font-size:16px;">${escapeHtml(q.name)} · Queue</h2>
-            <span class="counts-pill tabular-nums">${activeList.length} active/waiting · ${completedList.length} completed${failedList.length ? ` · ${failedList.length} failed` : ""}</span>
-          </div>
-          <div class="muted" style="font-size:12px;margin-top:3px;">Showing queued &amp; active jobs for this tab. Removing an item takes it off the Queue while keeping it in this tab's Video List.</div>
+        <div class="queue-page-header-left">
+          <button type="button" id="qp-back-videos" class="btn btn-sm btn-secondary" title="Return to Video List">← Back</button>
         </div>
-        <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-          ${liveDeltaHeaderJob ? `<button type="button" id="qp-live" class="btn btn-sm btn-secondary">${isEncodingNow ? `<span class="dot pulse"></span> ` : ""}Live Delta Window</button>` : ""}
+        <div class="queue-page-header-right">
+          <div class="qp-row-menu-wrap">
+            <button type="button" id="qp-perf-btn" class="btn btn-sm btn-secondary qp-perf-trigger ${qpPerfMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpPerfMenuOpen}" title="Parallel encodes and CPU priority">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
+              <span class="tabular-nums" style="font-weight:600;">${curParallel}×</span>
+              <span class="qp-perf-dot" aria-hidden="true">·</span>
+              <span class="muted">${prioShortLabel}</span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div id="qp-perf-menu" class="qp-row-menu qp-perf-menu ${qpPerfMenuOpen ? "" : "hidden"}" role="menu">
+              <div class="qp-perf-section-label">Parallel Encodes</div>
+              <div class="qp-perf-stepper">
+                <button type="button" id="qp-par-dec" class="btn btn-sm btn-secondary qp-step-btn" ${curParallel <= 1 ? "disabled" : ""} aria-label="Decrease parallel encodes">−</button>
+                <span class="qp-step-val tabular-nums">${curParallel}×</span>
+                <button type="button" id="qp-par-inc" class="btn btn-sm btn-secondary qp-step-btn" ${curParallel >= 8 ? "disabled" : ""} aria-label="Increase parallel encodes">+</button>
+              </div>
+              <div class="enc-actions-menu-sep" role="separator"></div>
+              <div class="qp-perf-section-label">CPU Priority</div>
+              <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "background" ? "active" : ""}" data-qp-prio="background" role="menuitemradio" aria-checked="${q.priority === "background"}"><span>Low CPU (Background)</span><span class="qp-prio-chk">${q.priority === "background" ? "✓" : ""}</span></button>
+              <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "below_normal" ? "active" : ""}" data-qp-prio="below_normal" role="menuitemradio" aria-checked="${q.priority === "below_normal"}"><span>Quiet CPU (Below Normal)</span><span class="qp-prio-chk">${q.priority === "below_normal" ? "✓" : ""}</span></button>
+              <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "normal" ? "active" : ""}" data-qp-prio="normal" role="menuitemradio" aria-checked="${q.priority === "normal"}"><span>Normal CPU (Full Speed)</span><span class="qp-prio-chk">${q.priority === "normal" ? "✓" : ""}</span></button>
+            </div>
+          </div>
           ${isEncodingNow ? `<button type="button" id="qp-pause" class="btn btn-sm btn-warn-outline">Pause After File</button>` : ""}
           ${activeList.length > 0 ? `<button type="button" id="qp-stop-all" class="btn btn-sm btn-danger-outline" title="Stop all active and queued jobs in this queue">Stop All</button>` : ""}
           ${(!isEncodingNow && hasPausedWaiting) ? `<button type="button" id="qp-resume" class="btn btn-sm btn-primary">Resume Queue</button>` : ""}
           ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
-          ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-secondary">Retry Failed (${retryableIds.length})</button>` : ""}
-          ${finishedIds.length > 0 ? `<button type="button" id="qp-clear-finished" class="btn btn-sm btn-ghost">Clear Finished (${finishedIds.length})</button>` : ""}
+          ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Retry Failed (${retryableIds.length})</span></button>` : ""}
+          <div class="qp-row-menu-wrap">
+            <button type="button" id="qp-more-btn" class="btn btn-sm btn-secondary qp-hamburger-btn ${qpMoreMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpMoreMenuOpen}" aria-label="Queue actions" title="Queue actions">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+            </button>
+            <div id="qp-more-menu" class="qp-row-menu ${qpMoreMenuOpen ? "" : "hidden"}" role="menu">
+              <button type="button" id="qp-clear-finished" class="qp-row-menu-item" role="menuitem" ${finishedIds.length === 0 ? "disabled" : ""}>Clear Finished (${finishedIds.length})</button>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="queue-page-subbar">
-        <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-          <button type="button" class="pill-filter-btn ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All (${allQueued.length})</button>
-          <button type="button" class="pill-filter-btn ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Queued &amp; Active (${activeList.length})</button>
-          <button type="button" class="pill-filter-btn ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Completed (${completedList.length})</button>
-          <button type="button" class="pill-filter-btn ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Failed / Interrupted (${failedList.length})</button>
-        </div>
-        <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
-          <label class="inline-row muted" style="font-size:12px;gap:6px;" title="How many queue items can encode in parallel">
-            <span>Parallel:</span>
-            <select id="qp-sel-parallel" class="compact-sel">
-              ${[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option value="${n}" ${(snapshot.parallel_encode_limit ?? 1) === n ? "selected" : ""}>${n}</option>`).join("")}
-            </select>
-          </label>
-          <label class="inline-row muted" style="font-size:12px;gap:6px;" title="OS CPU scheduling priority for this queue's FFmpeg encodes">
-            <span>CPU Priority:</span>
-            <select id="qp-sel-priority" class="compact-sel">
-              <option value="background" ${q.priority === "background" ? "selected" : ""}>Background (Low)</option>
-              <option value="below_normal" ${q.priority === "below_normal" ? "selected" : ""}>Quiet / Below Normal</option>
-              <option value="normal" ${q.priority === "normal" ? "selected" : ""}>Normal (Full Speed)</option>
-            </select>
-          </label>
+        <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${allQueued.length}</span></button>
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
+          <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
         </div>
       </div>
 
@@ -6613,18 +6624,81 @@ export function startApp() {
         renderTabQueueView(q, tabJobs);
       };
     });
-    queryHtml(el, "#qp-sel-parallel")?.addEventListener("change", async (e) => {
-      const limit = Math.max(1, Math.min(8, Number(controlValue(e)) || 1));
+    if (!el.dataset.qpMenuBound) {
+      el.dataset.qpMenuBound = "1";
+      document.addEventListener("click", (ev) => {
+        if (!qpPerfMenuOpen && !qpMoreMenuOpen) return;
+        const t = asElement(ev.target);
+        if (t?.closest("#qp-perf-btn, #qp-perf-menu, #qp-more-btn, #qp-more-menu")) return;
+        qpPerfMenuOpen = false;
+        qpMoreMenuOpen = false;
+        queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
+        queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
+        queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
+        queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
+        queryHtml(el, "#qp-more-btn")?.classList.remove("active");
+        queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Escape" || (!qpPerfMenuOpen && !qpMoreMenuOpen)) return;
+        qpPerfMenuOpen = false;
+        qpMoreMenuOpen = false;
+        queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
+        queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
+        queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
+        queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
+        queryHtml(el, "#qp-more-btn")?.classList.remove("active");
+        queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
+      });
+    }
+    queryHtml(el, "#qp-perf-btn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      qpPerfMenuOpen = !qpPerfMenuOpen;
+      qpMoreMenuOpen = false;
+      queryHtml(el, "#qp-perf-menu")?.classList.toggle("hidden", !qpPerfMenuOpen);
+      queryHtml(el, "#qp-perf-btn")?.classList.toggle("active", qpPerfMenuOpen);
+      queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", String(qpPerfMenuOpen));
+      queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
+      queryHtml(el, "#qp-more-btn")?.classList.remove("active");
+      queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
+    });
+    queryHtml(el, "#qp-more-btn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      qpMoreMenuOpen = !qpMoreMenuOpen;
+      qpPerfMenuOpen = false;
+      queryHtml(el, "#qp-more-menu")?.classList.toggle("hidden", !qpMoreMenuOpen);
+      queryHtml(el, "#qp-more-btn")?.classList.toggle("active", qpMoreMenuOpen);
+      queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", String(qpMoreMenuOpen));
+      queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
+      queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
+      queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
+    });
+    queryHtml(el, "#qp-par-dec")?.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const limit = Math.max(1, curParallel - 1);
+      if (limit === curParallel) return;
       await invoke("set_parallel_encode_limit", { limit });
       await refreshSnapshot();
-      showToast(`Parallel queue encodes set to ${limit}.`, "success");
+      showToast(`Parallel queue encodes set to ${limit}×.`, "success");
     });
-    queryHtml(el, "#qp-sel-priority")?.addEventListener("change", async (e) => {
-      const nextPrio = controlValue(e);
-      if (!isOneOf(nextPrio, ["background", "below_normal", "normal"])) return;
-      await patchActiveQueueSettings((p) => { p.priority = nextPrio; });
-      const labels = { background: "Background (Low)", below_normal: "Quiet / Below Normal", normal: "Normal (Full Speed)" };
-      showToast(`Queue CPU priority set to ${labels[nextPrio] || nextPrio}.`, "info");
+    queryHtml(el, "#qp-par-inc")?.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const limit = Math.min(8, curParallel + 1);
+      if (limit === curParallel) return;
+      await invoke("set_parallel_encode_limit", { limit });
+      await refreshSnapshot();
+      showToast(`Parallel queue encodes set to ${limit}×.`, "success");
+    });
+    queryHtmlAll(el, "[data-qp-prio]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const nextPrio = btn.getAttribute("data-qp-prio");
+        if (!isOneOf(nextPrio, ["background", "below_normal", "normal"])) return;
+        qpPerfMenuOpen = false;
+        await patchActiveQueueSettings((p) => { p.priority = nextPrio; });
+        const labels = { background: "Low CPU (Background)", below_normal: "Quiet CPU (Below Normal)", normal: "Normal CPU (Full Speed)" };
+        showToast(`Queue CPU priority set to ${labels[nextPrio] || nextPrio}.`, "info");
+      });
     });
     queryHtml(el, "#qp-resume")?.addEventListener("click", () => {
       void resumeQueueWithConsent(q);
@@ -6635,9 +6709,6 @@ export function startApp() {
     queryHtml(el, "#qp-stop-all")?.addEventListener("click", async () => {
       const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
       showToast(stopped > 0 ? `Stopped ${stopped} job(s).` : "No active or queued jobs to stop.", "info");
-    });
-    queryHtml(el, "#qp-live")?.addEventListener("click", () => {
-      if (liveDeltaHeaderJob) openLivePreviewModal(liveDeltaHeaderJob.id);
     });
     queryHtml(el, "#qp-sel-same-err")?.addEventListener("click", () => {
       sameIssueExpandable.forEach((x) => queueCheckedIds.add(x.id));
@@ -6683,6 +6754,7 @@ export function startApp() {
       renderSidebar();
     });
     queryHtml(el, "#qp-clear-finished")?.addEventListener("click", async () => {
+      qpMoreMenuOpen = false;
       if (!finishedIds.length) return;
       await invoke("dequeue_jobs", { jobIds: finishedIds });
       finishedIds.forEach((id) => queueCheckedIds.delete(id));

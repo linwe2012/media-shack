@@ -9351,7 +9351,9 @@ impl MediaShackApp {
             container = container.child(self.render_forward_bar(cx));
         }
 
-        if total_count > 0 || self.loading_tab_id.is_some() {
+        let in_queue_view =
+            active_mode == TabType::Encode && self.queue_view_active && !self.stats_view_active;
+        if !in_queue_view && (total_count > 0 || self.loading_tab_id.is_some()) {
             container = container.child(self.render_lineage_bar(cx));
         }
 
