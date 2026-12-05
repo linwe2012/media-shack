@@ -50,3 +50,23 @@
   - Via `.dev-executor` (sandboxed agents): write `.dev-executor/background/gpui-dev.req` with `ID=gpui-dev`, `CWD=crates/media-shack-gpui`, `AUTO_RESTART=1`, and `CMD=cargo run -p media-shack-gpui`. Re-submitting the same `ID=gpui-dev` cleanly replaces the previous window; check `.dev-executor/responses/gpui-dev.state` (`running id=gpui-dev pid=...`) and `.dev-executor/responses/gpui-dev.log` for `[media-shack-gpui] window ready`. `AUTO_RESTART=1` automatically restarts the app after a clean `exit 0` window close, while stopping cleanly on compile errors or panics so it never spins in a crash loop. Send `CMD=stop` with `ID=gpui-dev` to stop it.
   - Directly on host: run `cargo run -p media-shack-gpui` from `crates/media-shack-gpui` (or repo root).
 - **Standalone release watcher (optional):** Write release notes to `.release-trigger` if `scripts/release-watch.sh` is running separately (logs to `.release-watch.log`).
+
+## UI Validation Workflow (Computer Use)
+Run this end-to-end validation workflow via **Computer Use** against the **`media-shack` dev instance** (never the installed `/Applications/Media Shack.app`) to verify tab loading, inline preview playback, and selective queue addition:
+
+1. **Launch / focus the `media-shack` dev instance & open a new tab:**
+   - Ensure the `media-shack` dev instance is running (via `.dev-executor/background/tauri-release.req` with `ID=tauri-release`, `CWD=src-tauri`, `AUTO_RESTART=1`, `PRE_BUILD_UI=1`, `CMD=cargo run --release -p media-shack`, or `cargo run --release -p media-shack` on host) and focus its window via Computer Use (`client:open_app("media-shack")`). Do **not** run tests against the installed `/Applications/Media Shack.app`.
+   - Open a **new tab** (do not modify or inspect existing tabs) and open the folder `/Volumes/MEDIA/tmp/数学漫步之旅`.
+2. **Verify Transcode inline Preview:**
+   - Switch to the **Transcode** tab.
+   - Open the **Preview** page/pane and verify that:
+     - The preview loads cleanly (video frame/player visible, no load error).
+     - The preview plays cleanly (playback starts and advances without error).
+3. **Add a single selected item to the queue:**
+   - Select **one** item in the Transcode list by checking its checkbox (for example, the first item in the list).
+   - Click **Start**.
+   - **Expected:** The selected item is added to the queue with **no errors** (no error toast, banner, or dialog).
+4. **Verify queue contents:**
+   - Click the **Queue** icon.
+   - **Expected:** **Only** the single selected item was added to the queue (no unselected items from the folder are queued).
+
