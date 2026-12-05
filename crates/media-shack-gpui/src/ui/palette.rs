@@ -1124,6 +1124,7 @@ impl MediaShackApp {
                                         "Permanently Delete Originals",
                                         true,
                                         cx.listener(move |this, _, _, cx| {
+                                            this.release_inline_preview_handles();
                                             match this.backend.trash_selected_originals(&ids_tr_perm, true) {
                                                 Ok(res) => {
                                                     let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
@@ -1191,6 +1192,7 @@ impl MediaShackApp {
                             "Fault-Tolerant Replace",
                             false,
                             cx.listener(move |this, _, _, cx| {
+                                this.release_inline_preview_handles();
                                 match this.backend.batch_resolve_staged_publish(
                                     &ids_rep, "fault_tolerant_replace", None, None, None, None, false,
                                 ) {
@@ -1214,6 +1216,7 @@ impl MediaShackApp {
                                     cx.notify();
                                     return;
                                 }
+                                this.release_inline_preview_handles();
                                 match this.backend.trash_selected_originals(&ids_tr, false) {
                                     Ok(res) => {
                                         let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
@@ -1231,6 +1234,7 @@ impl MediaShackApp {
                             "Revert to Originals",
                             false,
                             cx.listener(move |this, _, _, cx| {
+                                this.release_inline_preview_handles();
                                 match this.backend.revert_jobs_to_original(&ids_rev) {
                                     Ok(res) => {
                                         let ok = res.iter().filter(|(_, r)| r.is_ok()).count();

@@ -3672,6 +3672,7 @@ impl MediaShackApp {
                                         .text_color(Palette::accent_text())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.release_inline_preview_handles();
                                             match this
                                                 .backend
                                                 .replace_original_with_completed_output(&jid_replace)
@@ -4176,6 +4177,7 @@ impl MediaShackApp {
                 }
             }
             "replace-orig" => {
+                self.release_inline_preview_handles();
                 match self
                     .backend
                     .replace_original_with_completed_output(&job.id)

@@ -1938,15 +1938,53 @@ pub fn replace_original_with_completed_output_in_db(
         false,
     )?;
 
-    job.destination_path = replace_dest.to_string_lossy().to_string();
+    let now = Utc::now().timestamp();
+    let new_dest_str = replace_dest.to_string_lossy().to_string();
+    let new_out_fp = capture_file_identity_with_blake3(&replace_dest).ok();
+
+    job.destination_path = new_dest_str.clone();
     job.output_mode = OutputMode::ReplaceOriginal;
     job.cleanup_outcome = CleanupOutcome::Trashed;
     job.cleanup_error = None;
     job.output_bytes = Some(out_bytes);
-    job.output_fingerprint = capture_file_identity_with_blake3(&replace_dest).ok();
+    job.output_fingerprint = new_out_fp.clone();
     job.status_reason = Some(format!("Replaced original at {}", replace_dest.display()));
-    job.updated_at = Utc::now().timestamp();
+    job.updated_at = now;
     db.upsert_job(&job)?;
+
+    // Keep passive Listed sibling rows in other tabs synced to the new replacement file
+    // (updating extension/size/fingerprint or path when container changed).
+    let norm_src = crate::catalog::normalize_display_path(&src_p);
+    let replaced_name = replace_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string());
+    for mut sibling in all_jobs {
+        if sibling.id != job.id
+            && sibling.status == JobStatus::Listed
+            && crate::cleanup::job_references_same_source(
+                &sibling,
+                &norm_src,
+                src_fp_fallback.as_ref(),
+            )
+        {
+            sibling.source_path = new_dest_str.clone();
+            if let Some(ref new_name) = replaced_name {
+                let rel_p = Path::new(&sibling.source_rel_path);
+                sibling.source_rel_path = match rel_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    Some(parent) => parent.join(new_name).to_string_lossy().replace('\\', "/"),
+                    None => new_name.to_string(),
+                };
+            }
+            sibling.input_bytes = out_bytes;
+            sibling.source_fingerprint = new_out_fp.clone();
+            sibling.probe = None;
+            sibling.plan = None;
+            sibling.updated_at = now;
+            let _ = db.upsert_job(&sibling);
+        }
+    }
+
     Ok(job)
 }
 
@@ -2584,6 +2622,48 @@ mod tests {
         assert!(after.staged_path.is_none());
         assert!(after.current_attempt_id.is_none());
         assert!(!after.compat_overrides.allow_deinterlace);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_original_succeeds_with_listed_sibling_and_syncs_it() {
+        let dir = temp_test_dir("replace_with_listed_sibling");
+        let db = Database::open(&dir).unwrap();
+        let q1 = seed_queue(&db, &dir);
+        let q2 = seed_queue(&db, &dir);
+
+        let src = dir.join("sample.mp4");
+        let out = dir.join("encoded").join("sample.compressed.mkv");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"original-mp4-bytes").unwrap();
+        std::fs::write(&out, b"compressed-mkv-bytes-longer").unwrap();
+        let src_fp = crate::platform::capture_file_identity(&src).unwrap();
+        let out_fp = crate::platform::capture_file_identity_with_blake3(&out).unwrap();
+
+        let mut completed = seed_job(&db, &dir, &q1.id, "sample.mp4", JobStatus::Completed);
+        completed.source_fingerprint = Some(src_fp.clone());
+        completed.destination_path = out.to_string_lossy().to_string();
+        completed.output_bytes = Some(27);
+        completed.output_fingerprint = Some(out_fp);
+        db.upsert_job(&completed).unwrap();
+
+        let mut listed_sibling = seed_job(&db, &dir, &q2.id, "sample.mp4", JobStatus::Listed);
+        listed_sibling.source_rel_path = "sub/sample.mp4".to_string();
+        listed_sibling.source_fingerprint = Some(src_fp);
+        db.upsert_job(&listed_sibling).unwrap();
+
+        let updated = replace_original_with_completed_output_in_db(&db, &completed.id)
+            .expect("passive Listed sibling in another tab must not block replace");
+        let expected_dest = dir.join("sample.mkv");
+        assert_eq!(updated.destination_path, expected_dest.to_string_lossy().as_ref());
+        assert!(expected_dest.is_file(), "replaced file should exist at sample.mkv");
+        assert!(!src.exists(), "old sample.mp4 source should be removed/trashed");
+
+        let synced = db.get_job(&listed_sibling.id).unwrap().unwrap();
+        assert_eq!(synced.source_path, expected_dest.to_string_lossy().as_ref());
+        assert_eq!(synced.source_rel_path, "sub/sample.mkv");
+        assert_eq!(synced.input_bytes, 27);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

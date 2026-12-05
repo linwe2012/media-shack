@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -36,23 +36,29 @@ fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
 }
 
 pub struct PowerAssertion {
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl PowerAssertion {
     pub fn acquire(_reason: &str) -> Result<Self, String> {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let flag_clone = stop_flag.clone();
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal_clone = stop_signal.clone();
         let handle = std::thread::spawn(move || {
             unsafe {
                 SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
             }
-            while !flag_clone.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_secs(15));
-                if !flag_clone.load(Ordering::Relaxed) {
-                    unsafe {
-                        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            let (lock, cv) = &*signal_clone;
+            if let Ok(mut stopped) = lock.lock() {
+                while !*stopped {
+                    let (guard, _) = cv
+                        .wait_timeout(stopped, std::time::Duration::from_secs(15))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if !*stopped {
+                        unsafe {
+                            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                        }
                     }
                 }
             }
@@ -61,7 +67,7 @@ impl PowerAssertion {
             }
         });
         Ok(Self {
-            stop_flag,
+            stop_signal,
             handle: Some(handle),
         })
     }
@@ -69,7 +75,11 @@ impl PowerAssertion {
 
 impl Drop for PowerAssertion {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*self.stop_signal;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cv.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
