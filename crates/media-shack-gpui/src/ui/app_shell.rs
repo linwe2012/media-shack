@@ -10024,6 +10024,20 @@ impl MediaShackApp {
         }
     }
 
+    pub(super) fn release_inline_preview_handles(&mut self) {
+        self.preview_playing = false;
+        self.preview_frame_loading = false;
+        self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
+        self.preview_seek_gen = self.preview_seek_gen.wrapping_add(1);
+        self.preview_job_id = None;
+        self.preview_render_image = None;
+        self.preview_frame_path = None;
+        self.preview_frame_error = None;
+        if let Some(ref mpv) = self.mpv_player {
+            mpv.stop_and_release(std::time::Duration::from_millis(250));
+        }
+    }
+
     fn preview_poll_dimensions(&self) -> (u32, u32) {
         if self.preview_popup_open {
             (1280, 720)
@@ -18576,7 +18590,7 @@ impl MediaShackApp {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn reorder_visible_swap(
     all_ids: &[String],
     visible_ids: &[String],

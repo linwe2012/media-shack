@@ -427,6 +427,7 @@ impl MediaShackApp {
                                 "Fault-Tolerant Replace",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
+                                    this.release_inline_preview_handles();
                                     match this.backend.resolve_staged_publish(&jid_rep, "fault_tolerant_replace", None, false) {
                                         Ok(_) => {
                                             this.detail_job_id = None;
@@ -482,6 +483,7 @@ impl MediaShackApp {
                                     "Replace Original",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
+                                        this.release_inline_preview_handles();
                                         match this.backend.replace_original_with_completed_output(&jid) {
                                             Ok(_) => {
                                                 this.detail_job_id = None;
@@ -522,6 +524,7 @@ impl MediaShackApp {
                                 "Revert to Original",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
+                                    this.release_inline_preview_handles();
                                     match this.backend.revert_jobs_to_original(&[jid.clone()]) {
                                         Ok(res) => {
                                             let msg = res.first().and_then(|(_, r)| r.as_ref().err()).cloned();

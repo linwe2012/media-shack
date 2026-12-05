@@ -1222,6 +1222,27 @@ export function startApp() {
     }
   }
 
+  async function releaseActiveVideoHandles() {
+    let releasedAny = false;
+    document.querySelectorAll("video").forEach((v) => {
+      if (v instanceof HTMLVideoElement) {
+        try {
+          v.pause();
+          if (v.getAttribute("src") || v.src) {
+            v.removeAttribute("src");
+            v.load();
+            releasedAny = true;
+          }
+        } catch {
+          // ignore media element cleanup error
+        }
+      }
+    });
+    if (releasedAny) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+
   async function replaceOriginalWithCompletedJob(job: JobRecord) {
     const srcName = job.source_path.split(/[\\/]/).pop() || jobFileName(job);
     const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
@@ -1230,6 +1251,7 @@ export function startApp() {
     );
     if (!ok) return;
     try {
+      await releaseActiveVideoHandles();
       await invoke("replace_original_with_completed_output", { jobId: job.id });
       showToast(`Replaced original "${srcName}" with "${destName}".`, "success");
     } catch (err) {

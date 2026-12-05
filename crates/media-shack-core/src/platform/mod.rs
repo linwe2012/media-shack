@@ -276,6 +276,49 @@ pub fn publish_staged_file(
     }
 }
 
+fn is_transient_file_lock(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(32) | Some(33) | Some(5))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn rename_with_sharing_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 4 && is_transient_file_lock(&e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+fn remove_file_with_sharing_retry(path: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 4 && is_transient_file_lock(&e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("remove failed")))
+}
+
 /// Fault-tolerant in-place replacement:
 /// 1. Stage verified output onto the target directory (`tmp_new`) first so cross-volume copies never risk originals.
 /// 2. Move original (`source_path`) and any colliding `final_path` to safe `.ffq-orig` / `.ffq-prev` backups.
@@ -310,7 +353,7 @@ pub fn fault_tolerant_replace_file(
     }
 
     let tmp_new = dest_parent.join(format!(".ffq-new-{}.tmp", uuid::Uuid::new_v4()));
-    let moved_from_staged = if std::fs::rename(staged_path, &tmp_new).is_ok() {
+    let moved_from_staged = if rename_with_sharing_retry(staged_path, &tmp_new).is_ok() {
         true
     } else {
         copy_and_sync_file(staged_path, &tmp_new, staged_len)?;
@@ -318,31 +361,37 @@ pub fn fault_tolerant_replace_file(
     };
 
     let same_path = source_path == final_path;
+    let move_source_aside = same_path || (!keep_backup && !prefer_trash);
     let mut orig_backup: Option<PathBuf> = None;
     let mut prev_backup: Option<PathBuf> = None;
 
-    // Move original out of the way to a same-volume backup if replacing same path or if backup requested / non-Trash volume
-    if same_path && path_exists_no_follow(source_path).unwrap_or(false) {
+    // Move original out of the way to a same-volume backup if replacing same path or on non-Trash volumes
+    // (catches Windows file locks before publishing final_path, even across extensions).
+    if move_source_aside && path_exists_no_follow(source_path).unwrap_or(false) {
         let src_dir = source_path.parent().unwrap_or(dest_parent);
         let bak = src_dir.join(format!(".ffq-orig-{}.bak", uuid::Uuid::new_v4()));
-        if let Err(e) = std::fs::rename(source_path, &bak) {
+        if let Err(e) = rename_with_sharing_retry(source_path, &bak) {
             if moved_from_staged {
-                let _ = std::fs::rename(&tmp_new, staged_path);
+                let _ = rename_with_sharing_retry(&tmp_new, staged_path);
             } else {
-                let _ = std::fs::remove_file(&tmp_new);
+                let _ = remove_file_with_sharing_retry(&tmp_new);
             }
             return Err(format!(
                 "Cannot move original aside before replacing: {e}. Staged output preserved."
             ));
         }
         orig_backup = Some(bak);
-    } else if !same_path && path_exists_no_follow(final_path).unwrap_or(false) {
+    }
+    if !same_path && path_exists_no_follow(final_path).unwrap_or(false) {
         let bak = dest_parent.join(format!(".ffq-prev-{}.bak", uuid::Uuid::new_v4()));
-        if let Err(e) = std::fs::rename(final_path, &bak) {
+        if let Err(e) = rename_with_sharing_retry(final_path, &bak) {
+            if let Some(ref b) = orig_backup {
+                let _ = rename_with_sharing_retry(b, source_path);
+            }
             if moved_from_staged {
-                let _ = std::fs::rename(&tmp_new, staged_path);
+                let _ = rename_with_sharing_retry(&tmp_new, staged_path);
             } else {
-                let _ = std::fs::remove_file(&tmp_new);
+                let _ = remove_file_with_sharing_retry(&tmp_new);
             }
             return Err(format!(
                 "Cannot move existing destination file aside: {e}. Staged output preserved."
@@ -352,17 +401,17 @@ pub fn fault_tolerant_replace_file(
     }
 
     // Move staged tmp_new into final_path
-    if let Err(e) = std::fs::rename(&tmp_new, final_path) {
+    if let Err(e) = rename_with_sharing_retry(&tmp_new, final_path) {
         if let Some(ref b) = orig_backup {
-            let _ = std::fs::rename(b, source_path);
+            let _ = rename_with_sharing_retry(b, source_path);
         }
         if let Some(ref pb) = prev_backup {
-            let _ = std::fs::rename(pb, final_path);
+            let _ = rename_with_sharing_retry(pb, final_path);
         }
         if moved_from_staged {
-            let _ = std::fs::rename(&tmp_new, staged_path);
+            let _ = rename_with_sharing_retry(&tmp_new, staged_path);
         } else {
-            let _ = std::fs::remove_file(&tmp_new);
+            let _ = remove_file_with_sharing_retry(&tmp_new);
         }
         return Err(format!(
             "Failed moving new file into {}: {e}. Original restored and staged file preserved.",
@@ -423,7 +472,7 @@ pub fn fault_tolerant_replace_file(
 
     // Delete or Trash original after verified replacement
     if let Some(bak) = orig_backup {
-        let _ = std::fs::remove_file(bak);
+        let _ = remove_file_with_sharing_retry(&bak);
     } else if !same_path && path_exists_no_follow(source_path).unwrap_or(false) {
         let trashed = if prefer_trash {
             if let Some(fp) = expected_source_fp {
@@ -435,7 +484,7 @@ pub fn fault_tolerant_replace_file(
             false
         };
         if !trashed {
-            let _ = std::fs::remove_file(source_path);
+            let _ = remove_file_with_sharing_retry(source_path);
         }
     }
 

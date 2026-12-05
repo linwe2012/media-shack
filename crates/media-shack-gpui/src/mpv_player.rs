@@ -550,6 +550,22 @@ impl MpvPlayer {
         }
     }
 
+    pub fn stop_and_release(&self, timeout: std::time::Duration) {
+        self.stop();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let released = self
+                .core
+                .lock()
+                .map(|core| core.get_flag("idle-active") || core.get_string("path").is_none())
+                .unwrap_or(true);
+            if released || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     pub fn poll_frame(&self, width: u32, height: u32, force_render: bool) -> Option<MpvFrameUpdate> {
         let mut core = self.core.lock().ok()?;
         Some(core.poll_frame(width, height, force_render))

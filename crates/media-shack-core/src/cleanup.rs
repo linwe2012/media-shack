@@ -189,6 +189,19 @@ pub fn sync_protection_entry(
     Ok(())
 }
 
+pub(crate) fn job_references_same_source(
+    other: &JobRecord,
+    norm_path: &str,
+    fp: Option<&SourceFingerprint>,
+) -> bool {
+    match (&other.source_fingerprint, fp) {
+        (Some(ofp), Some(target_fp)) => {
+            ofp.file_id == target_fp.file_id && ofp.volume_id == target_fp.volume_id
+        }
+        _ => crate::catalog::normalize_display_path(Path::new(&other.source_path)) == norm_path,
+    }
+}
+
 pub fn find_blocking_job_reference(
     all_jobs: &[JobRecord],
     exclude_job_id: Option<&str>,
@@ -206,20 +219,15 @@ pub fn find_blocking_job_reference(
         if exclude_job_ids.map(|s| s.contains(&other.id)).unwrap_or(false) {
             continue;
         }
-        let same_source = match (&other.source_fingerprint, fp) {
-            (Some(ofp), Some(target_fp)) => {
-                ofp.file_id == target_fp.file_id && ofp.volume_id == target_fp.volume_id
-            }
-            _ => crate::catalog::normalize_display_path(Path::new(&other.source_path)) == norm,
-        };
-        if !same_source {
+        if !job_references_same_source(other, &norm, fp) {
             continue;
         }
-        // Hold source while any referencing job still needs it (including retryable failures/pending items)
+        // Hold source while any active or retryable sibling job still needs it.
+        // Passive `Listed` rows in another workspace tab are unqueued directory
+        // entries and must not block cleanup or replacing the original.
         let other_needs_source = matches!(
             other.status,
-            JobStatus::Listed
-                | JobStatus::Queued
+            JobStatus::Queued
                 | JobStatus::Probing
                 | JobStatus::Ready
                 | JobStatus::NeedsAttention
@@ -723,6 +731,16 @@ pub fn execute_cleanup_for_job_with_options(
             job.cleanup_outcome = CleanupOutcome::Trashed;
             job.cleanup_error = None;
             db.upsert_job(&job)?;
+            // Drop stale passive Listed rows in other tabs that pointed at the removed source.
+            let norm_src = crate::catalog::normalize_display_path(&src_path);
+            for other in &all_jobs {
+                if other.id != job.id
+                    && other.status == JobStatus::Listed
+                    && job_references_same_source(other, &norm_src, Some(&src_fp))
+                {
+                    let _ = db.delete_job(&other.id);
+                }
+            }
             Ok(job)
         }
         Err(e) => {
@@ -1722,5 +1740,59 @@ mod tests {
             "expected replaced-file refusal, got: {rep_err}"
         );
         assert!(src.is_file(), "replaced source must survive");
+    }
+
+    #[test]
+    fn passive_listed_sibling_does_not_block_cleanup_and_is_pruned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(dir.path()).expect("open db");
+        let q1 = make_queue("q-main", 0);
+        let q2 = make_queue("q-other", 1);
+        db.upsert_queue(&q1).expect("q1");
+        db.upsert_queue(&q2).expect("q2");
+
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.compressed.mp4");
+        std::fs::write(&src, b"original-source-content").expect("write src");
+        std::fs::write(&out, b"encoded-output-content").expect("write out");
+        let src_fp = capture_file_identity(&src).expect("src_fp");
+        let out_fp = capture_file_identity_with_blake3(&out).expect("out_fp");
+
+        let mut completed = make_completed_job(
+            "job-completed",
+            &q1.id,
+            1,
+            &src,
+            &out,
+            Some(src_fp.clone()),
+            Some(out_fp.clone()),
+        );
+        completed.output_bytes = Some(out_fp.size_bytes);
+        db.upsert_job(&completed).expect("upsert completed");
+
+        let mut listed_sibling = make_completed_job(
+            "job-listed-other-tab",
+            &q2.id,
+            1,
+            &src,
+            &dir.path().join("unused.mp4"),
+            Some(src_fp.clone()),
+            None,
+        );
+        listed_sibling.status = JobStatus::Listed;
+        db.upsert_job(&listed_sibling).expect("upsert listed");
+
+        let all = db.list_all_jobs().expect("all jobs");
+        let (eligible, reason) = evaluate_cleanup_eligibility(&completed, &all, false);
+        assert!(eligible, "passive Listed sibling must not block: {reason:?}");
+
+        let cleaned = execute_cleanup_for_job_with_options(&db, None, &completed.id, false, true)
+            .expect("cleanup with listed sibling");
+        assert_eq!(cleaned.cleanup_outcome, CleanupOutcome::Trashed);
+        assert!(!src.exists(), "source should be deleted");
+        assert!(
+            db.get_job(&listed_sibling.id).expect("get sibling").is_none(),
+            "stale passive Listed sibling should be removed after source cleanup"
+        );
     }
 }
