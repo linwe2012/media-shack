@@ -213,6 +213,81 @@ pub struct RecoveryReport {
     pub honest_summary: String,
 }
 
+/// Reserve a collision-safe recovery output path so same-stem inputs
+/// (e.g. `camera.mov` and `camera.mp4`) never overwrite each other's output.
+pub fn reserve_collision_safe_recovery_output(
+    input_path: &Path,
+    out_dir: Option<&Path>,
+) -> PathBuf {
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("recovered");
+    let src_ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let parent = out_dir.unwrap_or_else(|| input_path.parent().unwrap_or_else(|| Path::new(".")));
+
+    let first = parent.join(format!("{stem}_recovered.mp4"));
+    if !first.exists() && !crate::platform::paths_refer_to_same_file(input_path, &first) {
+        return first;
+    }
+
+    if !src_ext.is_empty() {
+        let with_ext = parent.join(format!("{stem}_{src_ext}_recovered.mp4"));
+        if !with_ext.exists() && !crate::platform::paths_refer_to_same_file(input_path, &with_ext) {
+            return with_ext;
+        }
+    }
+
+    for n in 2u32..10_000 {
+        let cand = if !src_ext.is_empty() {
+            parent.join(format!("{stem}_{src_ext}_recovered_{n}.mp4"))
+        } else {
+            parent.join(format!("{stem}_recovered_{n}.mp4"))
+        };
+        if !cand.exists() && !crate::platform::paths_refer_to_same_file(input_path, &cand) {
+            return cand;
+        }
+    }
+
+    parent.join(format!(
+        "{stem}_recovered_{}.mp4",
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+/// Guard recovery output destinations against aliasing the input or clobbering an existing file.
+pub fn validate_recovery_output_path(input_path: &Path, output_path: &Path) -> Result<(), String> {
+    if crate::platform::paths_refer_to_same_file(input_path, output_path) {
+        return Err(format!(
+            "Refusing to write recovered output over the original input file '{}'. Choose a distinct output path.",
+            input_path.display()
+        ));
+    }
+    if output_path.exists() {
+        return Err(format!(
+            "Refusing to overwrite existing file at '{}'. Choose a fresh output path.",
+            output_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Guard report export destinations against overwriting the input media file.
+pub fn validate_report_destination(input_path: &Path, report_path: &Path) -> Result<(), String> {
+    if crate::platform::paths_refer_to_same_file(input_path, report_path) {
+        return Err(format!(
+            "Refusing to write recovery/diagnosis report over input media file '{}'. Choose a different report path.",
+            input_path.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn diagnose_file(
     input: &Path,
     progress_cb: Option<&ProgressCallback>,
@@ -227,9 +302,7 @@ pub fn recover_file(
     progress_cb: Option<&ProgressCallback>,
 ) -> Result<RecoveryReport, String> {
     let start = Instant::now();
-    if opts.input_path == opts.output_path {
-        return Err("Refusing to write output over original damaged input path.".into());
-    }
+    validate_recovery_output_path(&opts.input_path, &opts.output_path)?;
 
     let diag = isobmff::diagnose_mp4_file(&opts.input_path, progress_cb)?;
     let sha_before = diag.sha256.clone();

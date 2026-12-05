@@ -253,7 +253,7 @@ impl MediaShackApp {
                                 "Enqueue & Start",
                                 true,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.run_enqueue_with_consent(&qid, &[jid.clone()], None, cx);
+                                    this.run_enqueue_with_consent(&qid, std::slice::from_ref(&jid), None, cx);
                                 }),
                             ))
                         })
@@ -268,7 +268,7 @@ impl MediaShackApp {
                                     "Re-queue Copy",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.run_enqueue_with_consent(&qid, &[jid.clone()], None, cx);
+                                        this.run_enqueue_with_consent(&qid, std::slice::from_ref(&jid), None, cx);
                                     }),
                                 ))
                             },
@@ -281,7 +281,7 @@ impl MediaShackApp {
                                 "Dequeue",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
-                                    let _ = this.backend.dequeue_jobs(&[jid.clone()]);
+                                    let _ = this.backend.dequeue_jobs(std::slice::from_ref(&jid));
                                     this.detail_job_id = None;
                                     this.reload_meta_only(cx);
                                     let qid = this.active_queue_id();
@@ -302,7 +302,7 @@ impl MediaShackApp {
                                     "Retry Job",
                                     true,
                                     cx.listener(move |this, _, _, cx| {
-                                        match this.backend.retry_jobs(&[jid.clone()]) {
+                                        match this.backend.retry_jobs(std::slice::from_ref(&jid)) {
                                             Ok(n) => {
                                                 this.detail_job_id = None;
                                                 this.set_status(format!("Retried {n} job(s)."));
@@ -525,7 +525,7 @@ impl MediaShackApp {
                                 false,
                                 cx.listener(move |this, _, _, cx| {
                                     this.release_inline_preview_handles();
-                                    match this.backend.revert_jobs_to_original(&[jid.clone()]) {
+                                    match this.backend.revert_jobs_to_original(std::slice::from_ref(&jid)) {
                                         Ok(res) => {
                                             let msg = res.first().and_then(|(_, r)| r.as_ref().err()).cloned();
                                             if let Some(err) = msg {

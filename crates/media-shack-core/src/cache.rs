@@ -185,10 +185,11 @@ pub fn purge_owner(db: &Database, owner_kind: &str, owner_id: &str) -> usize {
         } else {
             db.app_data_dir.join(p)
         };
-        if full.starts_with(&db.app_data_dir) && full.is_file() {
-            if std::fs::remove_file(&full).is_ok() {
-                removed += 1;
-            }
+        if full.starts_with(&db.app_data_dir)
+            && full.is_file()
+            && std::fs::remove_file(&full).is_ok()
+        {
+            removed += 1;
         }
     }
     removed

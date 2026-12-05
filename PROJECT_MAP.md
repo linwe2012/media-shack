@@ -4,7 +4,7 @@
 
 ## 1. High-Level Architecture
 
-Single Cargo workspace (`Cargo.toml`) with **one shared Rust core** and **two desktop frontends** (both actively maintained at feature parity):
+Single Cargo workspace (`Cargo.toml`) with **one shared Rust core** and **two desktop frontends**:
 
 | Crate / Dir | Role | Entrypoint |
 | --- | --- | --- |
@@ -37,45 +37,42 @@ Single Cargo workspace (`Cargo.toml`) with **one shared Rust core** and **two de
 | File | Responsibility |
 | --- | --- |
 | `lib.rs` | App setup, custom `preview://` & `thumb://` protocols, window vibrancy/decorum, command registration |
-| `commands.rs` (~5.6k lines) | Transcode/Explore/Repair/Tab/Preview/Settings/Updater Tauri IPC commands |
-| `catalog_commands.rs` (~1.4k lines) | Catalog Library, Duplicates, Organize, People, Integrity, OCR, Vision, Tag suggestions IPC commands |
+| `commands.rs` | Transcode/Explore/Repair/Tab/Preview/Settings/Updater Tauri IPC commands |
+| `catalog_commands.rs` | Catalog Library, Duplicates, Organize, People, Integrity, OCR, Vision, Tag suggestions IPC commands |
 | `bin/video_recover.rs` | Standalone CLI wrapper around `media-shack-core::recovery` |
 
 ### Tauri Svelte 5 UI (`ui/src/`)
 | Area | File(s) |
 | --- | --- |
 | Shell, header, status bar | `App.svelte`, `chrome/ResourceTabs.svelte`, `chrome/CommandPalette.svelte`, `chrome/Overlays.svelte`, `chrome/chrome.svelte.ts`, `chrome/modes.ts` |
-| Main controller (~10.8k lines) | `app.ts` (use line index below — avoid reading whole file) |
+| Main controller | `app.ts` (see the workspace entry points below) |
 | Platform / Settings bridge | `platform.ts`, `SettingsWorkspace.svelte`, `settings-view.svelte.ts` |
 | Transcode tables | `EncodeQueueRows.svelte`, `encode-queue-types.ts`, `QueuePageRows.svelte`, `queue-page-types.ts` |
 | Right contextual sidebar | `setup/QueueSetup.svelte`, `setup/JobDetails.svelte`, `setup/setup-types.ts`, `setup/recipe.ts` |
 | Explore / Organize / Repair views | `explore/ExploreWorkspace.svelte`, `explore/ForwardReady.svelte`, `LibraryItems.svelte`, `DuplicateGroups.svelte`, `DuplicateDetail.svelte`, `PeopleGroups.svelte`, `PeopleDetail.svelte`, `RepairResult.svelte`, `IntegrityHistory.svelte`, `TasksWorkspace.svelte` |
 | Previews & modals | `preview/SamplePreview.svelte`, `preview/LivePreview.svelte`, `preview/ComparisonPane.svelte`, `chrome/TrashPlan.svelte`, `chrome/Profiles.svelte` |
-| Styles | `styles.css` (~8k lines; search by class name rather than reading sequentially) |
+| Styles | `styles.css` |
 
 ### Native GPUI Frontend (`crates/media-shack-gpui/src/`)
 | File | Responsibility |
 | --- | --- |
 | `main.rs`, `backend.rs`, `backend_ext.rs` | Window bootstrap, `media-shack-core` bridge, in-memory scalar row cache, background workers |
 | `mpv_player.rs` | Embedded `libmpv` video playback |
-| `ui/app_shell.rs` (~15k lines) | Top tab strip, action bar, virtualized table, stats, settings, status bar |
-| `ui/{job_details,organize_view,library_view,repair_view,tasks_view,preview_modal,palette,theme,slider}.rs` | Modular GPUI views, theming, command palette, custom slider |
+| `ui/app_shell.rs` | Top tab strip, action bar, virtualized table, stats, settings, status bar |
+| `ui/{queue_view,job_details,organize_view,library_view,repair_view,tasks_view,preview_modal,palette,theme,slider}.rs` | Modular GPUI views, theming, command palette, custom slider |
 
 ---
 
-## 3. Line Index for `ui/src/app.ts` (Save Tokens — Jump Directly)
+## 3. Workspace entry points in `ui/src/app.ts`
 
-- **~1410–2115**: `renderAll`, `renderTabs`, `renderActionBar`, banners, `renderLineageBar`, `renderWorkspace`, `renderEmptyState`
-- **~2116–2958**: `renderExploreView`, `renderBanners`
-- **~2959–4562**: `renderFilterRulesDrawer`, `renderStatsGraphView`
-- **~4563–5336**: Virtualized/paged Transcode list (`renderEncodeLoadMoreBar`, `renderEncodeVirtualWindow`, `renderQueueList`, `renderEncodeRowsSurface`)
-- **~5337–6402**: Telemetry SVG charts & per-tab Queue view (`renderTabQueueView`)
-- **~6403–7660**: Organize workspace (`renderOrganizeView`, largest files, tags, dedupe, watermarks, faces)
-- **~7661–7778**: Repair workspace (`renderRepairView`)
-- **~7782–8747**: Right sidebar (`renderSidebar`, `renderQueueSetupPanel`, `renderEncodeJobDetailsPanel`, `renderModeConfigPanel`, `renderModeInspectPanel`, `renderFooter`)
-- **~8750–end**: Modals (Forward, FFmpeg tools, Preflight, Batch Resolve) & event wiring
+| Area | Function |
+| --- | --- |
+| Shell and sidebar | `renderAll`, `renderSidebar` |
+| Explore | `renderExploreView` |
+| Transcode list and queue | `renderQueueList`, `renderTabQueueView` |
+| Organize and Repair | `renderOrganizeView`, `renderRepairView` |
 
----
+For desktop behavior and per-edition controls, see the [agent implementation and acceptance plan](TEST_PLAN.md).
 
 ## 4. Key Conventions & Guardrails
 

@@ -913,11 +913,8 @@ pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Resul
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let stem = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("recovered");
-            let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
-            parent.join(format!("{stem}_recovered.mp4"))
-        });
+        .unwrap_or_else(|| crate::recovery::reserve_collision_safe_recovery_output(&in_p, None));
+    crate::recovery::validate_recovery_output_path(&in_p, &out_p)?;
     rec.output_path = Some(out_p.to_string_lossy().to_string());
     rec.status = "recovering".to_string();
     rec.error = None;
@@ -1010,6 +1007,7 @@ pub fn export_repair_report(
     let report = rec
         .report
         .ok_or_else(|| "Run repair before exporting a full recovery report.".to_string())?;
+    crate::recovery::validate_report_destination(Path::new(&report.input_path), Path::new(&dest_path))?;
     let content = if format == "json" {
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     } else {
@@ -3279,12 +3277,7 @@ pub fn run_tab_repair_execute(
     std::thread::spawn(move || {
         for job in jobs_to_run {
             let in_p = PathBuf::from(&job.source_path);
-            let stem = in_p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("recovered");
-            let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
-            let out_p = parent.join(format!("{stem}_recovered.mp4"));
+            let out_p = crate::recovery::reserve_collision_safe_recovery_output(&in_p, None);
 
             let opts = crate::recovery::RecoveryOptions {
                 input_path: in_p,
@@ -3367,6 +3360,7 @@ pub fn export_tab_repair_report(
         .report
         .as_ref()
         .ok_or_else(|| "Run repair before exporting a recovery report.".to_string())?;
+    crate::recovery::validate_report_destination(Path::new(&report.input_path), Path::new(&dest_path))?;
     let content = if format == "json" {
         serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
     } else {

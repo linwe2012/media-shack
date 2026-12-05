@@ -1,6 +1,6 @@
 # Media Shack — Agent & Contributor Guidelines
 
-> **Start here to save tokens:** Read [`PROJECT_MAP.md`](./PROJECT_MAP.md) for a concise architecture and file/line index instead of scanning the codebase.
+> **Start here to save tokens:** Read [`PROJECT_MAP.md`](./PROJECT_MAP.md) for a concise architecture and file/function index instead of scanning the codebase.
 >
 > **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
@@ -32,7 +32,7 @@
   - **Patch (`0.3.1`, `0.3.2`):** bug fixes, compiler warning cleanups, CI/small UI tweaks.
   - **Minor (`0.4.0`, `0.5.0`):** new user-facing features.
   - **Major (`1.0.0`):** milestone or breaking changes.
-- Keep versions synchronized across `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (`media-shack`), `src-tauri/tauri.conf.json`, and `RELEASE_CHECKLIST.md` when releasing.
+- Keep the three package manifests, workspace `Cargo.lock` and `src-tauri/tauri.conf.json` synchronized when releasing. Record candidate evidence in the [package sign-off matrix](TEST_PLAN.md#package-and-overnight-sign-off).
 - **Tagging & deleting bad releases:**
   - Tags (`v*`) trigger `.github/workflows/build.yml` to build `.dmg` / `.exe` installers and publish a GitHub Release.
   - **Fatal-bug release removal (required):** Whenever fixing a fatal bug (e.g., broken in-app updater, startup crash, or data-loss regression), you **must** delete the corresponding GitHub Release(s) carrying that fatal bug (`gh release delete vX.Y.Z --yes --cleanup-tag`, and `git tag -d vX.Y.Z` locally) so users are never offered or left on the broken release.

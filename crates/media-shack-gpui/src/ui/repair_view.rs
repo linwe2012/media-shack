@@ -337,9 +337,16 @@ impl MediaShackApp {
                         )
                         .child(modal_btn(
                             "rep-pick-standalone",
-                            "Pick Damaged File…",
+                            if self.repair_ui.busy_job_id.as_deref() == Some("standalone_diagnose") {
+                                "Diagnosing…"
+                            } else {
+                                "Pick Damaged File…"
+                            },
                             false,
-                            cx.listener(|_this, _, _, cx| {
+                            cx.listener(|this, _, _, cx| {
+                                if this.repair_ui.busy_job_id.as_deref() == Some("standalone") {
+                                    return;
+                                }
                                 let rx = cx.prompt_for_paths(PathPromptOptions {
                                     files: true,
                                     directories: false,
@@ -350,15 +357,44 @@ impl MediaShackApp {
                                     let Ok(Ok(Some(paths))) = rx.await else { return };
                                     let Some(p) = paths.first() else { return };
                                     let s = p.to_string_lossy().to_string();
-                                    let _ = this.update(cx, |app, cx| {
+                                    let backend = match this.update(cx, |app, cx| {
                                         app.repair_ui.standalone_path = Some(s.clone());
+                                        app.repair_ui.standalone_diagnosis = None;
                                         app.repair_ui.standalone_report = None;
-                                        match app.backend.run_standalone_repair_diagnosis(&s) {
-                                            Ok(diag) => {
-                                                app.set_status(format!("Diagnosed {} ({} atoms).", s, diag.atoms.len()));
-                                                app.repair_ui.standalone_diagnosis = Some(diag);
+                                        app.repair_ui.busy_job_id = Some("standalone_diagnose".to_string());
+                                        app.set_status(format!("Diagnosing {}…", s));
+                                        cx.notify();
+                                        app.backend.clone()
+                                    }) {
+                                        Ok(b) => b,
+                                        Err(_) => return,
+                                    };
+                                    let s_bg = s.clone();
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            backend.run_standalone_repair_diagnosis(&s_bg)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |app, cx| {
+                                        if app.repair_ui.busy_job_id.as_deref() == Some("standalone_diagnose") {
+                                            app.repair_ui.busy_job_id = None;
+                                        }
+                                        if app.repair_ui.standalone_path.as_deref() == Some(s.as_str()) {
+                                            match res {
+                                                Ok(diag) => {
+                                                    app.set_status(format!(
+                                                        "Diagnosed {} ({} atoms).",
+                                                        s,
+                                                        diag.atoms.len()
+                                                    ));
+                                                    app.repair_ui.standalone_diagnosis = Some(diag);
+                                                }
+                                                Err(e) => {
+                                                    app.repair_ui.standalone_diagnosis = None;
+                                                    app.set_error(e);
+                                                }
                                             }
-                                            Err(e) => app.set_error(e),
                                         }
                                         cx.notify();
                                     });

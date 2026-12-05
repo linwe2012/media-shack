@@ -913,6 +913,7 @@ pub fn build_track_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_ffmpeg_argv(
     input_path: &Path,
     output_placeholder: &str,

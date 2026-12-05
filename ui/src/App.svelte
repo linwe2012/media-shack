@@ -17,9 +17,17 @@
 
   const actions = $derived(chromeState.actions);
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
+  const encodeStrip = $derived(chromeState.encodeStrip);
   let encActionsMenuOpen = $state(false);
   let encMetricMenuOpen = $state(false);
   let encColsMenuOpen = $state(false);
+  let lineagePopoverOpen = $state(false);
+
+  $effect(() => {
+    if (!chromeState.lineage || !settingsView.showStatusBar) {
+      lineagePopoverOpen = false;
+    }
+  });
 
   function openSettingsTab(): void {
     window.dispatchEvent(new CustomEvent('ms-open-settings-tab'));
@@ -37,12 +45,14 @@
     if (encActionsMenuOpen) encActionsMenuOpen = false;
     if (encMetricMenuOpen) encMetricMenuOpen = false;
     if (encColsMenuOpen) encColsMenuOpen = false;
+    if (lineagePopoverOpen) lineagePopoverOpen = false;
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
       if (encActionsMenuOpen) encActionsMenuOpen = false;
       if (encMetricMenuOpen) encMetricMenuOpen = false;
       if (encColsMenuOpen) encColsMenuOpen = false;
+      if (lineagePopoverOpen) lineagePopoverOpen = false;
     }
   }}
 />
@@ -146,9 +156,9 @@
           <button id="btn-view-encode-stats" class="btn btn-secondary btn-sm action-icon-btn" class:hidden={!actions.statsLabel} class:active={actions.statsActive} aria-pressed={actions.statsActive} aria-label={actions.statsActive ? "Back to Video List" : "Stats & Graphs"} type="button" title={actions.statsActive ? "Back to Video List" : "Stats & Graphs"}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
           </button>
-          <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
-          <button id="btn-pause-after" class="btn btn-sm btn-warn-outline" class:hidden={!actions.pauseLabel} type="button">{actions.pauseLabel}</button>
-          <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel} type="button">Cancel file</button>
+          <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel || Boolean(encodeStrip)} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
+          <button id="btn-pause-after" class="btn btn-sm btn-warn-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">{actions.pauseLabel}</button>
+          <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">Cancel file</button>
           <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} type="button">{actions.startLabel}</button>
           <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
@@ -159,8 +169,8 @@
       <!-- Workspace Body: Left/Center Resources + Smart Contextual Right Sidebar -->
       <div class="ws-body">
         <main class="ws-main">
-          <!-- Resource Bundle / Pipeline Lineage Strip -->
-          <div id="resource-lineage-bar" class="lineage-bar" class:hidden={!chromeState.lineage}>
+          <!-- Resource Bundle / Pipeline Lineage Strip (shown inline only when bottom status bar is hidden) -->
+          <div id="resource-lineage-bar" class="lineage-bar" class:hidden={!chromeState.lineage || settingsView.showStatusBar}>
             <div class="lineage-bar-row">
               <div class="lineage-left">
                 {#if chromeState.lineage && chromeState.lineage.sources.length > 0}
@@ -287,6 +297,117 @@
 
           <!-- Mode B: Transcode Queue (Unified Selection Table + Per-Tab Queue) -->
           <section id="mode-view-encode" class="mode-view hidden" aria-label="Transcode Queue">
+            {#if encodeStrip && encodeStrip.subView !== 'stats'}
+              <div id="encode-strip-bar" class="encode-strip-bar" role="region" aria-label="Videos and Queue Switcher">
+                <div class="encode-strip-left">
+                  <div class="mode-switcher encode-strip-seg" role="tablist" aria-label="Transcode view">
+                    <button
+                      id="btn-strip-videos"
+                      type="button"
+                      role="tab"
+                      aria-selected={encodeStrip.subView === 'list'}
+                      class="tab-mode-btn"
+                      class:active={encodeStrip.subView === 'list'}
+                      onclick={encodeStrip.selectVideos}
+                    >
+                      <span>Videos</span>
+                      <span class="encode-strip-cnt tabular-nums">{encodeStrip.videosCount.toLocaleString()}</span>
+                    </button>
+                    <button
+                      id="btn-strip-queue"
+                      type="button"
+                      role="tab"
+                      aria-selected={encodeStrip.subView === 'queue'}
+                      class="tab-mode-btn"
+                      class:active={encodeStrip.subView === 'queue'}
+                      onclick={encodeStrip.selectQueue}
+                    >
+                      {#if encodeStrip.isRunning || encodeStrip.activeCount > 0}
+                        <span class="encode-strip-dot" aria-hidden="true"></span>
+                      {/if}
+                      <span>Queue</span>
+                      <span class="encode-strip-cnt is-queue tabular-nums" class:has-items={encodeStrip.queueCount > 0}>{encodeStrip.queueCount.toLocaleString()}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {#if encodeStrip.queueCount > 0}
+                  <div class="encode-strip-progress" data-encode-strip-progress>
+                    <div class="encode-strip-prog-item" title={`Current: ${encodeStrip.curTitle} (${encodeStrip.curStat})`}>
+                      <span class="encode-strip-prog-lbl">Current</span>
+                      <div class="encode-strip-track">
+                        <div class={`encode-strip-fill ${encodeStrip.curTone}`} data-strip-cur-fill style:width={`${Math.max(0, Math.min(100, encodeStrip.curPct)).toFixed(1)}%`}></div>
+                      </div>
+                      <span class="encode-strip-pct tabular-nums" data-strip-cur-stat>{encodeStrip.curStat}</span>
+                    </div>
+                    <span class="encode-strip-sep" aria-hidden="true">·</span>
+                    <div class="encode-strip-prog-item" title={`Total: ${encodeStrip.doneCount}/${encodeStrip.queueCount} done (${encodeStrip.totStat})`}> 
+                      <span class="encode-strip-prog-lbl tabular-nums" data-strip-tot-count>{encodeStrip.doneCount}/{encodeStrip.queueCount} done</span>
+                      <div class="encode-strip-track is-segmented">
+                        <div class="encode-strip-seg-fill is-ok" data-strip-tot-ok style:width={`${encodeStrip.totOkPct.toFixed(2)}%`}></div>
+                        <div class="encode-strip-seg-fill is-active" data-strip-tot-active style:width={`${encodeStrip.totActivePct.toFixed(2)}%`}></div>
+                        <div class="encode-strip-seg-fill is-err" data-strip-tot-err style:width={`${encodeStrip.totErrPct.toFixed(2)}%`}></div>
+                        <div class="encode-strip-seg-fill is-warn" data-strip-tot-warn style:width={`${encodeStrip.totWarnPct.toFixed(2)}%`}></div>
+                      </div>
+                      <span class="encode-strip-pct is-ok tabular-nums" data-strip-tot-stat>{encodeStrip.totStat}</span>
+                      {#if encodeStrip.savedLabel}
+                        <span class="encode-strip-saved tabular-nums" data-strip-saved>· {encodeStrip.savedLabel}</span>
+                      {/if}
+                    </div>
+                  </div>
+                {/if}
+
+                <div class="encode-strip-right">
+                  {#if encodeStrip.isRunning}
+                    <button
+                      id="btn-strip-pause"
+                      type="button"
+                      class="btn btn-sm btn-warn-outline"
+                      onclick={encodeStrip.pauseAfter}
+                      title="Pause queue after the current file finishes"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+                      <span>{encodeStrip.pauseScheduled ? 'Pause Scheduled' : 'Pause After'}</span>
+                    </button>
+                  {:else if encodeStrip.hasPausedWaiting}
+                    <button
+                      id="btn-strip-resume"
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      onclick={encodeStrip.resumeQueue}
+                      title="Resume queued encodes"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                      <span>Resume</span>
+                    </button>
+                  {/if}
+                  {#if encodeStrip.activeCount > 0}
+                    <button
+                      id="btn-strip-stop"
+                      type="button"
+                      class="btn btn-sm btn-danger-outline"
+                      onclick={encodeStrip.stopAll}
+                      title="Stop all active and queued jobs in this tab"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+                      <span>Stop</span>
+                    </button>
+                  {/if}
+                  {#if encodeStrip.reviewCount > 0}
+                    <button
+                      id="btn-strip-review"
+                      type="button"
+                      class="btn btn-sm btn-ok-outline"
+                      onclick={encodeStrip.openReview}
+                      title="Review originals and encoded outputs"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                      <span>Review ({encodeStrip.reviewCount})</span>
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
             <div id="tab-encode-list-view" class="tab-encode-subview">
               <div id="banner-area" class="banner-area"></div>
               <div id="queue-controls-bar" class="queue-controls-bar enc-unified-bar">
@@ -824,6 +945,89 @@
           </span>
         {/if}
       </div>
+      {#if chromeState.lineage}
+        <div class="status-bar-center">
+          <div class="status-bar-lineage-wrap">
+            <button
+              id="btn-status-lineage"
+              type="button"
+              class="status-bar-btn status-bar-lineage-btn"
+              class:active={lineagePopoverOpen}
+              aria-expanded={lineagePopoverOpen}
+              aria-haspopup="dialog"
+              title={`${chromeState.lineage.firstPath} · ${chromeState.lineage.totalBytesLabel} (Click to manage folders & rescan)`}
+              onclick={(e) => { e.stopPropagation(); lineagePopoverOpen = !lineagePopoverOpen; }}
+            >
+              <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
+              <span class="status-bar-lineage-path truncate">{chromeState.lineage.firstPath}</span>
+              {#if chromeState.lineage.sources.length > 1}
+                <span class="status-bar-lineage-more tabular-nums">+{chromeState.lineage.sources.length - 1}</span>
+              {/if}
+              <span class="status-bar-lineage-size tabular-nums">{chromeState.lineage.totalBytesLabel}</span>
+            </button>
+            <button
+              id="btn-status-lineage-rescan"
+              type="button"
+              class="status-bar-icon-btn status-bar-lineage-rescan"
+              class:is-rescanning={chromeState.lineage.rescanning}
+              disabled={chromeState.lineage.rescanning}
+              title={chromeState.lineage.sources.length > 1 ? "Rescan all attached folders" : "Rescan attached folder"}
+              aria-label="Rescan sources"
+              onclick={(e) => { e.stopPropagation(); chromeState.lineage?.rescan(); }}
+            >
+              {#if chromeState.lineage.rescanning}
+                <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+              {:else}
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
+              {/if}
+            </button>
+            {#if lineagePopoverOpen}
+              <div
+                id="status-lineage-popover"
+                class="status-bar-lineage-popover"
+                role="dialog"
+                aria-label="Attached folders and files"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => { if (e.key === 'Escape') lineagePopoverOpen = false; }}
+              >
+                <div class="status-lineage-pop-head">
+                  <div class="status-lineage-pop-title">
+                    <strong>Sources</strong>
+                    <span class="muted tabular-nums">{chromeState.lineage.sources.length} {chromeState.lineage.sources.length === 1 ? 'source' : 'sources'} · {chromeState.lineage.totalBytesLabel}</span>
+                  </div>
+                  <div class="status-lineage-pop-actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      onclick={() => { lineagePopoverOpen = false; chromeState.lineage?.addFolder(); }}
+                    >+ Folder</button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      onclick={() => { lineagePopoverOpen = false; chromeState.lineage?.addFiles(); }}
+                    >+ Files</button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      disabled={chromeState.lineage.rescanning}
+                      onclick={() => chromeState.lineage?.rescan()}
+                    >{chromeState.lineage.rescanning ? 'Rescanning…' : 'Rescan All'}</button>
+                  </div>
+                </div>
+                {#if chromeState.lineage.sources.length > 0}
+                  <LineageSourcesDrawer
+                    queueId={chromeState.lineage.queueId}
+                    sources={chromeState.lineage.sources}
+                  />
+                {:else}
+                  <div class="lineage-sources-empty muted">No folders or files attached yet.</div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/if}
       <div class="status-bar-right">
         {#if chromeState.footer.schedulerStatus}
           <span id="lbl-scheduler-status" class="status-bar-secondary">{chromeState.footer.schedulerStatus}</span>

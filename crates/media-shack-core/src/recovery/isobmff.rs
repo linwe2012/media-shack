@@ -244,11 +244,12 @@ pub fn diagnose_mp4_file(
     };
 
     // If headless file (cut off beginning!), treat whole file as scannable media range
-    if mdat_ranges.is_empty() && file_size > 0 {
-        if matches!(container_kind, ContainerKind::ConventionalMp4 | ContainerKind::Unknown | ContainerKind::RawBitstream) {
-            mdat_ranges.push((0, file_size));
-            anomalies.push("No intact `mdat` box boundary found; full physical file queued for raw binary bitstream scan.".into());
-        }
+    if mdat_ranges.is_empty()
+        && file_size > 0
+        && matches!(container_kind, ContainerKind::ConventionalMp4 | ContainerKind::Unknown | ContainerKind::RawBitstream)
+    {
+        mdat_ranges.push((0, file_size));
+        anomalies.push("No intact `mdat` box boundary found; full physical file queued for raw binary bitstream scan.".into());
     }
 
     let mut missing_atoms = Vec::new();
@@ -535,7 +536,7 @@ fn scan_anomalies_and_signatures(
 
         file_pos += n as u64;
         if let Some(cb) = progress_cb {
-            if (file_pos / (CHUNK as u64)) % 8 == 0 || file_pos >= file_size {
+            if (file_pos / (CHUNK as u64)).is_multiple_of(8) || file_pos >= file_size {
                 cb(RecoveryProgress {
                     stage: "diagnosis".into(),
                     current_strategy: "Deep atom & corruption scan".into(),

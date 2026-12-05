@@ -55,6 +55,7 @@ struct ParsedNal {
 /// valid H.264/HEVC NAL chains even across interleaved raw AAC chunks, groups NALs into
 /// complete Access Units anchored on IDR/CRA random-access points, splits at unrecoverable gaps
 /// into clean playable segments, and extracts interstitial AAC frames when reliable.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_and_extract_streams(
     input_path: &Path,
     ranges: &[(u64, u64)],
@@ -91,10 +92,8 @@ pub fn scan_and_extract_streams(
         (VideoBitstreamCodec::H264, 2u8),
         (VideoBitstreamCodec::Hevc, 2u8),
     ] {
-        if !candidates.contains(&pair) {
-            if deep_scan || pair.1 == 4 {
-                candidates.push(pair);
-            }
+        if !candidates.contains(&pair) && (deep_scan || pair.1 == 4) {
+            candidates.push(pair);
         }
     }
 
@@ -248,6 +247,7 @@ fn has_dense_annex_b(file: &mut File, ranges: &[(u64, u64)]) -> Result<bool, Str
     Ok(count >= 8)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_length_prefixed_stream(
     file: &mut File,
     ranges: &[(u64, u64)],
@@ -500,7 +500,7 @@ fn scan_length_prefixed_stream(
                         // Check interstitial audio chunk between previous confirmed video NAL end and this NAL start
                         if let Some(prev_end) = last_nal_end {
                             if parsed.file_offset > prev_end && (parsed.file_offset - prev_end) <= 32 * 1024 {
-                                if let (Some(ref mut aw), Some(ref r)) = (&mut cur_aac_writer, reference) {
+                                if let (Some(ref mut aw), Some(r)) = (&mut cur_aac_writer, reference) {
                                     let gap_sz = (parsed.file_offset - prev_end) as usize;
                                     if prev_end >= cursor && (parsed.file_offset - cursor) as usize <= avail {
                                         let rel_s = (prev_end - cursor) as usize;
@@ -595,7 +595,7 @@ fn scan_length_prefixed_stream(
                         }
 
                         if let Some(cb) = progress_cb {
-                            if total_nals % 500 == 0 {
+                            if total_nals.is_multiple_of(500) {
                                 cb(RecoveryProgress {
                                     stage: "bitstream_scan".into(),
                                     current_strategy: "Strategy C: Custom NAL/AU binary scan".into(),
@@ -688,6 +688,7 @@ fn scan_length_prefixed_stream(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_annex_b_stream(
     file: &mut File,
     ranges: &[(u64, u64)],
@@ -736,7 +737,7 @@ fn scan_annex_b_stream(
                         }
                     } else {
                         let nt = (w[4] >> 1) & 0x3F;
-                        if matches!(nt, 19 | 20 | 21) {
+                        if matches!(nt, 19..=21) {
                             idrs += 1;
                             frames += 1;
                         } else if nt <= 18 {
@@ -1062,7 +1063,7 @@ fn parse_nal_at(
                         is_b_slice: matches!(nal_type, 0 | 1),
                     })
                 }
-                32 | 33 | 34 => {
+                32..=34 => {
                     if payload_len > 1024 || tid_plus1 != 1 {
                         return None;
                     }
@@ -1164,13 +1165,13 @@ fn try_extract_interstitial_aac(
     0
 }
 
-fn split_multi_aac_chunk<'a>(
-    gap: &'a [u8],
+fn split_multi_aac_chunk(
+    gap: &[u8],
     expect_ele: u8,
     avg: usize,
     avg_lo: usize,
     avg_hi: usize,
-) -> Option<Vec<&'a [u8]>> {
+) -> Option<Vec<&[u8]>> {
     // Try k = 2..=6 frames based on expected avg size
     let k_est = ((gap.len() as f64) / (avg.max(64) as f64)).round() as usize;
     for k in [k_est, k_est.saturating_sub(1), k_est + 1] {

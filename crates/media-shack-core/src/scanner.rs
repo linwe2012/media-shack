@@ -51,6 +51,7 @@ pub fn scan_import_paths(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn scan_import_paths_with_progress<F>(
     ffprobe_path: Option<&Path>,
     queue: &QueueTab,
@@ -100,7 +101,7 @@ where
             }
             let root_name = raw
                 .file_name()
-                .map(|n| PathBuf::from(n))
+                .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("import"));
             walk_dir_incremental(
                 raw,
@@ -298,7 +299,8 @@ where
             )>();
             let recipe_ref = &queue.recipe;
             let prepared_ref = &prepared;
-            let mut results: Vec<Option<(Option<ProbeResult>, Option<TrackPlan>, Option<String>)>> =
+            type ProbeSlot = Option<(Option<ProbeResult>, Option<TrackPlan>, Option<String>)>;
+            let mut results: Vec<ProbeSlot> =
                 vec![None; prepared_len];
             std::thread::scope(|scope| {
                 for _ in 0..workers {
@@ -329,14 +331,12 @@ where
                     });
                 }
                 drop(tx);
-                let mut done_cnt = 0usize;
-                for (i, rel_display, res) in rx {
+                for (idx, (i, rel_display, res)) in rx.into_iter().enumerate() {
                     results[i] = Some(res);
-                    done_cnt += 1;
                     on_progress(ImportScanProgress {
                         phase: "probing".to_string(),
                         discovered: total_discovered,
-                        probed: done_cnt,
+                        probed: idx + 1,
                         total: total_discovered,
                         current_file: rel_display,
                     });
@@ -422,6 +422,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dir_incremental<F>(
     base_dir: &Path,
     cur_dir: &Path,
@@ -506,7 +507,7 @@ fn walk_dir_incremental<F>(
                     rel,
                     Some(base_dir.to_string_lossy().to_string()),
                 ));
-                if out.len() <= 5 || out.len() % 5 == 0 {
+                if out.len() <= 5 || out.len().is_multiple_of(5) {
                     on_progress(ImportScanProgress {
                         phase: "discovering".to_string(),
                         discovered: out.len(),

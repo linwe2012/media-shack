@@ -383,7 +383,7 @@ pub fn decode_asc_fields(asc: &[u8]) -> Option<(u8, u8, u16)> {
     let val = u16::from_be_bytes([asc[0], asc[1]]);
     let aot = ((val >> 11) & 0x1F) as u8;
     let sr_idx = ((val >> 7) & 0x0F) as u8;
-    let ch = ((val >> 3) & 0x0F) as u16;
+    let ch = (val >> 3) & 0x0F;
     if sr_idx <= 12 && (1..=8).contains(&ch) {
         Some((aot, sr_idx, ch))
     } else {
@@ -437,7 +437,7 @@ pub fn extract_annex_b_param_sets_via_ffmpeg(
                 matches!(hdr & 0x1F, 7 | 8)
             } else {
                 let nt = (hdr >> 1) & 0x3F;
-                matches!(nt, 32 | 33 | 34)
+                matches!(nt, 32..=34)
             };
             if keep {
                 param_bytes.extend_from_slice(&bytes[pos..end]);

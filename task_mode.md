@@ -16,7 +16,7 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 | `crates/media-shack-core/` | Shared Rust core engine (SQLite catalog, FFmpeg/ffprobe runner, scanner, scheduler, recovery, updater) | Yes |
 | `src-tauri/` | Production Tauri 2 desktop app (`media-shack` + `video-recover` binaries) | Yes |
 | `ui/` | Svelte 5 (Runes mode) + TypeScript + Vite frontend for the Tauri app | Yes |
-| `crates/media-shack-gpui/` | Alpha native GPUI frontend (`media-shack-gpui`), excluded from `default-members` | **No (local only)** |
+| `crates/media-shack-gpui/` | Alpha native GPUI frontend (`media-shack-gpui`), excluded from `default-members` | Yes. GPUI packages ship for Apple Silicon and Windows x64. |
 | `scripts/dev-executor.sh` | Host-side allowlisted command runner for sandboxed agents | N/A |
 | `scripts/release.sh` | Local build, `/Applications/Media Shack.app` install, version bump, commit, tag, and push | N/A |
 
@@ -24,7 +24,7 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 - **In-app updater version source**: `crates/media-shack-core/src/updater.rs` exposes `check_latest_release_for_version(current_version)`. Always pass `src-tauri`'s `env!("CARGO_PKG_VERSION")` (never `media-shack-core`'s version) so installed version checks stay accurate.
 - **No preview popups**: Both Tauri (`ui/src/setup/JobDetails.svelte`, Organize inspector in `ui/src/app.ts`) and GPUI (`crates/media-shack-gpui/src/ui/app_shell.rs`) play selected media **inline inside the right-side Preview tab** (Tauri streams local job media via `preview://localhost/job/<job_id>` with HTTP Range support). Do not re-add Preview buttons or popup modals in Transcode or Organize.
 - **UI design parity**: Mode tabs (Explore / Transcode / Organize / Repair) use a **neutral elevated pill** when selected and **only color the icon** on the active tab. Compact metadata columns (`Codec`, `Resolution`, `Duration`, `Size`, `Bitrate`) stay at fixed non-truncating default widths; `File` and `Status` flex. Transcode secondary toolbar actions live inside the grouped **`Actions ▾`** dropdown menu.
-- **Keep GPUI excluded from CI**: `.github/workflows/build.yml` builds only `media-shack-core` and `media-shack`. Validate GPUI locally with `cargo build -p media-shack-gpui` from repo root.
+- The [release workflow](.github/workflows/build.yml) checks the native GPUI crate and packages it on Apple Silicon and Windows x64.
 
 ---
 
@@ -116,35 +116,8 @@ Because agents still share the same working tree and `target/` directory, follow
 
 ---
 
-## 5. UI Validation Workflow (Computer Use)
+## 5. UI validation with Computer Use
 
-Run this end-to-end validation workflow via **Computer Use** against the isolated **dev app bundles** — **`Media Shack Dev`** (Tauri UI) and **`Media Shack GPUI Dev`** (GPUI) — never the installed `/Applications/Media Shack.app`:
+For a local UI run on macOS, use the isolated dev bundles under `~/Applications/`. The Tauri launcher is `./scripts/dev-app.sh --release` and the native launcher is `./scripts/dev-app.sh --gpui --release`. The host executor accepts the equivalent `dev-app` commands in the table above. The wrapper can reuse a previously built binary, so establish which build it contains before recording results.
 
-1. **Launch / focus the dev app bundle & open a new tab:**
-   - **Tauri UI:** Run `dev-app --release` (via `.dev-executor/requests/<id>.req` or `./scripts/dev-app.sh --release`), which wraps `media-shack` into `~/Applications/Media Shack Dev.app` (`com.mediashack.desktop.dev`, isolated via `portable.flag`), then focus it via `client:open_app("Media Shack Dev")`.
-   - **GPUI:** Run `dev-app --gpui --release` (or `./scripts/dev-app.sh --gpui --release`), which wraps `media-shack-gpui` into `~/Applications/Media Shack GPUI Dev.app` (`com.mediashack.gpui.dev`, isolated via `portable.flag`), then focus it via `client:open_app("Media Shack GPUI Dev")`.
-   - Do **not** run tests against the installed `/Applications/Media Shack.app`.
-   - Open a **new tab** (do not modify or inspect existing tabs) and open the folder `/Volumes/MEDIA/tmp/数学漫步之旅`.
-2. **Verify Transcode inline Preview:**
-   - Switch to the **Transcode** tab.
-   - Open the **Preview** page/pane and verify that:
-     - The preview loads cleanly (video frame/player visible, no load error).
-     - The fallback notice `"original format isn't natively playable in the embedded player"` is **allowed**, **provided the cached preview image is visibly shown** (not blank or broken).
-     - For natively playable formats, inline playback starts and advances cleanly without error.
-3. **Add a single selected item to the queue:**
-   - Select **one** item in the Transcode list by checking its checkbox (for example, the first item in the list).
-   - Click **Start**.
-   - **Expected:** The selected item is added to the queue with **no errors** (no error toast, banner, or dialog).
-4. **Verify queue contents:**
-   - Click the **Queue** icon.
-   - **Expected:** **Only** the single selected item was added to the queue (no unselected items from the folder are queued).
-5. **Verify Queue Cancel & Start controls:**
-   - In the Queue view, verify that the active item can be **canceled** and **started** again cleanly without errors (including row-level controls such as `Retry`, not just header controls).
-6. **Verify ongoing encode Live Comparison Preview:**
-   - Let the active item encode for ~1 minute, then open the **Live Preview** for the ongoing item.
-   - **Expected:** All three comparison views are visibly rendered:
-     - **Original** video/frame
-     - **New output** (encoded) video/frame
-     - **Delta** (difference view)
-
-- **Strict Pass/Fail Rule:** Never mark a step as **PASS** (or "PASS with note") if any unexpected behavior occurs—especially if any button, checkbox, or UI control does not function as expected. Report it explicitly as **FAIL**.
+Open **Media Shack Dev** or **Media Shack GPUI Dev** with the computer-use tool. Use a fresh tab and per-edition fixture copies. The [agent implementation and acceptance plan](TEST_PLAN.md) contains the requested fixes, desktop actions, expected file outcomes and evidence record for each edition.

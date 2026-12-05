@@ -1013,12 +1013,7 @@ impl Backend {
                 continue;
             }
             let in_p = PathBuf::from(&job.source_path);
-            let stem = in_p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("recovered");
-            let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
-            let out_p = parent.join(format!("{stem}_recovered.mp4"));
+            let out_p = recovery::reserve_collision_safe_recovery_output(&in_p, None);
             let opts = RecoveryOptions {
                 input_path: in_p,
                 reference_paths: tab_meta.repair_refs.iter().map(PathBuf::from).collect(),
@@ -1097,6 +1092,7 @@ impl Backend {
             .report
             .as_ref()
             .ok_or_else(|| "Run repair before exporting a recovery report.".to_string())?;
+        recovery::validate_report_destination(Path::new(&report.input_path), Path::new(dest_path))?;
         let content = if format == "json" {
             serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
         } else {
@@ -1127,12 +1123,7 @@ impl Backend {
         let ffmpeg = PathBuf::from(&caps.ffmpeg_path);
         let ffprobe = PathBuf::from(&caps.ffprobe_path);
         let in_p = PathBuf::from(input_path);
-        let stem = in_p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("recovered");
-        let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
-        let out_p = parent.join(format!("{stem}_recovered.mp4"));
+        let out_p = recovery::reserve_collision_safe_recovery_output(&in_p, None);
         let opts = RecoveryOptions {
             input_path: in_p,
             reference_paths: reference_paths.iter().map(PathBuf::from).collect(),

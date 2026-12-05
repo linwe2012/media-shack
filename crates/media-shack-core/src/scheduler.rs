@@ -1406,7 +1406,7 @@ impl Scheduler {
         if job.output_mode == OutputMode::ReplaceOriginal {
             let src_path = PathBuf::from(&job.source_path);
             if job.replace_behavior == ReplaceBehavior::KeepForComparison {
-                if final_dest != src_path && !final_dest.exists() {
+                if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest) && !final_dest.exists() {
                     match publish_staged_file(partial_path, &final_dest, true) {
                         PublishOutcome::Published => {
                             let _ = self.db.update_publish_intent_state(&intent_id, "published", None);
@@ -1433,6 +1433,8 @@ impl Scheduler {
                     .db
                     .update_publish_intent_state(&intent_id, "awaiting_confirmation", None);
                 job.status = JobStatus::NeedsAttention;
+                job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                job.staged_bytes = Some(report.output_bytes);
                 job.output_bytes = Some(report.output_bytes);
                 job.full_decode_verified = report.full_decode_verified;
                 job.error_stage = Some("confirm_replace".to_string());
@@ -1440,6 +1442,81 @@ impl Scheduler {
                     "Encoded & verified. Compare Original vs Encoded before replacing (staged file preserved)."
                         .to_string(),
                 );
+                job.diagnostics = Some(diagnostics.to_string());
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(job);
+                return;
+            }
+
+            // Recheck protection immediately before automatic replacement mutates either path
+            // (covers protection enabled before enqueue as well as toggled while encoding).
+            let src_fp_for_protect = job
+                .source_fingerprint
+                .clone()
+                .or_else(|| capture_file_identity(&src_path).ok());
+            match crate::cleanup::is_file_protected(
+                &self.db,
+                Some(&src_path),
+                src_fp_for_protect.as_ref(),
+            ) {
+                Ok(true) => {
+                    let _ = self
+                        .db
+                        .update_publish_intent_state(&intent_id, "needs_attention", None);
+                    job.status = JobStatus::NeedsAttention;
+                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                    job.staged_bytes = Some(report.output_bytes);
+                    job.output_bytes = Some(report.output_bytes);
+                    job.full_decode_verified = report.full_decode_verified;
+                    job.error_stage = Some("publishing".to_string());
+                    job.error_message = Some(
+                        "Original source file is protected (Protect / Keep Original) and cannot be replaced automatically. Original and verified staged output were preserved."
+                            .to_string(),
+                    );
+                    job.diagnostics = Some(diagnostics.to_string());
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(job);
+                    return;
+                }
+                Err(e) => {
+                    let _ = self
+                        .db
+                        .update_publish_intent_state(&intent_id, "needs_attention", None);
+                    job.status = JobStatus::NeedsAttention;
+                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                    job.staged_bytes = Some(report.output_bytes);
+                    job.output_bytes = Some(report.output_bytes);
+                    job.full_decode_verified = report.full_decode_verified;
+                    job.error_stage = Some("publishing".to_string());
+                    job.error_message = Some(format!(
+                        "Cannot verify file protection state before automatic replacement ({e}); original and verified staged output were preserved."
+                    ));
+                    job.diagnostics = Some(diagnostics.to_string());
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = self.db.upsert_job(job);
+                    return;
+                }
+                Ok(false) => {}
+            }
+
+            // Never overwrite an unrelated existing sibling when the target container changes.
+            if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
+                && final_dest.exists()
+            {
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent_id, "needs_attention", None);
+                job.status = JobStatus::NeedsAttention;
+                job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                job.staged_bytes = Some(report.output_bytes);
+                job.output_bytes = Some(report.output_bytes);
+                job.full_decode_verified = report.full_decode_verified;
+                job.error_stage = Some("publishing".to_string());
+                job.error_message = Some(format!(
+                    "Destination '{}' already exists as a different sibling file (source is '{}'); refusing to overwrite. Original and verified staged output were preserved — resolve to a fresh filename.",
+                    final_dest.display(),
+                    src_path.display()
+                ));
                 job.diagnostics = Some(diagnostics.to_string());
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(job);
@@ -1478,6 +1555,8 @@ impl Scheduler {
                         .db
                         .update_publish_intent_state(&intent_id, "failed", None);
                     job.status = JobStatus::NeedsAttention;
+                    job.staged_path = Some(partial_path.to_string_lossy().to_string());
+                    job.staged_bytes = Some(report.output_bytes);
                     job.output_bytes = Some(report.output_bytes);
                     job.full_decode_verified = report.full_decode_verified;
                     job.error_stage = Some("publishing".to_string());

@@ -12,6 +12,7 @@ pub struct VerificationReport {
     pub details: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_staged_output(
     ffprobe_path: &Path,
     ffmpeg_path: &Path,

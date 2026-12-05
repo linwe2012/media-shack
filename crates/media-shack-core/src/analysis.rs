@@ -531,7 +531,7 @@ fn compute_timestamps(dur: f64, mode: &SamplingMode) -> Vec<f64> {
             out
         }
         SamplingMode::Percentage { count } => {
-            let n = (*count).max(1).min(64);
+            let n = (*count).clamp(1, 64);
             (0..n)
                 .map(|i| {
                     let frac = (i as f64 + 0.5) / (n as f64);
@@ -540,7 +540,7 @@ fn compute_timestamps(dur: f64, mode: &SamplingMode) -> Vec<f64> {
                 .collect()
         }
         SamplingMode::Adaptive { initial_count, .. } => {
-            let n = (*initial_count).max(2).min(64);
+            let n = (*initial_count).clamp(2, 64);
             (0..n)
                 .map(|i| {
                     let frac = (i as f64 + 0.5) / (n as f64);

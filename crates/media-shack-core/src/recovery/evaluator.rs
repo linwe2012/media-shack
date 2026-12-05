@@ -2,6 +2,7 @@ use crate::recovery::{CandidateEvaluation, ReferenceProfile};
 use std::path::Path;
 use std::process::Command;
 
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_candidate(
     strategy_name: &str,
     candidate_path: &Path,
@@ -223,7 +224,7 @@ pub fn evaluate_candidate(
                             }
                         }
                     }
-                    let denom = dur.min(60.0).max(0.1);
+                    let denom = dur.clamp(0.1, 60.0);
                     eval.black_frame_ratio = Some((black_secs / denom).min(1.0));
                 }
             }

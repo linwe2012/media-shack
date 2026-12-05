@@ -9,7 +9,6 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW, MoveFileExW,
@@ -30,128 +29,10 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
 };
-use windows_sys::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFindLastID, ILFree, SHOpenFolderAndSelectItems,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-/// Normalizes a filesystem path into a plain Win32 path suitable for Windows Shell APIs and `explorer.exe`.
-///
-/// Converts forward slashes to backslashes, strips verbatim `\\?\` / `\\?\UNC\` prefixes, and resolves
-/// relative paths so Explorer navigates to the target folder instead of falling back to Quick Access/Home.
-pub(crate) fn normalize_windows_shell_path(path: &Path) -> PathBuf {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut s = abs.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-        s = format!("\\\\{rest}");
-    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
-        s = rest.to_string();
-    }
-    let is_drive_root = s.len() == 3
-        && s.as_bytes()[0].is_ascii_alphabetic()
-        && s.as_bytes()[1] == b':'
-        && s.as_bytes()[2] == b'\\';
-    if !is_drive_root {
-        while s.ends_with('\\') && s.len() > 3 {
-            s.pop();
-        }
-    }
-    PathBuf::from(s)
-}
-
-struct ComStaGuard(bool);
-
-impl Drop for ComStaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-fn reveal_via_shell_api(target: &Path, parent: Option<&Path>) -> Result<(), String> {
-    let w_target = to_wide_null(target.as_os_str());
-    let w_parent = parent.map(|p| to_wide_null(p.as_os_str()));
-
-    unsafe {
-        let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if co_hr.is_err() {
-            return Err(format!("CoInitializeEx failed: {co_hr:?}"));
-        }
-        let _com_guard = ComStaGuard(true);
-
-        let pidl_target = ILCreateFromPathW(w_target.as_ptr());
-        if pidl_target.is_null() {
-            return Err(format!(
-                "ILCreateFromPathW returned null for {}",
-                target.display()
-            ));
-        }
-
-        let hr = if let Some(ref w_par) = w_parent {
-            let pidl_folder = ILCreateFromPathW(w_par.as_ptr());
-            if pidl_folder.is_null() {
-                ILFree(pidl_target);
-                return Err(format!(
-                    "ILCreateFromPathW returned null for parent of {}",
-                    target.display()
-                ));
-            }
-            let child = ILFindLastID(pidl_target);
-            let apidl = [child.cast_const()];
-            let res = SHOpenFolderAndSelectItems(pidl_folder.cast_const(), 1, apidl.as_ptr(), 0);
-            ILFree(pidl_folder);
-            res
-        } else {
-            SHOpenFolderAndSelectItems(pidl_target.cast_const(), 0, std::ptr::null(), 0)
-        };
-
-        ILFree(pidl_target);
-        if hr < 0 {
-            return Err(format!("SHOpenFolderAndSelectItems failed: 0x{hr:08x}"));
-        }
-    }
-
-    Ok(())
-}
-
-/// Reveals `path` in Windows Explorer and selects the item inside its parent folder.
-pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
-    let target = normalize_windows_shell_path(path);
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf);
-
-    let target_thread = target.clone();
-    let parent_thread = parent.clone();
-    // Run on a dedicated STA thread so caller apartment state (e.g. Tokio/GPUI MTA) never yields RPC_E_CHANGED_MODE.
-    let shell_res = std::thread::spawn(move || {
-        reveal_via_shell_api(&target_thread, parent_thread.as_deref())
-    })
-    .join()
-    .map_err(|_| "Explorer shell reveal thread panicked".to_string())?;
-
-    if shell_res.is_ok() {
-        return Ok(());
-    }
-
-    // Fallback: quote only the path after `/select,` via `raw_arg`, never around `/select,`.
-    let clean = target.to_string_lossy().replace('"', "");
-    let raw = if parent.is_some() {
-        format!("/select,\"{clean}\"")
-    } else {
-        format!("\"{clean}\"")
-    };
-    Command::new("explorer")
-        .raw_arg(raw)
-        .spawn()
-        .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
-    Ok(())
 }
 
 pub struct PowerAssertion {
@@ -623,59 +504,5 @@ mod tests {
             .expect("lock on distinct data dir must succeed concurrently");
         drop(lock_b);
         drop(lock_a);
-    }
-
-    #[test]
-    fn normalize_windows_shell_path_strips_verbatim_and_fixes_slashes() {
-        assert_eq!(
-            normalize_windows_shell_path(Path::new(r"\\?\D:\p2\Afternoon\Dirty Fuckers.mkv")),
-            PathBuf::from(r"D:\p2\Afternoon\Dirty Fuckers.mkv")
-        );
-        assert_eq!(
-            normalize_windows_shell_path(Path::new(r"\\?\UNC\nas\media\video with spaces.mkv")),
-            PathBuf::from(r"\\nas\media\video with spaces.mkv")
-        );
-        assert_eq!(
-            normalize_windows_shell_path(Path::new("D:/p2/Afternoon/clip, one.mkv")),
-            PathBuf::from(r"D:\p2\Afternoon\clip, one.mkv")
-        );
-        assert_eq!(
-            normalize_windows_shell_path(Path::new(r"D:\")),
-            PathBuf::from(r"D:\")
-        );
-    }
-
-    #[test]
-    fn shell_pidl_resolves_paths_with_spaces_commas_and_brackets() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let folder = root.path().join("Media Output, Folder");
-        std::fs::create_dir_all(&folder).expect("create folder");
-        let file = folder.join("[Tag] Sample (Alice, Bob) 1080p.mkv");
-        std::fs::write(&file, b"test").expect("write file");
-
-        let normalized = normalize_windows_shell_path(&file);
-        std::thread::spawn(move || {
-            let parent = normalized.parent().expect("parent");
-            let w_target = to_wide_null(normalized.as_os_str());
-            let w_parent = to_wide_null(parent.as_os_str());
-
-            unsafe {
-                let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                assert!(co_hr.is_ok(), "CoInitializeEx failed: {co_hr:?}");
-                let _com_guard = ComStaGuard(true);
-
-                let pidl_target = ILCreateFromPathW(w_target.as_ptr());
-                assert!(!pidl_target.is_null(), "ILCreateFromPathW target failed");
-                let pidl_parent = ILCreateFromPathW(w_parent.as_ptr());
-                assert!(!pidl_parent.is_null(), "ILCreateFromPathW parent failed");
-                let child = ILFindLastID(pidl_target);
-                assert!(!child.is_null(), "ILFindLastID returned null");
-
-                ILFree(pidl_parent);
-                ILFree(pidl_target);
-            }
-        })
-        .join()
-        .expect("shell PIDL test thread");
     }
 }

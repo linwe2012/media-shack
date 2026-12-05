@@ -3,6 +3,7 @@ use media_shack_lib::tools::find_tool_pair;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(clippy::too_many_arguments)]
 fn gen_video(
     ffmpeg: &Path,
     out: &Path,

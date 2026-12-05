@@ -95,7 +95,12 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        return windows::reveal_in_explorer(path);
+        let arg = format!("/select,{}", path.display());
+        std::process::Command::new("explorer")
+            .arg(arg)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
@@ -314,11 +319,44 @@ fn remove_file_with_sharing_retry(path: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("remove failed")))
 }
 
+/// Returns true when two paths refer to the same underlying file (by lexical equality,
+/// canonical path equality, or identical `(volume_id, file_id)` on disk).
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let canon_or_parent = |p: &Path| -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let parent = p.parent()?;
+        let name = p.file_name()?;
+        let cp = if parent.as_os_str().is_empty() {
+            std::env::current_dir().ok()?.canonicalize().ok()?
+        } else {
+            parent.canonicalize().ok()?
+        };
+        Some(cp.join(name))
+    };
+    if let (Some(ca), Some(cb)) = (canon_or_parent(a), canon_or_parent(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    if let (Ok(sa), Ok(sb)) = (capture_file_stat_identity(a), capture_file_stat_identity(b)) {
+        if sa.volume_id == sb.volume_id && sa.file_id == sb.file_id {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fault-tolerant in-place replacement:
-/// 1. Stage verified output onto the target directory (`tmp_new`) first so cross-volume copies never risk originals.
-/// 2. Move original (`source_path`) and any colliding `final_path` to safe `.ffq-orig` / `.ffq-prev` backups.
-/// 3. Rename `tmp_new -> final_path` and verify exact size; on any error, roll back backups & restore staged file.
-/// 4. After `final_path` is verified in place, either keep readable `.orig` backup or remove/Trash original backup.
+/// 1. Refuse to overwrite an existing unrelated sibling file when `final_path` is not `source_path`.
+/// 2. Stage verified output onto the target directory (`tmp_new`) first so cross-volume copies never risk originals.
+/// 3. Move original (`source_path`) to a safe `.ffq-orig` backup when replacing in place.
+/// 4. Rename `tmp_new -> final_path` and verify exact size; on any error, roll back backup & restore staged file.
+/// 5. After `final_path` is verified in place, either keep readable `.orig` backup or remove/Trash original backup.
 pub fn fault_tolerant_replace_file(
     staged_path: &Path,
     source_path: &Path,
@@ -334,6 +372,15 @@ pub fn fault_tolerant_replace_file(
         .ok_or_else(|| "Destination has no parent directory.".to_string())?;
     std::fs::create_dir_all(dest_parent)
         .map_err(|e| format!("Failed creating destination folder: {e}"))?;
+
+    let same_path = paths_refer_to_same_file(source_path, final_path);
+    if !same_path && path_exists_no_follow(final_path).unwrap_or(false) {
+        return Err(format!(
+            "Refusing to overwrite existing unrelated sibling file '{}' (source is '{}'). Choose a distinct output name.",
+            final_path.display(),
+            source_path.display()
+        ));
+    }
 
     let staged_len = std::fs::metadata(staged_path)
         .map_err(|e| format!("Cannot stat staged output: {e}"))?
@@ -355,10 +402,9 @@ pub fn fault_tolerant_replace_file(
         false
     };
 
-    let same_path = source_path == final_path;
     let move_source_aside = same_path || (!keep_backup && !prefer_trash);
     let mut orig_backup: Option<PathBuf> = None;
-    let mut prev_backup: Option<PathBuf> = None;
+    let prev_backup: Option<PathBuf> = None;
 
     // Move original out of the way to a same-volume backup if replacing same path or on non-Trash volumes
     // (catches Windows file locks before publishing final_path, even across extensions).
@@ -378,21 +424,19 @@ pub fn fault_tolerant_replace_file(
         orig_backup = Some(bak);
     }
     if !same_path && path_exists_no_follow(final_path).unwrap_or(false) {
-        let bak = dest_parent.join(format!(".ffq-prev-{}.bak", uuid::Uuid::new_v4()));
-        if let Err(e) = rename_with_sharing_retry(final_path, &bak) {
-            if let Some(ref b) = orig_backup {
-                let _ = rename_with_sharing_retry(b, source_path);
-            }
-            if moved_from_staged {
-                let _ = rename_with_sharing_retry(&tmp_new, staged_path);
-            } else {
-                let _ = remove_file_with_sharing_retry(&tmp_new);
-            }
-            return Err(format!(
-                "Cannot move existing destination file aside: {e}. Staged output preserved."
-            ));
+        if let Some(ref b) = orig_backup {
+            let _ = rename_with_sharing_retry(b, source_path);
         }
-        prev_backup = Some(bak);
+        if moved_from_staged {
+            let _ = rename_with_sharing_retry(&tmp_new, staged_path);
+        } else {
+            let _ = remove_file_with_sharing_retry(&tmp_new);
+        }
+        return Err(format!(
+            "Refusing to overwrite existing unrelated sibling file '{}' (source is '{}'). Staged output preserved.",
+            final_path.display(),
+            source_path.display()
+        ));
     }
 
     // Move staged tmp_new into final_path

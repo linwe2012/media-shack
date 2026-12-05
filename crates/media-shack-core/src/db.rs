@@ -1182,11 +1182,9 @@ impl Database {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for row in rows {
-            if let Ok(raw) = row {
-                if let Ok(rec) = serde_json::from_str::<RepairJobRecord>(&raw) {
-                    out.push(rec);
-                }
+        for raw in rows.flatten() {
+            if let Ok(rec) = serde_json::from_str::<RepairJobRecord>(&raw) {
+                out.push(rec);
             }
         }
         Ok(out)
@@ -1379,10 +1377,8 @@ impl Database {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut out = std::collections::HashSet::new();
-        for row in rows {
-            if let Ok(p) = row {
-                out.insert(p.to_ascii_lowercase());
-            }
+        for p in rows.flatten() {
+            out.insert(p.to_ascii_lowercase());
         }
         Ok(out)
     }
@@ -1818,6 +1814,7 @@ impl Database {
         Ok((items, total_count, total_bytes))
     }
 
+    #[allow(clippy::type_complexity)]
     fn extract_probe_summary(
         probe: Option<&ProbeResult>,
     ) -> (Option<String>, Option<i64>, Option<i64>, Option<f64>, Option<i64>) {
@@ -1948,10 +1945,8 @@ impl Database {
             .query_map(params![queue_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
             .map_err(|e| e.to_string())?;
         let mut out = std::collections::HashMap::new();
-        for row in mapped {
-            if let Ok((p, m)) = row {
-                out.insert(p, m);
-            }
+        for (p, m) in mapped.flatten() {
+            out.insert(p, m);
         }
         Ok(out)
     }
@@ -2538,6 +2533,7 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn save_publish_intent(
         &self,
         intent_id: &str,
@@ -2820,6 +2816,7 @@ impl Database {
         self.set_setting(key, &raw)
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn get_cached_file_hash(
         &self,
         path: &str,
@@ -3067,6 +3064,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_file_op_journal_phase(
         &self,
         op_id: &str,

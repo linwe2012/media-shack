@@ -539,6 +539,51 @@ fn find_macos_app_bundle_from_exe(exe_path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn find_app_bundle_in_dir(
+    root: &Path,
+    preferred_name: &std::ffi::OsStr,
+    expected_exe_name: &std::ffi::OsStr,
+) -> Option<PathBuf> {
+    let matches_exe = |app_dir: &Path| -> bool {
+        app_dir.is_dir()
+            && app_dir.extension().and_then(|s| s.to_str()) == Some("app")
+            && app_dir.join("Contents/MacOS").join(expected_exe_name).is_file()
+    };
+    let preferred = root.join(preferred_name);
+    if matches_exe(&preferred) {
+        return Some(preferred);
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return None;
+    };
+    let mut subdirs = Vec::new();
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if matches_exe(&p) {
+            return Some(p);
+        }
+        if p.is_dir() && p.extension().and_then(|s| s.to_str()) != Some("app") {
+            subdirs.push(p);
+        }
+    }
+    for sub in subdirs {
+        let pref2 = sub.join(preferred_name);
+        if matches_exe(&pref2) {
+            return Some(pref2);
+        }
+        if let Ok(inner) = std::fs::read_dir(&sub) {
+            for ent in inner.flatten() {
+                let p = ent.path();
+                if matches_exe(&p) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -620,43 +665,19 @@ where
     });
 
     let uid = Uuid::new_v4().to_string();
-    let mount_point = updates_dir.join(format!("mnt-{uid}"));
-    std::fs::create_dir_all(&mount_point)
-        .map_err(|e| format!("Failed creating DMG mount directory: {e}"))?;
-
-    let attach_out = std::process::Command::new("hdiutil")
-        .arg("attach")
-        .arg(dmg_path)
-        .args(["-nobrowse", "-readonly", "-mountpoint"])
-        .arg(&mount_point)
-        .output()
-        .map_err(|e| format!("Failed launching hdiutil: {e}"))?;
-    if !attach_out.status.success() {
-        let _ = std::fs::remove_dir(&mount_point);
-        return Err(format!(
-            "Failed mounting update DMG: {}",
-            String::from_utf8_lossy(&attach_out.stderr).trim()
-        ));
-    }
-    let _mount_guard = DmgMountGuard {
-        mount_point: mount_point.clone(),
-    };
-
     let target_name = target_app
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("Media Shack.app"));
-    let preferred_src_app = mount_point.join(&target_name);
-    let src_app = if preferred_src_app.is_dir() {
-        preferred_src_app
-    } else {
-        let found = std::fs::read_dir(&mount_point)
-            .map_err(|e| format!("Failed inspecting mounted DMG: {e}"))?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.is_dir() && p.extension().and_then(|s| s.to_str()) == Some("app"));
-        found.ok_or_else(|| "Mounted DMG does not contain a .app bundle.".to_string())?
-    };
+    let expected_exe_name = cur_exe
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("media-shack"));
+    let is_zip = dmg_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false);
 
     let staged_dir = updates_dir.join("staged-app");
     if staged_dir.exists() {
@@ -666,15 +687,91 @@ where
         .map_err(|e| format!("Failed creating staging folder: {e}"))?;
     let staged_app = staged_dir.join(&target_name);
 
-    let ditto_out = std::process::Command::new("ditto")
-        .arg(&src_app)
-        .arg(&staged_app)
-        .output()
-        .map_err(|e| format!("Failed running ditto: {e}"))?;
-    if !ditto_out.status.success() {
+    if is_zip {
+        let extract_dir = updates_dir.join(format!("zip-{uid}"));
+        std::fs::create_dir_all(&extract_dir)
+            .map_err(|e| format!("Failed creating ZIP extraction directory: {e}"))?;
+        let unzip_out = std::process::Command::new("ditto")
+            .args(["-xk"])
+            .arg(dmg_path)
+            .arg(&extract_dir)
+            .output()
+            .map_err(|e| format!("Failed launching ditto to extract ZIP: {e}"))?;
+        if !unzip_out.status.success() {
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            return Err(format!(
+                "Failed extracting update ZIP: {}",
+                String::from_utf8_lossy(&unzip_out.stderr).trim()
+            ));
+        }
+        let src_app = find_app_bundle_in_dir(&extract_dir, &target_name, &expected_exe_name);
+        let Some(src_app) = src_app else {
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            return Err(format!(
+                "Extracted update ZIP does not contain a matching .app bundle with Contents/MacOS/{}.",
+                expected_exe_name.to_string_lossy()
+            ));
+        };
+        let ditto_out = std::process::Command::new("ditto")
+            .arg(&src_app)
+            .arg(&staged_app)
+            .output()
+            .map_err(|e| format!("Failed staging extracted app bundle: {e}"))?;
+        let _ = std::fs::remove_dir_all(&extract_dir);
+        if !ditto_out.status.success() {
+            return Err(format!(
+                "Failed staging updated app bundle: {}",
+                String::from_utf8_lossy(&ditto_out.stderr).trim()
+            ));
+        }
+    } else {
+        let mount_point = updates_dir.join(format!("mnt-{uid}"));
+        std::fs::create_dir_all(&mount_point)
+            .map_err(|e| format!("Failed creating DMG mount directory: {e}"))?;
+
+        let attach_out = std::process::Command::new("hdiutil")
+            .arg("attach")
+            .arg(dmg_path)
+            .args(["-nobrowse", "-readonly", "-mountpoint"])
+            .arg(&mount_point)
+            .output()
+            .map_err(|e| format!("Failed launching hdiutil: {e}"))?;
+        if !attach_out.status.success() {
+            let _ = std::fs::remove_dir(&mount_point);
+            return Err(format!(
+                "Failed mounting update DMG: {}",
+                String::from_utf8_lossy(&attach_out.stderr).trim()
+            ));
+        }
+        let _mount_guard = DmgMountGuard {
+            mount_point: mount_point.clone(),
+        };
+
+        let Some(src_app) = find_app_bundle_in_dir(&mount_point, &target_name, &expected_exe_name) else {
+            return Err(format!(
+                "Mounted DMG does not contain a matching .app bundle with Contents/MacOS/{}.",
+                expected_exe_name.to_string_lossy()
+            ));
+        };
+
+        let ditto_out = std::process::Command::new("ditto")
+            .arg(&src_app)
+            .arg(&staged_app)
+            .output()
+            .map_err(|e| format!("Failed running ditto: {e}"))?;
+        if !ditto_out.status.success() {
+            return Err(format!(
+                "Failed extracting updated app bundle: {}",
+                String::from_utf8_lossy(&ditto_out.stderr).trim()
+            ));
+        }
+        drop(_mount_guard);
+    }
+
+    if !staged_app.join("Contents/MacOS").join(&expected_exe_name).is_file() {
         return Err(format!(
-            "Failed extracting updated app bundle: {}",
-            String::from_utf8_lossy(&ditto_out.stderr).trim()
+            "Updated app bundle failed validation: missing Contents/MacOS/{}.",
+            expected_exe_name.to_string_lossy()
         ));
     }
 
@@ -683,8 +780,6 @@ where
         .args(["-cr"])
         .arg(&staged_app)
         .output();
-
-    drop(_mount_guard);
 
     on_progress(UpdateDownloadProgress {
         downloaded_bytes: downloaded,
@@ -874,8 +969,8 @@ fn is_packaged_windows_exe(exe_path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_portable_staged_root(staged_dir: &Path) -> Result<PathBuf, String> {
-    if staged_dir.join("media-shack.exe").is_file() {
+fn resolve_portable_staged_root(staged_dir: &Path, expected_exe_name: &str) -> Result<PathBuf, String> {
+    if staged_dir.join(expected_exe_name).is_file() {
         return Ok(staged_dir.to_path_buf());
     }
     let child_dirs: Vec<PathBuf> = std::fs::read_dir(staged_dir)
@@ -884,10 +979,12 @@ fn resolve_portable_staged_root(staged_dir: &Path) -> Result<PathBuf, String> {
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    if child_dirs.len() == 1 && child_dirs[0].join("media-shack.exe").is_file() {
+    if child_dirs.len() == 1 && child_dirs[0].join(expected_exe_name).is_file() {
         return Ok(child_dirs[0].clone());
     }
-    Err("Downloaded portable archive does not contain media-shack.exe.".to_string())
+    Err(format!(
+        "Downloaded portable archive does not contain {expected_exe_name}."
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -1040,7 +1137,12 @@ where
         ));
     }
 
-    let staged_root = match resolve_portable_staged_root(&staged_dir) {
+    let expected_exe_name = cur_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("media-shack.exe");
+    let staged_root = match resolve_portable_staged_root(&staged_dir, expected_exe_name) {
         Ok(root) => root,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staged_dir);
@@ -1270,16 +1372,23 @@ mod tests {
 
         let flat = tempfile::TempDir::new().unwrap();
         std::fs::write(flat.path().join("media-shack.exe"), b"").unwrap();
-        assert_eq!(resolve_portable_staged_root(flat.path()).unwrap(), flat.path());
+        assert_eq!(resolve_portable_staged_root(flat.path(), "media-shack.exe").unwrap(), flat.path());
 
         let nested = tempfile::TempDir::new().unwrap();
         let inner = nested.path().join("Media-Shack_0.3.10_x64-portable");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("media-shack.exe"), b"").unwrap();
-        assert_eq!(resolve_portable_staged_root(nested.path()).unwrap(), inner);
+        assert_eq!(resolve_portable_staged_root(nested.path(), "media-shack.exe").unwrap(), inner);
+
+        let gpui_nested = tempfile::TempDir::new().unwrap();
+        let gpui_inner = gpui_nested.path().join("Media-Shack-GPUI_0.3.10_windows-x64");
+        std::fs::create_dir_all(&gpui_inner).unwrap();
+        std::fs::write(gpui_inner.join("media-shack-gpui.exe"), b"").unwrap();
+        assert_eq!(resolve_portable_staged_root(gpui_nested.path(), "media-shack-gpui.exe").unwrap(), gpui_inner);
+        assert!(resolve_portable_staged_root(gpui_nested.path(), "media-shack.exe").is_err());
 
         let empty = tempfile::TempDir::new().unwrap();
-        assert!(resolve_portable_staged_root(empty.path()).is_err());
+        assert!(resolve_portable_staged_root(empty.path(), "media-shack.exe").is_err());
     }
 
     #[test]

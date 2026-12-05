@@ -810,7 +810,8 @@ impl MediaShackApp {
             ("Idle".to_string(), StatusTone::Idle)
         };
 
-        let tab_items: Vec<(OrganizeSideTab, &str, IconName, Option<(String, StatusTone)>)> = vec![
+        type SideTabItem<'a> = (OrganizeSideTab, &'a str, IconName, Option<(String, StatusTone)>);
+        let tab_items: Vec<SideTabItem<'_>> = vec![
             (
                 OrganizeSideTab::Largest,
                 "Largest",
@@ -843,7 +844,7 @@ impl MediaShackApp {
             ),
         ];
 
-        let mut tool_items: Vec<(OrganizeSideTab, &str, IconName, Option<(String, StatusTone)>)> =
+        let mut tool_items: Vec<SideTabItem<'_>> =
             vec![
                 (OrganizeSideTab::Library, "Library", IconName::Database, None),
                 (

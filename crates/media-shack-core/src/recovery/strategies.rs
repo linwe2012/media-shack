@@ -399,19 +399,82 @@ pub fn run_recovery_pipeline(
 
     let best = candidates.iter().find(|c| c.succeeded).cloned();
 
+    let is_binary_scan_candidate = best
+        .as_ref()
+        .map(|b| {
+            b.strategy_name.starts_with("Strategy D")
+                || b.strategy_name.starts_with("Strategy E")
+                || b.strategy_name.starts_with("Strategy F")
+                || b.strategy_name.starts_with("Strategy G")
+        })
+        .unwrap_or(false);
+    let is_multi_segment_candidate = best
+        .as_ref()
+        .map(|b| b.strategy_name.starts_with("Strategy F") || b.segment_paths.len() > 1)
+        .unwrap_or(false);
+    let used_reference = best
+        .as_ref()
+        .map(|b| {
+            is_binary_scan_candidate
+                || b.strategy_name.starts_with("Strategy B")
+                || b.strategy_name.starts_with("Strategy C")
+        })
+        .unwrap_or(false);
+
+    let selected_gaps = if is_binary_scan_candidate {
+        gaps
+    } else {
+        Vec::new()
+    };
+    let mut selected_segments = if is_multi_segment_candidate {
+        segments
+    } else {
+        Vec::new()
+    };
+    let selected_timing_note = if is_binary_scan_candidate {
+        timing_note
+    } else {
+        None
+    };
+    let selected_has_b_frames = is_binary_scan_candidate && has_b_frames;
+
     let mut selected_output = None;
     let mut selected_strategy = None;
     let mut contact_sheet_path = None;
 
     if let Some(ref b) = best {
+        super::validate_recovery_output_path(&opts.input_path, &opts.output_path)?;
         if let Some(parent) = opts.output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create output directory {}: {e}", parent.display()))?;
             }
         }
-        std::fs::copy(&b.output_path, &opts.output_path)
-            .map_err(|e| format!("Failed to copy recovered output to {}: {e}", opts.output_path.display()))?;
+        let parent_dir = opts.output_path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_publish = parent_dir.join(format!(".ms-rec-{}.tmp", uuid::Uuid::new_v4().simple()));
+        std::fs::copy(&b.output_path, &tmp_publish).map_err(|e| {
+            format!(
+                "Failed staging recovered output beside {}: {e}",
+                opts.output_path.display()
+            )
+        })?;
+        match crate::platform::publish_staged_file(&tmp_publish, &opts.output_path, true) {
+            crate::platform::PublishOutcome::Published => {}
+            crate::platform::PublishOutcome::DestinationExists => {
+                let _ = std::fs::remove_file(&tmp_publish);
+                return Err(format!(
+                    "Refusing to overwrite existing file at '{}'. Choose a fresh output path.",
+                    opts.output_path.display()
+                ));
+            }
+            crate::platform::PublishOutcome::Error(e) => {
+                let _ = std::fs::remove_file(&tmp_publish);
+                return Err(format!(
+                    "Failed publishing recovered output to {}: {e}",
+                    opts.output_path.display()
+                ));
+            }
+        }
 
         // Also copy extra Strategy F segment clips beside output if multi-segment
         if b.segment_paths.len() > 1 {
@@ -423,8 +486,11 @@ pub fn run_recovery_pipeline(
             let parent = opts.output_path.parent().unwrap_or_else(|| Path::new("."));
             for (idx, sp) in b.segment_paths.iter().enumerate() {
                 let dst_seg = parent.join(format!("{stem}_part{:03}.mp4", idx + 1));
-                if std::fs::copy(sp, &dst_seg).is_ok() {
-                    if let Some(seg_info) = segments.get_mut(idx) {
+                if !dst_seg.exists()
+                    && !crate::platform::paths_refer_to_same_file(&opts.input_path, &dst_seg)
+                    && std::fs::copy(sp, &dst_seg).is_ok()
+                {
+                    if let Some(seg_info) = selected_segments.get_mut(idx) {
                         seg_info.output_path = Some(dst_seg.to_string_lossy().to_string());
                     }
                 }
@@ -433,12 +499,14 @@ pub fn run_recovery_pipeline(
 
         if opts.generate_contact_sheet {
             let sheet = opts.output_path.with_extension("contact_sheet.jpg");
-            contact_sheet_path = generate_contact_sheet(
-                ffmpeg_path,
-                &opts.output_path,
-                &sheet,
-                b.recovered_duration_secs,
-            );
+            if !crate::platform::paths_refer_to_same_file(&opts.input_path, &sheet) {
+                contact_sheet_path = generate_contact_sheet(
+                    ffmpeg_path,
+                    &opts.output_path,
+                    &sheet,
+                    b.recovered_duration_secs,
+                );
+            }
         }
 
         selected_output = Some(opts.output_path.to_string_lossy().to_string());
@@ -469,26 +537,28 @@ pub fn run_recovery_pipeline(
         irrecoverable.push("No playable video stream could be verified from physical input bytes".into());
     }
 
-    if let Some(r) = best_ref {
-        inferred_metadata.push(format!(
-            "Parameter sets & codec geometry inferred from reference `{}` (compatibility {:.0}/100)",
-            Path::new(&r.file_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&r.file_path),
-            r.compatibility_score
-        ));
+    if used_reference {
+        if let Some(r) = best_ref {
+            inferred_metadata.push(format!(
+                "Parameter sets & codec geometry inferred from reference `{}` (compatibility {:.0}/100)",
+                Path::new(&r.file_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&r.file_path),
+                r.compatibility_score
+            ));
+        }
     }
-    if let Some(tn) = timing_note {
+    if let Some(tn) = selected_timing_note {
         inferred_metadata.push(tn);
     }
-    if !gaps.is_empty() {
+    if !selected_gaps.is_empty() {
         irrecoverable.push(format!(
             "{} damaged/unidentified byte region(s) skipped cleanly without fabricating missing frames",
-            gaps.len()
+            selected_gaps.len()
         ));
     }
-    if has_b_frames {
+    if selected_has_b_frames {
         inferred_metadata.push("Source uses B-frames; timestamps rebuilt sequentially with estimated frame cadence".into());
     }
 
@@ -511,12 +581,14 @@ pub fn run_recovery_pipeline(
         ));
     }
 
-    let overall_status = if best.is_none() {
-        "unrecoverable".to_string()
-    } else if !gaps.is_empty() || segments.len() > 1 {
-        "partial".to_string()
+    let overall_status = if let Some(ref b) = best {
+        if !selected_gaps.is_empty() || selected_segments.len() > 1 || b.decode_error_count > 0 {
+            "partial".to_string()
+        } else {
+            "recovered".to_string()
+        }
     } else {
-        "recovered".to_string()
+        "unrecoverable".to_string()
     };
 
     let honest_summary = match &best {
@@ -534,8 +606,8 @@ pub fn run_recovery_pipeline(
         selected_strategy,
         selected_output,
         candidates,
-        segments,
-        gaps,
+        segments: selected_segments,
+        gaps: selected_gaps,
         provenance: ProvenanceSummary {
             recovered_data,
             inferred_metadata,

@@ -36,7 +36,7 @@ pub fn is_file_protected(
     let legacy_paths: Vec<String> = db.get_workspace_json_strict("ws_protected_sources")?;
     let dec_map: HashMap<String, String> = db.get_workspace_json_strict("ws_job_decisions")?;
 
-    let path_str = path.map(|p| crate::catalog::normalize_display_path(p));
+    let path_str = path.map(crate::catalog::normalize_display_path);
     let raw_path_str = path.map(|p| p.to_string_lossy().to_string());
 
     if let Some(f) = fp {

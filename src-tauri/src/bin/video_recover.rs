@@ -1,6 +1,7 @@
 use media_shack_lib::recovery::{
-    diagnose_file, format_diagnosis_human, format_recovery_human, recover_file, ProgressCallback,
-    RecoveryOptions, RecoveryProgress,
+    diagnose_file, format_diagnosis_human, format_recovery_human, recover_file,
+    reserve_collision_safe_recovery_output, validate_recovery_output_path,
+    validate_report_destination, ProgressCallback, RecoveryOptions, RecoveryProgress,
 };
 use media_shack_lib::tools::find_tool_pair;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,9 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
     }
 
     let input_path = input.ok_or("Missing input file path")?;
+    if let Some(ref rp) = report_path {
+        validate_report_destination(&input_path, rp)?;
+    }
     let report = diagnose_file(&input_path, Some(&cli_progress_cb()))?;
     eprintln!();
 
@@ -94,6 +98,7 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
         format_diagnosis_human(&report)
     };
     if let Some(rp) = report_path {
+        validate_report_destination(&input_path, &rp)?;
         std::fs::write(&rp, &rendered).map_err(|e| format!("Failed writing report {}: {e}", rp.display()))?;
     }
     println!("{rendered}");
@@ -164,13 +169,17 @@ fn cmd_recover(args: &[String]) -> Result<(), String> {
     }
 
     let input_path = input.ok_or("Missing damaged input file path")?;
+    if let Some(ref rp) = report_path {
+        validate_report_destination(&input_path, rp)?;
+    }
     collect_refs_from_dirs(&ref_dirs, &mut refs, &input_path);
 
     let output_path = output.unwrap_or_else(|| default_output_for(&input_path, None));
+    validate_recovery_output_path(&input_path, &output_path)?;
     let (ffmpeg, ffprobe) = find_tool_pair(None, None, None)?;
 
     let opts = RecoveryOptions {
-        input_path,
+        input_path: input_path.clone(),
         reference_paths: refs,
         output_path,
         video_only,
@@ -188,6 +197,7 @@ fn cmd_recover(args: &[String]) -> Result<(), String> {
         format_recovery_human(&report)
     };
     if let Some(rp) = report_path {
+        validate_report_destination(&input_path, &rp)?;
         std::fs::write(&rp, &rendered).map_err(|e| format!("Failed writing report {}: {e}", rp.display()))?;
     }
     println!("{rendered}");
@@ -258,7 +268,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
 
     let (ffmpeg, ffprobe) = find_tool_pair(None, None, None)?;
     let mut reports = Vec::new();
-
+    let mut input_paths: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(&in_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
@@ -270,9 +280,13 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
-            continue;
+        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+            input_paths.push(path);
         }
+    }
+    input_paths.sort();
+
+    for path in input_paths {
         let mut item_refs = refs.clone();
         collect_refs_from_dirs(&ref_dirs, &mut item_refs, &path);
         let out_file = default_output_for(&path, Some(&out_dir));
@@ -301,6 +315,9 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
             println!("{}", format_recovery_human(r));
         }
     }
+    if reports.is_empty() || reports.iter().any(|r| r.overall_status == "unrecoverable") {
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -325,12 +342,7 @@ fn collect_refs_from_dirs(dirs: &[PathBuf], refs: &mut Vec<PathBuf>, exclude: &P
 }
 
 fn default_output_for(input: &Path, out_dir: Option<&Path>) -> PathBuf {
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("recovered");
-    let parent = out_dir.unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")));
-    parent.join(format!("{stem}_recovered.mp4"))
+    reserve_collision_safe_recovery_output(input, out_dir)
 }
 
 fn cli_progress_cb() -> ProgressCallback {

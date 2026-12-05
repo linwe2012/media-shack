@@ -256,45 +256,30 @@ pub struct NamedPreset {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessPriority {
+    #[default]
     Background,
     BelowNormal,
     Normal,
 }
 
-impl Default for ProcessPriority {
-    fn default() -> Self {
-        ProcessPriority::Background
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorPolicy {
+    #[default]
     Continue,
     PauseOnFirst,
 }
 
-impl Default for ErrorPolicy {
-    fn default() -> Self {
-        ErrorPolicy::Continue
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupPolicy {
+    #[default]
     KeepOriginals,
     ReviewAfterCompletion,
     TrashAfterEachFile,
-}
-
-impl Default for CleanupPolicy {
-    fn default() -> Self {
-        CleanupPolicy::KeepOriginals
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -313,6 +298,7 @@ impl OutputMode {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "replace_original" => OutputMode::ReplaceOriginal,
@@ -337,6 +323,7 @@ impl ReplaceBehavior {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "keep_for_comparison" => ReplaceBehavior::KeepForComparison,
@@ -431,21 +418,16 @@ pub struct Profile {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TabType {
     Explore,
     #[serde(alias = "transcode")]
+    #[default]
     Encode,
     #[serde(alias = "dedupe")]
     Organize,
     Repair,
-}
-
-impl Default for TabType {
-    fn default() -> Self {
-        TabType::Encode
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,6 +496,7 @@ impl JobStatus {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "listed" => JobStatus::Listed,
@@ -554,9 +537,10 @@ impl JobStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupOutcome {
+    #[default]
     None,
     Pending,
     Kept,
@@ -565,12 +549,6 @@ pub enum CleanupOutcome {
     Declined,
     Uncertain,
     Failed,
-}
-
-impl Default for CleanupOutcome {
-    fn default() -> Self {
-        CleanupOutcome::None
-    }
 }
 
 impl CleanupOutcome {
@@ -587,6 +565,7 @@ impl CleanupOutcome {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "pending" => CleanupOutcome::Pending,
@@ -613,7 +592,7 @@ pub struct SourceFingerprint {
     pub full_blake3: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DispositionInfo {
     pub default: i32,
     pub dub: i32,
@@ -625,23 +604,6 @@ pub struct DispositionInfo {
     pub hearing_impaired: i32,
     pub visual_impaired: i32,
     pub attached_pic: i32,
-}
-
-impl Default for DispositionInfo {
-    fn default() -> Self {
-        Self {
-            default: 0,
-            dub: 0,
-            original: 0,
-            comment: 0,
-            lyrics: 0,
-            karaoke: 0,
-            forced: 0,
-            hearing_impaired: 0,
-            visual_impaired: 0,
-            attached_pic: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

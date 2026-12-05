@@ -907,7 +907,7 @@ impl MediaShackApp {
                                                         .when(checked, |c| c.child(lucide_icon(IconName::Check, 10.0, Palette::accent_fg()))),
                                                 )
                                                 .child(div().text_xs().text_color(Palette::text()).truncate().child(e.filename))
-                                                .child(div().text_xs().text_color(Palette::muted()).child(e.video_codec.unwrap_or_else(|| e.media_type))),
+                                                .child(div().text_xs().text_color(Palette::muted()).child(e.video_codec.unwrap_or(e.media_type))),
                                         )
                                         .child(div().text_xs().text_color(Palette::muted()).child(format_bytes_pub(e.size_bytes)))
                                 }).collect::<Vec<_>>())

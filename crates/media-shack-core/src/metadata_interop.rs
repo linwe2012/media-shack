@@ -10,19 +10,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
+    #[default]
     Manual,
     PreferDb,
     PreferExternal,
     Merge,
-}
-
-impl Default for ConflictPolicy {
-    fn default() -> Self {
-        Self::Manual
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,8 +659,8 @@ pub fn import_sidecar_for_file(
         }
         ConflictPolicy::PreferExternal => {
             let all_db_tag_ids: Vec<String> = entry.tags.iter().map(|t| t.id.clone()).collect();
-            crate::organize::remove_tags_bulk(db, &[entry.asset_id.clone()], &all_db_tag_ids, false)?;
-            assign_tags_bulk(db, &[entry.asset_id.clone()], &sc.tags, "imported", 1.0)?;
+            crate::organize::remove_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &all_db_tag_ids, false)?;
+            assign_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &sc.tags, "imported", 1.0)?;
             crate::catalog::update_asset_metadata_fields(
                 db,
                 &entry.asset_id,
@@ -676,7 +671,7 @@ pub fn import_sidecar_for_file(
             )?;
         }
         ConflictPolicy::Merge | ConflictPolicy::Manual => {
-            assign_tags_bulk(db, &[entry.asset_id.clone()], &sc.tags, "imported", 1.0)?;
+            assign_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &sc.tags, "imported", 1.0)?;
             crate::catalog::update_asset_metadata_fields(
                 db,
                 &entry.asset_id,
@@ -796,7 +791,7 @@ pub fn sync_os_tags_for_file(
                 external_tags: ext_tags,
             });
         }
-        assign_tags_bulk(db, &[entry.asset_id.clone()], &ext_tags, "imported", 1.0)?;
+        assign_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &ext_tags, "imported", 1.0)?;
         return Ok(MetadataSyncReport {
             file_key: file_key.to_string(),
             target: target.to_string(),

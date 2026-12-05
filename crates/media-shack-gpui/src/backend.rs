@@ -459,6 +459,7 @@ impl Backend {
         Ok(q)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_queue_recipe(
         &self,
         queue_id: &str,
@@ -817,7 +818,7 @@ impl Backend {
         let total = count.clamp(100, 250_000);
         let queues = self.scheduler.db.list_queues()?;
         let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
-        let label = if total >= 1_000 && total % 1_000 == 0 {
+        let label = if total >= 1_000 && total.is_multiple_of(1_000) {
             format!("{}k", total / 1_000)
         } else {
             total.to_string()
@@ -919,6 +920,7 @@ impl Backend {
     ///   file's `(size_bytes, mtime_ns)` against existing DB rows so unchanged files incur 0 `ffprobe` calls.
     /// - On `mock://` tabs: validates all cached rows and appends 3 synthetic newly-arrived delta clips
     ///   without touching any real user folders.
+    ///
     /// Imports real local video files or recursively scans real local folders (read-only)
     /// into the isolated dev SQLite database, probing metadata in parallel with `ffprobe`
     /// and populating `dir_scan_cache` so subsequent delta rescans work immediately.
@@ -1060,7 +1062,7 @@ impl Backend {
                             let key = p.to_string_lossy().to_ascii_lowercase();
                             if existing_paths.insert(key) {
                                 candidates.push((p, Some(root.clone()), meta.len()));
-                                if candidates.len() % 16 == 0 {
+                                if candidates.len().is_multiple_of(16) {
                                     if let Some(ref prog) = progress {
                                         if let Ok(mut pr) = prog.lock() {
                                             pr.files_found = candidates.len();
@@ -1536,12 +1538,12 @@ impl Backend {
                     .collect()
             };
             let probed_files = probed_counter.load(std::sync::atomic::Ordering::Relaxed);
-            let mut next_pos = self.scheduler.db.next_job_position(queue_id)?;
+            let start_pos = self.scheduler.db.next_job_position(queue_id)?;
             let now = Utc::now().timestamp();
             let batch_id = Uuid::new_v4().to_string();
             let mut new_jobs = Vec::with_capacity(probed_entries.len());
 
-            for (path, size_bytes, probe, plan) in probed_entries {
+            for (next_pos, (path, size_bytes, probe, plan)) in (start_pos..).zip(probed_entries) {
                 let rel = path
                     .strip_prefix(&root_dir)
                     .unwrap_or(path)
@@ -1623,7 +1625,6 @@ impl Backend {
                     updated_at: now,
                     completed_at: None,
                 });
-                next_pos += 1;
             }
             if !new_jobs.is_empty() {
                 self.scheduler.db.upsert_jobs_batch(&new_jobs)?;

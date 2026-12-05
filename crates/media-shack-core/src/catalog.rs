@@ -340,7 +340,7 @@ pub fn detect_storage_kind(path: &Path) -> String {
         if s.starts_with("/Volumes/") {
             return "removable".to_string();
         }
-        return "ssd".to_string();
+        "ssd".to_string()
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -353,11 +353,11 @@ fn is_hidden_entry(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if name.starts_with('.') {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
+        if name.starts_with('.') {
+            return true;
+        }
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
         const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
@@ -367,8 +367,12 @@ fn is_hidden_entry(path: &Path) -> bool {
                 return true;
             }
         }
+        false
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        name.starts_with('.')
+    }
 }
 
 fn matches_exclusions(path: &Path, exclusions: &[String]) -> bool {
@@ -1116,6 +1120,7 @@ fn wait_while_paused(pause_flag: Option<&Arc<AtomicBool>>, cancel_flag: &Arc<Ato
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_catalog_dir(
     dir: &Path,
     recursive: bool,
@@ -1217,7 +1222,8 @@ fn upsert_scanned_file(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
     // 1. Check if this exact path is already known
-    let existing_by_path: Option<(String, String, String, String, i64, i64, String, i32)> = tx
+    type ExistingPathRow = (String, String, String, String, i64, i64, String, i32);
+    let existing_by_path: Option<ExistingPathRow> = tx
         .query_row(
             "SELECT fl.location_id, mf.file_key, mf.asset_id, mf.os_file_id, mf.size_bytes, mf.mtime_ns, mf.head_hash, mf.analysis_level
              FROM file_locations fl

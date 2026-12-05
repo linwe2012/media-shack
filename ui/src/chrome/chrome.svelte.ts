@@ -112,17 +112,50 @@ export interface LineageSourceItem {
   remove: () => void;
 }
 
-interface LineageView {
+export interface LineageView {
   queueId: string;
   forwardedFrom: string | null;
   source: string;
+  firstPath: string;
+  totalBytesLabel: string;
   summary: string;
   rescanning: boolean;
   rescanPercent: number | null;
   rescan: () => void;
+  addFolder: () => void;
+  addFiles: () => void;
   sources: LineageSourceItem[];
   expanded: boolean;
   toggleExpanded: () => void;
+}
+
+export interface EncodeStripView {
+  videosCount: number;
+  queueCount: number;
+  doneCount: number;
+  activeCount: number;
+  subView: "list" | "queue" | "stats";
+  isRunning: boolean;
+  pauseScheduled: boolean;
+  hasPausedWaiting: boolean;
+  curPct: number;
+  curTitle: string;
+  curStat: string;
+  curTone: string;
+  totPct: number;
+  totOkPct: number;
+  totActivePct: number;
+  totErrPct: number;
+  totWarnPct: number;
+  totStat: string;
+  savedLabel: string;
+  reviewCount: number;
+  selectVideos: () => void;
+  selectQueue: () => void;
+  pauseAfter: () => void;
+  stopAll: () => void;
+  resumeQueue: () => void;
+  openReview: () => void;
 }
 
 interface ProbeProgressView {
@@ -148,6 +181,7 @@ interface ChromeState {
   explore: ExploreView | null;
   forwardReady: ForwardReadyView | null;
   lineage: LineageView | null;
+  encodeStrip: EncodeStripView | null;
   probeProgress: ProbeProgressView | null;
   footerTasks: FooterTaskItem[];
   importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
@@ -183,6 +217,7 @@ export const chromeState: ChromeState = $state({
   actions: defaultActions(),
   emptyWorkspace: null,
   lineage: null,
+  encodeStrip: null,
   probeProgress: null,
   footerTasks: [],
   importScan: null,

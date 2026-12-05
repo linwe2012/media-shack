@@ -7,14 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub type LiveJpegSlot = Arc<Mutex<Option<(u64, f64, Vec<u8>)>>>;
+
 /// Manages both the 15-second pre-encode sample comparison and the on-demand live mid-encode preview worker.
 #[derive(Clone)]
 pub struct PreviewManager {
     pub preview_dir: PathBuf,
     pub sample_state: Arc<Mutex<Option<SamplePreviewState>>>,
     pub live_info: Arc<Mutex<Option<LivePreviewInfo>>>,
-    pub latest_live_jpeg: Arc<Mutex<Option<(u64, f64, Vec<u8>)>>>,
-    pub latest_live_orig_jpeg: Arc<Mutex<Option<(u64, f64, Vec<u8>)>>>,
+    pub latest_live_jpeg: LiveJpegSlot,
+    pub latest_live_orig_jpeg: LiveJpegSlot,
     pub live_stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub live_session_id: Arc<AtomicU64>,
     pub live_request_seq: Arc<AtomicU64>,
@@ -1087,7 +1089,7 @@ fn decode_frame_from_stream_bytes(
 
 pub fn jpeg_data_url(bytes: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity("data:image/jpeg;base64,".len() + ((bytes.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity("data:image/jpeg;base64,".len() + bytes.len().div_ceil(3) * 4);
     out.push_str("data:image/jpeg;base64,");
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -1801,7 +1803,7 @@ mod poster_tests {
         let normal = poster_candidate_timestamps(Some(100.0));
         assert_eq!(normal.len(), 5);
         assert!((normal[0] - 15.0).abs() < 0.01);
-        assert!(normal.iter().all(|&t| t >= 5.0 && t <= 75.0));
+        assert!(normal.iter().all(|&t| (5.0..=75.0).contains(&t)));
 
         let unknown = poster_candidate_timestamps(None);
         assert_eq!(unknown, vec![3.0, 8.0, 15.0, 1.0, 0.0]);

@@ -419,7 +419,8 @@ pub fn detect_equivalent_encoded_media_with_progress(
         }
     }
 
-    let mut by_video: HashMap<String, Vec<(CatalogEntry, Option<String>, Option<String>)>> = HashMap::new();
+    type VideoGroupEntries = Vec<(CatalogEntry, Option<String>, Option<String>)>;
+    let mut by_video: HashMap<String, VideoGroupEntries> = HashMap::new();
     for (e, vh, ah, sh) in stream_sigs {
         by_video.entry(vh).or_default().push((e, ah, sh));
     }
@@ -489,29 +490,29 @@ pub fn compute_frame_phash_dhash(img: &image::DynamicImage) -> (u64, u64) {
         .resize_exact(32, 32, image::imageops::FilterType::Triangle)
         .to_luma8();
     let mut f = [[0.0f64; 32]; 32];
-    for y in 0..32 {
-        for x in 0..32 {
-            f[y][x] = g_p.get_pixel(x as u32, y as u32)[0] as f64;
+    for (y, row) in f.iter_mut().enumerate() {
+        for (x, cell) in row.iter_mut().enumerate() {
+            *cell = g_p.get_pixel(x as u32, y as u32)[0] as f64;
         }
     }
     // Separable 1D DCT along rows then columns (only first 8 frequencies needed!)
     let mut row_dct = [[0.0f64; 8]; 32];
     let pi = std::f64::consts::PI;
-    for y in 0..32 {
-        for u in 0..8 {
+    for (y, dct_row) in row_dct.iter_mut().enumerate() {
+        for (u, dct_cell) in dct_row.iter_mut().enumerate() {
             let mut sum = 0.0;
-            for x in 0..32 {
-                sum += f[y][x] * (((2 * x + 1) as f64 * u as f64 * pi) / 64.0).cos();
+            for (x, &pixel) in f[y].iter().enumerate() {
+                sum += pixel * (((2 * x + 1) as f64 * u as f64 * pi) / 64.0).cos();
             }
-            row_dct[y][u] = sum;
+            *dct_cell = sum;
         }
     }
     let mut coeffs = [0.0f64; 64];
     for v in 0..8 {
         for u in 0..8 {
             let mut sum = 0.0;
-            for y in 0..32 {
-                sum += row_dct[y][u] * (((2 * y + 1) as f64 * v as f64 * pi) / 64.0).cos();
+            for (y, dct_row) in row_dct.iter().enumerate() {
+                sum += dct_row[u] * (((2 * y + 1) as f64 * v as f64 * pi) / 64.0).cos();
             }
             coeffs[v * 8 + u] = sum;
         }
@@ -1143,6 +1144,7 @@ pub fn extract_or_load_similario_signature_with_settings(
 
 /// Shared `similario_core` 3D-DCT video similarity & sub-clip matcher for tab-level dedupe
 /// (used by both GPUI and Tauri frontends).
+#[allow(clippy::too_many_arguments)]
 pub fn find_similar_videos_with_similario<F>(
     db: &Database,
     ffmpeg_path: &Path,
@@ -1195,7 +1197,8 @@ where
     let total = video_paths.len();
     let done = AtomicUsize::new(0);
     let mut cached_sigs: Vec<similario_core::VideoSignature> = Vec::new();
-    let mut uncached: Vec<(usize, PathBuf, Option<(u64, i64, String)>)> = Vec::new();
+    type FileCacheMeta = (u64, i64, String);
+    let mut uncached: Vec<(usize, PathBuf, Option<FileCacheMeta>)> = Vec::new();
 
     for (idx, path) in video_paths.iter().enumerate() {
         if wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
@@ -1243,7 +1246,7 @@ where
         .build()
         .map_err(|e| e.to_string())?;
 
-    let computed: Vec<(similario_core::VideoSignature, Option<(u64, i64, String)>)> = pool.install(|| {
+    let computed: Vec<(similario_core::VideoSignature, Option<FileCacheMeta>)> = pool.install(|| {
         uncached
             .par_iter()
             .filter_map(|(_, path, meta)| {
@@ -1994,7 +1997,7 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
         }
     }
 
-    groups.sort_by(|a, b| b.estimated_savings_bytes.cmp(&a.estimated_savings_bytes));
+    groups.sort_by_key(|a| std::cmp::Reverse(a.estimated_savings_bytes));
     Ok(groups)
 }
 

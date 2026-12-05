@@ -1893,6 +1893,7 @@ struct TabMovePlanPayload {
     pub bound_items: Vec<(String, MoveByTagItem, String, String, u64, String)>, // (job_id, item, vol, fid, size, head_hash)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn preview_tab_move_by_tag(
     db: &Database,
     queue_id: &str,

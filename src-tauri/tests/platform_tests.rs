@@ -83,7 +83,7 @@ fn test_catalog_identity_renames_hardlinks_offline_and_backup() {
     // Assign manual tag
     assign_tags_bulk(
         &db,
-        &[orig_asset_id.clone()],
+        std::slice::from_ref(&orig_asset_id),
         &["creator:Tester".to_string(), "project:Vacation".to_string()],
         "manual",
         1.0,
@@ -349,8 +349,8 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     let page = query_catalog(&db, &CatalogFilter::default()).unwrap();
     let a1 = &page.items[0].asset_id;
     let a2 = &page.items[1].asset_id;
-    assign_tags_bulk(&db, &[a1.clone()], &["tag_from_copy".to_string()], "manual", 1.0).unwrap();
-    let merged = merge_tags_from_copies(&db, &[a1.clone()], a2).unwrap();
+    assign_tags_bulk(&db, std::slice::from_ref(a1), &["tag_from_copy".to_string()], "manual", 1.0).unwrap();
+    let merged = merge_tags_from_copies(&db, std::slice::from_ref(a1), a2).unwrap();
     assert!(merged >= 1);
 }
 
@@ -375,7 +375,7 @@ fn test_metadata_interop_sidecars_exiftool_and_os_tags() {
     scan_library_root(&db, &root.id, Some(&fp), Some(1), &cancel, None).unwrap();
     let entry = query_catalog(&db, &CatalogFilter::default()).unwrap().items.remove(0);
 
-    assign_tags_bulk(&db, &[entry.asset_id.clone()], &["location:Colorado".to_string(), "activity:Skiing".to_string()], "manual", 1.0).unwrap();
+    assign_tags_bulk(&db, std::slice::from_ref(&entry.asset_id), &["location:Colorado".to_string(), "activity:Skiing".to_string()], "manual", 1.0).unwrap();
 
     // Sidecar JSON + XMP export & conflict detection
     let exported = export_sidecars_for_file(&db, &entry.file_key, true, true).unwrap();
@@ -521,7 +521,7 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     // 4. Opt-in Face Grouping + Biometric Purge
     assert!(!is_face_grouping_enabled(&db).unwrap());
     set_face_grouping_enabled(&db, true).unwrap();
-    let _ = run_face_grouping_for_files(&db, &ff, &[ocean_entry.file_key.clone()]).unwrap();
+    let _ = run_face_grouping_for_files(&db, &ff, std::slice::from_ref(&ocean_entry.file_key)).unwrap();
     let _fgrps = list_face_groups(&db).unwrap();
     if let Some(g) = _fgrps.first() {
         label_face_group(&db, &g.id, "Person A").unwrap();

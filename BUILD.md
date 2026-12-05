@@ -2,15 +2,15 @@
 
 Media Shack is built with **Tauri 2**, **Rust**, and a **Svelte 5 + TypeScript** frontend (`ui/src/`) built with Vite. Node.js and npm are required for frontend builds.
 
-## Pinned Toolchain
+## Toolchain
 
 - **Node.js:** 22 or later (npm lockfile in `package-lock.json`)
 - **Frontend:** Svelte 5, TypeScript, Vite
 - `npm run check` checks the full frontend, then checks components and shared modules with implicit `any` and unchecked null access disabled. The two existing controllers still use relaxed checks for those cases.
 
-- **Rust:** `1.93.0` (pinned in [rust-toolchain.toml](rust-toolchain.toml))
+- Local Rust builds use the stable channel selected in [rust-toolchain.toml](rust-toolchain.toml). See the [release workflow](.github/workflows/build.yml) for its CI toolchain.
 - **Tauri CLI:** `cargo-tauri 2.12.6`
-- **Dependencies:** pinned in `src-tauri/Cargo.lock`
+- Cargo dependencies are locked in the [workspace lockfile](Cargo.lock).
 
 ## Application Icon
 
@@ -24,7 +24,7 @@ The source artwork variants are in `src-tauri/icons/source/`. To regenerate afte
    ```sh
    xcode-select --install
    ```
-2. Install Rust via `rustup` (automatically selects `1.93.0` from `rust-toolchain.toml`):
+2. Install Rust via `rustup`:
    ```sh
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
@@ -48,7 +48,7 @@ The source artwork variants are in `src-tauri/icons/source/`. To regenerate afte
 ## Windows 11 x64 Clean-Machine Build Recipe
 
 1. Install **Microsoft C++ Build Tools** (Desktop development with C++ workload) and ensure **Microsoft Edge WebView2 Runtime** is installed (preinstalled on Windows 11).
-2. Install Rust via `rustup-init.exe` (uses `1.93.0` from `rust-toolchain.toml`).
+2. Install Rust via `rustup-init.exe`. Open a shell in the workspace to use its configured toolchain.
 3. Install the pinned Cargo Tauri CLI:
    ```powershell
    cargo install tauri-cli --version 2.12.6 --locked
@@ -60,7 +60,7 @@ The source artwork variants are in `src-tauri/icons/source/`. To regenerate afte
    cargo tauri dev
    cargo tauri build
    ```
-   This builds the native binary and NSIS installer (`src-tauri/target/release/bundle/nsis/`). For public Windows releases, Authenticode-sign both the app executable and NSIS installer.
+   The NSIS installer is under `release/bundle/nsis/` in the Cargo target directory for the build. For public Windows releases, Authenticode-sign both the app executable and NSIS installer.
 
 ## Running Automated Tests
 
@@ -69,6 +69,6 @@ cd src-tauri
 cargo test
 ```
 
-## Measured Build & Runtime Metrics
+## Desktop verification
 
-- Measured metrics and platform verification status are tracked in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+The [agent implementation and acceptance plan](TEST_PLAN.md) covers testing both desktop editions and recording packaged-build results.

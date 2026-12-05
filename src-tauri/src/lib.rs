@@ -154,7 +154,7 @@ pub fn run() {
             let instance_lock = acquire_instance_lock(&app_data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
             let database = Database::open(&app_data_dir)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
             let _ = crate::organize::seed_builtin_collections(&database);
             let task_manager = Arc::new(TaskManager::new(database.clone()));
             let _ = task_manager.reconcile_interrupted_tasks_on_launch();

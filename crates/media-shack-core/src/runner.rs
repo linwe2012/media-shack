@@ -145,6 +145,12 @@ impl PreviewPacketBuffer {
     }
 }
 
+impl Default for PreviewPacketBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct RunEncodeParams<'a> {
     pub ffmpeg_path: &'a Path,
     pub job: &'a JobRecord,
@@ -163,9 +169,11 @@ pub fn run_ffmpeg_attempt(params: RunEncodeParams<'_>) -> EncodeRunOutcome {
     run_ffmpeg_attempt_with_pid(params, None)
 }
 
+pub type ActiveEncodePidsMap = Arc<Mutex<std::collections::HashMap<String, (String, u32)>>>;
+
 pub fn run_ffmpeg_attempt_with_pid(
     params: RunEncodeParams<'_>,
-    active_encode_pids: Option<&Arc<Mutex<std::collections::HashMap<String, (String, u32)>>>>,
+    active_encode_pids: Option<&ActiveEncodePidsMap>,
 ) -> EncodeRunOutcome {
     if let Err(e) = std::fs::create_dir_all(params.staging_dir) {
         return EncodeRunOutcome::Failed {
@@ -580,16 +588,12 @@ fn is_encoder_info_noise(trimmed: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if trimmed.starts_with("x265 [info]:")
+    trimmed.starts_with("x265 [info]:")
         || trimmed.starts_with("Svt[info]:")
         || trimmed.starts_with("SVT [info]:")
         || (lower.starts_with("encoded ") && lower.contains(" frames in "))
         || ((lower.starts_with("[libx265") || lower.starts_with("[libsvtav1")) && lower.contains("[info]"))
         || (trimmed.starts_with("frame=") && lower.contains("fps="))
-    {
-        return true;
-    }
-    false
 }
 
 pub fn summarize_ffmpeg_error(diagnostics: &str, exit_code: Option<i32>) -> String {

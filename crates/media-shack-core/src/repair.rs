@@ -497,7 +497,7 @@ fn recover_mdat_with_reference(
     let mut nal_count = 0usize;
     while pos + 5 <= payload.len() {
         let len = u32::from_be_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]]) as usize;
-        if len >= 2 && len <= 2 * 1024 * 1024 && pos + 4 + len <= payload.len() {
+        if (2..=2 * 1024 * 1024).contains(&len) && pos + 4 + len <= payload.len() {
             let nal_header = payload[pos + 4];
             let valid_nal = if codec == "h264" {
                 let forbidden = (nal_header & 0x80) == 0;
@@ -580,7 +580,7 @@ fn extract_param_set_nals(annexb_path: &Path, codec: &str) -> Vec<u8> {
         let hdr = bytes[s + prefix_len];
         let is_param = if codec == "hevc" {
             let t = (hdr >> 1) & 0x3F;
-            matches!(t, 32 | 33 | 34)
+            matches!(t, 32..=34)
         } else {
             let t = hdr & 0x1F;
             matches!(t, 7 | 8)

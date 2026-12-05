@@ -100,9 +100,9 @@ pub struct LlmOrganizationProposal {
     pub raw_model_output: String,
 }
 
-pub fn discover_ml_worker() -> Option<PathBuf> {
+pub fn discover_ml_worker_in_roots(exe_path: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = exe_path {
         let mut cur = exe.parent().map(Path::to_path_buf);
         for _ in 0..5 {
             if let Some(d) = cur {
@@ -111,11 +111,17 @@ pub fn discover_ml_worker() -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd);
+    if let Some(c) = cwd {
+        dirs.push(c.to_path_buf());
     }
     for base in dirs {
-        for rel in ["workers/ml_worker.py", "../workers/ml_worker.py", "../../workers/ml_worker.py"] {
+        for rel in [
+            "workers/ml_worker.py",
+            "Resources/workers/ml_worker.py",
+            "../Resources/workers/ml_worker.py",
+            "../workers/ml_worker.py",
+            "../../workers/ml_worker.py",
+        ] {
             let p = base.join(rel);
             if p.is_file() {
                 return Some(p.canonicalize().unwrap_or(p));
@@ -125,17 +131,60 @@ pub fn discover_ml_worker() -> Option<PathBuf> {
     None
 }
 
+pub fn discover_ml_worker() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    discover_ml_worker_in_roots(exe.as_deref(), cwd.as_deref())
+}
+
+fn python_executable_candidates() -> Vec<PathBuf> {
+    if cfg!(target_os = "windows") {
+        vec![PathBuf::from("python"), PathBuf::from("py")]
+    } else {
+        let mut cands = vec![PathBuf::from("python3")];
+        for extra in [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        ] {
+            let p = PathBuf::from(extra);
+            if p.is_file() {
+                cands.push(p);
+            }
+        }
+        cands
+    }
+}
+
 fn try_run_ml_worker(action: &str, payload: serde_json::Value) -> Option<serde_json::Value> {
     let worker = discover_ml_worker()?;
-    let python = if cfg!(target_os = "windows") { "python" } else { "python3" };
-    let mut cmd = Command::new(python);
-    cmd.arg(worker).arg(action).arg(payload.to_string());
-    apply_no_window(&mut cmd);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+    let payload_str = payload.to_string();
+    let mut fallback_val: Option<serde_json::Value> = None;
+    for python in python_executable_candidates() {
+        let mut cmd = Command::new(&python);
+        cmd.arg(&worker).arg(action).arg(&payload_str);
+        apply_no_window(&mut cmd);
+        let Ok(out) = cmd.output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            let is_unavailable = val
+                .get("engine")
+                .and_then(|e| e.as_str())
+                .map(|s| s == "unavailable")
+                .unwrap_or(false);
+            if !is_unavailable {
+                return Some(val);
+            }
+            if fallback_val.is_none() {
+                fallback_val = Some(val);
+            }
+        }
     }
-    serde_json::from_slice(&out.stdout).ok()
+    fallback_val
 }
 
 // ============================================================================

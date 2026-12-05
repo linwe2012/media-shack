@@ -107,6 +107,7 @@ pub fn acquire_instance_lock(app_data_dir: &Path) -> Result<InstanceLock, String
     let lock_path = app_data_dir.join("media_shack.lock");
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -669,10 +670,10 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
         .map_err(|_| "Path contains NUL".to_string())?;
 
     unsafe {
-        let cls_nsstring = objc_getClass(b"NSString\0".as_ptr() as *const _);
-        let cls_nsurl = objc_getClass(b"NSURL\0".as_ptr() as *const _);
-        let cls_nsfm = objc_getClass(b"NSFileManager\0".as_ptr() as *const _);
-        let cls_pool = objc_getClass(b"NSAutoreleasePool\0".as_ptr() as *const _);
+        let cls_nsstring = objc_getClass(c"NSString".as_ptr());
+        let cls_nsurl = objc_getClass(c"NSURL".as_ptr());
+        let cls_nsfm = objc_getClass(c"NSFileManager".as_ptr());
+        let cls_pool = objc_getClass(c"NSAutoreleasePool".as_ptr());
         if cls_nsstring.is_null() || cls_nsurl.is_null() || cls_nsfm.is_null() {
             return Err("Foundation Objective-C classes unavailable".to_string());
         }
@@ -691,31 +692,31 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
         let f_str: MsgStr = std::mem::transmute(objc_msgSend as *const c_void);
         let f_trash: MsgTrash = std::mem::transmute(objc_msgSend as *const c_void);
 
-        let sel_alloc = sel_registerName(b"alloc\0".as_ptr() as *const _);
-        let sel_init = sel_registerName(b"init\0".as_ptr() as *const _);
-        let sel_drain = sel_registerName(b"drain\0".as_ptr() as *const _);
+        let sel_alloc = sel_registerName(c"alloc".as_ptr());
+        let sel_init = sel_registerName(c"init".as_ptr());
+        let sel_drain = sel_registerName(c"drain".as_ptr());
         let pool = f_id(f_id(cls_pool, sel_alloc), sel_init);
 
-        let sel_str_utf8 = sel_registerName(b"stringWithUTF8String:\0".as_ptr() as *const _);
+        let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
         let ns_str = f_str(cls_nsstring, sel_str_utf8, path_c.as_ptr());
-        let sel_file_url = sel_registerName(b"fileURLWithPath:\0".as_ptr() as *const _);
+        let sel_file_url = sel_registerName(c"fileURLWithPath:".as_ptr());
 
         type MsgUrl = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> *const c_void;
         let f_url: MsgUrl = std::mem::transmute(objc_msgSend as *const c_void);
         let file_url = f_url(cls_nsurl, sel_file_url, ns_str);
 
-        let sel_default_mgr = sel_registerName(b"defaultManager\0".as_ptr() as *const _);
+        let sel_default_mgr = sel_registerName(c"defaultManager".as_ptr());
         let fm = f_id(cls_nsfm, sel_default_mgr);
 
-        let sel_trash = sel_registerName(b"trashItemAtURL:resultingItemURL:error:\0".as_ptr() as *const _);
+        let sel_trash = sel_registerName(c"trashItemAtURL:resultingItemURL:error:".as_ptr());
         let mut resulting_url: *const c_void = std::ptr::null();
         let mut ns_err: *const c_void = std::ptr::null();
         let ok = f_trash(fm, sel_trash, file_url, &mut resulting_url, &mut ns_err);
 
         if !ok {
             let msg = if !ns_err.is_null() {
-                let sel_desc = sel_registerName(b"localizedDescription\0".as_ptr() as *const _);
-                let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr() as *const _);
+                let sel_desc = sel_registerName(c"localizedDescription".as_ptr());
+                let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
                 let desc_ns = f_id(ns_err, sel_desc);
                 type MsgCstr = unsafe extern "C" fn(*const c_void, *const c_void) -> *const libc::c_char;
                 let f_cstr: MsgCstr = std::mem::transmute(objc_msgSend as *const c_void);
@@ -734,8 +735,8 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
 
         // Verify resulting URL in Trash exists and shares the exact inode
         if !resulting_url.is_null() {
-            let sel_path = sel_registerName(b"path\0".as_ptr() as *const _);
-            let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr() as *const _);
+            let sel_path = sel_registerName(c"path".as_ptr());
+            let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
             let res_ns_path = f_id(resulting_url, sel_path);
             type MsgCstr = unsafe extern "C" fn(*const c_void, *const c_void) -> *const libc::c_char;
             let f_cstr: MsgCstr = std::mem::transmute(objc_msgSend as *const c_void);

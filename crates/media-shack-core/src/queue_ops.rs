@@ -264,6 +264,16 @@ pub fn validate_preflight_before_run(q: &QueueTab, jobs: &[&JobRecord]) -> Resul
                 j.source_rel_path
             ));
         }
+        if j.output_mode == OutputMode::ReplaceOriginal
+            && dst.exists()
+            && !crate::platform::paths_refer_to_same_file(src, dst)
+        {
+            return Err(format!(
+                "Destination '{}' already exists as a different sibling file for '{}'. Refusing to overwrite unrelated file; switch output folder or choose a distinct filename.",
+                dst.display(),
+                j.source_rel_path
+            ));
+        }
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         let caps = if let Some(c) = seen_dirs.get(parent) {
             Some(c.clone())
@@ -1301,7 +1311,18 @@ pub fn check_queue_preflight_in_db(
         }
         let target_exists = dest_path.exists();
         if target_exists && cfg.mode == OutputMode::ReplaceOriginal {
-            item_warnings.push("Original will be replaced via fault-tolerant staging".to_string());
+            if !crate::platform::paths_refer_to_same_file(src_path, &dest_path) {
+                let msg = format!(
+                    "Destination '{}' already exists as a different sibling file; refusing to overwrite unrelated file.",
+                    dest_path.display()
+                );
+                item_error = Some(msg.clone());
+                if !blocking_errors.contains(&msg) {
+                    blocking_errors.push(msg);
+                }
+            } else {
+                item_warnings.push("Original will be replaced via fault-tolerant staging".to_string());
+            }
         } else if target_exists {
             item_warnings.push("Target file already exists; next free suffix will be used".to_string());
         }
@@ -1514,12 +1535,19 @@ pub fn execute_single_job_resolution(
             let prefer_trash =
                 matches!(destination_capabilities(&final_dest), Ok(c) if c.supports_trash);
             let src_p = Path::new(&job.source_path);
+            let src_fp_check = job
+                .source_fingerprint
+                .clone()
+                .or_else(|| capture_file_identity(src_p).ok());
+            if is_file_protected(&sched.db, Some(src_p), src_fp_check.as_ref())? {
+                return Err("Original source file is protected and cannot be replaced.".to_string());
+            }
             let bak_opt = fault_tolerant_replace_file(
                 staged_p,
                 src_p,
                 &final_dest,
                 out_bytes,
-                job.source_fingerprint.as_ref(),
+                src_fp_check.as_ref(),
                 prefer_trash,
                 keep_original_backup,
             )?;
@@ -1555,6 +1583,13 @@ pub fn execute_single_job_resolution(
             }
             let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
             let src_p = Path::new(&job.source_path);
+            let src_fp_check = job
+                .source_fingerprint
+                .clone()
+                .or_else(|| capture_file_identity(src_p).ok());
+            if is_file_protected(&sched.db, Some(src_p), src_fp_check.as_ref())? {
+                return Err("Original source file is protected and cannot be removed.".to_string());
+            }
             let mut deleted = false;
             if src_p != final_dest && src_p.exists() {
                 let prefer_trash =

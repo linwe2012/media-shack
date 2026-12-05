@@ -637,11 +637,13 @@ pub fn duplicates_merge_tags(
     merge_tags_from_copies(&state.scheduler.db, &from_asset_ids, &into_asset_id)
 }
 
+pub type TrashCopyResult = Vec<(String, Result<String, String>)>;
+
 #[tauri::command]
 pub async fn duplicates_trash_copies(
     state: State<'_, AppState>,
     file_keys: Vec<String>,
-) -> Result<Vec<(String, Result<String, String>)>, String> {
+) -> Result<TrashCopyResult, String> {
     let sched = state.scheduler.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = sched.cleanup_lock.lock();

@@ -633,7 +633,7 @@ fn integration_multi_queue_profile_deletion_and_recovery_transitions() {
         Some(&ffprobe),
         &q1,
         &[],
-        &[fx.root.clone()],
+        std::slice::from_ref(&fx.root),
         true,
         None,
         &Arc::new(AtomicBool::new(false)),

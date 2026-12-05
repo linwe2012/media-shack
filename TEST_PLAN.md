@@ -1,92 +1,189 @@
-# FFmpeg Queue — hands-on acceptance test plan
+# FFmpeg Queue (Media Shack) — agent implementation and acceptance plan
 
-Use this guide when a packaged build is available. Install it, open it from Finder or the Windows Start menu, drop real files into it and play the resulting videos in a separate player. Record a pass only for behavior witnessed on the named build and platform. All scenarios are currently unrun.
+**Assignment:** Fix the open issues below and verify their user-visible outcomes in the standard Tauri app and native GPUI app. Start with one real encode, then address file loss before reporting, tagging, responsiveness and packaging. The review observations came from the December 5, 2026 working tree based on `561e857`. Source paths were checked again at `614bded`. Check the current checkout before editing. If a fix has already landed, exercise its acceptance case and record the result.
 
-## Start here
+| Order | Work | Evidence to deliver |
+| --- | --- | --- |
+| 1 | Establish the build, prepare disposable files and complete the first encode in each edition. | Exact build, OS, selected filename and independently playable output. |
+| 2 | Implement changes 1–8. Use the affected UI or CLI to demonstrate each fix. | For each change, record the observed failure or prior evidence, code changed, and what happened with the fixed build. |
+| 3 | Exercise the remaining desktop workflows and the applicable package matrix. | One result per case, edition and build, including evidence or a concrete blocker. |
 
-For the first usable build, run **First launch to first movie**. For a release candidate, run the remaining scenarios on Windows 11 x64 and macOS, tracking Apple Silicon and Intel separately wherever support is claimed. Use the normal desktop account and record the FFmpeg build detected by the app. A scenario that needs a second display, a removable volume or a particular encoder stays **Untested** until exercised there.
+## Desktop and fixtures
 
-Create an empty test destination and a source folder containing disposable copies. Keep reference copies outside every folder you will import. For cleanup testing, use a fresh test account or test volume where practical. Never empty the OS Trash or Recycle Bin to run this plan.
+Use **Computer Use** for desktop cases. Open the real window, drop files from Finder or Explorer, use native pickers and dialogs, click, type, scroll, and quit and reopen. Use screenshots or the accessibility tree to locate controls. For GPUI controls without accessibility labels, inspect the window visually. Open outputs in an independent player. A Completed badge, a test-suite count, or a mocked UI result alone cannot establish what happened to a file.
 
-| Bring this test material | What it lets you observe |
+| Edition | Test application | Main controls |
+| --- | --- | --- |
+| Tauri | macOS **Media Shack Dev** or Windows test copy of **media-shack.exe** | **Transcode → Video List**, row checkboxes, **Queue**, right-hand Setup and Preview. In **Repair**, use **Diagnose** and **Run Repair** on the row. |
+| GPUI | macOS **Media Shack GPUI Dev** or Windows test copy of **media-shack-gpui.exe** | **Transcode**, native list and Queue view, **Queue Setup** and **Preview**. In **Repair**, select the file and use **Run Atom Diagnosis** and **Recover File**. |
+
+On macOS the repo launchers for the isolated dev bundles are `./scripts/dev-app.sh --release` and `./scripts/dev-app.sh --gpui --release`. The launcher can reuse a binary. Identify the build actually opened. Use matching revisions for comparisons. Use a fresh test tab and separate writable folders for each edition. For installation, OCR bundle discovery and updates, use the actual distribution package in a disposable account or VM.
+
+Keep untouched references outside every imported folder. Before replacement, repair or Trash operations, record SHA-256 hashes for sources and any existing output. For playback, note duration, codec, audio tracks and a recognizable ending. If audible sync cannot be observed, record the track information and mark audible sync unverified.
+
+| Bring | Use |
 | --- | --- |
-| A short SDR video with audible speech or a clap, visible motion and a recognizable ending | First encode, audio sync, final frames and size comparison. Watch the original once. |
-| A longer SDR clip with changing scenes and a visible clock or frame counter | Reading current frames during encoding. Choose enough footage and a slow enough preset to give yourself several minutes to operate the UI. |
-| Two subfolders containing different videos with the same filename, plus a name with spaces and non-ASCII characters | Recursive import, queue membership and safe naming. |
-| A multitrack MKV with two identifiable audio languages, subtitles, a chapter and a font attachment for styled subtitles | Track inspection, MP4 compatibility decisions and MKV preservation. |
-| A rotated phone clip, a variable-frame-rate clip, a silent clip and an HDR clip with known metadata | Orientation, timing, silence and handling sources outside a preset's supported range. |
-| A damaged copy that probes as video but fails during encoding, plus a file that cannot be probed | Distinguishing a staging problem from a mid-queue failure. If the damaged copy encodes cleanly, replace the fixture and repeat. |
-| An isolated, size-limited writable test volume and a separate healthy destination | Safe simulation of a filling drive without filling the system disk. |
+| Short SDR movie A with motion, a clock, audible clap and red ending. Movie B has a different scene and blue ending. Two longer clips with distinct endings. | Tell which movie was selected, watch progress, seek and cancel during an active encode. Equivalent visibly distinct material works. |
+| A as `clip.mkv` and B as `clip.mp4` in one folder. Two different, independently recoverable movies named `camera.mov` and `camera.mp4` in another. A healthy H.264/AAC control, an unreadable file and a clip that probes but fails during encoding. | Detect an overwritten sibling, a report pointing to the wrong movie, incorrect failure reporting and mid-queue failure behavior. |
+| At least 501 separately named probeable videos. Two nested folders with different footage sharing a name, a filename with spaces and non-ASCII characters, and two byte-identical copies of A. | Exercise scrolling, selection, recursive imports, output naming and exact duplicates. |
+| Multitrack MKV with two recognizable audio languages, styled subtitles, a font attachment and a chapter. Rotated, VFR, silent and HDR examples with known metadata. | Check what the selected recipe preserves or flags. |
+| For the cases that need them, a readably watermarked clip, a large disposable video, an isolated size-limited volume, a detachable test drive and a healthy destination. | Verify OCR, responsiveness, reserve checks, disconnection and recovery. Keep system disks and personal libraries outside these cases. |
 
-For the first walkthrough, only the short SDR clip and an empty destination are needed. For every playback check, use a player known to support the selected codec and container. Inspect the file's **Size** in Finder or Explorer when checking byte counts. “Size on disk” measures allocated space and can differ.
+## First encode in each edition
 
-## First launch to first movie
+1. Open a new **Transcode** tab. For a packaged build, inspect the detected FFmpeg tools and verify a first queue opens without creating a profile. Separately, in a dev setup missing both tools, use **Locate FFmpeg tools** and relaunch. The selected pair must persist.
+2. Drop the folder containing A and B. Expand B and compare filename, byte size, duration, dimensions, codec and audio with its original. Open Queue before pressing Start. Both files should still be listed and neither should be running.
+3. Check **B only**. Choose **Archive → Balanced**, HEVC, MKV, **Keep originals** and an empty output folder. Capture the selection and Start count. Press **Start** once. Verify Queue contains B alone and A remains in Video List.
+4. Reveal B’s output. Play the beginning, middle and blue ending in the independent player. Verify HEVC/MKV, duration, orientation and audio. Compare source hashes, input/output byte sizes and the history ratio. Quit and reopen. B’s saved row must open the same output. Record where a first-time user had difficulty locating the output or starting the job.
 
-| Step | Operate the app | Pass when you see this |
+On macOS, if GPUI opens a second window or reports a startup error, capture the windows and job diagnostic. Supervisor dispatch already exists in the reviewed GPUI entry point. Treat this as a regression case until a current failure is observed.
+
+## Requested changes and acceptance
+
+### 1. Honor Protect during automatic replacement · shared core, both UIs
+
+**Prior evidence.** The replacement helper removed a disposable source whose protection record read back as enabled. The manual path checked protection, while the automatic scheduler called the helper directly.
+
+**Change.** Recheck file protection before automatic replacement mutates either path, including when protection changes after enqueue. Use the manual path’s shared protection rules. Preserve the original and any verified staged result when replacement is blocked. Surface the reason on the job. Start in `crates/media-shack-core/src/scheduler.rs`, `queue_ops.rs` and `platform/mod.rs`.
+
+**Accept in each UI.** Mark A **Protect / Keep Original**, switch away and back, then request automatic **Replace Original** targeting its original container. Also mark a long job protected after enqueue and before publication. Verify the source path and hash, the row’s protection marker and its final explanation. On another protected copy try the completed-row **Replace** action. For a positive control, encode an unprotected disposable copy to a separate output, open **Replace**, cancel and inspect both files, then accept. It must produce the intended playable replacement exactly once. An unrelated encode failure leaves the publication case unverified.
+
+### 2. Preserve an existing sibling when the container changes · shared core, both UIs
+
+**Prior evidence.** The production resolver selected an unrelated `clip.mp4` as the target for `clip.mkv`. The publisher overwrote the MP4 and removed its backup.
+
+**Change.** Distinguish the actual source from a different file already occupying the destination. Check at planning and again at publication. Block the collision or offer a distinct safe destination. Keep the verified output available for resolution. Start in `crates/media-shack-core/src/planner.rs` and `platform/mod.rs`.
+
+**Accept in each UI.** Import only `clip.mkv` from the collision folder. Select automatic replacement to MP4. Inspect the proposed path and press Start. Decline any explicit overwrite of the unrelated sibling. Both original paths and hashes must survive, and the sibling must still play B’s blue ending. Repeat with the sibling appearing after planning, before publication. Resolve a blocked job to a fresh name and confirm that path opens A.
+
+### 3. Publish distinct recovery outputs and protect inputs from aliases · both UIs and CLI
+
+**Prior evidence.** Recovering `camera.mov` and `camera.mp4` produced two reports naming one output. Only the second movie survived. Giving CLI `recover` relative and absolute names for the same file changed the input before its checksum alarm. Giving `diagnose` its input as the report destination replaced the video with text and returned success.
+
+**Change.** Reserve collision-safe names for recovery artifacts. Guard input identity and occupied destinations before writing a recovered movie or exporting a report. A post-write checksum is too late. Cover desktop, single-file CLI and batch paths. Start in `crates/media-shack-core/src/recovery/{mod,strategies}.rs`, `src-tauri/src/bin/video_recover.rs`, `src-tauri/src/commands.rs` and `crates/media-shack-gpui/src/backend_ext.rs`.
+
+**Accept in each UI.** Diagnose and recover each same-stem movie. Export separate reports. Open the first recovered movie, finish the second recovery, then reopen the first movie **from the path in its report**. Each report must lead to its own recognizable movie. Check both input hashes. A collision prompt must preserve the first output and let the user choose a fresh path to finish the second. In the report picker, try the disposable input path and verify the source survives.
+
+**Accept through the CLI.** Use the built `video-recover` and fresh copies in a private test directory. Record exit status, reported paths and before/after hashes for each branch.
+
+- Run `video-recover batch inputs --output-dir recovered --json` with both same-stem inputs. Open both outputs using paths from the returned reports.
+- Give `recover input.mp4 --output <absolute path to that same input.mp4>` two spellings of the same disposable file. It must refuse before changing any bytes. Also check an occupied output holding an unrelated movie.
+- Give `diagnose input.mp4 --report input.mp4` the same input and report destination. Repeat the report collision with `recover`. Both must reject the write and preserve the source hash.
+
+### 4. Report the selected recovery accurately · shared core and CLI
+
+**Prior evidence.** A lossless H.264/AAC remux with identical decoded audio and video hashes was labeled partial because another strategy found a gap. A batch containing only an unrecoverable file returned exit code zero.
+
+**Change.** Derive status, gaps and provenance from the candidate actually published. Preserve genuine partial results. Make batch failure visible in the process exit status while retaining an outcome for each input. Start in `crates/media-shack-core/src/recovery/strategies.rs` and `src-tauri/src/bin/video_recover.rs`.
+
+**Accept.** Recover the healthy control, compare the decoded video and audio streams separately, and inspect its exported report. A complete lossless result must report complete recovery without gaps attributed to a discarded strategy. Repeat with a genuinely partial sample and inspect the stated omissions. Run an all-unrecoverable CLI batch, then a mixed batch containing a recoverable and an unrecoverable file. Expect nonzero exit, truthful per-file outcomes and a playable successful output in the mixed batch. In both desktop Repair views confirm that the unreadable file shows its own failed outcome and that the source hash survives.
+
+### 5. Keep tagging and selection attached to the right file after scrolling · Tauri repair, GPUI comparison
+
+**Prior evidence.** Initial Tauri Largest rows used registered tag commands. Recreated rows in paged tabs invoked unregistered `add_job_tag` and `remove_job_tag`.
+
+**Change.** Use the same supported add/remove handlers for initial and recreated rows, with the visible row’s job identity. Surface a failed edit. Start in `ui/src/app.ts` and `src-tauri/src/lib.rs`.
+
+**Accept on Tauri.** Import the 501-file fixture. In **Organize → Largest**, note the first visible name and scroll until all visible names change. Add `ui-scroll` to a newly visible file. Switch away and back. Confirm the intended file alone has the tag. Scroll away and back to recreate its row, remove the tag and reopen the view to verify removal.
+
+**Compare on GPUI.** In **Organize → Watermarks → Collection Files & Tags**, note a visible filename from the first 60. Check only that file in Transcode. Return and use **Tag Selected**. If it reads **Tag All**, record lost selection before clicking. Verify the tag on the intended file and its absence on a neighbor. Remove it using the chip and verify after reopening.
+
+**Accept queue selection on both.** In Video List check one early file and one beyond row 500. Switch tabs and return. Press Start. Capture the two selected names, their positions and the exact two filenames admitted to Queue.
+
+### 6. Keep native diagnosis responsive · GPUI
+
+**Prior evidence.** The standalone picker ran diagnosis and its full-file hash inside the window update callback.
+
+**Change.** Run diagnosis off the UI thread, show its active state and deliver the result or error to the intended file. Start in `crates/media-shack-gpui/src/ui/repair_view.rs` and `backend_ext.rs`.
+
+**Accept.** Use the standalone picker on a large disposable movie. While the read is still active, scroll, resize and select another visible panel. Capture a response before diagnosis finishes, then inspect the result and its filename. Try an unreadable file and verify the user can make another selection afterward.
+
+### 7. Discover the bundled OCR helper · packaged macOS GPUI
+
+**Prior evidence.** The package put the Python helper in `Contents/Resources/workers`. Finder-launch discovery missed that location.
+
+**Change.** Resolve the helper from the installed bundle and expose whether the requested Python OCR engine is ready. Preserve native-model and developer-folder discovery. Start in `crates/media-shack-core/src/intelligence.rs` and the packaging steps in `.github/workflows/build.yml`.
+
+**Accept.** Use the packaged Apple Silicon GPUI app on a test desktop with the supported Python OCR dependencies available. Launch from Finder outside the source checkout. Select the Python OCR mode, inspect engine status, and process a clip with a clear watermark whose words occur only in the picture. Verify the selected engine and a detection matching those words on the correct file. Capture engine status and the detection. If the Python dependency itself is missing, record that prerequisite separately from worker discovery. Check the native engine remains selectable.
+
+### 8. Install updates for the running edition · packaged GPUI, Tauri regression
+
+**Prior evidence.** macOS offered the native ZIP to a DMG mount routine. Windows portable validation looked for `media-shack.exe` inside a GPUI package containing `media-shack-gpui.exe`.
+
+**Change.** Select, unpack, validate and relaunch the artifact for the running edition, OS and architecture. Preserve the standard DMG, Windows installer and standard portable paths. Start in `crates/media-shack-core/src/updater.rs` and `.github/workflows/build.yml`.
+
+**Accept through Settings.** Start from an older disposable installation with a newer build available. Save a test tab containing a completed job. Check for updates, record the offered asset, download, install and relaunch. Verify the running edition and new version, open the saved tab and play its existing output. Exercise the macOS GPUI ZIP and Windows GPUI ZIP on their respective platforms, then verify the standard package formats in the sign-off matrix below. A downloaded archive alone leaves installation unverified.
+
+## Desktop regression cases for both editions
+
+Run the following using the named build and record what is visible in its window and on disk. Reuse evidence from the change acceptance cases when the same action, build and fixture already establish the outcome.
+
+### Preview, pause, cancel and retry
+
+1. Select the clock clip in inline **Preview**, press Play, seek to a recognizable scene, then select another file and return. The displayed movie must follow the selection. Record a supported poster fallback separately from moving playback.
+2. Before encoding, generate a **15-second sample** away from the opening. Compare Original and Encoded at the same time and at 100% zoom. Check its length, size and elapsed time. Change CRF and inspect the stale-sample indication. Repeat on a clip shorter than 15 seconds. The sample must stop at the source boundary and leave the job and original intact.
+3. Start a long encode with a second long clip waiting. Open live comparison mid-job. Capture the visible clock at two times in **Original**, **New output** and **Delta**. Seek backwards, resume live, then close and reopen Preview. The clock advances again, the same job continues, and the captured scene matches that timestamp in the final file. A dark delta is plausible for matching frames.
+4. Request **Pause after current file**. Verify the second job stays waiting after the first finishes. Resume, cancel the second job while active and use that row's **Retry**. The first output stays unchanged. The second job eventually yields one complete playable movie.
+5. For release coverage exercise each combination of MKV or standard MP4, HEVC or AV1, and Balanced or Best. Record resolved settings, output media information and two live timestamps for each. On one HEVC and one AV1 run per OS, end only the identified preview worker using Activity Monitor or Task Manager. Confirm the main encode advances and finishes once. If the worker cannot be identified, mark this branch Blocked. Compare a representative run with preview open and closed on the same machine. Record opening delay, stale frames, elapsed time and observed CPU/memory.
+
+### Codec controls, imports and duplicate review
+
+| Case | Operate the UI | Observable outcome |
 | --- | --- | --- |
-| 1 | Install the packaged build and open its icon. On a clean machine, try once with the media tools unavailable. Use **Locate FFmpeg tools** to select an installed pair, then relaunch. | The app explains how to fix the missing dependency. The chosen tools survive relaunch. A usable first queue opens without creating a profile. |
-| 2 | Drop the short clip into the empty queue. Pick the test destination. Expand the row before starting. | The row shows the right filename and byte size. Duration, dimensions, video codec and audio agree with the original's player information. The proposed output path and **Keep originals** are visible. |
-| 3 | Leave **Archive → Balanced**, HEVC and MKV selected. Click **Start 1 ready file** or its equivalent. | The job advances from ready through encoding to completion. The window stays responsive. A short file may finish before an ETA appears. |
-| 4 | Click **Show output**. Open the MKV independently, seek near the middle and play through the ending. Reopen the original. | Both videos play. Orientation, duration, audio sync and ending match your reference observations. The output reports HEVC in an MKV container. |
-| 5 | Compare source and output sizes in the file manager with the job history. Quit and relaunch. | The ratio equals input bytes divided by output bytes within display rounding. The percentage and “smaller” or “larger” label agree. The completed row and its final values survive relaunch. |
+| Film grain and noise reduction | Encode two fresh copies of A to different paths. For AV1, set **Film Grain Synthesis** to 15 and **Denoise before encoding** on. Click its help button. For HEVC, choose **Noise Reduction → Medium (300)**. Reopen each job. | Help leaves the switch on. Media information reports the respective codecs. Job details or logs show `film-grain=15`, `film-grain-denoise=1` for AV1 and `nr-inter=300`, `nr-intra=300` for HEVC. If the edition exposes only the saved recipe, record it and leave the applied arguments unverified. |
+| Independent tabs and profiles | Save a disposable **Overnight** profile. Create Family and Travel, select the profile in both and give each a different destination. Drop a nested folder into Family, switch mid-scan and add another movie to Travel via its file picker. Search for the nested file. Repeat a separate import with recursion toggled. | The correct files and proposed output folders appear in each tab. Recursion changes only the intended import. |
+| Scheduling and saved settings | Start both queues. Inspect Travel's waiting reason, pause Family after its current file and reorder two waiting Travel jobs. Change Travel's profile for future additions, then explicitly apply settings to one waiting job. Quit with pending work, reopen, rename a tab and delete the disposable profile. | Only one queue encode runs at a time. Eligible work advances in the selected order. The active job and the other tab keep their settings. After relaunch, membership, saved per-job recipes, history, order and destinations still match. |
+| Exact duplicate keeper | Add two byte-identical copies of A in different folders, plus distinct B, to a test library root. In **Organize**, run exact duplicate detection. Inspect full member paths, select the desired keeper wherever offered, review the proposed action and cancel. | Only the copies of A belong to the group. The proposed action identifies its affected paths and preserves the chosen keeper. All three hashes survive cancellation. |
 
-**First-use observation.** Give a fresh tester the task “Make a smaller copy and keep the original.” Let them work without coaching. Record the first control they hesitate over and ask where they expect to find the output before they click Start. A technically successful encode can still reveal a confusing workflow.
+### Media, interruption and drive handling
 
-## Independent queues and shared profiles
-
-1. Save a profile called **Overnight**. Create **Family** and **Travel** queue tabs and select Overnight in both. Drop a nested folder on Family, switch to Travel while it scans, and add a different clip there. Toggle recursion on a separate import. Check both staging lists and output paths.
-2. Start both queues with multiple files. While Family is encoding, inspect Travel's waiting reason. Select **Pause after current file** in Family. Reorder two waiting Travel jobs. Verify only one encode runs, the next eligible tab advances and each queue respects its own order.
-3. Change the selected profile in Travel. Apply new settings to future additions first, then explicitly apply them to one or more waiting jobs. Inspect the planned codecs in both tabs. An in-flight encode and Family's existing jobs retain their settings.
-4. Quit with pending work, relaunch and inspect the queues. Rename a tab and delete a disposable profile that both queues previously used. **Pass** if membership, order, history and saved job settings survive, and the two tabs remain independently operable.
-
-## Preview and quality checks
-
-**Before encoding.** Select the clock clip and choose **Preview 15 seconds**. Pick a recognizable scene away from the opening. Compare Original and Encoded at the same timestamp, play to the end, and zoom to 100%. Check the sample length, size and reported encode time. Change CRF and look for the stale-sample indication. Try a clip under 15 seconds. Pass if the sample uses the selected settings, ends at the source boundary and leaves the job queued and its original intact.
-
-**During encoding.** On each platform, run the following matrix. Use source material long enough to let the encoder move well past its first frame. Record at least two displayed timestamps and a recognizable scene for each run.
-
-| Container | HEVC Balanced | HEVC Best | AV1 Balanced | AV1 Best |
-| --- | --- | --- | --- | --- |
-| MKV | ☐ | ☐ | ☐ | ☐ |
-| Standard MP4 | ☐ | ☐ | ☐ | ☐ |
-
-- Start with the preview closed. Open it mid-job. Watch the clock in the image advance, close the panel, wait for progress to move, then reopen. A still opening frame, a stale image from another job or a restart of the encode is a failure.
-- Save a screenshot with its timestamp. After the job completes, seek to that time in the final video and compare scene content. Inspect the file in a player to confirm the requested codec and container. Check the job's resolved settings in **Details** for effort and CRF. Ordinary MP4 should remain usable with its selected output settings.
-- On one HEVC run and one AV1 run per OS, use Task Manager or Activity Monitor to end **only the identified preview worker** while pictures are updating. The archive must continue from its current position, complete once and pass playback and verification. If the worker cannot be identified reliably, mark the fault test **Blocked** and record what visibility is missing.
-- On the same machine, repeat a representative encode with and without the monitor under comparable conditions. Record elapsed time and observed CPU/memory. Note blank time on opening, stale-frame duration and whether closing the viewer makes the UI more responsive.
-
-## Files, exceptions and recovery
-
-| Scenario | What to do | Expected result |
+| Case | Operate the UI | Observable outcome |
 | --- | --- | --- |
-| Mixed batch | Queue a valid clip, a mid-encode failure fixture and another valid clip. Also stage the unreadable fixture. Run once with **Continue**, then with **Pause on first error**. | The staging problem has a reason. Continue finishes both valid jobs. Pause holds the later job until resumed. The failed source survives and its partial stays out of the final output list. Retry targets the selected failed job. |
-| Track compatibility | Select MP4 for the styled-subtitle MKV. Inspect the conflict and choose **Use MKV for this file**. Play the result, switch audio languages, enable subtitles and visit the chapter. | The app explains affected tracks before encoding. The MKV preserves the planned tracks, chapter, flags and attachment. Another queued MP4 job keeps its settings. |
-| Phone and silent footage | Encode supported rotated, VFR and silent clips. Check orientation, timing at the beginning and end, and track count in an independent player. Stage the HDR fixture. | Supported footage preserves its presentation. The HDR file either follows an explicitly supported preservation path with verified metadata or goes to **Needs attention** with a reason. |
-| Name collisions | Pre-create a recognizable file at the proposed output name. Import both same-name videos from different folders. Repeat with the Unicode filename and a duplicate drop. | Staging distinguishes the sources, exposes duplicate handling and reserves distinct final paths. The pre-existing file still has its original contents. |
-| Cancel and quit | Cancel one active encode. On another, close the window, choose **Keep running**, reopen, then exercise **Stop and quit** with work pending. | Only the selected attempt cancels. Background work continues when requested. Relaunch restores pending work and explains the stopped attempt. |
-| App crash | Force-quit the app during a long encode. Relaunch, inspect interrupted state and retry. Repeat near finalization on disposable files. | The encoder exits, or the supervisor reaps it. Recovery shows what completed or needs review. No duplicate or truncated final output appears. Record the phase actually hit; an ordinary force-quit does not prove every publication crash window. |
-| Low space | Set the test volume's reserve above its current free space and start a job. Then set it just below current free space and run a large enough job to cross it. Queue a job for the healthy volume too. | Admission and mid-run cases both show the affected drive. Its jobs wait, the healthy destination can proceed, and originals remain. Free space or change destination, then retry. |
-| Savings threshold | Encode once to measure the actual reduction. Using the same source and recipe, set a minimum above that observed reduction, then a minimum below it. Choose a source with a reduction between the two selectable thresholds. | The first attempt reports **Below savings target**, keeps the original and excludes the staged output from published totals. The qualifying attempt publishes normally. |
-| Drive goes away | With disposable files on a detachable test volume, take the destination offline using a safe test setup, then reconnect and retry. | The app identifies the unavailable volume, preserves the source and waits for the correct destination. It never writes into a different folder that happens to reuse the path. |
+| Mixed batch | Stage an unreadable file. Queue valid A, a clip that fails mid-encode, then valid B. Try **Continue** and **Pause on first error** separately. Retry the failed row. | The staging error identifies its cause. Continue finishes A and B. Pause holds B until resumed. The failed source survives. A partial is never presented as a completed movie. Retry targets that row. |
+| Track compatibility | Request MP4 for the multitrack MKV. Inspect the conflict and choose **Use MKV for this file**. Play the result, switch languages, enable subtitles and visit the chapter. | The UI explains the affected tracks. The MKV retains the planned tracks, flags, attachment and chapter. Another waiting MP4 keeps its recipe. |
+| Rotated, VFR, silent and HDR footage | Encode the supported samples. Inspect orientation, track count, timing at the beginning and end, and HDR metadata. | Output matches the intended presentation. An unsupported HDR workflow gives **Needs attention** with a reason. |
+| Folder output collisions | Pre-create a recognizable destination movie. Import same-name files from different folders, a Unicode filename and a duplicate drop in ordinary folder-output mode. | The sources stay distinguishable, the duplicate decision is visible, and output names are distinct. The pre-existing file's hash survives. |
+| Close and reopen | During an active encode choose **Keep running**, reopen, then try **Stop and quit** on another attempt with pending work. | Only the intended attempt stops. The reopened queue distinguishes finished, interrupted and pending work. |
+| Crash during encode or publication | Force-quit the isolated app mid-encode. Relaunch and retry. Repeat near finalization with fresh copies. Record the phase actually observed. | The encoder exits or is reaped. Relaunch explains the outcome, preserves sources and yields at most one complete result. Record any phase that could not be reached. |
+| Disk reserve | On a size-limited test volume, set the reserve above available space before Start. In a separate run begin above the reserve and cross it during encoding. Queue another job on a healthy volume. | The app identifies the affected drive, holds its jobs and allows eligible work on the healthy destination. Adjust space or destination and retry. Originals survive. |
+| Minimum savings | Measure one encode, then repeat with a savings minimum above the measured reduction and another below it. Keep source and recipe the same. | The first reports **Below savings target**, preserves the source and excludes the staged movie from published totals. The second publishes a playable movie. |
+| Detachable destination | Safely disconnect the disposable test volume during a job, then reconnect and retry. | The app waits for the correct volume, keeps the source and avoids publishing into a different folder that reuses its path. |
 
-## Source cleanup rehearsal
+### Recoverable source cleanup
 
-Use uniquely named disposable source copies. Before each case, record source and reference size and a checksum with a trusted file utility. Inspect the source folder, published output and OS Trash after each action. A surprising move, permanent removal, or cleanup of a failed encode blocks release of cleanup on that platform and volume type.
+Use a disposable test account or volume. Inspect the source folder, output folder and OS Trash or Recycle Bin. Compare hashes before and after each branch. Leave unrelated items in Trash alone.
 
-| Case | Action | Observable pass condition |
-| --- | --- | --- |
-| Default and declined consent | Finish a normal encode. In a separate batch select a profile that remembers automatic trashing, then decline its batch confirmation. | Both source copies remain at their original paths. |
-| Confirmed recovery | On a supported local volume, approve one named source, run to completion and open the output. Find the original in OS Trash and restore it through the OS. | The encode and full verification completed before the move. The restored file matches the reference checksum and plays. If the app declares the volume unsupported, record the supported-path test as untested there. |
-| Scope across queues | Queue one source in two tabs. Authorize cleanup for the first job and leave the other pending. Add a different file after consent. | The shared source remains available to the pending job. The added file gets no inherited cleanup approval. |
-| Output/source changed | In review mode, replace a completed output with another file before requesting cleanup. Repeat with a different file at the original source path. | The app detects each identity change and leaves the replacement and original reference intact. |
-| Failed or interrupted verification | Cancel or interrupt an attempt before verification completes. Also try cleanup on a sample and on a failed encode. | None is eligible. Retrying the encode creates a fresh attempt. |
-| Unsupported Trash | On a volume for which recoverable trashing is unavailable, request cleanup of a disposable item. | The app explains the limitation and leaves the source in place. The valid output remains Completed. |
+| Branch | Action and required evidence |
+| --- | --- |
+| Default and declined consent | Finish once with **Keep originals**. In a separate batch decline confirmation for automatic Trash. Both named copies remain at their original paths. |
+| Confirmed recoverable Trash | Approve one named source on a supported volume. Confirm full verification finished, play the output, find the original in Trash, restore it through the OS and compare its hash. |
+| Consent scope | Queue the same source in two tabs. Approve cleanup on the first while the second is pending. Add a different file after consent. The pending job keeps access to its source and the new file receives no inherited consent. |
+| Files changed after encoding | In review mode substitute a different file at the completed output path before requesting cleanup. Repeat with a different file at the original source path. Cleanup detects each identity change and both replacement files survive. |
+| Ineligible work | Cancel or interrupt verification. Try cleanup on the interrupted attempt, a sample and a failed encode. All remain ineligible. Retry creates a fresh attempt. |
+| Unsupported Trash | Request cleanup on a volume without verified recoverable Trash. The UI identifies the limitation, preserves the original and leaves the valid output Completed. |
 
-## Overnight and desktop sign-off
+## Package and overnight sign-off
 
-1. Start two queues with enough real footage to run for several hours. Include one known bad input. Use background priority, keep-awake and Keep originals. Record queue order, drive free space, OS power settings and start time. On a laptop use AC power with the lid open.
-2. Use the computer briefly during encoding, then minimize the app and let the display sleep. In the morning inspect both tabs, the failure reason, final ratios, published files and remaining space. Independently play the first and last successful outputs. The queue should have continued past the bad item, and the app should release its sleep request once idle.
-3. On Windows check 100%, 150% and 200% scaling. On macOS check Retina scaling. Resize the window, move between available displays, switch light/dark modes and navigate with the keyboard. Check that Start, Pause, the row expander, the preview controls and the cleanup choice remain visible, legible and reachable.
-4. Record one result per OS, architecture and app build. Include the FFmpeg version, fixture, scenario, expected and observed behavior and a screenshot or job diagnostic for each failure. Distinguish **Passed**, **Failed**, **Blocked** and **Untested**. A working macOS run leaves Windows coverage open.
+| Test installation | Package | Build or artifact | Desktop result and evidence |
+| --- | --- | --- | --- |
+| macOS Apple Silicon · Tauri | DMG | | Unrun |
+| macOS Apple Silicon · GPUI | ZIP with app bundle | | Unrun |
+| macOS Intel · Tauri | DMG | | Unrun |
+| Windows x64 · Tauri | NSIS installer | | Unrun |
+| Windows x64 · Tauri | Portable ZIP | | Unrun |
+| Windows x64 · GPUI | Portable ZIP | | Unrun |
 
-Treat source loss, overwriting an existing file, accepting a broken output as complete, processing a drop in the wrong queue, or a preview failure that kills a verified-supported archive run as release blockers. For a feature whose safety depends on the filesystem, report the tested volume type alongside its result.
+- For each candidate, match the three package manifest versions, workspace lockfile, Tauri configuration and tag. Record the artifact filename, size, signing or notarization status, detected FFmpeg/ffprobe version and observed launch behavior. Apply change 8 to the corresponding older test installation.
+- Start two queues with enough real footage for an overnight run, one bad input, background priority, keep-awake and Keep originals. Record start time, free space, queue order and power settings. On a laptop use AC power with the lid open. Use the desktop briefly, minimize the app and allow the display to sleep. In the morning inspect both histories, the failed row, ratios, remaining space and first and last playable outputs. Verify the sleep request is released when idle.
+- Check Retina on macOS and 100%, 150% and 200% scaling on Windows. Resize, switch light/dark mode, navigate with the keyboard and move the window between available displays. Start, Pause, row expansion, Preview and cleanup choices must stay visible and operable.
+- Record any loss of a source, unrelated overwrite, broken output reported complete, drop into the wrong tab, or preview failure that kills the main encode as a release blocker. Identify the filesystem and volume for cleanup or replacement failures.
+
+## Completion record
+
+For each requested change report **Implemented**, **Already present** or **Open**, include the affected files, and link to its acceptance evidence. Classify each test separately as **Passed**, **Failed**, **Blocked** or **Unrun**. A missing build, prerequisite or test desktop is Blocked. A witnessed mismatch is Failed. Leave each untested platform or package explicitly Unrun.
+
+| Change or case / branch | Edition, build, OS | Fixture and last action | Expected | Observed | Result | Evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| | | | | | | Screenshot or job message, output path, player info, hashes or CLI exit status |
+
+Include the shortest reproduction and exact visible error for failures. For an apparent stall, give two timestamped observations and whether the window accepted another action. Preserve the remaining evidence after an unexpected file mutation and continue independent cases using fresh copies. A source-code trace or a component reproduction can explain a failure. Record a desktop pass only after observing that edition on that build.
