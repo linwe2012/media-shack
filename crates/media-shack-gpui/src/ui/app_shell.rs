@@ -7966,7 +7966,7 @@ impl MediaShackApp {
                                     .when(!is_checked && !is_active_row, |el| {
                                         el.hover(|s| s.bg(Palette::hover_bg()))
                                     })
-                                    .on_click(cx.listener(move |this, ev, _, cx| {
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                         if ev.modifiers().shift {
                                             this.toggle_filtered_job_selection(&id_row, true);
                                         }
@@ -8006,7 +8006,7 @@ impl MediaShackApp {
                                                     } else {
                                                         rgba(0x00000000)
                                                     })
-                                                    .on_click(cx.listener(move |this, ev, _, cx| {
+                                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                         cx.stop_propagation();
                                                         this.toggle_filtered_job_selection(&id_chk, ev.modifiers().shift);
                                                         this.selected_job_id = Some(id_chk.clone());
@@ -9751,7 +9751,7 @@ impl MediaShackApp {
                                                 } else {
                                                     Palette::border()
                                                 })
-                                                .on_click(cx.listener(move |this, ev, _, cx| {
+                                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                     if ev.modifiers().shift {
                                                         this.toggle_filtered_job_selection(&id_card, true);
                                                     }
@@ -9806,7 +9806,7 @@ impl MediaShackApp {
                                                                 } else {
                                                                     rgba(0x0F1218A6)
                                                                 })
-                                                                .on_click(cx.listener(move |this, ev, _, cx| {
+                                                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                                     cx.stop_propagation();
                                                                     this.toggle_filtered_job_selection(&id_chk, ev.modifiers().shift);
                                                                     cx.notify();
@@ -10636,7 +10636,7 @@ impl MediaShackApp {
                                             .bg(if is_sel || is_checked { Palette::accent_soft() } else { Palette::surface() })
                                             .hover(|s| s.bg(Palette::surface_elevated()))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(move |this, ev, _, cx| {
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                 if !is_processing && ev.modifiers().shift {
                                                     this.toggle_queue_selection_with_shift(&id, true, &sel_vis_row);
                                                 }
@@ -10678,7 +10678,7 @@ impl MediaShackApp {
                                                                 Palette::surface()
                                                             })
                                                             .when(!is_processing, |d| {
-                                                                d.cursor_pointer().on_click(cx.listener(move |this, ev, _, cx| {
+                                                                d.cursor_pointer().on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                                     cx.stop_propagation();
                                                                     this.toggle_queue_selection_with_shift(&id_chk, ev.modifiers().shift, &sel_vis_chk);
                                                                     cx.notify();
@@ -20418,12 +20418,12 @@ mod app_shell_tests {
         let mut anchor: Option<String> = None;
 
         // Plain click selects j2 and sets anchor.
-        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
         assert_eq!(sel, HashSet::from(["j2".to_string()]));
         assert_eq!(anchor.as_deref(), Some("j2"));
 
         // Shift+Click forward to j5 selects j2..=j5.
-        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j5", true, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j5", true, &ordered);
         assert_eq!(
             sel,
             HashSet::from(["j2", "j3", "j4", "j5"].map(String::from))
@@ -20431,16 +20431,16 @@ mod app_shell_tests {
         assert_eq!(anchor.as_deref(), Some("j5"));
 
         // Shift+Click backward to j1 extends selection to j1..=j5.
-        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j1", true, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j1", true, &ordered);
         assert_eq!(
             sel,
             HashSet::from(["j1", "j2", "j3", "j4", "j5"].map(String::from))
         );
 
         // Uncheck j2, then Shift+Click checked j4 to deselect j2..=j4.
-        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
         assert!(!sel.contains("j2"));
-        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j4", true, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j4", true, &ordered);
         assert_eq!(sel, HashSet::from(["j1".to_string(), "j5".to_string()]));
     }
 }

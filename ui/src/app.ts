@@ -970,6 +970,8 @@ export function startApp() {
 
   const expandedJobIds = new Set<string>();
   const checkedJobIds = new Set<string>();
+  let lastEncodeCheckedId: string | null = null;
+  const lastOrgCheckedIdByQueue = new Map<string, string>();
   let checkedJobsLoadedQueueId: string | null = null;
   const queueCheckedIds = new Set<string>();
 
@@ -5412,8 +5414,28 @@ export function startApp() {
         target: rowsEl,
         props: {
           ...surfaceState,
-          onToggleSelection: (id, checked) => {
+          onToggleSelection: (id, checked, shiftKey) => {
+            if (shiftKey) {
+              const anchor = lastEncodeCheckedId ?? selectedJobId;
+              const selectable = renderedEncodeJobs.filter(isEncodeSelectableJob);
+              const aIdx = anchor ? selectable.findIndex((j) => j.id === anchor) : -1;
+              const tIdx = selectable.findIndex((j) => j.id === id);
+              if (aIdx >= 0 && tIdx >= 0) {
+                const targetChecked = anchor && checkedJobIds.has(anchor) ? true : checked;
+                const lo = Math.min(aIdx, tIdx);
+                const hi = Math.max(aIdx, tIdx);
+                for (let i = lo; i <= hi; i++) {
+                  const jid = selectable[i].id;
+                  targetChecked ? checkedJobIds.add(jid) : checkedJobIds.delete(jid);
+                  encodeRowsController?.updateSelection(jid, targetChecked);
+                }
+                lastEncodeCheckedId = id;
+                syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
+                return;
+              }
+            }
             checked ? checkedJobIds.add(id) : checkedJobIds.delete(id);
+            lastEncodeCheckedId = id;
             encodeRowsController?.updateSelection(id, checked);
             syncEncodeSelectionUi(id); renderActionBar(); renderSidebar();
           },
@@ -5422,6 +5444,7 @@ export function startApp() {
               checked ? checkedJobIds.add(job.id) : checkedJobIds.delete(job.id);
               encodeRowsController?.updateSelection(job.id, checked);
             });
+            if (!checked) lastEncodeCheckedId = null;
             syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
           },
           onSelect: (id) => {
@@ -6822,32 +6845,67 @@ export function startApp() {
     }
     vitems.innerHTML = parts.join("");
 
+    const applyLargestToggle = (jid: string, checked: boolean, shiftKey: boolean) => {
+      const s = getOrgSelectedSet(q.id);
+      const itemBytesMap = getOrgItemBytesMap(q.id);
+      const orderedChks = Array.from(queryHtmlAll(vitems, ".org-del-chk"));
+      const orderedIds = orderedChks.map((c) => c.getAttribute("data-org-del-id") || "").filter(Boolean);
+      const bytesFor = (id: string): number => {
+        const elChk = orderedChks.find((c) => c.getAttribute("data-org-del-id") === id);
+        const rawBytes = Number(elChk?.getAttribute("data-org-del-bytes") || 0);
+        const kb = localJobById.get(id)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(id) || 0));
+        if (kb > 0) itemBytesMap.set(id, kb);
+        return kb;
+      };
+      const setOne = (id: string, next: boolean) => {
+        const had = s.has(id);
+        if (had === next) return;
+        const kb = bytesFor(id);
+        const curBulk = orgBulkBytesByQueue.get(q.id);
+        if (next) {
+          s.add(id);
+          if (curBulk !== undefined && kb > 0) orgBulkBytesByQueue.set(q.id, curBulk + kb);
+        } else {
+          s.delete(id);
+          if (curBulk !== undefined && kb > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - kb));
+        }
+      };
+      const anchor = lastOrgCheckedIdByQueue.get(q.id) ?? selectedJobId;
+      const aIdx = shiftKey && anchor ? orderedIds.indexOf(anchor) : -1;
+      const tIdx = orderedIds.indexOf(jid);
+      if (shiftKey && aIdx >= 0 && tIdx >= 0) {
+        const targetChecked = anchor && s.has(anchor) ? true : checked;
+        for (let i = Math.min(aIdx, tIdx); i <= Math.max(aIdx, tIdx); i++) {
+          setOne(orderedIds[i], targetChecked);
+        }
+      } else {
+        setOne(jid, checked);
+      }
+      lastOrgCheckedIdByQueue.set(q.id, jid);
+      if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
+      renderOrganizeView(q, activeQueueJobs());
+      renderActionBar();
+    };
     queryHtmlAll(vitems, ".org-del-chk").forEach((chk) => {
+      let lastShift = false;
+      chk.onclick = (ev) => { lastShift = ev.shiftKey; };
       chk.onchange = () => {
         const jid = chk.getAttribute("data-org-del-id");
+        const shift = lastShift;
+        lastShift = false;
         if (!jid) return;
-        const s = getOrgSelectedSet(q.id);
-        const itemBytesMap = getOrgItemBytesMap(q.id);
-        const rawBytes = Number(chk.getAttribute("data-org-del-bytes") || 0);
-        const knownBytes = localJobById.get(jid)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(jid) || 0));
-        if (knownBytes > 0) itemBytesMap.set(jid, knownBytes);
-        const curBulk = orgBulkBytesByQueue.get(q.id);
-        if (chk.checked) {
-          s.add(jid);
-          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, curBulk + knownBytes);
-        } else {
-          s.delete(jid);
-          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - knownBytes));
-        }
-        if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
-        renderOrganizeView(q, activeQueueJobs());
-        renderActionBar();
+        applyLargestToggle(jid, chk.checked, shift);
       };
     });
     queryHtmlAll(vitems, "[data-org-job-card]").forEach((card) => {
       card.onclick = (ev) => {
         if (asElement(ev.target)?.closest("button, input")) return;
         const jid = card.getAttribute("data-org-job-card");
+        if (ev.shiftKey && jid) {
+          window.getSelection()?.removeAllRanges();
+          const s = getOrgSelectedSet(q.id);
+          applyLargestToggle(jid, !s.has(jid), true);
+        }
         selectedJobId = jid;
         renderOrgLargestVirtualWindow(q, buf, true);
         renderSidebar();
@@ -7765,24 +7823,47 @@ export function startApp() {
       };
     });
 
-    // Wire selection checkboxes
-    queryHtmlAll(el, ".org-del-chk").forEach((chk) => {
+    // Wire selection checkboxes (with Shift+Click range selection)
+    const orgChks = Array.from(queryHtmlAll(el, ".org-del-chk"));
+    const orgOrderedIds = orgChks.map((c) => c.getAttribute("data-org-del-id") || "").filter(Boolean);
+    orgChks.forEach((chk) => {
+      let lastShift = false;
+      chk.onclick = (ev) => { lastShift = ev.shiftKey; };
       chk.onchange = () => {
         const jid = chk.getAttribute("data-org-del-id");
+        const shift = lastShift;
+        lastShift = false;
         if (!jid) return;
         const s = getOrgSelectedSet(q.id);
         const itemBytesMap = getOrgItemBytesMap(q.id);
-        const rawBytes = Number(chk.getAttribute("data-org-del-bytes") || 0);
-        const knownBytes = jobById.get(jid)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(jid) || 0));
-        if (knownBytes > 0) itemBytesMap.set(jid, knownBytes);
-        const curBulk = orgBulkBytesByQueue.get(q.id);
-        if (chk.checked) {
-          s.add(jid);
-          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, curBulk + knownBytes);
+        const setOne = (id: string, next: boolean) => {
+          const had = s.has(id);
+          if (had === next) return;
+          const targetChk = orgChks.find((c) => c.getAttribute("data-org-del-id") === id);
+          const rawBytes = Number(targetChk?.getAttribute("data-org-del-bytes") || 0);
+          const knownBytes = jobById.get(id)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(id) || 0));
+          if (knownBytes > 0) itemBytesMap.set(id, knownBytes);
+          const curBulk = orgBulkBytesByQueue.get(q.id);
+          if (next) {
+            s.add(id);
+            if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, curBulk + knownBytes);
+          } else {
+            s.delete(id);
+            if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - knownBytes));
+          }
+        };
+        const anchor = lastOrgCheckedIdByQueue.get(q.id) ?? selectedJobId;
+        const aIdx = shift && anchor ? orgOrderedIds.indexOf(anchor) : -1;
+        const tIdx = orgOrderedIds.indexOf(jid);
+        if (shift && aIdx >= 0 && tIdx >= 0) {
+          const targetChecked = anchor && s.has(anchor) ? true : chk.checked;
+          for (let i = Math.min(aIdx, tIdx); i <= Math.max(aIdx, tIdx); i++) {
+            setOne(orgOrderedIds[i], targetChecked);
+          }
         } else {
-          s.delete(jid);
-          if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - knownBytes));
+          setOne(jid, chk.checked);
         }
+        lastOrgCheckedIdByQueue.set(q.id, jid);
         if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
         renderOrganizeView(q, jobs);
         renderActionBar();

@@ -838,7 +838,7 @@ impl MediaShackApp {
                                 let ordered_keys: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
                                     entries.iter().map(|e| e.file_key.clone()).collect(),
                                 );
-                                d.children(entries.into_iter().enumerate().map(move |(i, e)| {
+                                d.children(entries.into_iter().enumerate().map(|(i, e)| {
                                     let checked = lib.selected_keys.contains(&e.file_key);
                                     let fk_row = e.file_key.clone();
                                     let fk_chk = e.file_key.clone();
@@ -855,7 +855,7 @@ impl MediaShackApp {
                                         .border_color(Palette::border())
                                         .cursor_pointer()
                                         .bg(if checked { Palette::accent_soft() } else { Palette::surface() })
-                                        .on_click(cx.listener(move |this, ev, _, cx| {
+                                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                             if ev.modifiers().shift {
                                                 if this.library_ui.last_checked_anchor.is_none() {
                                                     this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
@@ -890,7 +890,7 @@ impl MediaShackApp {
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .on_click(cx.listener(move |this, ev, _, cx| {
+                                                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                             cx.stop_propagation();
                                                             if ev.modifiers().shift && this.library_ui.last_checked_anchor.is_none() {
                                                                 this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
@@ -910,7 +910,7 @@ impl MediaShackApp {
                                                 .child(div().text_xs().text_color(Palette::muted()).child(e.video_codec.unwrap_or_else(|| e.media_type))),
                                         )
                                         .child(div().text_xs().text_color(Palette::muted()).child(format_bytes_pub(e.size_bytes)))
-                                }))
+                                }).collect::<Vec<_>>())
                             })
                             .overflow_y_scrollbar(),
                             ),

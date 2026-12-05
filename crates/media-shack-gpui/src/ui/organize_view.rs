@@ -1386,7 +1386,7 @@ impl MediaShackApp {
                                             .when(!is_selected, |el| {
                                                 el.hover(|s| s.bg(Palette::hover_bg()))
                                             })
-                                            .on_click(cx.listener(move |this, ev, _, cx| {
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                 if ev.modifiers().shift {
                                                     this.toggle_job_selection_with_shift(&jid_sel, true, &ord_row);
                                                 }
@@ -1433,7 +1433,7 @@ impl MediaShackApp {
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation();
                                                     })
-                                                    .on_click(cx.listener(move |this, ev, _, cx| {
+                                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                         cx.stop_propagation();
                                                         this.toggle_job_selection_with_shift(&jid_chk, ev.modifiers().shift, &ord_chk);
                                                         cx.notify();
@@ -1842,7 +1842,7 @@ impl MediaShackApp {
                                 .map(|it| it.job_id.clone())
                                 .collect(),
                         );
-                        groups.iter().enumerate().map(move |(gi, grp)| {
+                        groups.iter().enumerate().map(|(gi, grp)| {
                             let dupe_ord_grp = Arc::clone(&dupe_ordered_ids);
                         div()
                             .id(SharedString::from(format!("org-dg-{gi}")))
@@ -1887,7 +1887,7 @@ impl MediaShackApp {
                                             .child(format!("{} copies", grp.items.len())),
                                     ),
                             )
-                            .children(grp.items.iter().enumerate().map(move |(mi, item)| {
+                            .children(grp.items.iter().enumerate().map(|(mi, item)| {
                                 let is_prot = protected_set.contains(item.path.as_str());
                                 let is_keep = mi == 0 || item.role == "keep" || is_prot;
                                 let is_checked = self.selected_ids.contains(&item.job_id);
@@ -1913,7 +1913,7 @@ impl MediaShackApp {
                                     } else {
                                         Palette::border()
                                     })
-                                    .on_click(cx.listener(move |this, ev, _, cx| {
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                         if can_select && ev.modifiers().shift {
                                             this.toggle_job_selection_with_shift(&jid_sel, true, &ord_row);
                                         }
@@ -1959,7 +1959,7 @@ impl MediaShackApp {
                                                             |_, _, cx| cx.stop_propagation(),
                                                         )
                                                         .on_click(cx.listener(
-                                                            move |this, ev, _, cx| {
+                                                            move |this, ev: &ClickEvent, _, cx| {
                                                                 cx.stop_propagation();
                                                                 this.toggle_job_selection_with_shift(&jid_chk, ev.modifiers().shift, &ord_chk);
                                                                 cx.notify();
@@ -2045,7 +2045,7 @@ impl MediaShackApp {
                                             ),
                                     )
                             }))
-                    }))
+                    }).collect::<Vec<_>>()})
                     .overflow_y_scrollbar(),
             )
     }
