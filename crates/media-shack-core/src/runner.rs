@@ -165,7 +165,7 @@ pub fn run_ffmpeg_attempt(params: RunEncodeParams<'_>) -> EncodeRunOutcome {
 
 pub fn run_ffmpeg_attempt_with_pid(
     params: RunEncodeParams<'_>,
-    active_encode_pid: Option<&Arc<Mutex<Option<(String, u32)>>>>,
+    active_encode_pids: Option<&Arc<Mutex<std::collections::HashMap<String, (String, u32)>>>>,
 ) -> EncodeRunOutcome {
     if let Err(e) = std::fs::create_dir_all(params.staging_dir) {
         return EncodeRunOutcome::Failed {
@@ -306,9 +306,12 @@ pub fn run_ffmpeg_attempt_with_pid(
             };
         }
     };
-    if let Some(slot) = active_encode_pid {
+    if let Some(slot) = active_encode_pids {
         if let Ok(mut g) = slot.lock() {
-            *g = Some((params.job.queue_id.clone(), supervised.pid()));
+            g.insert(
+                params.job.id.clone(),
+                (params.job.queue_id.clone(), supervised.pid()),
+            );
         }
     }
 
@@ -505,9 +508,9 @@ pub fn run_ffmpeg_attempt_with_pid(
         std::thread::sleep(Duration::from_millis(120));
     };
 
-    if let Some(slot) = active_encode_pid {
+    if let Some(slot) = active_encode_pids {
         if let Ok(mut g) = slot.lock() {
-            *g = None;
+            g.remove(&params.job.id);
         }
     }
     drop(stdin_opt);

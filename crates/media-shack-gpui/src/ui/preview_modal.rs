@@ -1,5 +1,6 @@
 use super::app_shell::{format_bytes_pub, format_duration_pub, lucide_icon, MediaShackApp};
 use crate::backend_ext::DecodedComparisonFrames;
+use crate::db::JobRowSummary;
 use crate::models::{JobRecord, JobStatus, SamplePreviewState};
 use crate::ui::palette::{modal_backdrop, modal_btn};
 use crate::ui::theme::Palette;
@@ -22,6 +23,7 @@ pub struct PreviewCompareState {
     pub job_id: Option<String>,
     pub source_path: Option<String>,
     pub encoded_path: Option<String>,
+    pub original_available: bool,
     pub live_mode: bool,
     pub live_paused_for_seek: bool,
     pub expanded_pane: CompareExpandedPane,
@@ -39,39 +41,840 @@ pub struct PreviewCompareState {
     pub seek_gen: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct InlinePreviewCompareState {
+    pub job_id: Option<String>,
+    pub job_status: Option<JobStatus>,
+    pub source_path: Option<String>,
+    pub encoded_path: Option<String>,
+    pub is_encoding: bool,
+    pub original_available: bool,
+    pub can_compare: bool,
+    pub reason: Option<String>,
+    pub show_video_player: bool,
+    pub delta_gain: f64,
+    pub timestamp_secs: f64,
+    pub max_duration_secs: f64,
+    pub frames: Option<DecodedComparisonFrames>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub gen: u64,
+    pub live_session_id: u64,
+}
+
+impl Default for InlinePreviewCompareState {
+    fn default() -> Self {
+        Self {
+            job_id: None,
+            job_status: None,
+            source_path: None,
+            encoded_path: None,
+            is_encoding: false,
+            original_available: false,
+            can_compare: false,
+            reason: None,
+            show_video_player: false,
+            delta_gain: 4.0,
+            timestamp_secs: 0.0,
+            max_duration_secs: 1.0,
+            frames: None,
+            loading: false,
+            error: None,
+            gen: 0,
+            live_session_id: 0,
+        }
+    }
+}
+
 impl MediaShackApp {
+    pub(super) fn sync_inline_delta_for_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_job_summary().cloned();
+        let Some(job) = selected else {
+            let sid = self.inline_compare.live_session_id;
+            if sid != 0 {
+                self.backend.stop_live_preview_if_session(sid);
+            }
+            self.inline_compare.gen = self.inline_compare.gen.wrapping_add(1);
+            self.inline_compare.job_id = None;
+            self.inline_compare.job_status = None;
+            self.inline_compare.can_compare = false;
+            self.inline_compare.frames = None;
+            self.inline_compare.live_session_id = 0;
+            return;
+        };
+
+        if self.inline_compare.job_id.as_deref() == Some(job.id.as_str())
+            && self.inline_compare.job_status == Some(job.status.clone())
+        {
+            return;
+        }
+
+        let prev_sid = self.inline_compare.live_session_id;
+        if prev_sid != 0 {
+            self.backend.stop_live_preview_if_session(prev_sid);
+        }
+
+        let next_gen = self.inline_compare.gen.wrapping_add(1);
+        let avail = self.backend.get_job_comparison_availability(&job.id).ok();
+        let (is_encoding, original_available, can_compare, encoded_path, dur_secs, reason) =
+            if let Some(a) = avail {
+                (
+                    a.is_encoding,
+                    a.original_available,
+                    a.can_compare,
+                    a.encoded_path,
+                    if a.duration_secs > 0.0 {
+                        a.duration_secs
+                    } else {
+                        job.duration_secs.unwrap_or(30.0)
+                    },
+                    a.reason,
+                )
+            } else {
+                (
+                    job.status == JobStatus::Encoding,
+                    false,
+                    false,
+                    None,
+                    job.duration_secs.unwrap_or(30.0),
+                    Some("Comparison unavailable.".to_string()),
+                )
+            };
+
+        let init_ts = if dur_secs > 4.0 {
+            (dur_secs * 0.25).min(2.0)
+        } else {
+            0.0
+        };
+        let keep_gain = self.inline_compare.delta_gain.clamp(4.0, 16.0);
+        let default_video_player = !self.queue_view_active && !can_compare && !is_encoding;
+
+        self.inline_compare = InlinePreviewCompareState {
+            job_id: Some(job.id.clone()),
+            job_status: Some(job.status.clone()),
+            source_path: Some(job.source_path.clone()),
+            encoded_path,
+            is_encoding,
+            original_available,
+            can_compare,
+            reason,
+            show_video_player: default_video_player,
+            delta_gain: keep_gain,
+            timestamp_secs: init_ts,
+            max_duration_secs: dur_secs.max(1.0),
+            frames: None,
+            loading: false,
+            error: None,
+            gen: next_gen,
+            live_session_id: 0,
+        };
+
+        if can_compare {
+            if is_encoding {
+                self.start_inline_live_delta_loop(&job.id, cx);
+            } else {
+                self.fetch_inline_delta_frames(cx);
+            }
+        }
+    }
+
+    pub(super) fn fetch_inline_delta_frames(&mut self, cx: &mut Context<Self>) {
+        let Some(src) = self.inline_compare.source_path.clone() else {
+            return;
+        };
+        let Some(enc) = self.inline_compare.encoded_path.clone() else {
+            return;
+        };
+        if !self.inline_compare.original_available {
+            return;
+        }
+        let ts = self.inline_compare.timestamp_secs;
+        let gain = self.inline_compare.delta_gain;
+        let gen = self.inline_compare.gen.wrapping_add(1);
+        self.inline_compare.gen = gen;
+        self.inline_compare.loading = true;
+        self.inline_compare.error = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend.get_sample_comparison_pair(&src, &enc, ts, ts, false, true, gain)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.inline_compare.gen != gen {
+                    return;
+                }
+                app.inline_compare.loading = false;
+                match res {
+                    Ok(frames) => {
+                        app.inline_compare.frames = Some(frames);
+                        app.inline_compare.error = None;
+                    }
+                    Err(e) => {
+                        app.inline_compare.error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_inline_live_delta_loop(&mut self, job_id: &str, cx: &mut Context<Self>) {
+        if self.preview_compare_open {
+            return;
+        }
+        if let Err(err) = self.backend.start_live_preview(job_id) {
+            self.inline_compare.error = Some(err);
+            return;
+        }
+        let session_id = self.backend.current_live_session_id();
+        self.inline_compare.live_session_id = session_id;
+        let gen = self.inline_compare.gen.wrapping_add(1);
+        self.inline_compare.gen = gen;
+        let jid_owned = job_id.to_string();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(750))
+                .await;
+            let (should_stop, modal_open, delta_gain) = this
+                .update(cx, |app, _| {
+                    (
+                        !app.inline_compare.is_encoding
+                            || app.inline_compare.show_video_player
+                            || app.inline_compare.gen != gen
+                            || app.inline_compare.live_session_id != session_id,
+                        app.preview_compare_open,
+                        app.inline_compare.delta_gain,
+                    )
+                })
+                .unwrap_or((true, false, 4.0));
+            if should_stop {
+                backend.stop_live_preview_if_session(session_id);
+                break;
+            }
+            if modal_open {
+                continue;
+            }
+            let backend_bg = backend.clone();
+            let bundle = cx
+                .background_executor()
+                .spawn(async move { backend_bg.get_live_comparison_bundle(true, delta_gain) })
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    if !app.inline_compare.is_encoding
+                        || app.inline_compare.gen != gen
+                        || app.inline_compare.live_session_id != session_id
+                    {
+                        return false;
+                    }
+                    if app.preview_compare_open {
+                        return true;
+                    }
+                    let inactive = bundle
+                        .info
+                        .as_ref()
+                        .map(|i| !i.active)
+                        .unwrap_or(false);
+                    if inactive {
+                        if let Ok(avail) = app.backend.get_job_comparison_availability(&jid_owned) {
+                            if !avail.is_encoding && avail.can_compare {
+                                app.inline_compare.is_encoding = false;
+                                app.inline_compare.encoded_path = avail.encoded_path;
+                                app.inline_compare.original_available = avail.original_available;
+                                app.inline_compare.can_compare = avail.can_compare;
+                                app.fetch_inline_delta_frames(cx);
+                                cx.notify();
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(ts) = bundle.matched_ts_secs {
+                        app.inline_compare.timestamp_secs = ts;
+                    }
+                    app.inline_compare.frames = Some(bundle);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                backend.stop_live_preview_if_session(session_id);
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn render_inline_delta_mode_bar(
+        &self,
+        job_id: String,
+        can_open_window: bool,
+        show_video: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child("PREVIEW"),
+                    )
+                    .when(can_open_window, |d| {
+                        let jid = job_id.clone();
+                        d.child(
+                            div()
+                                .id("inline-delta-open-win-top")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(Palette::accent_soft())
+                                .border_1()
+                                .border_color(Palette::accent_border())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::accent_text())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_preview_compare_for_job(&jid, cx);
+                                }))
+                                .child("Live Delta Window ↗"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(Palette::canvas())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .id("inline-preview-mode-delta")
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(if !show_video {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .bg(if !show_video {
+                                Palette::surface_elevated()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if !show_video {
+                                Palette::text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inline_compare.show_video_player = false;
+                                if this.inline_compare.can_compare && this.inline_compare.frames.is_none() {
+                                    if this.inline_compare.is_encoding {
+                                        if let Some(jid) = this.inline_compare.job_id.clone() {
+                                            this.start_inline_live_delta_loop(&jid, cx);
+                                        }
+                                    } else {
+                                        this.fetch_inline_delta_frames(cx);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Original · Encoded · Delta"),
+                    )
+                    .child(
+                        div()
+                            .id("inline-preview-mode-video")
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(if show_video {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .bg(if show_video {
+                                Palette::surface_elevated()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if show_video {
+                                Palette::text()
+                            } else {
+                                Palette::muted()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inline_compare.show_video_player = true;
+                                let sid = this.inline_compare.live_session_id;
+                                if sid != 0 {
+                                    this.inline_compare.live_session_id = 0;
+                                    this.backend.stop_live_preview_if_session(sid);
+                                }
+                                cx.notify();
+                            }))
+                            .child("Video Player"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_inline_delta_preview_card(
+        &self,
+        job: &JobRowSummary,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ic = &self.inline_compare;
+        let frames = ic.frames.as_ref();
+        let jid = job.id.clone();
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::muted())
+                            .child("PREVIEW"),
+                    )
+                    .when(ic.can_compare, |d| {
+                        let jid_btn = jid.clone();
+                        d.child(
+                            div()
+                                .id("inline-delta-open-win-hdr")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(Palette::accent_soft())
+                                .border_1()
+                                .border_color(Palette::accent_border())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::accent_text())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_preview_compare_for_job(&jid_btn, cx);
+                                }))
+                                .child("Live Delta Window ↗"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(Palette::canvas())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .child(
+                        div()
+                            .id("inline-delta-tab-cmp")
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(Palette::surface_elevated())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child("Original · Encoded · Delta"),
+                    )
+                    .child(
+                        div()
+                            .id("inline-delta-tab-vid")
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Palette::muted())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inline_compare.show_video_player = true;
+                                let sid = this.inline_compare.live_session_id;
+                                if sid != 0 {
+                                    this.inline_compare.live_session_id = 0;
+                                    this.backend.stop_live_preview_if_session(sid);
+                                }
+                                cx.notify();
+                            }))
+                            .child("Video Player"),
+                    ),
+            );
+
+        if ic.can_compare {
+            let max_d = ic.max_duration_secs.max(1.0);
+            let cur_ratio = (ic.timestamp_secs / max_d).clamp(0.0, 1.0);
+            let active_seg = (cur_ratio * 12.0).floor() as usize;
+            let jid_orig = jid.clone();
+            let jid_enc = jid.clone();
+            let jid_delta = jid.clone();
+            let jid_open = jid.clone();
+            let stats_line = match (
+                frames.and_then(|f| f.mae_pct),
+                frames.and_then(|f| f.psnr_db),
+            ) {
+                (Some(mae), Some(psnr)) => format!(
+                    "{}{} · MAE {:.2}% · PSNR {:.1} dB",
+                    if ic.is_encoding { "Live " } else { "" },
+                    format_duration_pub(Some(ic.timestamp_secs)),
+                    mae,
+                    psnr
+                ),
+                _ => format!(
+                    "{}{} / {}",
+                    if ic.is_encoding { "Live " } else { "" },
+                    format_duration_pub(Some(ic.timestamp_secs)),
+                    format_duration_pub(Some(ic.max_duration_secs))
+                ),
+            };
+
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(Palette::muted())
+                                .truncate()
+                                .child(stats_line),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children([(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")].into_iter().map(|(g, lbl)| {
+                                    let active = (ic.delta_gain - g).abs() < 0.1;
+                                    div()
+                                        .id(SharedString::from(format!("inline-delta-gain-{}", g as u32)))
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .bg(if active {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if active {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.inline_compare.delta_gain = g;
+                                            if !this.inline_compare.is_encoding {
+                                                this.fetch_inline_delta_frames(cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                })),
+                        ),
+                )
+                .when(!ic.is_encoding, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("inline-delta-prev")
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inline_compare.timestamp_secs =
+                                            (this.inline_compare.timestamp_secs - 2.0).max(0.0);
+                                        this.fetch_inline_delta_frames(cx);
+                                        cx.notify();
+                                    }))
+                                    .child("−2s"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .h(px(12.0))
+                                    .px(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .children((0..12usize).map(|seg| {
+                                        let frac = (seg as f64 + 0.5) / 12.0;
+                                        let target_ts = (max_d * frac).clamp(0.0, max_d);
+                                        let filled = seg <= active_seg;
+                                        div()
+                                            .id(SharedString::from(format!("inline-scrub-{seg}")))
+                                            .flex_1()
+                                            .h(px(6.0))
+                                            .rounded(px(2.0))
+                                            .cursor_pointer()
+                                            .bg(if filled {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.inline_compare.timestamp_secs = target_ts;
+                                                this.fetch_inline_delta_frames(cx);
+                                                cx.notify();
+                                            }))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("inline-delta-next")
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inline_compare.timestamp_secs =
+                                            (this.inline_compare.timestamp_secs + 2.0)
+                                                .min(this.inline_compare.max_duration_secs);
+                                        this.fetch_inline_delta_frames(cx);
+                                        cx.notify();
+                                    }))
+                                    .child("+2s"),
+                            ),
+                    )
+                })
+                .when_some(ic.error.as_ref(), |d, err| {
+                    d.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(Palette::danger_soft())
+                            .text_xs()
+                            .text_color(Palette::danger())
+                            .child(err.clone()),
+                    )
+                })
+                .child(inline_delta_pane(
+                    "inline-pane-orig",
+                    "Original",
+                    frames.and_then(|f| f.orig_image.clone()),
+                    ic.loading,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_preview_compare_for_job(&jid_orig, cx);
+                    }),
+                ))
+                .child(inline_delta_pane(
+                    "inline-pane-enc",
+                    if ic.is_encoding {
+                        "Encoded (Live)"
+                    } else {
+                        "Encoded"
+                    },
+                    frames.and_then(|f| f.enc_image.clone()),
+                    ic.loading,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_preview_compare_for_job(&jid_enc, cx);
+                    }),
+                ))
+                .child(inline_delta_pane(
+                    "inline-pane-delta",
+                    &format!("Delta ({}× Diff)", ic.delta_gain as u32),
+                    frames.and_then(|f| f.delta_image.clone()),
+                    ic.loading,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_preview_compare_for_job(&jid_delta, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .id("inline-delta-open-win-foot")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .bg(Palette::surface_elevated())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .hover(|s| s.bg(Palette::hover_bg()))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Palette::text())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_preview_compare_for_job(&jid_open, cx);
+                        }))
+                        .child(lucide_icon(IconName::Columns2, 12.0, Palette::accent_text()))
+                        .child("Open Live Delta Window ↗"),
+                );
+        } else {
+            card = card
+                .child(self.render_inline_video_player_card(job, cx))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(Palette::surface_elevated())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .text_xs()
+                        .text_color(Palette::muted())
+                        .child(
+                            ic.reason.clone().unwrap_or_else(|| {
+                                "Encoded & Delta comparison will appear once encoding starts or finishes (if the original video is available)."
+                                    .to_string()
+                            }),
+                        ),
+                );
+        }
+
+        card.into_any_element()
+    }
+
     pub(super) fn open_preview_compare_for_job(&mut self, job_id: &str, cx: &mut Context<Self>) {
         let Some(job) = self.backend.get_job(job_id).ok().flatten() else {
             self.set_error("Unable to load job details for comparison.");
             cx.notify();
             return;
         };
-        let mut cs = PreviewCompareState {
-            job_id: Some(job.id.clone()),
-            source_path: Some(job.source_path.clone()),
-            encoded_path: job
-                .staged_path
-                .clone()
-                .or_else(|| {
-                    if job.status == JobStatus::Completed && std::path::Path::new(&job.destination_path).is_file() {
+        let avail = self.backend.get_job_comparison_availability(job_id).ok();
+        let (is_encoding, original_available, encoded_path, dur_secs, avail_reason) =
+            if let Some(a) = avail {
+                (
+                    a.is_encoding,
+                    a.original_available,
+                    a.encoded_path,
+                    if a.duration_secs > 0.0 {
+                        a.duration_secs
+                    } else {
+                        job.probe
+                            .as_ref()
+                            .and_then(|p| p.format.duration_secs)
+                            .unwrap_or(30.0)
+                    },
+                    a.reason,
+                )
+            } else {
+                let enc = job.staged_path.clone().or_else(|| {
+                    if job.status == JobStatus::Completed
+                        && std::path::Path::new(&job.destination_path).is_file()
+                    {
                         Some(job.destination_path.clone())
                     } else {
                         None
                     }
-                }),
-            live_mode: job.status == JobStatus::Encoding,
+                });
+                let orig_ok = !job.source_path.starts_with("mock://")
+                    && std::path::Path::new(&job.source_path).is_file()
+                    && (job.status == JobStatus::Encoding
+                        || enc.as_deref() != Some(job.source_path.as_str()));
+                (
+                    job.status == JobStatus::Encoding,
+                    orig_ok,
+                    enc,
+                    job.probe
+                        .as_ref()
+                        .and_then(|p| p.format.duration_secs)
+                        .unwrap_or(30.0),
+                    None,
+                )
+            };
+
+        let init_ts = if dur_secs > 4.0 {
+            (dur_secs * 0.25).min(2.0)
+        } else {
+            0.0
+        };
+        let mut cs = PreviewCompareState {
+            job_id: Some(job.id.clone()),
+            source_path: Some(job.source_path.clone()),
+            encoded_path,
+            original_available,
+            live_mode: is_encoding,
             live_paused_for_seek: false,
             expanded_pane: CompareExpandedPane::Split,
             show_delta: true,
             full_res: false,
             delta_gain: 4.0,
-            timestamp_secs: 2.0,
-            max_duration_secs: job
-                .probe
-                .as_ref()
-                .and_then(|p| p.format.duration_secs)
-                .unwrap_or(30.0)
-                .max(1.0),
+            timestamp_secs: init_ts,
+            max_duration_secs: dur_secs.max(1.0),
             sample_state: self.backend.get_sample_preview_state(),
             frames: None,
             loading: false,
@@ -80,7 +883,7 @@ impl MediaShackApp {
             live_session_id: 0,
             seek_gen: 0,
         };
-        if cs.encoded_path.is_none() {
+        if cs.encoded_path.is_none() && !cs.live_mode {
             if let Some(ref s) = cs.sample_state {
                 if s.job_id == job.id && s.status == "ready" {
                     cs.encoded_path = s.encoded_sample_path.clone();
@@ -93,7 +896,16 @@ impl MediaShackApp {
         if self.compare_state.live_mode {
             self.start_live_compare_loop(&job.id, cx);
         } else if self.compare_state.encoded_path.is_some() {
-            self.fetch_sample_comparison_frames(cx);
+            if self.compare_state.original_available {
+                self.fetch_sample_comparison_frames(cx);
+            } else {
+                self.compare_state.error = avail_reason.or_else(|| {
+                    Some(
+                        "Original video is no longer available on disk (it may have been moved to Trash or replaced)."
+                            .to_string(),
+                    )
+                });
+            }
         } else {
             self.request_or_refresh_sample(&job, cx);
         }
@@ -142,6 +954,7 @@ impl MediaShackApp {
                                         .original_sample_path
                                         .clone()
                                         .or(app.compare_state.source_path.clone());
+                                    app.compare_state.original_available = true;
                                     app.compare_state.timestamp_secs = 0.0;
                                     app.compare_state.max_duration_secs = st.duration_secs.max(1.0);
                                     app.fetch_sample_comparison_frames(cx);
@@ -186,6 +999,7 @@ impl MediaShackApp {
         self.compare_state.live_session_id = session_id;
         let gen = self.compare_state.poll_gen.wrapping_add(1);
         self.compare_state.poll_gen = gen;
+        let jid_owned = job_id.to_string();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -224,6 +1038,24 @@ impl MediaShackApp {
                         || app.compare_state.live_session_id != session_id
                     {
                         return false;
+                    }
+                    let inactive = bundle
+                        .info
+                        .as_ref()
+                        .map(|i| !i.active)
+                        .unwrap_or(false);
+                    if inactive {
+                        if let Ok(avail) = app.backend.get_job_comparison_availability(&jid_owned) {
+                            if !avail.is_encoding && avail.can_compare {
+                                app.compare_state.live_mode = false;
+                                app.compare_state.live_paused_for_seek = false;
+                                app.compare_state.encoded_path = avail.encoded_path;
+                                app.compare_state.original_available = avail.original_available;
+                                app.fetch_sample_comparison_frames(cx);
+                                cx.notify();
+                                return false;
+                            }
+                        }
                     }
                     if !app.compare_state.live_paused_for_seek {
                         app.compare_state.frames = Some(bundle);
@@ -380,9 +1212,9 @@ impl MediaShackApp {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::text())
                                         .child(if cs.live_mode {
-                                            "Live Mid-Encode Visual Comparison"
+                                            "Live Delta Window"
                                         } else {
-                                            "Original vs Encoded Comparison & Delta"
+                                            "Live Delta Window (Finished Output)"
                                         }),
                                 ),
                         )
@@ -663,7 +1495,7 @@ impl MediaShackApp {
                                         cx.notify();
                                     }),
                                 ))
-                                .when(!cs.live_mode, |d| {
+                                .when(!cs.live_mode && cs.encoded_path.is_none(), |d| {
                                     d.child(modal_btn(
                                         "cmp-rerun-sample",
                                         "Generate 15s Sample Here",
@@ -740,6 +1572,58 @@ fn frame_pane(
                             .text_xs()
                             .text_color(Palette::muted())
                             .child("Decoding frame…"),
+                    )
+                }),
+        )
+}
+
+fn inline_delta_pane(
+    id: &'static str,
+    title: &str,
+    image_opt: Option<std::sync::Arc<RenderImage>>,
+    loading: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .rounded(px(8.0))
+        .bg(Palette::canvas())
+        .border_1()
+        .border_color(Palette::border())
+        .hover(|s| s.border_color(Palette::accent_border()))
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .bg(Palette::surface_elevated())
+                .border_b_1()
+                .border_color(Palette::border())
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Palette::text())
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(124.0))
+                .bg(rgb(0x0B0C10))
+                .when_some(image_opt, |d, rimg| {
+                    d.child(img(rimg).w_full().h_full().object_fit(ObjectFit::Contain))
+                })
+                .when(loading, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(Palette::muted())
+                            .child("Decoding…"),
                     )
                 }),
         )

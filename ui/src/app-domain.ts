@@ -333,11 +333,15 @@ export interface AppSnapshot {
   volumes: VolumeSpaceInfo[];
   morning_summary: MorningSummary;
   active_progress: JobProgressEvent | null;
+  active_progresses?: JobProgressEvent[];
   active_speed_history: SpeedSample[];
   sample_preview: SamplePreviewState | null;
   live_preview: LivePreviewInfo | null;
   power_assertion_active: boolean;
   scheduler_busy_reason: string | null;
+  parallel_encode_limit?: number;
+  auto_retry_interrupted_jobs?: boolean;
+  auto_resume_queue_on_launch?: boolean;
   ui_filters: unknown;
 }
 

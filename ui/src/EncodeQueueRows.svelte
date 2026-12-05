@@ -76,6 +76,7 @@
   let virtualBottomPx = $state(untrack(() => props.virtualBottomPx ?? 0));
   let galleryCols = $state(untrack(() => props.galleryCols ?? 0));
   let openMenuRowId = $state<string | null>(null);
+  let openMenuTriggerEl: HTMLElement | null = null;
   const openLogRowIds = new SvelteSet<string>();
   let masterInput: HTMLInputElement | undefined = $state();
   let tableElement: HTMLTableElement | undefined = $state();
@@ -248,6 +249,7 @@
     if (!id) return;
     const button = target.closest<HTMLButtonElement>('button');
     if (button?.dataset.rowAction) {
+      if (button.disabled) return;
       openMenuRowId = null;
       props.onAction(id, button.dataset.rowAction);
     } else if (!button && !target.closest('input') && !target.closest('.qp-row-menu-wrap') && row?.dataset.jobId) {
@@ -282,15 +284,61 @@
     };
   }
 
+  function closeMenu(): void {
+    openMenuRowId = null;
+    openMenuTriggerEl = null;
+  }
+
+  function toggleRowMenu(rowId: string, trigger: HTMLElement): void {
+    if (openMenuRowId === rowId) {
+      closeMenu();
+    } else {
+      openMenuTriggerEl = trigger;
+      openMenuRowId = rowId;
+    }
+  }
+
+  function positionMenu(node: HTMLElement): void {
+    const trigger = openMenuTriggerEl;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const menuRect = node.getBoundingClientRect();
+    const pad = 8;
+    let left = rect.right - menuRect.width;
+    if (left < pad) left = pad;
+    if (left + menuRect.width > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - menuRect.width - pad);
+    }
+    let top = rect.bottom + 4;
+    if (top + menuRect.height > window.innerHeight - pad && rect.top - menuRect.height - 4 >= pad) {
+      top = rect.top - menuRect.height - 4;
+    } else if (top + menuRect.height > window.innerHeight - pad) {
+      top = Math.max(pad, window.innerHeight - menuRect.height - pad);
+    }
+    node.style.left = `${Math.round(left)}px`;
+    node.style.top = `${Math.round(top)}px`;
+  }
+
+  $effect(() => {
+    if (!openMenuRowId) return;
+    const onScrollOrResize = () => closeMenu();
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  });
+
   function handleWindowClick(event: MouseEvent): void {
     if (!openMenuRowId) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('.qp-row-menu-wrap')) return;
-    openMenuRowId = null;
+    closeMenu();
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape' && openMenuRowId) openMenuRowId = null;
+    if (event.key === 'Escape' && openMenuRowId) closeMenu();
   }
 </script>
 
@@ -536,7 +584,7 @@
         <td data-col="actions" class:col-actions={!compact} class:tc-compact-actions={compact} style="text-align:right;">
           {#if compact}
             {#each row.actions as action (action.id)}
-              <button type="button" class={action.className} title={action.title} aria-label={action.title} data-row-action={action.id}>
+              <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>
                 {#if action.id === 'reveal-source'}
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
                 {:else}{action.label}{/if}
@@ -545,7 +593,7 @@
           {:else}
             <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;">
               {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-                <button type="button" class={action.className} title={action.title} aria-label={action.title} data-row-action={action.id}>
+                <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>
                   {#if action.id === 'reveal-source'}
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
                   {:else}{action.label}{/if}
@@ -553,9 +601,9 @@
               {/each}
               {#if row.overflowActions && row.overflowActions.length > 0}
                 <div class="qp-row-menu-wrap">
-                  <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} aria-label={`More actions for ${row.name}`} title="More actions" onclick={(event) => { event.stopPropagation(); openMenuRowId = openMenuRowId === row.id ? null : row.id; }}>⋯</button>
+                  <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} aria-label={`More actions for ${row.name}`} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
                   {#if openMenuRowId === row.id}
-                    <div class="qp-row-menu" role="menu">
+                    <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
                       {#each row.overflowActions as action (action.id)}
                         <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} data-row-action={action.id}>{action.label}</button>
                       {/each}

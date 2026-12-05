@@ -1030,6 +1030,11 @@ pub fn tasks_cancel(state: State<'_, AppState>, task_id: String) -> Result<(), S
 }
 
 #[tauri::command]
+pub fn tasks_cancel_all(state: State<'_, AppState>) -> Result<usize, String> {
+    state.task_manager.cancel_all_tasks()
+}
+
+#[tauri::command]
 pub fn tasks_set_priority(
     state: State<'_, AppState>,
     task_id: String,

@@ -112,3 +112,39 @@ Because agents still share the same working tree and `target/` directory, follow
 | Stop GPUI background app | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CMD=stop` |
 | Queue scoped release (auto-bumps patch, safe with concurrent agents) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |
 | Cut full-tree release (only when `git status` has no other agent's edits) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary"` |
+| Wrap & launch dev app bundle (Tauri / GPUI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=dev-app --release` or `CMD=dev-app --gpui --release` |
+
+---
+
+## 5. UI Validation Workflow (Computer Use)
+
+Run this end-to-end validation workflow via **Computer Use** against the isolated **dev app bundles** — **`Media Shack Dev`** (Tauri UI) and **`Media Shack GPUI Dev`** (GPUI) — never the installed `/Applications/Media Shack.app`:
+
+1. **Launch / focus the dev app bundle & open a new tab:**
+   - **Tauri UI:** Run `dev-app --release` (via `.dev-executor/requests/<id>.req` or `./scripts/dev-app.sh --release`), which wraps `media-shack` into `~/Applications/Media Shack Dev.app` (`com.mediashack.desktop.dev`, isolated via `portable.flag`), then focus it via `client:open_app("Media Shack Dev")`.
+   - **GPUI:** Run `dev-app --gpui --release` (or `./scripts/dev-app.sh --gpui --release`), which wraps `media-shack-gpui` into `~/Applications/Media Shack GPUI Dev.app` (`com.mediashack.gpui.dev`, isolated via `portable.flag`), then focus it via `client:open_app("Media Shack GPUI Dev")`.
+   - Do **not** run tests against the installed `/Applications/Media Shack.app`.
+   - Open a **new tab** (do not modify or inspect existing tabs) and open the folder `/Volumes/MEDIA/tmp/数学漫步之旅`.
+2. **Verify Transcode inline Preview:**
+   - Switch to the **Transcode** tab.
+   - Open the **Preview** page/pane and verify that:
+     - The preview loads cleanly (video frame/player visible, no load error).
+     - The fallback notice `"original format isn't natively playable in the embedded player"` is **allowed**, **provided the cached preview image is visibly shown** (not blank or broken).
+     - For natively playable formats, inline playback starts and advances cleanly without error.
+3. **Add a single selected item to the queue:**
+   - Select **one** item in the Transcode list by checking its checkbox (for example, the first item in the list).
+   - Click **Start**.
+   - **Expected:** The selected item is added to the queue with **no errors** (no error toast, banner, or dialog).
+4. **Verify queue contents:**
+   - Click the **Queue** icon.
+   - **Expected:** **Only** the single selected item was added to the queue (no unselected items from the folder are queued).
+5. **Verify Queue Cancel & Start controls:**
+   - In the Queue view, verify that the active item can be **canceled** and **started** again cleanly without errors (including row-level controls such as `Retry`, not just header controls).
+6. **Verify ongoing encode Live Comparison Preview:**
+   - Let the active item encode for ~1 minute, then open the **Live Preview** for the ongoing item.
+   - **Expected:** All three comparison views are visibly rendered:
+     - **Original** video/frame
+     - **New output** (encoded) video/frame
+     - **Delta** (difference view)
+
+- **Strict Pass/Fail Rule:** Never mark a step as **PASS** (or "PASS with note") if any unexpected behavior occurs—especially if any button, checkbox, or UI control does not function as expected. Report it explicitly as **FAIL**.

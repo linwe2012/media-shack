@@ -1301,6 +1301,10 @@ pub struct TabDedupePage {
     pub groups: Vec<TabDedupeGroup>,
 }
 
+fn default_parallel_encode_limit() -> usize {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub queues: Vec<QueueTab>,
@@ -1337,11 +1341,19 @@ pub struct AppSnapshot {
     pub morning_summary: MorningSummary,
     pub active_progress: Option<JobProgressEvent>,
     #[serde(default)]
+    pub active_progresses: Vec<JobProgressEvent>,
+    #[serde(default)]
     pub active_speed_history: Vec<SpeedSample>,
     pub sample_preview: Option<SamplePreviewState>,
     pub live_preview: Option<LivePreviewInfo>,
     pub power_assertion_active: bool,
     pub scheduler_busy_reason: Option<String>,
+    #[serde(default = "default_parallel_encode_limit")]
+    pub parallel_encode_limit: usize,
+    #[serde(default)]
+    pub auto_retry_interrupted_jobs: bool,
+    #[serde(default)]
+    pub auto_resume_queue_on_launch: bool,
     #[serde(default)]
     pub ui_filters: serde_json::Value,
 }

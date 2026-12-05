@@ -138,7 +138,12 @@ pub struct UiMetaSnapshot {
     pub volumes: Vec<VolumeSpaceInfo>,
     pub tools: ToolStatus,
     pub active_progress: Option<JobProgressEvent>,
+    pub active_progresses: Vec<JobProgressEvent>,
+    pub active_speed_history: Vec<SpeedSample>,
     pub power_assertion_active: bool,
+    pub parallel_encode_limit: usize,
+    pub auto_retry_interrupted_jobs: bool,
+    pub auto_resume_queue_on_launch: bool,
 }
 
 pub struct Backend {
@@ -285,12 +290,10 @@ impl Backend {
                 error: None,
                 repair_hint: None,
             });
-        let active_progress = self
-            .scheduler
-            .active_progress
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        let (active_progress, active_progresses) = self.scheduler.active_progress_snapshot();
+        let parallel_encode_limit = self.scheduler.get_parallel_encode_limit();
+        let (auto_retry_interrupted_jobs, auto_resume_queue_on_launch) =
+            self.scheduler.get_queue_recovery_settings();
         let power_assertion_active = self
             .scheduler
             .power_assertion
@@ -301,6 +304,13 @@ impl Backend {
         let profiles = db.list_profiles().unwrap_or_default();
         let named_presets = db.list_named_presets().unwrap_or_default();
         let volumes = self.scheduler.collect_volume_infos(&queues, &[]);
+
+        let active_speed_history = self
+            .scheduler
+            .active_speed_history
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_default();
 
         Ok(UiMetaSnapshot {
             queues,
@@ -315,13 +325,23 @@ impl Backend {
             volumes,
             tools,
             active_progress,
+            active_progresses,
+            active_speed_history,
             power_assertion_active,
+            parallel_encode_limit,
+            auto_retry_interrupted_jobs,
+            auto_resume_queue_on_launch,
         })
     }
 
     /// Loads scalar-only row summaries for a single tab (zero JSON deserialization).
     pub fn load_tab_rows(&self, queue_id: &str) -> Result<Vec<JobRowSummary>, String> {
         self.scheduler.db.list_job_rows_for_queue(queue_id)
+    }
+
+    /// Loads full `JobRecord` rows for non-listed queued/active/completed/failed items in a tab.
+    pub fn load_tab_queued_jobs(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
+        self.scheduler.db.list_queued_jobs_for_queue(queue_id)
     }
 
     /// On-demand full `JobRecord` fetch when inspecting a specific item in detail.
@@ -732,12 +752,29 @@ impl Backend {
     }
 
     pub fn cancel_current_file(&self) -> Result<(), String> {
-        if let Ok(cf) = self.scheduler.active_cancel_flag.lock() {
-            if let Some((_, flag)) = cf.as_ref() {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
+        self.scheduler.cancel_active_job(None);
         Ok(())
+    }
+
+    pub fn cancel_job_file(&self, job_id: &str) -> Result<(), String> {
+        crate::queue_ops::stop_job_in_scheduler(&self.scheduler, job_id)
+    }
+
+    pub fn stop_all_queue_jobs(&self, queue_id: &str) -> Result<usize, String> {
+        crate::queue_ops::stop_all_queue_jobs_in_scheduler(&self.scheduler, queue_id)
+    }
+
+    pub fn set_parallel_encode_limit(&self, limit: usize) -> Result<usize, String> {
+        self.scheduler.set_parallel_encode_limit(limit)
+    }
+
+    pub fn set_queue_recovery_settings(
+        &self,
+        auto_retry_interrupted: bool,
+        auto_resume_queue: bool,
+    ) -> Result<(bool, bool), String> {
+        self.scheduler
+            .set_queue_recovery_settings(auto_retry_interrupted, auto_resume_queue)
     }
 
     pub fn set_job_decision(&self, job_id: &str, decision: &str) -> Result<(), String> {
@@ -1469,37 +1506,47 @@ impl Backend {
                 let _ = self.scheduler.db.delete_jobs_batch(&removed_ids);
             }
 
-            // Probe & insert only newly added / modified files
+            // Probe & insert newly added / modified files in parallel
             let ffprobe_path = self
                 .scheduler
                 .tool_status
                 .lock()
                 .ok()
                 .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+            let probed_counter = std::sync::atomic::AtomicUsize::new(0);
+            let probed_entries: Vec<(&PathBuf, u64, Option<ProbeResult>, Option<TrackPlan>)> = {
+                use rayon::prelude::*;
+                new_or_mod_files
+                    .par_iter()
+                    .map(|(path, size_bytes)| {
+                        let probe = ffprobe_path.as_deref().and_then(|fp| {
+                            probed_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::planner::probe_file(fp, path).ok()
+                        });
+                        let plan = probe.as_ref().map(|pr| {
+                            crate::planner::build_track_plan(
+                                path,
+                                pr,
+                                &queue.recipe,
+                                &CompatOverrides::default(),
+                            )
+                        });
+                        (path, *size_bytes, probe, plan)
+                    })
+                    .collect()
+            };
+            let probed_files = probed_counter.load(std::sync::atomic::Ordering::Relaxed);
             let mut next_pos = self.scheduler.db.next_job_position(queue_id)?;
             let now = Utc::now().timestamp();
             let batch_id = Uuid::new_v4().to_string();
-            let mut new_jobs = Vec::with_capacity(new_or_mod_files.len());
-            let mut probed_files = 0usize;
+            let mut new_jobs = Vec::with_capacity(probed_entries.len());
 
-            for (path, size_bytes) in &new_or_mod_files {
+            for (path, size_bytes, probe, plan) in probed_entries {
                 let rel = path
                     .strip_prefix(&root_dir)
                     .unwrap_or(path)
                     .to_string_lossy()
                     .to_string();
-                let probe = ffprobe_path.as_deref().and_then(|fp| {
-                    probed_files += 1;
-                    crate::planner::probe_file(fp, path).ok()
-                });
-                let plan = probe.as_ref().map(|pr| {
-                    crate::planner::build_track_plan(
-                        path,
-                        pr,
-                        &queue.recipe,
-                        &CompatOverrides::default(),
-                    )
-                });
                 let job_id = existing_by_path
                     .get(&path.to_string_lossy().to_string())
                     .map(|(id, _)| id.clone())
@@ -1555,7 +1602,7 @@ impl Backend {
                     status_reason: None,
                     probe,
                     plan,
-                    input_bytes: *size_bytes,
+                    input_bytes: size_bytes,
                     output_bytes: None,
                     output_fingerprint: None,
                     error_stage: None,

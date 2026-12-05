@@ -152,6 +152,8 @@ export interface SettingsViewState {
   updateDownloading: boolean;
   updateDownloadedPath: string | null;
   autoUpdateCheck: boolean;
+  autoRetryInterrupted: boolean;
+  autoResumeQueue: boolean;
   showStatusBar: boolean;
   showInlinePreview: boolean;
   previewMuted: boolean;
@@ -202,6 +204,8 @@ export const settingsView = $state<SettingsViewState>({
   updateDownloading: false,
   updateDownloadedPath: null,
   autoUpdateCheck: true,
+  autoRetryInterrupted: false,
+  autoResumeQueue: false,
   showStatusBar: true,
   showInlinePreview: true,
   previewMuted: false,

@@ -1790,6 +1790,9 @@ export function startPlatform() {
     const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
     void invoke("tasks_cancel", { taskId }).then(refreshTasksView);
   });
+  window.addEventListener("ms-task-cancel-all", () => {
+    void invoke("tasks_cancel_all").then(refreshTasksView);
+  });
 
   // =========================================================================
   // SETTINGS, OCR REVIEW & DATABASE BACKUP VIEW
@@ -1973,7 +1976,7 @@ export function startPlatform() {
 
   async function refreshSettingsView() {
     updateSettingsView({ cacheLoading: true });
-    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview] = await Promise.all([
+    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview, recovery] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
@@ -1983,6 +1986,7 @@ export function startPlatform() {
       invoke<SettingsOcrDetection[]>("ocr_list_detections", { reviewStatus: "pending" }),
       invoke<Record<string, string>>("ocr_list_creator_aliases"),
       invoke<SettingsCacheOverview>("cache_get_overview").catch(() => null),
+      invoke<[boolean, boolean]>("get_queue_recovery_settings").catch((): [boolean, boolean] => [false, false]),
     ]);
     updateSettingsView({
       tools,
@@ -1995,6 +1999,8 @@ export function startPlatform() {
       aliasCount: Object.keys(aliases).length,
       cacheOverview,
       cacheLoading: false,
+      autoRetryInterrupted: Boolean(recovery?.[0]),
+      autoResumeQueue: Boolean(recovery?.[1]),
     });
     refreshSettingsCardUpdatesOnly();
   }
@@ -2047,6 +2053,16 @@ export function startPlatform() {
     state.showInlinePreview = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
     localStorage.setItem("ms_show_inline_preview", state.showInlinePreview ? "true" : "false");
     updateSettingsView({ showInlinePreview: state.showInlinePreview });
+  });
+  window.addEventListener("ms-settings-queue-recovery", async (event) => {
+    const detail = (event as CustomEvent<{ autoRetryInterrupted: boolean; autoResumeQueue: boolean }>).detail;
+    try {
+      const [retry, resume] = await invoke<[boolean, boolean]>("set_queue_recovery_settings", {
+        autoRetryInterrupted: Boolean(detail?.autoRetryInterrupted),
+        autoResumeQueue: Boolean(detail?.autoResumeQueue),
+      });
+      updateSettingsView({ autoRetryInterrupted: retry, autoResumeQueue: resume });
+    } catch {}
   });
   window.addEventListener("ms-settings-preview-muted", (event) => {
     state.previewMuted = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
@@ -2285,6 +2301,11 @@ export function startPlatform() {
     .catch(() => {});
   invoke<SettingsLlmConfig>("llm_get_config")
     .then((llm) => updateSettingsView({ llm }))
+    .catch(() => {});
+  invoke<[boolean, boolean]>("get_queue_recovery_settings")
+    .then(([autoRetryInterrupted, autoResumeQueue]) => {
+      updateSettingsView({ autoRetryInterrupted, autoResumeQueue });
+    })
     .catch(() => {});
   if (state.autoUpdateCheck) {
     setTimeout(() => runUpdateCheck({ silent: true }), 2500);

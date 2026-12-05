@@ -162,7 +162,7 @@
             {#if modal.body.kind === "sample"}
               <SamplePreview jobId={modal.body.jobId} sourcePath={modal.body.sourcePath} duration={modal.body.duration} initialSample={modal.body.initialSample} />
             {:else if modal.body.kind === "live"}
-              <LivePreview jobId={modal.body.jobId} duration={modal.body.duration} progress={modal.body.progress} />
+              <LivePreview jobId={modal.body.jobId} duration={modal.body.duration} progress={modal.body.progress} jobStatus={modal.body.jobStatus} />
             {:else if modal.body.kind === "trashPlan"}
               <TrashPlan plan={modal.body.plan} />
             {:else if modal.body.kind === "scan"}

@@ -27,8 +27,8 @@ export type EncodeQueueRow = {
   status: string;
   statusClass: string;
   selectionBadge: boolean;
-  actions: { id: string; label: string; title: string; className: string }[];
-  overflowActions: { id: string; label: string; title: string; className: string }[];
+  actions: { id: string; label: string; title: string; className: string; disabled?: boolean }[];
+  overflowActions: { id: string; label: string; title: string; className: string; disabled?: boolean }[];
   error: {
     message: string;
     isFailed: boolean;

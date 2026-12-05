@@ -257,6 +257,22 @@ impl MediaShackApp {
                                 }),
                             ))
                         })
+                        .when(
+                            !matches!(row.status, JobStatus::Listed),
+                            |d| {
+                                let jid = job_id.clone();
+                                let qid = self.active_queue_id();
+                                d.child(detail_pill_btn(
+                                    "jd-requeue",
+                                    IconName::Copy,
+                                    "Re-queue Copy",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_enqueue_with_consent(&qid, &[jid.clone()], None, cx);
+                                    }),
+                                ))
+                            },
+                        )
                         .when(matches!(row.status, JobStatus::Ready | JobStatus::Queued), |d| {
                             let jid = job_id.clone();
                             d.child(detail_pill_btn(
@@ -347,7 +363,7 @@ impl MediaShackApp {
                             .child(detail_pill_btn(
                                 "jd-compare",
                                 IconName::Columns2,
-                                "Visual Compare",
+                                "Live Delta Window",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
                                     this.open_preview_compare_for_job(&jid_c, cx);
@@ -457,25 +473,46 @@ impl MediaShackApp {
                                 }),
                             ))
                         })
-                        .when(can_replace, |d| {
-                            let jid = job_id.clone();
-                            d.child(detail_pill_btn(
-                                "jd-replace-orig",
-                                IconName::ShieldCheck,
-                                "Replace Original",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.replace_original_with_completed_output(&jid) {
-                                        Ok(_) => {
-                                            this.detail_job_id = None;
-                                            this.set_status("Replaced original with completed output.");
-                                            this.reload_meta_only(cx);
+                        .when(is_completed, |d| {
+                            if can_replace {
+                                let jid = job_id.clone();
+                                d.child(detail_pill_btn(
+                                    "jd-replace-orig",
+                                    IconName::ShieldCheck,
+                                    "Replace Original",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        match this.backend.replace_original_with_completed_output(&jid) {
+                                            Ok(_) => {
+                                                this.detail_job_id = None;
+                                                this.set_status("Replaced original with completed output.");
+                                                this.reload_meta_only(cx);
+                                            }
+                                            Err(e) => this.set_error(e),
                                         }
-                                        Err(e) => this.set_error(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
+                                        cx.notify();
+                                    }),
+                                ))
+                            } else {
+                                d.child(
+                                    div()
+                                        .id("jd-replace-orig-done")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(9.0))
+                                        .py(px(4.5))
+                                        .rounded(px(6.0))
+                                        .bg(Palette::surface())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .opacity(0.58)
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child(lucide_icon(IconName::ShieldCheck, 12.0, Palette::muted()))
+                                        .child("Replaced"),
+                                )
+                            }
                         })
                         .when(can_revert, |d| {
                             let jid = job_id.clone();

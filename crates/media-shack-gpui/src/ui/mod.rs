@@ -4,6 +4,7 @@ pub mod library_view;
 pub mod organize_view;
 pub mod palette;
 pub mod preview_modal;
+pub mod queue_view;
 pub mod repair_view;
 pub mod slider;
 pub mod tasks_view;

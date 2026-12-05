@@ -1104,8 +1104,8 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, rowNum: 42, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 132 };
-  const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 124 };
+  const ENCODE_COL_DEFAULTS = { chk: 36, rowNum: 42, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 216 };
+  const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 224 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -1126,8 +1126,8 @@ export function startApp() {
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
-  let encodeColWidths = loadColWidths("ms_encode_col_widths_v5", ENCODE_COL_DEFAULTS);
-  let queueColWidths = loadColWidths("ms_queue_col_widths_v3", QUEUE_COL_DEFAULTS);
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v6", ENCODE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v4", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -1714,17 +1714,19 @@ export function startApp() {
         continue;
       }
       if (!isEncodeSelectableJob(job)) continue;
+      const awaitingInitialStats = !job.probe && !job.error_message && (
+        job.status_reason === "Computing media stats…" || job.status === "probing"
+      );
       if (job._lightweight) {
-        // Lightweight paged rows omit plan JSON; treat selectable non-probing rows as ready candidates
-        if (job.status === "probing") {
+        if (job.status === "probing" && !job.probe) {
           probingCount++;
         } else {
           readyIds.push(id);
         }
-      } else if (job.plan?.is_ready || ["completed", "below_savings_target"].includes(job.status)) {
-        readyIds.push(id);
-      } else if (!job.plan) {
+      } else if (awaitingInitialStats) {
         probingCount++;
+      } else {
+        readyIds.push(id);
       }
     }
     return { readyIds, probingCount };
@@ -2646,9 +2648,9 @@ export function startApp() {
   }
 
   function isEncodeSelectableJob(j) {
-    if (!j || j.error_message) return false;
-    if (["completed", "below_savings_target"].includes(j.status)) return true;
-    return !isQueuedJob(j) && ["listed", "canceled"].includes(j.status);
+    // Video List selection is orthogonal to Queue state: any video in the list
+    // can be selected and added/re-added to the Queue regardless of status.
+    return Boolean(j);
   }
 
   function closeColFilterPopover() {
@@ -5230,8 +5232,13 @@ export function startApp() {
     renderEncodeRowsSurface(q, allJobs, visibleJobs, true);
   }
 
+  function findActiveJobProgress(jobId: string): JobProgressEvent | null {
+    const fromList = snapshot?.active_progresses?.find((p) => p.job_id === jobId);
+    if (fromList) return fromList;
+    return snapshot?.active_progress?.job_id === jobId ? snapshot.active_progress : null;
+  }
+
   function buildEncodeQueueRows(q: QueueTab, allJobs: JobRecord[], orderedJobs: JobRecord[], visibleIds: Set<string>, compact: boolean): EncodeQueueRow[] {
-    const activeProgress = snapshot?.active_progress;
     let maxBytes = 1;
     let maxBr = 1;
     let maxDur = 1;
@@ -5244,7 +5251,7 @@ export function startApp() {
     return orderedJobs.map((job) => {
       const info = jobVideoInfo(job);
       const metric = computeMetricBar(job.input_bytes || 0, info.br || 0, info.mbps || 0, info.dur || 0, maxBytes, maxBr, maxDur);
-      const progressEvent = activeProgress?.job_id === job.id ? activeProgress : null;
+      const progressEvent = findActiveJobProgress(job.id);
       const durationSecs = progressEvent?.duration_secs || 1;
       const percent = progressEvent ? Math.min(100, Math.max(0, (progressEvent.out_time_secs / durationSecs) * 100)) : 0;
       const ratio = progressEvent?.est_final_ratio && progressEvent.est_final_ratio > 0 ? progressEvent.est_final_ratio : null;
@@ -5281,16 +5288,31 @@ export function startApp() {
 
       const actions: EncodeQueueRow['actions'] = [];
       const overflowActions: EncodeQueueRow['overflowActions'] = [];
-      if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Live", className: "btn btn-sm btn-secondary" });
+      const canOpenDelta = !String(job.source_path || "").startsWith("mock://") && (
+        job.status === "encoding" ||
+        (job.status === "completed" && job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path) ||
+        Boolean(job.staged_path)
+      );
+      if (job.status === "encoding") actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
       if (job.status === "completed") {
+        if (canOpenDelta) {
+          actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+        }
         actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
-        if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
-          overflowActions.push({ id: "replace-orig", label: "Replace Original…", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
+        const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
+        if (canReplaceOrig) {
+          actions.push({ id: "replace-orig", label: "Replace", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-replace-active" });
+        } else {
+          const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
+          actions.push({ id: "replace-orig", label: "Replaced", title: isReplacedOrig ? "Original file has already been replaced" : "Original file already moved to Trash", className: "btn btn-sm btn-replace-done", disabled: true });
         }
       }
       if (["failed", "interrupted", "needs_attention"].includes(job.status) || (job.status === "canceled" && job.status_reason !== "Not selected")) {
         if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
         else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-secondary" });
+      }
+      if (job.status !== "listed") {
+        overflowActions.push({ id: "requeue", label: "Add to Queue with current setup", title: "Add another queue job for this file using current Queue Setup", className: "btn btn-sm btn-secondary" });
       }
       if (job.source_path && !job.source_path.startsWith("mock://")) {
         actions.push({ id: "reveal-source", label: "Open in Finder", title: "Open in Finder", className: "btn btn-ghost btn-sm row-finder-btn" });
@@ -5527,7 +5549,7 @@ export function startApp() {
       encodeRowsIsVirtual = false;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v5", (next) => { encodeColWidths = next; });
+      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v6", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches && !encodeRowsIsVirtual) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
@@ -6268,13 +6290,15 @@ export function startApp() {
     return allQueued.map((job, index) => {
       const info = jobVideoInfo(job);
       const isBusy = ["probing", "encoding", "verifying", "publishing"].includes(job.status);
-      const active = progress?.job_id === job.id ? progress : null;
+      const isWaiting = ["ready", "queued"].includes(job.status);
+      const isStoppable = isBusy || isWaiting;
+      const active = findActiveJobProgress(job.id) || (progress?.job_id === job.id ? progress : null);
       let status = job.status === "completed"
         ? "Done"
         : active ? "Encoding"
           : ["encoding", "verifying", "publishing", "probing"].includes(job.status) ? statusLabel(job.status)
-            : ["ready", "queued"].includes(job.status) ? (q.is_paused ? "Paused" : "Queued") : statusLabel(job.status);
-      let statusClass = job.status === "completed" ? "ok" : isBusy ? "active" : ["ready", "queued"].includes(job.status) && !q.is_paused ? "active" : "";
+            : isWaiting ? (q.is_paused ? "Paused" : "Queued") : statusLabel(job.status);
+      let statusClass = job.status === "completed" ? "ok" : isBusy ? "active" : isWaiting && !q.is_paused ? "active" : "";
       if (!statusClass) {
         const badgeClass = statusBadgeClass(job.status);
         statusClass = badgeClass.includes("warn") ? "warn" : badgeClass.includes("err") ? "err" : badgeClass.includes("ok") ? "ok" : "";
@@ -6282,16 +6306,32 @@ export function startApp() {
 
       const actions: QueuePageRow['actions'] = [];
       const overflowActions: QueuePageRow['actions'] = [];
-      if (job.status === "encoding") actions.push({ id: "live", label: "Live", title: "Open live preview", className: "btn btn-sm btn-secondary" });
+      const canOpenDelta = !String(job.source_path || "").startsWith("mock://") && (
+        job.status === "encoding" ||
+        (job.status === "completed" && job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path) ||
+        Boolean(job.staged_path)
+      );
+      if (job.status === "encoding") actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+      if (isStoppable) actions.push({ id: "stop", label: "Stop", title: isBusy ? "Stop this active job" : "Stop and cancel this queued job", className: "btn btn-sm btn-danger-outline" });
+      if (job.status !== "completed" && job.status !== "below_savings_target" && job.status !== "listed") {
+        overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Add this file back to the Queue with current setup", className: "btn btn-sm btn-secondary" });
+      }
       if (job.status === "completed") {
+        if (canOpenDelta) {
+          actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+        }
         actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
+        const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
+        if (canReplaceOrig) {
+          actions.push({ id: "replace-orig", label: "Replace", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-replace-active" });
+        } else {
+          const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
+          actions.push({ id: "replace-orig", label: "Replaced", title: isReplacedOrig ? "Original file has already been replaced" : "Original file already moved to Trash", className: "btn btn-sm btn-replace-done", disabled: true });
+        }
         if (job.source_path && !job.source_path.startsWith("mock://")) {
           overflowActions.push({ id: "reveal-source", label: "Open Source in Finder", title: "Open source file in Finder", className: "btn btn-sm btn-ghost" });
         }
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
-        if (job.cleanup_outcome !== "trashed" && job.destination_path && job.destination_path !== job.source_path) {
-          overflowActions.push({ id: "replace-orig", label: "Replace Original…", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-secondary" });
-        }
         overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
       } else {
         if (job.status === "below_savings_target") {
@@ -6319,7 +6359,7 @@ export function startApp() {
       const recoverable = isPublishRecoverableJob(job);
       const sameCount = recoverable ? allQueued.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
       return {
-        id: job.id, rank: index + 1, visible: visibleIds.has(job.id), checked: queueCheckedIds.has(job.id),
+        id: job.id, rank: index + 1, visible: visibleIds.has(job.id), checked: queueCheckedIds.has(job.id), selected: job.id === selectedJobId,
         busy: isBusy, canMoveUp: Boolean(waiting && waiting.position > 0), canMoveDown: Boolean(waiting && waiting.position < waiting.total - 1),
         name: jobFileName(job), sourcePath: job.source_path, queueName: q.name,
         mediaSummary: `${info.codec} · ${info.res} · ${info.dur > 0 ? fmtDuration(info.dur) : "—"}`,
@@ -6397,6 +6437,15 @@ export function startApp() {
     const someChecked = removableVisible.some((j) => queueCheckedIds.has(j.id)) && !allChecked;
 
     const isEncodingNow = allQueued.find((j) => ["encoding", "verifying", "publishing"].includes(j.status));
+    const isFinishedDeltaCandidate = (j: JobRecord | undefined) => Boolean(
+      j &&
+      !String(j.source_path || "").startsWith("mock://") &&
+      ((j.status === "completed" && j.cleanup_outcome !== "trashed" && Boolean(j.destination_path) && j.destination_path !== j.source_path) || Boolean(j.staged_path))
+    );
+    const selectedQueueJob = selectedJobId ? allQueued.find((j) => j.id === selectedJobId) : undefined;
+    const liveDeltaHeaderJob = isEncodingNow
+      || (isFinishedDeltaCandidate(selectedQueueJob) ? selectedQueueJob : undefined)
+      || allQueued.find((j) => isFinishedDeltaCandidate(j));
     const hasPausedWaiting = Boolean(q.is_paused) && allQueued.some((j) =>
       ["ready", "queued", "interrupted"].includes(j.status)
     );
@@ -6423,9 +6472,9 @@ export function startApp() {
           <div class="muted" style="font-size:12px;margin-top:3px;">Showing queued &amp; active jobs for this tab. Removing an item takes it off the Queue while keeping it in this tab's Video List.</div>
         </div>
         <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-          ${isEncodingNow ? `<button type="button" id="qp-live" class="btn btn-sm btn-secondary"><span class="dot pulse"></span> Live Preview</button>` : ""}
+          ${liveDeltaHeaderJob ? `<button type="button" id="qp-live" class="btn btn-sm btn-secondary">${isEncodingNow ? `<span class="dot pulse"></span> ` : ""}Live Delta Window</button>` : ""}
           ${isEncodingNow ? `<button type="button" id="qp-pause" class="btn btn-sm btn-warn-outline">Pause After File</button>` : ""}
-          ${isEncodingNow ? `<button type="button" id="qp-cancel" class="btn btn-sm btn-danger-outline">Cancel Current</button>` : ""}
+          ${activeList.length > 0 ? `<button type="button" id="qp-stop-all" class="btn btn-sm btn-danger-outline" title="Stop all active and queued jobs in this queue">Stop All</button>` : ""}
           ${(!isEncodingNow && hasPausedWaiting) ? `<button type="button" id="qp-resume" class="btn btn-sm btn-primary">Resume Queue</button>` : ""}
           ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
           ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-secondary">Retry Failed (${retryableIds.length})</button>` : ""}
@@ -6440,14 +6489,22 @@ export function startApp() {
           <button type="button" class="pill-filter-btn ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Completed (${completedList.length})</button>
           <button type="button" class="pill-filter-btn ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Failed / Interrupted (${failedList.length})</button>
         </div>
-        <label class="inline-row muted" style="font-size:12px;gap:6px;" title="OS CPU scheduling priority for this queue's FFmpeg encodes">
-          <span>CPU Priority:</span>
-          <select id="qp-sel-priority" class="compact-sel">
-            <option value="background" ${q.priority === "background" ? "selected" : ""}>Background (Low)</option>
-            <option value="below_normal" ${q.priority === "below_normal" ? "selected" : ""}>Quiet / Below Normal</option>
-            <option value="normal" ${q.priority === "normal" ? "selected" : ""}>Normal (Full Speed)</option>
-          </select>
-        </label>
+        <div class="inline-row" style="gap:10px;flex-wrap:wrap;">
+          <label class="inline-row muted" style="font-size:12px;gap:6px;" title="How many queue items can encode in parallel">
+            <span>Parallel:</span>
+            <select id="qp-sel-parallel" class="compact-sel">
+              ${[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option value="${n}" ${(snapshot.parallel_encode_limit ?? 1) === n ? "selected" : ""}>${n}</option>`).join("")}
+            </select>
+          </label>
+          <label class="inline-row muted" style="font-size:12px;gap:6px;" title="OS CPU scheduling priority for this queue's FFmpeg encodes">
+            <span>CPU Priority:</span>
+            <select id="qp-sel-priority" class="compact-sel">
+              <option value="background" ${q.priority === "background" ? "selected" : ""}>Background (Low)</option>
+              <option value="below_normal" ${q.priority === "below_normal" ? "selected" : ""}>Quiet / Below Normal</option>
+              <option value="normal" ${q.priority === "normal" ? "selected" : ""}>Normal (Full Speed)</option>
+            </select>
+          </label>
+        </div>
       </div>
 
       ${buildDualProgressCardHtml(q, tabJobs, activeProg, { inQueuePage: true })}
@@ -6534,6 +6591,12 @@ export function startApp() {
         renderTabQueueView(q, tabJobs);
       };
     });
+    queryHtml(el, "#qp-sel-parallel")?.addEventListener("change", async (e) => {
+      const limit = Math.max(1, Math.min(8, Number(controlValue(e)) || 1));
+      await invoke("set_parallel_encode_limit", { limit });
+      await refreshSnapshot();
+      showToast(`Parallel queue encodes set to ${limit}.`, "success");
+    });
     queryHtml(el, "#qp-sel-priority")?.addEventListener("change", async (e) => {
       const nextPrio = controlValue(e);
       if (!isOneOf(nextPrio, ["background", "below_normal", "normal"])) return;
@@ -6547,9 +6610,12 @@ export function startApp() {
     queryHtml(el, "#qp-pause")?.addEventListener("click", () => {
       if (isEncodingNow) invoke("pause_after_current", { queueId: isEncodingNow.queue_id });
     });
-    queryHtml(el, "#qp-cancel")?.addEventListener("click", () => invoke("cancel_current_file", { jobId: null }));
+    queryHtml(el, "#qp-stop-all")?.addEventListener("click", async () => {
+      const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
+      showToast(stopped > 0 ? `Stopped ${stopped} job(s).` : "No active or queued jobs to stop.", "info");
+    });
     queryHtml(el, "#qp-live")?.addEventListener("click", () => {
-      if (isEncodingNow) openLivePreviewModal(isEncodingNow.id);
+      if (liveDeltaHeaderJob) openLivePreviewModal(liveDeltaHeaderJob.id);
     });
     queryHtml(el, "#qp-sel-same-err")?.addEventListener("click", () => {
       sameIssueExpandable.forEach((x) => queueCheckedIds.add(x.id));
@@ -6562,8 +6628,14 @@ export function startApp() {
     queryHtml(el, "#qp-resolve-all")?.addEventListener("click", () => {
       openBatchResolveModal(allRecoverable.map((x) => x.id));
     });
-    queryHtml(el, "#qp-retry-all")?.addEventListener("click", () => {
-      if (retryableIds.length > 0) invoke("retry_jobs", { jobIds: retryableIds });
+    queryHtml(el, "#qp-retry-all")?.addEventListener("click", async () => {
+      if (retryableIds.length === 0) return;
+      try {
+        await invoke("retry_jobs", { jobIds: retryableIds });
+        retryableIds.forEach((id) => queueCheckedIds.delete(id));
+      } catch (error) {
+        showToast(String(error), "warn");
+      }
     });
     queryHtml(el, "#qp-retry-checked")?.addEventListener("click", async () => {
       const ids = checkedRetryable.map((j) => j.id);
@@ -6626,18 +6698,31 @@ export function startApp() {
         renderTabQueueView(activeQueue(), activeQueueJobs());
         renderSidebar();
       },
+      onSelect: (id: string) => {
+        selectedJobId = id;
+        sidebarMode = "job";
+        sidebarOpen = true;
+        renderTabQueueView(activeQueue(), activeQueueJobs());
+        renderSidebar();
+        void ensureFullJobDetailLoaded(id);
+      },
       onAction: async (id: string, action: string) => {
         const currentQueue = activeQueue();
         if (!currentQueue || currentQueue.id !== q.id) return;
         const job = queueJobsById.get(id);
         if (!job) return;
         if (action === "live") { openLivePreviewModal(id); return; }
+        if (action === "stop") { await invoke("stop_job", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "show") { await invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "reveal-source") { await invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "requeue") { await requeueJobsWithCurrentSetup(currentQueue, [id]); return; }
         if (action === "replace-orig") { await replaceOriginalWithCompletedJob(job); return; }
         if (action === "resolve") { openResolveStagedModal(id); return; }
-        if (action === "retry") { await invoke("retry_jobs", { jobIds: [id] }); return; }
+        if (action === "retry") {
+          queueCheckedIds.delete(id);
+          await invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
+          return;
+        }
         if (action === "remove") {
           queueCheckedIds.delete(id);
           await invoke("dequeue_jobs", { jobIds: [id] });
@@ -6674,7 +6759,7 @@ export function startApp() {
       queuePageRowsMountTarget = wrap;
       queuePageRowsQueueId = q.id;
       const table = queuePageRowsController.getTable();
-      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v3", (next) => { queueColWidths = next; });
+      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v4", (next) => { queueColWidths = next; });
     } else {
       queuePageRowsController.update(tableState);
     }
@@ -8303,8 +8388,13 @@ export function startApp() {
       completedCount: completed.length,
       keptCompletedCount: completed.filter((job) => job.cleanup_outcome !== "trashed").length,
       stagedCount: jobs.filter(isPublishRecoverableJob).length,
+      parallelEncodeLimit: snapshot.parallel_encode_limit ?? 1,
       volume: findQueueVolumeInfo(q) || null,
       update: (mutator) => patchActiveQueueSettings(mutator, q.id),
+      setParallelLimit: async (limit) => {
+        await invoke("set_parallel_encode_limit", { limit });
+        await refreshSnapshot();
+      },
       selectProfile: async (profileId) => {
         if (profileId) await invoke("select_profile_for_queue", { queueId: q.id, profileId });
       },
@@ -8369,6 +8459,8 @@ export function startApp() {
       isImage: isImagePath(job.source_path),
       isMock: String(job.source_path || "").startsWith("mock://"),
       mediaUrl: jobMediaStreamUrl(job.id),
+      inQueueView: activeEncodeSubView(activeQueue()) === "queue",
+      openLiveDelta: () => openLivePreviewModal(job.id),
       getPoster: () => getJobPosterForJob(job.id),
       preparePreview: () => prepareInlinePreviewForJob(job.id),
       openExternal: () => { void invoke("open_output_player", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); },
@@ -10349,14 +10441,18 @@ export function startApp() {
   }
 
   function openLivePreviewModal(jobId: string) {
-    const job = snapshot?.jobs.find((item) => item.id === jobId);
-    const progress = snapshot?.active_progress;
-    openModalEl("Live Comparison Preview (Silent)", {
+    const job = findJobById(jobId, activeQueue(), activeQueueJobs()) || snapshot?.jobs.find((item) => item.id === jobId);
+    const progress = findActiveJobProgress(jobId) || (snapshot?.active_progress?.job_id === jobId ? snapshot.active_progress : null);
+    const title = job?.status === "encoding"
+      ? "Live Delta Window"
+      : "Live Delta Window (Finished Output)";
+    openModalEl(title, {
       kind: "live",
       jobId,
       duration: job?.probe?.format?.duration_secs ?? 0,
-      progress: progress?.job_id === jobId ? progress : null,
-    }, [{ label: "Hide preview", cls: "btn btn-primary", onClick: closeModal }], { wide: true });
+      progress,
+      jobStatus: job?.status,
+    }, [{ label: "Close", cls: "btn btn-primary", onClick: closeModal }], { wide: true });
   }
 
   function openTrashReviewModal(plan: TrashPreviewPlan, onConfirm: () => Promise<void>) {
@@ -11288,6 +11384,11 @@ export function startApp() {
   event.listen<JobProgressEvent>("job_progress", (e) => {
     if (!snapshot || !e.payload) return;
     snapshot.active_progress = e.payload;
+    const list = Array.isArray(snapshot.active_progresses) ? [...snapshot.active_progresses] : [];
+    const idx = list.findIndex((p) => p.job_id === e.payload.job_id);
+    if (idx >= 0) list[idx] = e.payload;
+    else list.push(e.payload);
+    snapshot.active_progresses = list;
     recordLiveSpeedPoint(e.payload);
     updateTabProgressState(e.payload);
     syncFooterTasks();

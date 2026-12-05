@@ -59,6 +59,11 @@ impl MediaShackApp {
     pub(super) fn render_tasks_panel_body(&self, show_close: bool, cx: &mut Context<Self>) -> Div {
         let tu = &self.tasks_ui;
         let budgets = tu.budgets.clone().unwrap_or_default();
+        let active_tasks_cnt = tu
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.state.as_str(), "queued" | "running" | "paused"))
+            .count();
 
         div()
             .flex()
@@ -90,6 +95,26 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .when(active_tasks_cnt > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("tm-stop-all")
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::danger_soft())
+                                        .border_1()
+                                        .border_color(Palette::danger())
+                                        .text_xs()
+                                        .text_color(Palette::danger())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let _ = this.backend.tasks_cancel_all();
+                                            this.refresh_tasks_and_cache(cx);
+                                        }))
+                                        .child(format!("Stop All ({active_tasks_cnt})")),
+                                )
+                            })
                             .child(modal_btn(
                                 "tm-refresh",
                                 "Refresh",
@@ -476,15 +501,24 @@ impl MediaShackApp {
                                                     this.refresh_tasks_and_cache(cx);
                                                 }),
                                             ))
-                                            .child(modal_btn(
-                                                SharedString::from(format!("tm-cx-{i}")),
-                                                "Cancel",
-                                                false,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let _ = this.backend.tasks_cancel(&tid_c);
-                                                    this.refresh_tasks_and_cache(cx);
-                                                }),
-                                            )),
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("tm-cx-{i}")))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::danger_soft())
+                                                    .border_1()
+                                                    .border_color(Palette::danger())
+                                                    .text_xs()
+                                                    .text_color(Palette::danger())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.backend.tasks_cancel(&tid_c);
+                                                        this.refresh_tasks_and_cache(cx);
+                                                    }))
+                                                    .child("Stop"),
+                                            ),
                                     )
                                 })
                         }))

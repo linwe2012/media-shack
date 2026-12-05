@@ -164,6 +164,19 @@ pub struct DecodedComparisonFrames {
     pub psnr_db: Option<f64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct JobComparisonAvailability {
+    pub job_id: String,
+    pub is_encoding: bool,
+    pub source_path: String,
+    pub encoded_path: Option<String>,
+    pub original_available: bool,
+    pub encoded_available: bool,
+    pub can_compare: bool,
+    pub duration_secs: f64,
+    pub reason: Option<String>,
+}
+
 /// Decodes JPEG/PNG bytes into a GPUI BGRA `RenderImage`.
 pub fn decode_image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let img = image::load_from_memory(bytes).ok()?;
@@ -569,6 +582,22 @@ impl Backend {
         reveal_in_file_manager(target)
     }
 
+    pub fn reveal_staged_file(&self, job_id: &str) -> Result<(), String> {
+        let info = self.get_staged_output_info(job_id)?;
+        if let Some(ref sp) = info.staged_path {
+            let p = Path::new(sp);
+            if p.exists() {
+                return reveal_in_file_manager(p);
+            }
+            if let Some(parent) = p.parent() {
+                if parent.exists() {
+                    return reveal_in_file_manager(parent);
+                }
+            }
+        }
+        Err("Staged file no longer exists on disk.".to_string())
+    }
+
     pub fn open_external_url(&self, url: &str) -> Result<(), String> {
         open_github_url(url)
     }
@@ -591,14 +620,11 @@ impl Backend {
             .db
             .get_job(job_id)?
             .ok_or_else(|| "Job not found".to_string())?;
-        let active = self
-            .scheduler
-            .active_cancel_flag
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|(id, _)| id.clone()));
-        let waiting_reason =
-            active.map(|_| "Waiting for current encode to finish (shares single encoder)".to_string());
+        let waiting_reason = if self.scheduler.has_active_encode() {
+            Some("Waiting for active encode to finish (shares encoder budget)".to_string())
+        } else {
+            None
+        };
         let pending_state = SamplePreviewState {
             job_id: job.id.clone(),
             start_secs: start_secs.unwrap_or(0.0),
@@ -648,10 +674,17 @@ impl Backend {
         let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
         let cur_time = self
             .scheduler
-            .active_progress
+            .active_progresses
             .lock()
             .ok()
-            .and_then(|ap| ap.as_ref().map(|p| p.out_time_secs))
+            .and_then(|m| m.get(job_id).map(|p| p.out_time_secs))
+            .or_else(|| {
+                self.scheduler
+                    .active_progress
+                    .lock()
+                    .ok()
+                    .and_then(|ap| ap.as_ref().map(|p| p.out_time_secs))
+            })
             .unwrap_or(0.0);
         self.scheduler
             .previews
@@ -772,6 +805,81 @@ impl Backend {
             delta_image,
             mae_pct,
             psnr_db,
+        })
+    }
+
+    pub fn get_job_comparison_availability(
+        &self,
+        job_id: &str,
+    ) -> Result<JobComparisonAvailability, String> {
+        let job = self
+            .scheduler
+            .db
+            .get_job(job_id)?
+            .ok_or_else(|| format!("Job not found: {job_id}"))?;
+        let is_encoding = job.status == crate::models::JobStatus::Encoding;
+        let is_mock = job.source_path.starts_with("mock://");
+        let source_exists = !is_mock && Path::new(&job.source_path).is_file();
+        let encoded_path = job
+            .staged_path
+            .as_ref()
+            .filter(|p| !p.is_empty() && Path::new(p).is_file())
+            .cloned()
+            .or_else(|| {
+                if job.status == crate::models::JobStatus::Completed
+                    && !job.destination_path.is_empty()
+                    && Path::new(&job.destination_path).is_file()
+                {
+                    Some(job.destination_path.clone())
+                } else {
+                    None
+                }
+            });
+        let same_file = !is_encoding
+            && source_exists
+            && encoded_path.as_ref().is_some_and(|ep| {
+                let sp = Path::new(&job.source_path);
+                let ep_p = Path::new(ep);
+                if sp == ep_p {
+                    true
+                } else {
+                    match (sp.canonicalize(), ep_p.canonicalize()) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    }
+                }
+            });
+        let original_available = source_exists && (is_encoding || !same_file);
+        let encoded_available = is_encoding || encoded_path.is_some();
+        let can_compare = if is_encoding {
+            source_exists
+        } else {
+            original_available && encoded_path.is_some()
+        };
+        let duration_secs = job
+            .probe
+            .as_ref()
+            .and_then(|p| p.format.duration_secs)
+            .unwrap_or(0.0);
+        let reason = if is_mock {
+            Some("Synthetic mock video has no disk media to compare.".to_string())
+        } else if !is_encoding && encoded_path.is_none() {
+            Some("Encoded output is not available yet.".to_string())
+        } else if !original_available {
+            Some("Original video is no longer available on disk (it may have been moved to Trash or replaced).".to_string())
+        } else {
+            None
+        };
+        Ok(JobComparisonAvailability {
+            job_id: job.id,
+            is_encoding,
+            source_path: job.source_path,
+            encoded_path,
+            original_available,
+            encoded_available,
+            can_compare,
+            duration_secs,
+            reason,
         })
     }
 
@@ -2540,6 +2648,10 @@ impl Backend {
 
     pub fn tasks_cancel(&self, task_id: &str) -> Result<(), String> {
         self.task_manager.cancel_task(task_id)
+    }
+
+    pub fn tasks_cancel_all(&self) -> Result<usize, String> {
+        self.task_manager.cancel_all_tasks()
     }
 
     pub fn tasks_set_priority(&self, task_id: &str, priority: i32) -> Result<(), String> {

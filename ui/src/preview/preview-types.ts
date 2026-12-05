@@ -44,4 +44,17 @@ export interface LiveComparison extends FrameComparison {
   matched_ts_secs: number | null;
 }
 
+export interface JobComparisonAvailability {
+  job_id: string;
+  job_status: string;
+  is_encoding: boolean;
+  source_path: string;
+  encoded_path: string | null;
+  original_available: boolean;
+  encoded_available: boolean;
+  can_compare: boolean;
+  duration_secs: number;
+  reason: string | null;
+}
+
 export type ComparisonPane = "orig" | "enc" | "delta";

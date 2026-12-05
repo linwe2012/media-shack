@@ -19,7 +19,7 @@ use crate::verify::verify_staged_output;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use uuid::Uuid;
 
@@ -29,14 +29,25 @@ pub struct PendingSampleRequest {
     pub start_secs: Option<f64>,
 }
 
+pub const MIN_PARALLEL_ENCODE_JOBS: usize = 1;
+pub const MAX_PARALLEL_ENCODE_JOBS: usize = 8;
+
 pub struct Scheduler {
     pub db: Database,
     pub previews: PreviewManager,
     pub tool_status: Arc<Mutex<ToolStatus>>,
     pub active_progress: Arc<Mutex<Option<JobProgressEvent>>>,
+    pub active_progresses: Arc<Mutex<HashMap<String, JobProgressEvent>>>,
     pub active_speed_history: Arc<Mutex<Vec<SpeedSample>>>,
     pub active_cancel_flag: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
+    pub active_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub active_encode_pid: Arc<Mutex<Option<(String, u32)>>>,
+    pub active_encode_pids: Arc<Mutex<HashMap<String, (String, u32)>>>,
+    pub in_flight_jobs: Arc<Mutex<HashSet<String>>>,
+    pub in_flight_dests: Arc<Mutex<HashSet<String>>>,
+    pub in_flight_queues: Arc<Mutex<HashMap<String, usize>>>,
+    pub active_workers: Arc<AtomicUsize>,
+    pub parallel_encode_limit: Arc<AtomicUsize>,
     pub blocked_volumes: Arc<Mutex<HashMap<String, String>>>,
     pub cleanup_lock: Arc<Mutex<()>>,
     pub pending_sample: Arc<Mutex<Option<PendingSampleRequest>>>,
@@ -48,6 +59,13 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(db: Database) -> Self {
+        let saved_parallel = db
+            .get_setting("parallel_encode_jobs")
+            .ok()
+            .flatten()
+            .and_then(|s: String| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(MIN_PARALLEL_ENCODE_JOBS, MAX_PARALLEL_ENCODE_JOBS);
         let previews = PreviewManager::new(&db.app_data_dir);
         let s = Self {
             db,
@@ -59,9 +77,17 @@ impl Scheduler {
                 repair_hint: None,
             })),
             active_progress: Arc::new(Mutex::new(None)),
+            active_progresses: Arc::new(Mutex::new(HashMap::new())),
             active_speed_history: Arc::new(Mutex::new(Vec::new())),
             active_cancel_flag: Arc::new(Mutex::new(None)),
+            active_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             active_encode_pid: Arc::new(Mutex::new(None)),
+            active_encode_pids: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_jobs: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_dests: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_queues: Arc::new(Mutex::new(HashMap::new())),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            parallel_encode_limit: Arc::new(AtomicUsize::new(saved_parallel)),
             blocked_volumes: Arc::new(Mutex::new(HashMap::new())),
             cleanup_lock: Arc::new(Mutex::new(())),
             pending_sample: Arc::new(Mutex::new(None)),
@@ -73,6 +99,125 @@ impl Scheduler {
         s.refresh_tools(false);
         let _ = s.reconcile_on_launch();
         s
+    }
+
+    pub fn get_parallel_encode_limit(&self) -> usize {
+        self.parallel_encode_limit
+            .load(Ordering::Acquire)
+            .clamp(MIN_PARALLEL_ENCODE_JOBS, MAX_PARALLEL_ENCODE_JOBS)
+    }
+
+    pub fn set_parallel_encode_limit(&self, limit: usize) -> Result<usize, String> {
+        let clamped = limit.clamp(MIN_PARALLEL_ENCODE_JOBS, MAX_PARALLEL_ENCODE_JOBS);
+        self.db
+            .set_setting("parallel_encode_jobs", &clamped.to_string())?;
+        self.parallel_encode_limit.store(clamped, Ordering::Release);
+        self.wake_scheduler();
+        self.emit_snapshot_changed();
+        Ok(clamped)
+    }
+
+    pub fn get_queue_recovery_settings(&self) -> (bool, bool) {
+        let auto_retry = self
+            .db
+            .get_setting::<bool>("auto_retry_interrupted_jobs")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        let auto_resume = self
+            .db
+            .get_setting::<bool>("auto_resume_queue_on_launch")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        (auto_retry, auto_resume)
+    }
+
+    pub fn set_queue_recovery_settings(
+        &self,
+        auto_retry_interrupted: bool,
+        auto_resume_queue: bool,
+    ) -> Result<(bool, bool), String> {
+        self.db
+            .set_setting("auto_retry_interrupted_jobs", &auto_retry_interrupted)?;
+        self.db
+            .set_setting("auto_resume_queue_on_launch", &auto_resume_queue)?;
+        self.emit_snapshot_changed();
+        Ok((auto_retry_interrupted, auto_resume_queue))
+    }
+
+    pub fn has_active_encode(&self) -> bool {
+        if self.active_workers.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let multi = self
+            .active_cancel_flags
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false);
+        let legacy = self
+            .active_cancel_flag
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        multi || legacy
+    }
+
+    pub fn cancel_active_job(&self, job_id: Option<&str>) {
+        if let Ok(flags) = self.active_cancel_flags.lock() {
+            match job_id {
+                Some(id) => {
+                    if let Some(flag) = flags.get(id) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+                None => {
+                    for flag in flags.values() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if let Ok(cf) = self.active_cancel_flag.lock() {
+            if let Some((active_id, flag)) = cf.as_ref() {
+                if job_id.map(|id| id == active_id).unwrap_or(true) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn apply_priority_for_queue(&self, queue_id: &str, priority: ProcessPriority) {
+        if let Ok(pids) = self.active_encode_pids.lock() {
+            for (qid, pid) in pids.values() {
+                if qid == queue_id {
+                    let _ = crate::platform::apply_process_group_priority(*pid, priority);
+                }
+            }
+        }
+        if let Ok(guard) = self.active_encode_pid.lock() {
+            if let Some((ref active_qid, pid)) = *guard {
+                if active_qid == queue_id {
+                    let _ = crate::platform::apply_process_group_priority(pid, priority);
+                }
+            }
+        }
+    }
+
+    pub fn active_progress_snapshot(&self) -> (Option<JobProgressEvent>, Vec<JobProgressEvent>) {
+        let mut all: Vec<JobProgressEvent> = self
+            .active_progresses
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        all.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        let primary = self
+            .active_progress
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| all.first().cloned());
+        (primary, all)
     }
 
     pub fn set_event_sink<F>(&self, f: F)
@@ -247,6 +392,9 @@ impl Scheduler {
 
         // 3. Reconcile any leftover jobs in active states without stale attempt rows
         //    and migrate legacy "Canceled (Not selected)" rows back to clean Listed items.
+        let (auto_retry_interrupted, auto_resume_queue) = self.get_queue_recovery_settings();
+        let mut auto_retried_queues: HashSet<String> = HashSet::new();
+
         for mut job in self.db.list_all_jobs()? {
             if matches!(
                 job.status,
@@ -264,25 +412,73 @@ impl Scheduler {
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(&job);
             }
+
+            if auto_retry_interrupted
+                && job.status == JobStatus::Interrupted
+                && Path::new(&job.source_path).is_file()
+            {
+                let is_plan_ready = job.plan.as_ref().map(|p| p.is_ready).unwrap_or(false);
+                if is_plan_ready {
+                    job.status = JobStatus::Ready;
+                    job.status_reason =
+                        Some("Auto-queued after previous interruption".to_string());
+                    job.error_stage = None;
+                    job.error_message = None;
+                    job.diagnostics = None;
+                    job.staged_path = None;
+                    job.staged_bytes = None;
+                    job.current_attempt_id = None;
+                    job.full_decode_verified = false;
+                    job.updated_at = Utc::now().timestamp();
+                    if self.db.upsert_job(&job).is_ok() {
+                        auto_retried_queues.insert(job.queue_id.clone());
+                    }
+                }
+            }
         }
 
-        // 4. Pause previously running or queued tabs on launch so user explicitly resumes instead of auto-encoding on startup
+        // 4. Pause previously running or queued tabs on launch unless auto-resume is enabled
+        let mut resumed_any_queue = false;
         for mut q in self.db.list_queues()? {
-            let has_waiting_ready = !q.is_running
-                && !q.is_paused
-                && q.tab_type == TabType::Encode
-                && self
-                    .db
-                    .list_jobs_for_queue(&q.id)
-                    .map(|js| js.iter().any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued)))
-                    .unwrap_or(false);
-            if q.is_running || has_waiting_ready {
-                q.is_running = false;
-                q.is_paused = true;
-                q.pause_after_current = false;
-                q.waiting_reason = Some("Paused after app restart — click Resume Queue to continue".to_string());
+            if q.tab_type != TabType::Encode {
+                continue;
+            }
+            let queue_jobs = self.db.list_jobs_for_queue(&q.id).unwrap_or_default();
+            let has_waiting_ready = queue_jobs
+                .iter()
+                .any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued));
+            let was_interrupted_retried = auto_retried_queues.contains(&q.id);
+            let has_unconsented_trash = q.cleanup_policy == CleanupPolicy::TrashAfterEachFile
+                && queue_jobs.iter().any(|j| {
+                    matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none()
+                });
+
+            if q.is_running || has_waiting_ready || was_interrupted_retried {
+                if auto_resume_queue
+                    && (q.is_running || !q.is_paused || was_interrupted_retried)
+                    && has_waiting_ready
+                    && !has_unconsented_trash
+                {
+                    q.is_running = true;
+                    q.is_paused = false;
+                    q.pause_after_current = false;
+                    q.waiting_reason = None;
+                    resumed_any_queue = true;
+                } else {
+                    q.is_running = false;
+                    q.is_paused = true;
+                    q.pause_after_current = false;
+                    q.waiting_reason = Some(if has_unconsented_trash && auto_resume_queue {
+                        "Paused after app restart — cleanup consent required to resume".to_string()
+                    } else {
+                        "Paused after app restart — click Resume Queue to continue".to_string()
+                    });
+                }
                 let _ = self.db.upsert_queue(&q);
             }
+        }
+        if resumed_any_queue {
+            self.wake_scheduler();
         }
 
         // 5. Reconcile cleanup intents & organizer operations
@@ -294,40 +490,109 @@ impl Scheduler {
     pub fn start_background_loop(self: &Arc<Self>) {
         let sched = self.clone();
         std::thread::spawn(move || {
+            struct WorkerSlotGuard {
+                sched: Arc<Scheduler>,
+                job_id: String,
+                dest_key: String,
+                queue_id: String,
+            }
+            impl Drop for WorkerSlotGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut g) = self.sched.in_flight_jobs.lock() {
+                        g.remove(&self.job_id);
+                    }
+                    if let Ok(mut g) = self.sched.in_flight_dests.lock() {
+                        g.remove(&self.dest_key);
+                    }
+                    if let Ok(mut g) = self.sched.in_flight_queues.lock() {
+                        if let Some(cnt) = g.get_mut(&self.queue_id) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                g.remove(&self.queue_id);
+                            }
+                        }
+                    }
+                    let remaining = self.sched.active_workers.fetch_sub(1, Ordering::AcqRel) - 1;
+                    if remaining == 0 {
+                        self.sched.release_power_assertion();
+                    }
+                    self.sched.emit_snapshot_changed();
+                    self.sched.wake_scheduler();
+                }
+            }
+
             let mut rr_cursor: usize = 0;
             let mut idle_ticks: u32 = 0;
             loop {
-                // First handle any queued 15-second sample preview in the single-encoder budget
-                let sample_req = sched.pending_sample.lock().ok().and_then(|mut g| g.take());
-                if let Some(req) = sample_req {
+                let active_now = sched.active_workers.load(Ordering::Acquire);
+                if active_now == 0 {
+                    // Handle queued 15-second sample preview when no encode workers are occupying the budget
+                    let sample_req = sched.pending_sample.lock().ok().and_then(|mut g| g.take());
+                    if let Some(req) = sample_req {
+                        idle_ticks = 0;
+                        sched.execute_sample_request(req);
+                        continue;
+                    }
+                }
+
+                let mut dispatched_any = false;
+                while sched.active_workers.load(Ordering::Acquire) < sched.get_parallel_encode_limit()
+                {
+                    let Some((queue, job)) = sched.pick_next_job(&mut rr_cursor) else {
+                        break;
+                    };
                     idle_ticks = 0;
-                    sched.execute_sample_request(req);
+                    dispatched_any = true;
+                    let dest_key = if job.output_mode == OutputMode::ReplaceOriginal {
+                        job.source_path.to_ascii_lowercase()
+                    } else {
+                        job.destination_path.to_ascii_lowercase()
+                    };
+                    if let Ok(mut g) = sched.in_flight_jobs.lock() {
+                        g.insert(job.id.clone());
+                    }
+                    if let Ok(mut g) = sched.in_flight_dests.lock() {
+                        g.insert(dest_key.clone());
+                    }
+                    if let Ok(mut g) = sched.in_flight_queues.lock() {
+                        *g.entry(queue.id.clone()).or_insert(0) += 1;
+                    }
+                    sched.active_workers.fetch_add(1, Ordering::AcqRel);
+
+                    let sched_w = sched.clone();
+                    let job_id = job.id.clone();
+                    let queue_id = queue.id.clone();
+                    std::thread::spawn(move || {
+                        let _guard = WorkerSlotGuard {
+                            sched: sched_w.clone(),
+                            job_id,
+                            dest_key,
+                            queue_id,
+                        };
+                        sched_w.execute_job(queue, job);
+                    });
+                }
+
+                if dispatched_any {
                     continue;
                 }
 
-                // Pick next runnable job across started, non-paused queues (round-robin one file per queue)
-                match sched.pick_next_job(&mut rr_cursor) {
-                    Some((queue, job)) => {
-                        idle_ticks = 0;
-                        sched.execute_job(queue, job);
+                if sched.active_workers.load(Ordering::Acquire) == 0 {
+                    sched.release_power_assertion();
+                    idle_ticks = idle_ticks.saturating_add(1);
+                    if idle_ticks == 30 {
+                        let _ = crate::intelligence::unload_idle_ml_models();
                     }
-                    None => {
-                        sched.release_power_assertion();
-                        idle_ticks = idle_ticks.saturating_add(1);
-                        if idle_ticks == 30 {
-                            let _ = crate::intelligence::unload_idle_ml_models();
-                        }
-                        let (lock, cv) = &*sched.notify_pair;
-                        if let Ok(mut signaled) = lock.lock() {
-                            if !*signaled {
-                                let (g, _) = cv
-                                    .wait_timeout(signaled, std::time::Duration::from_secs(2))
-                                    .unwrap_or_else(|e| e.into_inner());
-                                signaled = g;
-                            }
-                            *signaled = false;
-                        }
+                }
+                let (lock, cv) = &*sched.notify_pair;
+                if let Ok(mut signaled) = lock.lock() {
+                    if !*signaled {
+                        let (g, _) = cv
+                            .wait_timeout(signaled, std::time::Duration::from_secs(2))
+                            .unwrap_or_else(|e| e.into_inner());
+                        signaled = g;
                     }
+                    *signaled = false;
                 }
             }
         });
@@ -388,6 +653,26 @@ impl Scheduler {
         }
         let n = queues.len();
         let blocked = self.blocked_volumes.lock().ok()?.clone();
+        let in_flight_jobs = self
+            .in_flight_jobs
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let in_flight_dests = self
+            .in_flight_dests
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let in_flight_queues = self
+            .in_flight_queues
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let max_parallel = self.get_parallel_encode_limit();
+        let active_workers_now = self.active_workers.load(Ordering::Acquire);
         let tools_caps = self
             .tool_status
             .lock()
@@ -397,11 +682,12 @@ impl Scheduler {
         for offset in 0..n {
             let idx = (*rr_cursor + offset) % n;
             let mut q = queues[idx].clone();
-            if q.tab_type != TabType::Encode || !q.is_running || q.is_paused {
+            if q.tab_type != TabType::Encode || !q.is_running || q.is_paused || q.pause_after_current
+            {
                 continue;
             }
             let mut found_ready: Option<JobRecord> = None;
-            let mut has_pending_work = false;
+            let mut has_pending_work = in_flight_queues.get(&q.id).copied().unwrap_or(0) > 0;
             let mut block_reason: Option<String> = None;
             let mut cand_offset = 0usize;
             const CAND_BATCH: usize = 32;
@@ -420,6 +706,9 @@ impl Scheduler {
                         continue;
                     }
                     has_pending_work = true;
+                    if in_flight_jobs.contains(&c.id) {
+                        continue;
+                    }
                     if let Some(ref vid) = c.dest_volume_id {
                         if let Some(reason) = blocked.get(vid) {
                             block_reason = Some(reason.clone());
@@ -447,6 +736,14 @@ impl Scheduler {
                         _ => {}
                     }
                     if let Ok(Some(full_job)) = self.db.get_job(&c.id) {
+                        let dest_key = if full_job.output_mode == OutputMode::ReplaceOriginal {
+                            full_job.source_path.to_ascii_lowercase()
+                        } else {
+                            full_job.destination_path.to_ascii_lowercase()
+                        };
+                        if in_flight_dests.contains(&dest_key) {
+                            continue;
+                        }
                         found_ready = Some(full_job);
                         break;
                     }
@@ -459,18 +756,27 @@ impl Scheduler {
 
             if let Some(job) = found_ready {
                 *rr_cursor = (idx + 1) % n;
-                // Update waiting_reason for other running queues
-                for (o_idx, oq) in queues.iter_mut().enumerate() {
-                    if o_idx != idx && oq.is_running && !oq.is_paused {
-                        oq.waiting_reason = Some(format!(
-                            "Waiting for {} to finish its current file",
-                            q.name
-                        ));
-                        let _ = self.db.upsert_queue(oq);
-                    } else if o_idx == idx && q.waiting_reason.is_some() {
-                        q.waiting_reason = None;
-                        let _ = self.db.upsert_queue(&q);
+                if active_workers_now + 1 >= max_parallel {
+                    // Only show waiting reason on other running queues once all parallel slots fill
+                    for (o_idx, oq) in queues.iter_mut().enumerate() {
+                        if o_idx != idx
+                            && oq.is_running
+                            && !oq.is_paused
+                            && in_flight_queues.get(&oq.id).copied().unwrap_or(0) == 0
+                        {
+                            oq.waiting_reason = Some(format!(
+                                "Waiting for {} to finish its current file",
+                                q.name
+                            ));
+                            let _ = self.db.upsert_queue(oq);
+                        } else if o_idx == idx && q.waiting_reason.is_some() {
+                            q.waiting_reason = None;
+                            let _ = self.db.upsert_queue(&q);
+                        }
                     }
+                } else if q.waiting_reason.is_some() {
+                    q.waiting_reason = None;
+                    let _ = self.db.upsert_queue(&q);
                 }
                 return Some((q, job));
             } else {
@@ -733,6 +1039,9 @@ impl Scheduler {
         self.emit_snapshot_changed();
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut flags) = self.active_cancel_flags.lock() {
+            flags.insert(job.id.clone(), cancel_flag.clone());
+        }
         if let Ok(mut cf) = self.active_cancel_flag.lock() {
             *cf = Some((job.id.clone(), cancel_flag.clone()));
         }
@@ -755,6 +1064,7 @@ impl Scheduler {
             .set_active_encode_source_path(&job.id, Path::new(&job.source_path));
 
         let progress_arc = self.active_progress.clone();
+        let progresses_arc = self.active_progresses.clone();
         let speed_hist_arc = self.active_speed_history.clone();
         if let Ok(mut sh) = speed_hist_arc.lock() {
             sh.clear();
@@ -777,6 +1087,9 @@ impl Scheduler {
             preview_buffer: pkt_buf,
             on_progress: Box::new(move |ev| {
                 previews_for_cb.update_live_media_time(ev.out_time_secs);
+                if let Ok(mut map) = progresses_arc.lock() {
+                    map.insert(ev.job_id.clone(), ev.clone());
+                }
                 if let Ok(mut ap) = progress_arc.lock() {
                     *ap = Some(ev.clone());
                 }
@@ -808,17 +1121,37 @@ impl Scheduler {
                     }
                 }
             }),
-        }, Some(&self.active_encode_pid));
+        }, Some(&self.active_encode_pids));
 
         self.previews.clear_active_encode_source();
+        if let Ok(mut flags) = self.active_cancel_flags.lock() {
+            flags.remove(&job.id);
+        }
         if let Ok(mut cf) = self.active_cancel_flag.lock() {
-            *cf = None;
+            if cf.as_ref().map(|(id, _)| id == &job.id).unwrap_or(false) {
+                *cf = self
+                    .active_cancel_flags
+                    .lock()
+                    .ok()
+                    .and_then(|flags| flags.iter().next().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        if let Ok(mut map) = self.active_progresses.lock() {
+            map.remove(&job.id);
         }
         if let Ok(mut ap) = self.active_progress.lock() {
-            *ap = None;
+            if ap.as_ref().map(|p| p.job_id == job.id).unwrap_or(true) {
+                *ap = self
+                    .active_progresses
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.values().next().cloned());
+            }
         }
-        if let Ok(mut sh) = self.active_speed_history.lock() {
-            sh.clear();
+        if !self.has_active_encode() {
+            if let Ok(mut sh) = self.active_speed_history.lock() {
+                sh.clear();
+            }
         }
 
         match outcome {
@@ -1635,7 +1968,10 @@ impl Scheduler {
         let volumes = self.collect_volume_infos(&queues, &jobs);
         let volumes_ms = t_volumes.elapsed().as_secs_f64() * 1000.0;
         let morning_summary = self.build_morning_summary_from_jobs(&active_queue_id, &jobs);
-        let active_progress = self.active_progress.lock().ok().and_then(|g| g.clone());
+        let (active_progress, active_progresses) = self.active_progress_snapshot();
+        let parallel_encode_limit = self.get_parallel_encode_limit();
+        let (auto_retry_interrupted_jobs, auto_resume_queue_on_launch) =
+            self.get_queue_recovery_settings();
         let active_speed_history = self
             .active_speed_history
             .lock()
@@ -1740,11 +2076,15 @@ impl Scheduler {
             volumes,
             morning_summary,
             active_progress,
+            active_progresses,
             active_speed_history,
             sample_preview,
             live_preview,
             power_assertion_active,
             scheduler_busy_reason,
+            parallel_encode_limit,
+            auto_retry_interrupted_jobs,
+            auto_resume_queue_on_launch,
             ui_filters,
         })
     }
@@ -1943,6 +2283,241 @@ mod tests {
         .unwrap();
         assert_eq!(publish_staged_file(&stage0, &dst0, true), PublishOutcome::Published);
         assert_eq!(std::fs::read(&dst0).unwrap(), b"verified stage bytes 0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_encode_limit_persists_clamps_and_pick_skips_in_flight_jobs() {
+        let dir = temp_sched_dir("parallel_limit");
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        assert_eq!(sched.get_parallel_encode_limit(), 1);
+
+        // Clamps above MAX_PARALLEL_ENCODE_JOBS and persists across reload
+        assert_eq!(
+            sched.set_parallel_encode_limit(32).unwrap(),
+            MAX_PARALLEL_ENCODE_JOBS
+        );
+        assert_eq!(
+            sched.set_parallel_encode_limit(3).unwrap(),
+            3
+        );
+        drop(sched);
+
+        let sched2 = Scheduler::new(db);
+        assert_eq!(sched2.get_parallel_encode_limit(), 3);
+
+        // Two Ready jobs with distinct destinations can be picked sequentially when job1 is in-flight
+        let mut q = sched2.db.list_queues().unwrap().remove(0);
+        q.is_running = true;
+        q.is_paused = false;
+        sched2.db.upsert_queue(&q).unwrap();
+
+        let src = dir.join("clip.mp4");
+        std::fs::write(&src, b"dummy").unwrap();
+        let probe = ProbeResult {
+            format: FormatInfo {
+                format_name: "mp4".to_string(),
+                format_long_name: None,
+                duration_secs: Some(10.0),
+                size_bytes: Some(5),
+                bit_rate: Some(1000),
+                tags: HashMap::new(),
+            },
+            streams: vec![],
+            chapters: vec![],
+        };
+        let plan = TrackPlan {
+            tracks: vec![],
+            issues: vec![],
+            is_ready: true,
+            has_omitted_tracks: false,
+            has_approved_conversions: false,
+            argv: vec![],
+            printable_command: "ffmpeg".to_string(),
+            target_pix_fmt: None,
+            preserve_rotation: true,
+            muxer: "matroska".to_string(),
+        };
+        let make_job = |id: &str, dst_name: &str| JobRecord {
+            id: id.to_string(),
+            queue_id: q.id.clone(),
+            batch_id: "b1".to_string(),
+            position: 0,
+            source_path: src.to_string_lossy().to_string(),
+            source_rel_path: "clip.mp4".to_string(),
+            source_root: None,
+            source_fingerprint: None,
+            destination_path: dir.join(dst_name).to_string_lossy().to_string(),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Ready,
+            status_reason: None,
+            probe: Some(probe.clone()),
+            plan: Some(plan.clone()),
+            input_bytes: 5,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+        };
+        let j1 = make_job("job-p1", "out1.mkv");
+        let mut j2 = make_job("job-p2", "out2.mkv");
+        j2.position = 1;
+        sched2.db.upsert_job(&j1).unwrap();
+        sched2.db.upsert_job(&j2).unwrap();
+
+        if let Ok(mut caps) = sched2.tool_status.lock() {
+            caps.discovered = true;
+            caps.capabilities = Some(ToolCapabilities {
+                ffmpeg_path: "ffmpeg".to_string(),
+                ffprobe_path: "ffprobe".to_string(),
+                ffmpeg_version: "7".to_string(),
+                ffprobe_version: "7".to_string(),
+                has_libx265: true,
+                has_libsvtav1: true,
+                has_aac: true,
+                has_matroska: true,
+                has_mp4: true,
+                has_mov_text: true,
+                available_codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+                smoke_tests: vec![],
+                checked_at: 0,
+                identity_key: "test".to_string(),
+            });
+        }
+
+        let mut rr = 0;
+        let (_, picked1) = sched2.pick_next_job(&mut rr).expect("pick 1");
+        assert_eq!(picked1.id, "job-p1");
+        sched2.in_flight_jobs.lock().unwrap().insert(picked1.id.clone());
+        sched2
+            .in_flight_dests
+            .lock()
+            .unwrap()
+            .insert(picked1.destination_path.to_ascii_lowercase());
+
+        let (_, picked2) = sched2.pick_next_job(&mut rr).expect("pick 2");
+        assert_eq!(picked2.id, "job-p2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_on_launch_respects_auto_retry_and_auto_resume_settings() {
+        let dir = temp_sched_dir("reconcile_auto_recovery");
+        let db = Database::open(&dir).unwrap();
+        let mut q = db.list_queues().unwrap().remove(0);
+        let src = dir.join("clip.mp4");
+        std::fs::write(&src, b"dummy").unwrap();
+        let probe = ProbeResult {
+            format: FormatInfo {
+                format_name: "mp4".to_string(),
+                format_long_name: None,
+                duration_secs: Some(10.0),
+                size_bytes: Some(5),
+                bit_rate: Some(1000),
+                tags: HashMap::new(),
+            },
+            streams: vec![],
+            chapters: vec![],
+        };
+        let plan = TrackPlan {
+            tracks: vec![],
+            issues: vec![],
+            is_ready: true,
+            has_omitted_tracks: false,
+            has_approved_conversions: false,
+            argv: vec![],
+            printable_command: "ffmpeg".to_string(),
+            target_pix_fmt: None,
+            preserve_rotation: true,
+            muxer: "matroska".to_string(),
+        };
+        let make_job = || JobRecord {
+            id: "job-int-1".to_string(),
+            queue_id: q.id.clone(),
+            batch_id: "b1".to_string(),
+            position: 0,
+            source_path: src.to_string_lossy().to_string(),
+            source_rel_path: "clip.mp4".to_string(),
+            source_root: None,
+            source_fingerprint: None,
+            destination_path: dir.join("out.mkv").to_string_lossy().to_string(),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Encoding,
+            status_reason: None,
+            probe: Some(probe.clone()),
+            plan: Some(plan.clone()),
+            input_bytes: 5,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+        };
+
+        // 1. Default (both false): interrupted job stays Interrupted, queue is paused
+        q.is_running = true;
+        q.is_paused = false;
+        db.upsert_queue(&q).unwrap();
+        db.upsert_job(&make_job()).unwrap();
+        let s1 = Scheduler::new(db.clone());
+        assert_eq!(db.get_job("job-int-1").unwrap().unwrap().status, JobStatus::Interrupted);
+        let q1 = db.get_queue(&q.id).unwrap().unwrap();
+        assert!(!q1.is_running && q1.is_paused);
+
+        // 2. Both enabled: interrupted job auto-retries to Ready and queue auto-resumes
+        s1.set_queue_recovery_settings(true, true).unwrap();
+        drop(s1);
+        q.is_running = true;
+        q.is_paused = false;
+        db.upsert_queue(&q).unwrap();
+        let _s2 = Scheduler::new(db.clone());
+        assert_eq!(db.get_job("job-int-1").unwrap().unwrap().status, JobStatus::Ready);
+        let q2 = db.get_queue(&q.id).unwrap().unwrap();
+        assert!(q2.is_running && !q2.is_paused);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

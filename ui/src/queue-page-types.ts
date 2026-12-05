@@ -1,10 +1,11 @@
-export type QueuePageAction = { id: string; label: string; title: string; className: string };
+export type QueuePageAction = { id: string; label: string; title: string; className: string; disabled?: boolean };
 
 export type QueuePageRow = {
   id: string;
   rank: number;
   visible: boolean;
   checked: boolean;
+  selected: boolean;
   busy: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;

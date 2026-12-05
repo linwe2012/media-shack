@@ -320,6 +320,46 @@ pub fn enqueue_jobs_in_db(
     let mut reserved = db.list_all_destination_paths()?;
 
     let now = Utc::now().timestamp();
+    // Pre-probe any unprobed selected jobs in parallel before applying config & reserving paths.
+    let mut preprobed_map: HashMap<String, ProbeResult> = HashMap::new();
+    if let Some(fp_bin) = ffprobe_opt {
+        let to_probe: Vec<(String, PathBuf)> = job_ids
+            .iter()
+            .filter_map(|jid| selected_map.get(jid))
+            .filter(|j| j.probe.is_none() && !j.source_path.starts_with("mock://"))
+            .map(|j| (j.id.clone(), PathBuf::from(&j.source_path)))
+            .collect();
+        if to_probe.len() > 1 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(to_probe.len());
+            let idx = std::sync::atomic::AtomicUsize::new(0);
+            let collected = std::sync::Mutex::new(Vec::with_capacity(to_probe.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= to_probe.len() {
+                            break;
+                        }
+                        let (ref id, ref path) = to_probe[i];
+                        if let Ok(pr) = probe_file(fp_bin, path) {
+                            if let Ok(mut g) = collected.lock() {
+                                g.push((id.clone(), pr));
+                            }
+                        }
+                    });
+                }
+            });
+            if let Ok(g) = collected.into_inner() {
+                for (id, pr) in g {
+                    preprobed_map.insert(id, pr);
+                }
+            }
+        }
+    }
     let mut staged_candidates: Vec<(String, JobRecord)> = Vec::new();
     let mut blocked_reasons: Vec<String> = Vec::new();
 
@@ -359,17 +399,23 @@ pub fn enqueue_jobs_in_db(
             continue;
         }
         let mut updated = existing.clone();
-        if should_clone {
-            if !Path::new(&existing.source_path).is_file() {
-                blocked_reasons.push(format!(
-                    "Source file missing: {} (cannot re-queue without original).",
-                    existing.source_rel_path
-                ));
-                continue;
+        if updated.probe.is_none() {
+            if let Some(pr) = preprobed_map.get(jid) {
+                updated.probe = Some(pr.clone());
             }
-            updated.id = Uuid::new_v4().to_string();
-            updated.compat_overrides = CompatOverrides::default();
-            updated.status = JobStatus::Listed;
+        }
+        if should_clone
+            || matches!(
+                existing.status,
+                JobStatus::Interrupted
+                    | JobStatus::Failed
+                    | JobStatus::Canceled
+                    | JobStatus::NeedsAttention
+            )
+        {
+            if should_clone || existing.recipe != q.recipe {
+                updated.compat_overrides = CompatOverrides::default();
+            }
             updated.status_reason = None;
             updated.error_stage = None;
             updated.error_message = None;
@@ -384,6 +430,17 @@ pub fn enqueue_jobs_in_db(
             updated.consent_id = None;
             updated.full_decode_verified = false;
             updated.current_attempt_id = None;
+        }
+        if should_clone {
+            if !Path::new(&existing.source_path).is_file() {
+                blocked_reasons.push(format!(
+                    "Source file missing: {} (cannot re-queue without original).",
+                    existing.source_rel_path
+                ));
+                continue;
+            }
+            updated.id = Uuid::new_v4().to_string();
+            updated.status = JobStatus::Listed;
             updated.created_at = now;
             updated.completed_at = None;
         }
@@ -698,11 +755,7 @@ pub fn start_queue_in_scheduler(
 }
 
 pub fn check_close_status_in_scheduler(sched: &Scheduler) -> Result<bool, String> {
-    let has_active = sched
-        .active_cancel_flag
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
+    let has_active = sched.has_active_encode();
     let any_running = sched
         .db
         .list_queues()?
@@ -712,11 +765,7 @@ pub fn check_close_status_in_scheduler(sched: &Scheduler) -> Result<bool, String
 }
 
 pub fn stop_all_queues_for_quit(sched: &Scheduler) -> Result<(), String> {
-    if let Ok(cf) = sched.active_cancel_flag.lock() {
-        if let Some((_, ref flag)) = *cf {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+    sched.cancel_active_job(None);
     for mut q in sched.db.list_queues()? {
         if q.is_running {
             q.is_running = false;
@@ -727,6 +776,65 @@ pub fn stop_all_queues_for_quit(sched: &Scheduler) -> Result<(), String> {
     }
     std::thread::sleep(std::time::Duration::from_millis(250));
     Ok(())
+}
+
+/// Stop a single job whether it is actively running or waiting in the queue.
+pub fn stop_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<(), String> {
+    sched.cancel_active_job(Some(job_id));
+    if let Some(mut job) = sched.db.get_job(job_id)? {
+        if matches!(
+            job.status,
+            JobStatus::Queued | JobStatus::Ready | JobStatus::Probing
+        ) {
+            job.status = JobStatus::Canceled;
+            job.error_message = Some("Stopped by user".to_string());
+            job.updated_at = Utc::now().timestamp();
+            sched.db.upsert_job(&job)?;
+            sched.emit_snapshot_changed();
+        }
+    }
+    Ok(())
+}
+
+/// Stop all active and waiting jobs in a queue and pause the queue so no further jobs start.
+pub fn stop_all_queue_jobs_in_scheduler(sched: &Scheduler, queue_id: &str) -> Result<usize, String> {
+    if let Some(mut q) = sched.db.get_queue(queue_id)? {
+        q.is_paused = true;
+        q.is_running = false;
+        q.pause_after_current = false;
+        q.waiting_reason = Some("Stopped by you".to_string());
+        sched.db.upsert_queue(&q)?;
+    }
+
+    let now = Utc::now().timestamp();
+    let jobs = sched.db.list_jobs_for_queue(queue_id)?;
+    let mut stopped = 0usize;
+    for mut job in jobs {
+        match job.status {
+            JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
+                sched.cancel_active_job(Some(&job.id));
+                stopped += 1;
+            }
+            JobStatus::Probing => {
+                sched.cancel_active_job(Some(&job.id));
+                job.status = JobStatus::Canceled;
+                job.error_message = Some("Stopped by user".to_string());
+                job.updated_at = now;
+                sched.db.upsert_job(&job)?;
+                stopped += 1;
+            }
+            JobStatus::Queued | JobStatus::Ready => {
+                job.status = JobStatus::Canceled;
+                job.error_message = Some("Stopped by user".to_string());
+                job.updated_at = now;
+                sched.db.upsert_job(&job)?;
+                stopped += 1;
+            }
+            _ => {}
+        }
+    }
+    sched.emit_snapshot_changed();
+    Ok(stopped)
 }
 
 pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, initial_delay_ms: u64) {
@@ -753,7 +861,8 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
             return;
         };
         let now = Utc::now().timestamp();
-        let mut any_updated = false;
+        let mut heal_batch = Vec::new();
+        let mut to_probe = Vec::new();
         for job in &mut all_jobs {
             if job.source_path.starts_with("mock://") {
                 continue;
@@ -772,7 +881,7 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
                 job.error_stage = None;
                 job.error_message = None;
                 job.updated_at = now;
-                let _ = sched.db.upsert_job(job);
+                heal_batch.push(job.clone());
             }
             if job.probe.is_none()
                 && job.error_message.is_none()
@@ -781,35 +890,66 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
                     JobStatus::Listed | JobStatus::Ready | JobStatus::Queued | JobStatus::Probing
                 )
             {
-                let src = PathBuf::from(&job.source_path);
-                match probe_file(&fp_bin, &src) {
-                    Ok(pr) => {
-                        let pl = build_track_plan(&src, &pr, &job.recipe, &job.compat_overrides);
-                        if !pl.is_ready {
-                            job.status = JobStatus::NeedsAttention;
-                            job.error_stage = Some("planning".to_string());
-                            job.error_message = pl.issues.first().map(|i| i.summary.clone());
-                        } else {
-                            if !matches!(job.status, JobStatus::Queued | JobStatus::Ready) {
-                                job.status = JobStatus::Listed;
-                            }
-                            job.error_stage = None;
-                            job.error_message = None;
+                to_probe.push(job.clone());
+            }
+        }
+        if !heal_batch.is_empty() {
+            let _ = sched.db.upsert_jobs_batch(&heal_batch);
+        }
+        let any_updated = !to_probe.is_empty();
+        if !to_probe.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(to_probe.len());
+            let idx = std::sync::atomic::AtomicUsize::new(0);
+            let finished = std::sync::Mutex::new(Vec::with_capacity(to_probe.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= to_probe.len() {
+                            break;
                         }
-                        job.probe = Some(pr);
-                        job.plan = Some(pl);
-                        job.status_reason = None;
-                    }
-                    Err(err) => {
-                        job.status = JobStatus::NeedsAttention;
-                        job.status_reason = None;
-                        job.error_stage = Some("probe".to_string());
-                        job.error_message = Some(err);
-                    }
+                        let mut job = to_probe[i].clone();
+                        let src = PathBuf::from(&job.source_path);
+                        match probe_file(&fp_bin, &src) {
+                            Ok(pr) => {
+                                let pl = build_track_plan(&src, &pr, &job.recipe, &job.compat_overrides);
+                                if !pl.is_ready {
+                                    job.status = JobStatus::NeedsAttention;
+                                    job.error_stage = Some("planning".to_string());
+                                    job.error_message = pl.issues.first().map(|i| i.summary.clone());
+                                } else {
+                                    if !matches!(job.status, JobStatus::Queued | JobStatus::Ready) {
+                                        job.status = JobStatus::Listed;
+                                    }
+                                    job.error_stage = None;
+                                    job.error_message = None;
+                                }
+                                job.probe = Some(pr);
+                                job.plan = Some(pl);
+                                job.status_reason = None;
+                            }
+                            Err(err) => {
+                                job.status = JobStatus::NeedsAttention;
+                                job.status_reason = None;
+                                job.error_stage = Some("probe".to_string());
+                                job.error_message = Some(err);
+                            }
+                        }
+                        job.updated_at = Utc::now().timestamp();
+                        if let Ok(mut g) = finished.lock() {
+                            g.push(job);
+                        }
+                    });
                 }
-                job.updated_at = Utc::now().timestamp();
-                let _ = sched.db.upsert_job(job);
-                any_updated = true;
+            });
+            if let Ok(updated_jobs) = finished.into_inner() {
+                if !updated_jobs.is_empty() {
+                    let _ = sched.db.upsert_jobs_batch(&updated_jobs);
+                }
             }
         }
         if any_updated {
@@ -2398,6 +2538,52 @@ mod tests {
             assert_eq!(cloned.status, JobStatus::Ready);
             assert_eq!(cloned.recipe.codec, VideoCodec::Av1);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_allows_readding_interrupted_job_with_stale_artifacts_and_different_recipe() {
+        let dir = temp_test_dir("requeue_interrupted");
+        let db = Database::open(&dir).unwrap();
+        let mut q = seed_queue(&db, &dir);
+
+        let mut interrupted = seed_job(&db, &dir, &q.id, "interrupted.mp4", JobStatus::Interrupted);
+        interrupted.status_reason = Some("Interrupted by previous exit".to_string());
+        interrupted.error_stage = Some("encoding".to_string());
+        interrupted.error_message = Some("Interrupted earlier".to_string());
+        interrupted.staged_path = Some("/tmp/stale_part.ffq-part".to_string());
+        interrupted.staged_bytes = Some(1234);
+        interrupted.current_attempt_id = Some("old-attempt".to_string());
+        interrupted.compat_overrides.allow_deinterlace = true;
+        db.upsert_job(&interrupted).unwrap();
+
+        q.recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Av1,
+            ContainerFormat::Mkv,
+        );
+        db.upsert_queue(&q).unwrap();
+
+        let (resp, updated_ids) = enqueue_jobs_in_db(
+            &db,
+            None,
+            &q.id,
+            std::slice::from_ref(&interrupted.id),
+            Some(true),
+        )
+        .expect("interrupted video must always be re-addable to Queue");
+        assert!(resp.started);
+        assert_eq!(updated_ids, vec![interrupted.id.clone()]);
+
+        let after = db.get_job(&interrupted.id).unwrap().unwrap();
+        assert_eq!(after.status, JobStatus::Ready);
+        assert_eq!(after.recipe.codec, VideoCodec::Av1);
+        assert!(after.error_message.is_none());
+        assert!(after.staged_path.is_none());
+        assert!(after.current_attempt_id.is_none());
+        assert!(!after.compat_overrides.allow_deinterlace);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -205,6 +205,12 @@ fn fatal_exit(context: &str, err: &dyn std::fmt::Display) -> ! {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && args[1] == "--supervise-ffmpeg" {
+        let code = platform::run_supervisor_entrypoint(&args[2..]);
+        std::process::exit(code);
+    }
+
     install_crash_handlers();
 
     let backend = Backend::start()

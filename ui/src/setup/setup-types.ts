@@ -16,8 +16,10 @@ export interface QueueSetupView {
   completedCount: number;
   keptCompletedCount: number;
   stagedCount: number;
+  parallelEncodeLimit: number;
   volume: VolumeSpaceInfo | null;
   update: UpdateQueueSettings;
+  setParallelLimit: (limit: number) => Promise<void>;
   selectProfile: (id: string) => Promise<void>;
   manageProfiles: () => void;
   applyWaiting: () => Promise<void>;
@@ -43,6 +45,8 @@ export interface JobDetailsView {
   isImage: boolean;
   isMock: boolean;
   mediaUrl: string;
+  inQueueView: boolean;
+  openLiveDelta: () => void;
   getPoster: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   preparePreview: () => Promise<{ url: string; sizeBytes: number; cached: boolean }>;
   openExternal: () => void;

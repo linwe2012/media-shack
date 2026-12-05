@@ -2,11 +2,16 @@
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import { settingsView } from '../settings-view.svelte';
   import { formatBytes, formatDuration } from '../format-media';
+  import { runLivePreviewCommand } from '../preview/live-session';
+  import type { FrameComparison, JobComparisonAvailability, LiveComparison } from '../preview/preview-types';
 
   const detail = $derived(chromeState.jobDetails);
   const job = $derived(detail?.job);
   const showPreview = $derived(settingsView.showInlinePreview);
   const previewMuted = $derived(settingsView.previewMuted);
+  const liveModalOpen = $derived(
+    Boolean(chromeState.modal && !(chromeState.modal.body instanceof HTMLElement) && chromeState.modal.body.kind === 'live')
+  );
   const editable = ['queued', 'ready', 'needs_attention', 'interrupted', 'failed', 'canceled'];
 
   let videoEl = $state<HTMLVideoElement | null>(null);
@@ -23,6 +28,33 @@
   let editCrf = $state(20);
   let editDestPath = $state('');
   let editSaving = $state(false);
+
+  // Inline Original / Encoded / Delta preview state
+  let previewTabMode = $state<'delta' | 'video'>('video');
+  let userPinnedMode = $state<string | null>(null);
+  let cmpAvail = $state<JobComparisonAvailability | null>(null);
+  let cmpLoading = $state(false);
+  let cmpError = $state('');
+  let cmpFrames = $state<FrameComparison | null>(null);
+  let cmpGain = $state(4);
+  let cmpTs = $state(0);
+  let cmpMaxDur = $state(0);
+  let cmpReqVersion = 0;
+
+  const isDeltaRelevant = $derived(
+    Boolean(
+      detail &&
+        job &&
+        !detail.isMock &&
+        !detail.isImage &&
+        (detail.inQueueView ||
+          job.status === 'encoding' ||
+          job.status === 'completed' ||
+          Boolean(job.staged_path))
+    )
+  );
+  const canOpenLiveDelta = $derived(Boolean(cmpAvail?.can_compare));
+  const showDeltaView = $derived(showPreview && isDeltaRelevant && previewTabMode === 'delta');
 
   function openJobEditor(targetJob: Record<string, any>) {
     if (editJobOpen) {
@@ -74,42 +106,172 @@
     window.dispatchEvent(new CustomEvent('ms-settings-preview-muted', { detail: { enabled: !previewMuted } }));
   }
 
+  async function fetchFinishedInlineDelta(avail: JobComparisonAvailability, ts: number, reqVer: number) {
+    if (!avail.encoded_path || !avail.original_available) return;
+    cmpLoading = true;
+    cmpError = '';
+    try {
+      const next = await window.__TAURI__.core.invoke<FrameComparison>('get_sample_comparison_pair', {
+        sourcePath: avail.source_path,
+        encodedPath: avail.encoded_path,
+        origTs: ts,
+        encTs: ts,
+        fullResolution: false,
+        includeDelta: true,
+        deltaGain: cmpGain,
+      });
+      if (reqVer !== cmpReqVersion) return;
+      cmpFrames = next;
+      cmpError = '';
+    } catch (err) {
+      if (reqVer !== cmpReqVersion) return;
+      cmpError = String(err);
+    } finally {
+      if (reqVer === cmpReqVersion) cmpLoading = false;
+    }
+  }
+
+  function setInlinePreviewMode(next: 'delta' | 'video') {
+    previewTabMode = next;
+    if (job?.id) userPinnedMode = `${job.id}:${next}`;
+  }
+
   $effect(() => {
     if (videoEl) {
       videoEl.muted = previewMuted;
     }
   });
 
+  // Reset and load poster / comparison availability when selected job or queue context changes
   $effect(() => {
     const jid = job?.id ?? null;
-    const key = jid ? `${jid}:${showPreview ? '1' : '0'}` : null;
-    if (key !== lastPreviewKey) {
-      lastPreviewKey = key;
-      mediaError = false;
-      videoReady = false;
-      posterUrl = null;
-      posterLoading = false;
-      posterError = null;
-      if (showPreview && detail && job && !detail.isMock && !detail.isImage) {
-        const reqJobId = job.id;
-        posterLoading = true;
-        detail
-          .getPoster()
-          .then((res) => {
-            if (job?.id !== reqJobId || !settingsView.showInlinePreview) return;
-            posterLoading = false;
-            posterUrl = res.url;
-          })
-          .catch((err) => {
-            if (job?.id !== reqJobId) return;
-            const msg = String(err);
-            posterLoading = false;
-            if (!msg.includes('__POSTER_PREEMPTED__')) {
-              posterError = msg;
-            }
-          });
-      }
+    const jStatus = job?.status ?? '';
+    const inQ = Boolean(detail?.inQueueView);
+    const key = jid ? `${jid}:${jStatus}:${inQ ? 'q' : 'l'}:${showPreview ? '1' : '0'}` : null;
+    if (key === lastPreviewKey) return;
+    lastPreviewKey = key;
+
+    mediaError = false;
+    videoReady = false;
+    posterUrl = null;
+    posterLoading = false;
+    posterError = null;
+    cmpAvail = null;
+    cmpFrames = null;
+    cmpError = '';
+    cmpLoading = false;
+    const reqVer = ++cmpReqVersion;
+
+    if (!showPreview || !detail || !job || detail.isMock || detail.isImage) {
+      previewTabMode = 'video';
+      return;
     }
+
+    const reqJobId = job.id;
+    const pinned = userPinnedMode?.startsWith(`${reqJobId}:`)
+      ? (userPinnedMode.slice(reqJobId.length + 1) as 'delta' | 'video')
+      : null;
+
+    // Default to Original / Encoded / Delta when in Queue view or when finished/encoding
+    if (pinned) {
+      previewTabMode = pinned;
+    } else if (inQ || jStatus === 'encoding' || jStatus === 'completed' || Boolean(job.staged_path)) {
+      previewTabMode = 'delta';
+    } else {
+      previewTabMode = 'video';
+    }
+
+    posterLoading = true;
+    detail
+      .getPoster()
+      .then((res) => {
+        if (job?.id !== reqJobId || !settingsView.showInlinePreview) return;
+        posterLoading = false;
+        posterUrl = res.url;
+      })
+      .catch((err) => {
+        if (job?.id !== reqJobId) return;
+        const msg = String(err);
+        posterLoading = false;
+        if (!msg.includes('__POSTER_PREEMPTED__')) {
+          posterError = msg;
+        }
+      });
+
+    if (inQ || jStatus === 'encoding' || jStatus === 'completed' || Boolean(job.staged_path)) {
+      window.__TAURI__.core
+        .invoke<JobComparisonAvailability>('get_job_comparison_availability', { jobId: reqJobId })
+        .then((avail) => {
+          if (reqVer !== cmpReqVersion || job?.id !== reqJobId) return;
+          cmpAvail = avail;
+          const dur = avail.duration_secs || detail.duration || 0;
+          cmpMaxDur = dur;
+          const initialTs = dur > 4 ? Math.min(2, dur * 0.25) : 0;
+          cmpTs = initialTs;
+          if (!avail.is_encoding && avail.can_compare && avail.encoded_path) {
+            void fetchFinishedInlineDelta(avail, initialTs, reqVer);
+          } else if (!avail.can_compare && !inQ && !pinned) {
+            // Outside Queue view, if original is gone, fall back cleanly to video player
+            previewTabMode = 'video';
+          }
+        })
+        .catch((err) => {
+          if (reqVer !== cmpReqVersion) return;
+          cmpError = String(err);
+        });
+    }
+  });
+
+  // Live polling for actively encoding job in inline Preview tab (pauses while Live Delta modal is open)
+  $effect(() => {
+    const avail = cmpAvail;
+    if (!showDeltaView || !avail?.is_encoding || !avail.can_compare || liveModalOpen) return;
+    const targetJobId = avail.job_id;
+    const gainSnapshot = cmpGain;
+    let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let started = false;
+    let polling = false;
+
+    const pollOnce = async () => {
+      if (cancelled || polling) return;
+      polling = true;
+      try {
+        const next = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_bundle', {
+          includeDelta: true,
+          deltaGain: gainSnapshot,
+        });
+        if (!cancelled && next) {
+          cmpFrames = next;
+          if (next.matched_ts_secs != null) cmpTs = next.matched_ts_secs;
+          cmpError = '';
+        }
+      } catch {
+        // Retry on next tick
+      } finally {
+        polling = false;
+      }
+    };
+
+    void runLivePreviewCommand('start_live_preview', { jobId: targetJobId }).then(
+      () => {
+        if (cancelled) return;
+        started = true;
+        void pollOnce();
+        timer = setInterval(pollOnce, 900);
+      },
+      (err) => {
+        if (!cancelled) cmpError = String(err);
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearInterval(timer);
+      if (started) {
+        void runLivePreviewCommand('stop_live_preview').catch(() => {});
+      }
+    };
   });
 </script>
 
@@ -119,7 +281,16 @@
       <div class="setup-card-head">
         <span class="setup-kicker">Preview</span>
         <div class="inline-row" style:gap="8px">
-          {#if showPreview && !detail.isImage && !detail.isMock}
+          {#if canOpenLiveDelta}
+            <button
+              type="button"
+              id="jd-open-live-delta"
+              class="btn-link"
+              onclick={detail.openLiveDelta}
+              title="Open full Live Delta Window (Original, Encoded & Delta)"
+            >Live Delta Window ↗</button>
+          {/if}
+          {#if showPreview && !showDeltaView && !detail.isImage && !detail.isMock}
             <button
               type="button"
               class="btn-link"
@@ -137,63 +308,221 @@
         </div>
       </div>
 
+      {#if showPreview && isDeltaRelevant}
+        <div class="inline-delta-mode-bar">
+          <div class="inline-delta-mode-seg" role="group" aria-label="Preview display mode">
+            <button
+              type="button"
+              class="inline-delta-mode-btn"
+              class:active={previewTabMode === 'delta'}
+              onclick={() => setInlinePreviewMode('delta')}
+            >Original · Encoded · Delta</button>
+            <button
+              type="button"
+              class="inline-delta-mode-btn"
+              class:active={previewTabMode === 'video'}
+              onclick={() => setInlinePreviewMode('video')}
+            >Video Player</button>
+          </div>
+        </div>
+      {/if}
+
       {#if showPreview}
-        <div class="inline-player-stage">
-          {#if detail.isMock}
-            <div class="inline-player-fallback">
-              <span>Synthetic mock video (virtual filesystem — no disk media to play).</span>
-            </div>
-          {:else if detail.isImage}
-            {#key job.id}
-              <img src={detail.mediaUrl} alt={detail.name} onerror={() => { mediaError = true; }} />
-            {/key}
-          {:else if mediaError}
-            {#if posterUrl}
-              <img src={posterUrl} alt={detail.name} />
-            {:else if posterLoading}
-              <div class="inline-player-fallback">
-                <div class="inline-player-spinner" aria-hidden="true"></div>
-                <span>Loading preview image…</span>
+        {#if showDeltaView}
+          {#if cmpAvail?.can_compare}
+            <div class="inline-delta-stack">
+              <div class="inline-delta-bar">
+                <span class="muted tabular-nums" style:font-size="11px">
+                  {#if cmpAvail.is_encoding}
+                    Live · {formatDuration(cmpTs)}
+                  {:else}
+                    {formatDuration(cmpTs)}{cmpMaxDur > 0 ? ` / ${formatDuration(cmpMaxDur)}` : ''}
+                  {/if}
+                  {#if cmpFrames?.mae_pct != null}
+                    · MAE {cmpFrames.mae_pct.toFixed(2)}% · PSNR {cmpFrames.psnr_db?.toFixed(1) ?? '—'} dB
+                  {/if}
+                </span>
+                <select
+                  class="compact-sel"
+                  style="height:22px;font-size:10.5px;padding:0 6px;"
+                  aria-label="Delta amplification"
+                  value={cmpGain}
+                  onchange={(e) => {
+                    cmpGain = Number(e.currentTarget.value);
+                    if (cmpAvail && !cmpAvail.is_encoding) {
+                      const v = ++cmpReqVersion;
+                      void fetchFinishedInlineDelta(cmpAvail, cmpTs, v);
+                    }
+                  }}
+                >
+                  <option value={4}>4×</option>
+                  <option value={8}>8×</option>
+                  <option value={16}>16×</option>
+                </select>
               </div>
-            {:else}
-              <div class="inline-player-fallback">
-                <span>{posterError ? `Preview unavailable: ${posterError}` : "This container/codec isn't natively playable in the embedded player."}</span>
-                <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
-              </div>
-            {/if}
-          {:else}
-            {#key job.id}
-              <!-- svelte-ignore a11y_media_has_caption -->
-              <video
-                bind:this={videoEl}
-                controls
-                playsinline
-                muted={previewMuted}
-                preload="metadata"
-                poster={posterUrl ?? undefined}
-                src={detail.mediaUrl}
-                onloadedmetadata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
-                onloadeddata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
-                onerror={() => { mediaError = true; }}
-              ></video>
-              {#if !videoReady && !posterUrl && posterLoading}
-                <div class="inline-player-loading-overlay">
-                  <div class="inline-player-spinner" aria-hidden="true"></div>
-                  <span>Loading preview…</span>
+
+              {#if !cmpAvail.is_encoding && cmpMaxDur > 0}
+                <div class="inline-delta-scrub-row">
+                  <input
+                    type="range"
+                    min="0"
+                    max={Math.max(1, cmpMaxDur)}
+                    step="0.5"
+                    value={Math.min(cmpMaxDur, Math.max(0, cmpTs))}
+                    aria-label="Scrub comparison timestamp"
+                    oninput={(e) => { cmpTs = e.currentTarget.valueAsNumber; }}
+                    onchange={(e) => {
+                      cmpTs = e.currentTarget.valueAsNumber;
+                      if (cmpAvail) {
+                        const v = ++cmpReqVersion;
+                        void fetchFinishedInlineDelta(cmpAvail, cmpTs, v);
+                      }
+                    }}
+                  />
                 </div>
               {/if}
-            {/key}
-          {/if}
-        </div>
 
-        {#if mediaError && posterUrl}
-          <div class="inline-player-notice inline-player-notice-col" role="status">
-            <div class="inline-player-notice-head">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
-              <span>Cached preview image — original format isn't natively playable in the embedded player.</span>
+              {#if cmpError}
+                <div class="inline-player-notice" role="status">{cmpError}</div>
+              {/if}
+
+              <div class="inline-delta-pane" role="button" tabindex="0" title="Click to open Live Delta Window" onclick={detail.openLiveDelta} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') detail.openLiveDelta(); }}>
+                <div class="inline-delta-pane-head"><span>Original</span></div>
+                <div class="inline-delta-pane-img">
+                  {#if cmpFrames?.orig_data_url}
+                    <img src={cmpFrames.orig_data_url} alt="Original frame" />
+                  {:else}
+                    <span class="muted" style:font-size="11px">{cmpLoading ? 'Decoding frame…' : 'Waiting for frame…'}</span>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="inline-delta-pane" role="button" tabindex="0" title="Click to open Live Delta Window" onclick={detail.openLiveDelta} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') detail.openLiveDelta(); }}>
+                <div class="inline-delta-pane-head"><span>{cmpAvail.is_encoding ? 'Encoded (Live)' : 'Encoded'}</span></div>
+                <div class="inline-delta-pane-img">
+                  {#if cmpFrames?.enc_data_url}
+                    <img src={cmpFrames.enc_data_url} alt="Encoded frame" />
+                  {:else}
+                    <span class="muted" style:font-size="11px">{cmpLoading ? 'Decoding frame…' : 'Waiting for frame…'}</span>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="inline-delta-pane" role="button" tabindex="0" title="Click to open Live Delta Window" onclick={detail.openLiveDelta} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') detail.openLiveDelta(); }}>
+                <div class="inline-delta-pane-head"><span>Delta ({cmpGain}× Diff)</span></div>
+                <div class="inline-delta-pane-img">
+                  {#if cmpFrames?.delta_data_url}
+                    <img src={cmpFrames.delta_data_url} alt="Amplified delta difference" />
+                  {:else}
+                    <span class="muted" style:font-size="11px">{cmpLoading ? 'Computing delta…' : 'Waiting for delta…'}</span>
+                  {/if}
+                </div>
+              </div>
+
+              <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openLiveDelta}>
+                Open Live Delta Window ↗
+              </button>
             </div>
-            <button type="button" class="btn btn-sm btn-secondary" style:align-self="flex-start" onclick={detail.openExternal}>Open in Default Player</button>
+          {:else}
+            <div class="inline-delta-stack">
+              <div class="inline-delta-pane">
+                <div class="inline-delta-pane-head"><span>Original</span></div>
+                <div class="inline-player-stage" style="border-radius:0;border:none;">
+                  {#if mediaError}
+                    {#if posterUrl}
+                      <img src={posterUrl} alt={detail.name} />
+                    {:else if posterLoading}
+                      <div class="inline-player-fallback">
+                        <div class="inline-player-spinner" aria-hidden="true"></div>
+                        <span>Loading preview…</span>
+                      </div>
+                    {:else}
+                      <div class="inline-player-fallback">
+                        <span>{posterError ? `Preview unavailable: ${posterError}` : "Format isn't natively playable in the embedded player."}</span>
+                      </div>
+                    {/if}
+                  {:else}
+                    {#key job.id}
+                      <!-- svelte-ignore a11y_media_has_caption -->
+                      <video
+                        bind:this={videoEl}
+                        controls
+                        playsinline
+                        muted={previewMuted}
+                        preload="metadata"
+                        poster={posterUrl ?? undefined}
+                        src={detail.mediaUrl}
+                        onloadedmetadata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
+                        onloadeddata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
+                        onerror={() => { mediaError = true; }}
+                      ></video>
+                    {/key}
+                  {/if}
+                </div>
+              </div>
+              <div class="inline-player-notice" role="status">
+                <span>{cmpAvail?.reason || 'Encoded & Delta comparison will appear once encoding starts or finishes (if the original video is available).'}</span>
+              </div>
+            </div>
+          {/if}
+        {:else}
+          <div class="inline-player-stage">
+            {#if detail.isMock}
+              <div class="inline-player-fallback">
+                <span>Synthetic mock video (virtual filesystem — no disk media to play).</span>
+              </div>
+            {:else if detail.isImage}
+              {#key job.id}
+                <img src={detail.mediaUrl} alt={detail.name} onerror={() => { mediaError = true; }} />
+              {/key}
+            {:else if mediaError}
+              {#if posterUrl}
+                <img src={posterUrl} alt={detail.name} />
+              {:else if posterLoading}
+                <div class="inline-player-fallback">
+                  <div class="inline-player-spinner" aria-hidden="true"></div>
+                  <span>Loading preview image…</span>
+                </div>
+              {:else}
+                <div class="inline-player-fallback">
+                  <span>{posterError ? `Preview unavailable: ${posterError}` : "This container/codec isn't natively playable in the embedded player."}</span>
+                  <button type="button" class="btn btn-sm btn-secondary" onclick={detail.openExternal}>Open in Default Player</button>
+                </div>
+              {/if}
+            {:else}
+              {#key job.id}
+                <!-- svelte-ignore a11y_media_has_caption -->
+                <video
+                  bind:this={videoEl}
+                  controls
+                  playsinline
+                  muted={previewMuted}
+                  preload="metadata"
+                  poster={posterUrl ?? undefined}
+                  src={detail.mediaUrl}
+                  onloadedmetadata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
+                  onloadeddata={() => { videoReady = true; if (videoEl) videoEl.muted = previewMuted; }}
+                  onerror={() => { mediaError = true; }}
+                ></video>
+                {#if !videoReady && !posterUrl && posterLoading}
+                  <div class="inline-player-loading-overlay">
+                    <div class="inline-player-spinner" aria-hidden="true"></div>
+                    <span>Loading preview…</span>
+                  </div>
+                {/if}
+              {/key}
+            {/if}
           </div>
+
+          {#if mediaError && posterUrl}
+            <div class="inline-player-notice inline-player-notice-col" role="status">
+              <div class="inline-player-notice-head">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+                <span>Cached preview image — original format isn't natively playable in the embedded player.</span>
+              </div>
+              <button type="button" class="btn btn-sm btn-secondary" style:align-self="flex-start" onclick={detail.openExternal}>Open in Default Player</button>
+            </div>
+          {/if}
         {/if}
       {/if}
 

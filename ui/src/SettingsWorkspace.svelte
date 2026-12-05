@@ -255,6 +255,20 @@
       </div>
       <input type="checkbox" class="switch-chk" checked={settingsView.showInlinePreview} onchange={(event) => emit('ms-settings-show-inline-preview', { enabled: event.currentTarget.checked })} />
     </label>
+    <label class="check-row-card settings-toggle-tile">
+      <div class="min-w-0">
+        <div class="check-title">Auto-retry interrupted queue items</div>
+        <div class="check-sub">Move interrupted tasks back to Ready after app restart</div>
+      </div>
+      <input id="st-auto-retry-interrupted" type="checkbox" class="switch-chk" checked={settingsView.autoRetryInterrupted} onchange={(event) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: event.currentTarget.checked, autoResumeQueue: settingsView.autoResumeQueue })} />
+    </label>
+    <label class="check-row-card settings-toggle-tile">
+      <div class="min-w-0">
+        <div class="check-title">Auto-resume queue on launch</div>
+        <div class="check-sub">Automatically continue running/waiting queues on startup</div>
+      </div>
+      <input id="st-auto-resume-queue" type="checkbox" class="switch-chk" checked={settingsView.autoResumeQueue} onchange={(event) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: settingsView.autoRetryInterrupted, autoResumeQueue: event.currentTarget.checked })} />
+    </label>
   </div>
   <div class="hairline-h settings-divider"></div>
   <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
@@ -367,7 +381,7 @@
   {/if}
 
   <div class="hairline-h settings-divider"></div>
-  <label class="check-row-card settings-toggle-tile">
+  <label class="check-row-card settings-toggle-row">
     <div class="min-w-0">
       <div class="check-title">Check for updates on launch</div>
       <div class="check-sub">Automatically check for new releases when Media Shack starts</div>

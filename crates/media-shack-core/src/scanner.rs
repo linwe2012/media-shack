@@ -187,19 +187,20 @@ where
         current_file: String::new(),
     });
 
-    for (idx, (abs_path, rel_path, source_root)) in discovered.into_iter().enumerate() {
+    struct PreparedScanItem {
+        abs_path: PathBuf,
+        rel_path: PathBuf,
+        source_root: Option<String>,
+        dest_path: PathBuf,
+        input_bytes: u64,
+        duplicate_in_queue: bool,
+        destination_collision: bool,
+    }
+    let mut prepared: Vec<PreparedScanItem> = Vec::with_capacity(total_discovered);
+
+    for (abs_path, rel_path, source_root) in discovered {
         if cancel_flag.load(Ordering::Relaxed) {
             break;
-        }
-        let rel_display = rel_path.to_string_lossy().to_string();
-        if idx == 0 || (idx + 1) % 3 == 0 || !defer_probe {
-            on_progress(ImportScanProgress {
-                phase: if defer_probe { "loading" } else { "probing" }.to_string(),
-                discovered: total_discovered,
-                probed: idx + 1,
-                total: total_discovered,
-                current_file: rel_display.clone(),
-            });
         }
         if let Some(blocked) = is_blocked_input_path(&abs_path) {
             unreadable_count += 1;
@@ -267,33 +268,116 @@ where
                 || initial_dest.exists()
                 || reserved_dests.contains(&initial_dest.to_string_lossy().to_ascii_lowercase())
         };
+        prepared.push(PreparedScanItem {
+            abs_path,
+            rel_path,
+            source_root,
+            dest_path,
+            input_bytes,
+            duplicate_in_queue,
+            destination_collision: would_collide,
+        });
+    }
 
-        let (probe, plan, unreadable_error) = if defer_probe {
-            (None, None, None)
+    let prepared_len = prepared.len();
+    let probe_results: Vec<(Option<ProbeResult>, Option<TrackPlan>, Option<String>)> =
+        if defer_probe || prepared.is_empty() {
+            (0..prepared_len).map(|_| (None, None, None)).collect()
+        } else if let Some(fp_bin) = ffprobe_path {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(prepared_len);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let next_idx_ref = &next_idx;
+            let (tx, rx) = std::sync::mpsc::channel::<(
+                usize,
+                String,
+                (Option<ProbeResult>, Option<TrackPlan>, Option<String>),
+            )>();
+            let recipe_ref = &queue.recipe;
+            let prepared_ref = &prepared;
+            let mut results: Vec<Option<(Option<ProbeResult>, Option<TrackPlan>, Option<String>)>> =
+                vec![None; prepared_len];
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let tx_w = tx.clone();
+                    scope.spawn(move || loop {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= prepared_len {
+                            break;
+                        }
+                        let item = &prepared_ref[i];
+                        let rel_display = item.rel_path.to_string_lossy().to_string();
+                        let res = match probe_file(fp_bin, &item.abs_path) {
+                            Ok(pr) => {
+                                let pl = build_track_plan(
+                                    &item.abs_path,
+                                    &pr,
+                                    recipe_ref,
+                                    &CompatOverrides::default(),
+                                );
+                                (Some(pr), Some(pl), None)
+                            }
+                            Err(err) => (None, None, Some(err)),
+                        };
+                        let _ = tx_w.send((i, rel_display, res));
+                    });
+                }
+                drop(tx);
+                let mut done_cnt = 0usize;
+                for (i, rel_display, res) in rx {
+                    results[i] = Some(res);
+                    done_cnt += 1;
+                    on_progress(ImportScanProgress {
+                        phase: "probing".to_string(),
+                        discovered: total_discovered,
+                        probed: done_cnt,
+                        total: total_discovered,
+                        current_file: rel_display,
+                    });
+                }
+            });
+            results
+                .into_iter()
+                .map(|r| r.unwrap_or((None, None, None)))
+                .collect()
         } else {
-            match ffprobe_path {
-                Some(fp_bin) => match probe_file(fp_bin, &abs_path) {
-                    Ok(pr) => {
-                        let pl = build_track_plan(
-                            &abs_path,
-                            &pr,
-                            &queue.recipe,
-                            &CompatOverrides::default(),
-                        );
-                        (Some(pr), Some(pl), None)
-                    }
-                    Err(err) => {
-                        unreadable_count += 1;
-                        (None, None, Some(err))
-                    }
-                },
-                None => (
-                    None,
-                    None,
-                    Some("ffprobe not configured yet; locate FFmpeg tools to inspect.".to_string()),
-                ),
-            }
+            (0..prepared_len)
+                .map(|_| {
+                    (
+                        None,
+                        None,
+                        Some(
+                            "ffprobe not configured yet; locate FFmpeg tools to inspect."
+                                .to_string(),
+                        ),
+                    )
+                })
+                .collect()
         };
+
+    for (idx, item) in prepared.into_iter().enumerate() {
+        let (probe, plan, unreadable_error) = probe_results
+            .get(idx)
+            .cloned()
+            .unwrap_or((None, None, None));
+        if unreadable_error.is_some() {
+            unreadable_count += 1;
+        }
+        if defer_probe && (idx == 0 || (idx + 1) % 3 == 0) {
+            on_progress(ImportScanProgress {
+                phase: "loading".to_string(),
+                discovered: total_discovered,
+                probed: idx + 1,
+                total: total_discovered,
+                current_file: item.rel_path.to_string_lossy().to_string(),
+            });
+        }
 
         let bit_rate = probe.as_ref().and_then(|p| p.format.bit_rate);
         let current_codec = probe.as_ref().and_then(|p| {
@@ -304,19 +388,19 @@ where
         });
         let duration_secs = probe.as_ref().and_then(|p| p.format.duration_secs);
 
-        let include = !duplicate_in_queue && unreadable_error.is_none();
+        let include = !item.duplicate_in_queue && unreadable_error.is_none();
 
         items.push(StagedImportItem {
-            source_path: abs_path.to_string_lossy().to_string(),
-            source_rel_path: rel_path.to_string_lossy().to_string(),
-            source_root,
-            destination_path: dest_path.to_string_lossy().to_string(),
-            input_bytes,
+            source_path: item.abs_path.to_string_lossy().to_string(),
+            source_rel_path: item.rel_path.to_string_lossy().to_string(),
+            source_root: item.source_root,
+            destination_path: item.dest_path.to_string_lossy().to_string(),
+            input_bytes: item.input_bytes,
             bit_rate,
             current_codec,
             duration_secs,
-            duplicate_in_queue,
-            destination_collision: would_collide,
+            duplicate_in_queue: item.duplicate_in_queue,
+            destination_collision: item.destination_collision,
             include,
             probe,
             plan,

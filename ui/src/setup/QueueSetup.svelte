@@ -458,6 +458,14 @@
     </button>
     <div id="advanced-drawer" class="accordion-body" class:hidden={!advanced}>
       <div class="field-block">
+        <label class="field-label" for="sel-parallel-encode-limit">Parallel Queue Items</label>
+        <select id="sel-parallel-encode-limit" onchange={(event) => { const n = Math.max(1, Math.min(8, Number(event.currentTarget.value) || 1)); void run(() => setup?.setParallelLimit(n)); }} class="full-input" value={String(setup?.parallelEncodeLimit ?? 1)}>
+          {#each [1, 2, 3, 4, 5, 6, 7, 8] as count (count)}
+            <option value={String(count)}>{count === 1 ? "1 (Sequential, default)" : `${count} parallel encodes`}</option>
+          {/each}
+        </select>
+      </div>
+      <div class="field-block">
         <span class="field-label">CPU Priority (applies live &amp; next files)</span>
         <select id="sel-priority" onchange={(event) => { const value = event.currentTarget.value; if (value === "background" || value === "below_normal" || value === "normal") void update((patch) => { patch.priority = value; }); }} class="full-input" value={queue?.priority ?? "background"}>
           <option value="background">Background (Low, default)</option>

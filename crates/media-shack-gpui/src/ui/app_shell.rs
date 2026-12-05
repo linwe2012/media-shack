@@ -12,7 +12,8 @@ use crate::mpv_player::{probe_libmpv_status, MpvPlayer, MpvStatus};
 use crate::ui::library_view::LibraryUiState;
 use crate::ui::organize_view::OrganizeUiState;
 use crate::ui::palette::{PendingCleanupConsent, SaveNameKind};
-use crate::ui::preview_modal::PreviewCompareState;
+use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
+use crate::ui::queue_view::QueuePageState;
 use crate::ui::repair_view::RepairUiState;
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::tasks_view::TasksUiState;
@@ -160,6 +161,7 @@ pub struct MediaShackApp {
     last_load_ms: f64,
     last_from_cache: bool,
     pub(super) active_progress: Option<JobProgressEvent>,
+    pub(super) active_progresses: HashMap<String, JobProgressEvent>,
     pub(super) selected_job_id: Option<String>,
     pub(super) selected_job_index: Option<usize>,
     pub(super) selected_ids: HashSet<String>,
@@ -228,14 +230,12 @@ pub struct MediaShackApp {
     pub(super) tools_modal_open: bool,
     pub(super) preview_compare_open: bool,
     pub(super) preview_popup_open: bool,
-    queue_page_filter: &'static str,
-    queue_checked_ids: HashSet<String>,
+    pub(super) queue_checked_ids: HashSet<String>,
     pub(super) last_checked_anchor: Option<String>,
-    queue_checked_anchor: Option<String>,
+    pub(super) queue_checked_anchor: Option<String>,
     tab_drive_status: Option<media_shack_core::platform::TabDriveStatus>,
     tab_drive_status_queue_id: Option<String>,
     tab_drive_checking: bool,
-    queue_scroll_handle: UniformListScrollHandle,
     filter_focus_handle: FocusHandle,
     active_filter_input: Option<CustomFilterField>,
     size_input_text: String,
@@ -339,10 +339,12 @@ pub struct MediaShackApp {
     pub(super) storyboard_frames: Option<(String, Vec<(f64, std::path::PathBuf)>)>,
     pub(super) storyboard_loading: bool,
     pub(super) compare_state: PreviewCompareState,
+    pub(super) inline_compare: InlinePreviewCompareState,
     pub(super) repair_ui: RepairUiState,
     pub(super) organize_ui: OrganizeUiState,
     pub(super) library_ui: LibraryUiState,
     pub(super) tasks_ui: TasksUiState,
+    pub(super) queue_ui: QueuePageState,
 }
 
 impl MediaShackApp {
@@ -491,6 +493,15 @@ impl MediaShackApp {
         let initial_progress = initial_meta
             .as_ref()
             .and_then(|s| s.active_progress.clone());
+        let initial_progresses: HashMap<String, JobProgressEvent> = initial_meta
+            .as_ref()
+            .map(|s| {
+                s.active_progresses
+                    .iter()
+                    .map(|p| (p.job_id.clone(), p.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let initial_qid = initial_meta
             .as_ref()
             .map(|m| m.active_queue_id.clone())
@@ -560,7 +571,16 @@ impl MediaShackApp {
                         })
                         .unwrap_or(!already_loading);
                     app.active_progress = m.active_progress.clone();
+                    app.active_progresses = m
+                        .active_progresses
+                        .iter()
+                        .map(|p| (p.job_id.clone(), p.clone()))
+                        .collect();
                     app.meta = Some(m);
+                    app.sync_live_speed_history_from_meta();
+                    if app.queue_view_active || app.queue_ui.queued_jobs_cache.contains_key(&active_qid) {
+                        app.ensure_queue_jobs_loaded(&active_qid, true, cx);
+                    }
                     if count_changed || active_is_encoding {
                         app.ensure_tab_rows_loaded(&active_qid, true, cx);
                     } else if !already_loading {
@@ -571,6 +591,8 @@ impl MediaShackApp {
                     }
                 }
                 if let Some(prog) = latest_progress {
+                    app.record_live_speed_point(&prog);
+                    app.active_progresses.insert(prog.job_id.clone(), prog.clone());
                     app.active_progress = Some(prog);
                 }
                 if needs_tasks && app.tasks_modal_open {
@@ -723,6 +745,7 @@ impl MediaShackApp {
             last_load_ms,
             last_from_cache: false,
             active_progress: initial_progress,
+            active_progresses: initial_progresses,
             selected_job_id: None,
             selected_job_index: None,
             selected_ids: HashSet::new(),
@@ -791,14 +814,12 @@ impl MediaShackApp {
             tools_modal_open: false,
             preview_compare_open: false,
             preview_popup_open: false,
-            queue_page_filter: "all",
             queue_checked_ids: HashSet::new(),
             last_checked_anchor: None,
             queue_checked_anchor: None,
             tab_drive_status: None,
             tab_drive_status_queue_id: None,
             tab_drive_checking: false,
-            queue_scroll_handle: UniformListScrollHandle::new(),
             filter_focus_handle: cx.focus_handle(),
             active_filter_input: None,
             size_input_text: String::new(),
@@ -901,13 +922,17 @@ impl MediaShackApp {
             storyboard_frames: None,
             storyboard_loading: false,
             compare_state: PreviewCompareState::default(),
+            inline_compare: InlinePreviewCompareState::default(),
             repair_ui: RepairUiState::default(),
             organize_ui,
             library_ui,
             tasks_ui: TasksUiState::default(),
+            queue_ui: QueuePageState::default(),
         };
         app.refresh_repair_ui_state();
         app.load_persisted_ui_filters();
+        app.load_persisted_queue_page_prefs();
+        app.sync_live_speed_history_from_meta();
         let init_qid = app.active_queue_id();
         if !init_qid.is_empty() {
             app.selected_ids = app.backend.load_checked_jobs(&init_qid);
@@ -1253,7 +1278,7 @@ impl MediaShackApp {
         }
     }
 
-    fn toggle_queue_selection_with_shift(
+    pub(super) fn toggle_queue_selection_with_shift(
         &mut self,
         id: &str,
         shift: bool,
@@ -1809,7 +1834,13 @@ impl MediaShackApp {
         match self.backend.ui_meta_snapshot() {
             Ok(m) => {
                 self.active_progress = m.active_progress.clone();
+                self.active_progresses = m
+                    .active_progresses
+                    .iter()
+                    .map(|p| (p.job_id.clone(), p.clone()))
+                    .collect();
                 self.meta = Some(m);
+                self.sync_live_speed_history_from_meta();
                 self.rebuild_filtered_cache();
             }
             Err(err) => {
@@ -3290,6 +3321,13 @@ impl MediaShackApp {
                         self.aq_menu_open = false;
                         changed = true;
                     }
+                    if self.queue_ui.open_menu_job_id.take().is_some() {
+                        changed = true;
+                    }
+                    if self.queue_ui.priority_menu_open {
+                        self.queue_ui.priority_menu_open = false;
+                        changed = true;
+                    }
                     if self.filters_drawer_open {
                         self.filters_drawer_open = false;
                         changed = true;
@@ -3806,6 +3844,11 @@ impl MediaShackApp {
                                 }
                                 if next_is_organize {
                                     this.refresh_organize_overview(&qid_select);
+                                }
+                                this.queue_ui.open_menu_job_id = None;
+                                this.queue_ui.priority_menu_open = false;
+                                if this.queue_view_active {
+                                    this.ensure_queue_jobs_loaded(&qid_select, true, cx);
                                 }
                                 this.ensure_tab_rows_loaded(&qid_select, false, cx);
                             }))
@@ -4475,6 +4518,8 @@ impl MediaShackApp {
                                     this.queue_view_active = !this.queue_view_active;
                                     if this.queue_view_active {
                                         this.stats_view_active = false;
+                                        let qid = this.active_queue_id();
+                                        this.ensure_queue_jobs_loaded(&qid, true, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -4485,10 +4530,10 @@ impl MediaShackApp {
                                 }),
                         )
                         .when(
-                            !is_running
-                                && !self.queue_view_active
+                            !self.queue_view_active
                                 && !self.stats_view_active
-                                && (sel_count > 0 || !self.has_paused_waiting_jobs()),
+                                && (sel_count > 0
+                                    || (!is_running && !self.has_paused_waiting_jobs())),
                             |el| {
                                 el.child(
                                     div()
@@ -4515,7 +4560,11 @@ impl MediaShackApp {
                                             }
                                         }))
                                         .child(if sel_count > 0 {
-                                            format!("Start ({sel_count})")
+                                            if is_running {
+                                                format!("Add to Queue ({sel_count})")
+                                            } else {
+                                                format!("Start ({sel_count})")
+                                            }
                                         } else {
                                             "Start".to_string()
                                         }),
@@ -9965,943 +10014,6 @@ impl MediaShackApp {
             })
     }
 
-    fn render_queue_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_tab = self.active_tab().cloned();
-        let tab_name = active_tab
-            .as_ref()
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| "Queue".to_string());
-        let is_running = active_tab.as_ref().map(|t| t.is_running).unwrap_or(false);
-        let qid = active_tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
-        let has_paused_waiting = self.has_paused_waiting_jobs();
-
-        let all_queued_indices: Vec<usize> = self
-            .active_rows()
-            .map(|rows| {
-                rows.iter()
-                    .enumerate()
-                    .filter(|(_, j)| !matches!(j.status, JobStatus::Listed))
-                    .map(|(ix, _)| ix)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut active_cnt = 0usize;
-        let mut completed_cnt = 0usize;
-        let mut failed_cnt = 0usize;
-        let mut visible_indices: Vec<usize> = Vec::new();
-        let mut all_failed_ids: Vec<String> = Vec::new();
-        let mut all_finished_ids: Vec<String> = Vec::new();
-        let mut selectable_visible_ids: Vec<String> = Vec::new();
-        let mut checked_removable_ids: Vec<String> = Vec::new();
-        let mut checked_retryable_ids: Vec<String> = Vec::new();
-        let mut checked_restartable_ids: Vec<String> = Vec::new();
-        if let Some(rows) = self.active_rows() {
-            for &ix in &all_queued_indices {
-                let Some(j) = rows.get(ix) else { continue };
-                let is_processing = matches!(
-                    j.status,
-                    JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-                );
-                let is_act = is_processing || matches!(j.status, JobStatus::Ready | JobStatus::Queued);
-                let is_done = matches!(j.status, JobStatus::Completed | JobStatus::BelowSavingsTarget);
-                let is_fail = matches!(
-                    j.status,
-                    JobStatus::Failed | JobStatus::Interrupted | JobStatus::NeedsAttention | JobStatus::Canceled
-                );
-                let is_finished = matches!(
-                    j.status,
-                    JobStatus::Completed | JobStatus::BelowSavingsTarget | JobStatus::Canceled
-                );
-                if is_act {
-                    active_cnt += 1;
-                }
-                if is_done {
-                    completed_cnt += 1;
-                }
-                if is_fail {
-                    failed_cnt += 1;
-                    all_failed_ids.push(j.id.clone());
-                }
-                if is_finished {
-                    all_finished_ids.push(j.id.clone());
-                }
-                if !is_processing && self.queue_checked_ids.contains(&j.id) {
-                    checked_removable_ids.push(j.id.clone());
-                    if is_fail {
-                        checked_retryable_ids.push(j.id.clone());
-                    }
-                    if is_done || is_fail {
-                        checked_restartable_ids.push(j.id.clone());
-                    }
-                }
-                let keep = match self.queue_page_filter {
-                    "active" => is_act,
-                    "completed" => is_done,
-                    "failed" => is_fail,
-                    _ => true,
-                };
-                if keep {
-                    visible_indices.push(ix);
-                    if !is_processing {
-                        selectable_visible_ids.push(j.id.clone());
-                    }
-                }
-            }
-        }
-        let total_queued = all_queued_indices.len();
-        let visible_count = visible_indices.len();
-        let visible_arc = Arc::new(visible_indices);
-        let selectable_vis_arc = Arc::new(selectable_visible_ids.clone());
-        let all_vis_checked = !selectable_visible_ids.is_empty()
-            && selectable_visible_ids
-                .iter()
-                .all(|id| self.queue_checked_ids.contains(id));
-        let some_vis_checked = !all_vis_checked
-            && selectable_visible_ids
-                .iter()
-                .any(|id| self.queue_checked_ids.contains(id));
-        let qid_pause = qid.clone();
-        let qid_resume = qid.clone();
-        let qid_restart_sel = qid.clone();
-        let filter_pills: [(&'static str, String); 4] = [
-            ("all", format!("All ({total_queued})")),
-            ("active", format!("Queued & Active ({active_cnt})")),
-            ("completed", format!("Completed ({completed_cnt})")),
-            ("failed", format!("Failed / Interrupted ({failed_cnt})")),
-        ];
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .p(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("qp-back-btn")
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::surface_elevated())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .text_xs()
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.queue_view_active = false;
-                                                cx.notify();
-                                            }))
-                                            .child("← Back"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .child(format!("{tab_name} · Queue")),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded_full()
-                                            .bg(Palette::surface_elevated())
-                                            .text_xs()
-                                            .text_color(Palette::muted())
-                                            .child(format!(
-                                                "{active_cnt} active/waiting · {completed_cnt} completed{}",
-                                                if failed_cnt > 0 {
-                                                    format!(" · {failed_cnt} failed")
-                                                } else {
-                                                    String::new()
-                                                }
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("Queued, active, completed, and failed jobs for this tab."),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(is_running, |el| {
-                                el.child(
-                                    div()
-                                        .id("qp-pause-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::warn_soft())
-                                        .border_1()
-                                        .border_color(Palette::warn())
-                                        .text_xs()
-                                        .text_color(Palette::warn())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !qid_pause.is_empty() {
-                                                let _ = this.backend.pause_after_current(&qid_pause);
-                                                this.reload_meta_only(cx);
-                                            }
-                                        }))
-                                        .child("Pause After File"),
-                                )
-                                .child(
-                                    div()
-                                        .id("qp-cancel-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::danger_soft())
-                                        .border_1()
-                                        .border_color(Palette::danger())
-                                        .text_xs()
-                                        .text_color(Palette::danger())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = this.backend.cancel_current_file();
-                                            this.reload_meta_only(cx);
-                                        }))
-                                        .child("Cancel Current"),
-                                )
-                            })
-                            .when(!is_running && has_paused_waiting, |el| {
-                                el.child(
-                                    div()
-                                        .id("qp-resume-btn")
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::accent())
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::accent_fg())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !qid_resume.is_empty() {
-                                                this.run_start_queue_with_consent(&qid_resume, None, cx);
-                                            }
-                                        }))
-                                        .child("Resume Queue"),
-                                )
-                            })
-                            .when(!all_failed_ids.is_empty(), |el| {
-                                let ids = all_failed_ids.clone();
-                                let cnt = ids.len();
-                                el.child(
-                                    div()
-                                        .id("qp-retry-all-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::surface_elevated())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .text_xs()
-                                        .text_color(Palette::text())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match this.backend.retry_jobs(&ids) {
-                                                Ok(n) => {
-                                                    this.set_status(format!("Retried {n} failed job(s)."));
-                                                    let qid = this.active_queue_id();
-                                                    this.reload_meta_only(cx);
-                                                    this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Retry Failed ({cnt})")),
-                                )
-                            })
-                            .when(!all_finished_ids.is_empty(), |el| {
-                                let ids = all_finished_ids.clone();
-                                let cnt = ids.len();
-                                el.child(
-                                    div()
-                                        .id("qp-clear-finished-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::surface_elevated())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match this.backend.dequeue_jobs(&ids) {
-                                                Ok(n) => {
-                                                    for id in &ids {
-                                                        this.queue_checked_ids.remove(id);
-                                                    }
-                                                    this.set_status(format!("Cleared {n} finished item(s) from Queue."));
-                                                    let qid = this.active_queue_id();
-                                                    this.reload_meta_only(cx);
-                                                    this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Clear Finished ({cnt})")),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(filter_pills.into_iter().map(|(key, lbl)| {
-                        let on = self.queue_page_filter == key;
-                        div()
-                            .id(SharedString::from(format!("qp-flt-{key}")))
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if on {
-                                Palette::accent_soft()
-                            } else {
-                                Palette::surface_elevated()
-                            })
-                            .border_1()
-                            .border_color(if on {
-                                Palette::accent_border()
-                            } else {
-                                Palette::border()
-                            })
-                            .text_color(if on {
-                                Palette::accent_text()
-                            } else {
-                                Palette::muted()
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.queue_page_filter = key;
-                                cx.notify();
-                            }))
-                            .child(lbl)
-                    })),
-            )
-            .when(!checked_removable_ids.is_empty(), |el| {
-                let sel_cnt = checked_removable_ids.len();
-                let retry_ids = checked_retryable_ids.clone();
-                let restart_ids = checked_restartable_ids.clone();
-                let remove_ids = checked_removable_ids.clone();
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .rounded(px(10.0))
-                        .bg(Palette::accent_soft())
-                        .border_1()
-                        .border_color(Palette::accent_border())
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::accent_text())
-                                .child(format!("{sel_cnt} selected")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .when(!retry_ids.is_empty(), |d| {
-                                    let cnt = retry_ids.len();
-                                    d.child(
-                                        div()
-                                            .id("qp-retry-sel-btn")
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::accent())
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::accent_fg())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                match this.backend.retry_jobs(&retry_ids) {
-                                                    Ok(n) => {
-                                                        for id in &retry_ids {
-                                                            this.queue_checked_ids.remove(id);
-                                                        }
-                                                        this.set_status(format!("Retried {n} selected job(s)."));
-                                                        let qid = this.active_queue_id();
-                                                        this.reload_meta_only(cx);
-                                                        this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                    }
-                                                    Err(e) => this.set_error(e),
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(format!("Retry Failed ({cnt})")),
-                                    )
-                                })
-                                .when(!restart_ids.is_empty(), |d| {
-                                    let cnt = restart_ids.len();
-                                    let qid_r = qid_restart_sel.clone();
-                                    d.child(
-                                        div()
-                                            .id("qp-restart-sel-btn")
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::surface())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .hover(|s| s.bg(Palette::hover_bg()))
-                                            .text_xs()
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !qid_r.is_empty() {
-                                                    for id in &restart_ids {
-                                                        this.queue_checked_ids.remove(id);
-                                                    }
-                                                    this.run_enqueue_with_consent(&qid_r, &restart_ids, None, cx);
-                                                }
-                                            }))
-                                            .child(format!("Restart ({cnt})")),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("qp-remove-sel-btn")
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::danger_soft())
-                                        .border_1()
-                                        .border_color(Palette::danger())
-                                        .text_xs()
-                                        .text_color(Palette::danger())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match this.backend.dequeue_jobs(&remove_ids) {
-                                                Ok(n) => {
-                                                    for id in &remove_ids {
-                                                        this.queue_checked_ids.remove(id);
-                                                    }
-                                                    this.set_status(format!("Removed {n} item(s) from Queue."));
-                                                    let qid = this.active_queue_id();
-                                                    this.reload_meta_only(cx);
-                                                    this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                }
-                                                Err(e) => this.set_error(e),
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Remove from Queue ({sel_cnt})")),
-                                )
-                                .child(
-                                    div()
-                                        .id("qp-clear-sel-btn")
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::surface())
-                                        .border_1()
-                                        .border_color(Palette::border())
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.queue_checked_ids.clear();
-                                            this.queue_checked_anchor = None;
-                                            cx.notify();
-                                        }))
-                                        .child("Clear"),
-                                ),
-                        ),
-                )
-            })
-            .child(if visible_count == 0 {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .rounded(px(12.0))
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Palette::text())
-                            .child(if total_queued == 0 {
-                                "No videos in the encode queue yet"
-                            } else {
-                                "No queued videos match this filter"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(Palette::muted())
-                            .child("Select files in Video List and click Start to queue them."),
-                    )
-                    .into_any_element()
-            } else {
-                let vis_for_list = visible_arc.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .rounded(px(12.0))
-                    .bg(Palette::surface())
-                    .border_1()
-                    .border_color(Palette::border())
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .w_full()
-                            .h(px(30.0))
-                            .px(px(12.0))
-                            .gap(px(10.0))
-                            .bg(Palette::surface_elevated())
-                            .border_b_1()
-                            .border_color(Palette::border())
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::muted())
-                            .child({
-                                let sel_vis = selectable_visible_ids.clone();
-                                div()
-                                    .w(px(26.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .id("qp-chk-all")
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(4.5))
-                                            .cursor_pointer()
-                                            .border_1()
-                                            .border_color(if all_vis_checked || some_vis_checked {
-                                                Palette::accent()
-                                            } else {
-                                                Palette::border_strong()
-                                            })
-                                            .bg(if all_vis_checked {
-                                                Palette::accent()
-                                            } else {
-                                                Palette::surface()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if all_vis_checked {
-                                                    for id in &sel_vis {
-                                                        this.queue_checked_ids.remove(id);
-                                                    }
-                                                } else {
-                                                    for id in &sel_vis {
-                                                        this.queue_checked_ids.insert(id.clone());
-                                                    }
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .when(all_vis_checked, |d| {
-                                                d.child(lucide_icon(IconName::Check, 11.0, Palette::accent_fg()))
-                                            })
-                                            .when(some_vis_checked, |d| {
-                                                d.child(div().w(px(8.0)).h(px(2.0)).rounded_full().bg(Palette::accent()))
-                                            }),
-                                    )
-                                    .into_any_element()
-                            })
-                            .child(div().w(px(34.0)).flex_shrink_0().child("#").into_any_element())
-                            .child(div().flex_1().min_w_0().child("Video").into_any_element())
-                            .child(div().w(px(82.0)).flex_shrink_0().flex().justify_end().child("Source").into_any_element())
-                            .child(div().w(px(136.0)).flex_shrink_0().flex().justify_end().child("Output / Ratio").into_any_element())
-                            .child(div().w(px(96.0)).flex_shrink_0().flex().justify_end().child("Status").into_any_element())
-                            .child(div().w(px(156.0)).flex_shrink_0().flex().justify_end().child("Actions").into_any_element()),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(
-                        uniform_list(
-                            "virtual-queue-table",
-                            visible_count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                                let Some(rows) = this.active_rows() else {
-                                    return Vec::new();
-                                };
-                                range
-                                    .filter_map(|row_i| {
-                                        let job_ix = *vis_for_list.get(row_i)?;
-                                        Some((row_i, job_ix, rows.get(job_ix)?))
-                                    })
-                                    .map(|(row_i, job_ix, job)| {
-                                        let id = job.id.clone();
-                                        let id_chk = job.id.clone();
-                                        let sel_vis_row = Arc::clone(&selectable_vis_arc);
-                                        let sel_vis_chk = Arc::clone(&selectable_vis_arc);
-                                        let fname = job.filename_ref().to_string();
-                                        let rel = job.source_rel_path.clone();
-                                        let is_sel = this.selected_job_id.as_deref() == Some(job.id.as_str());
-                                        let is_checked = this.queue_checked_ids.contains(&job.id);
-                                        let is_processing = matches!(
-                                            job.status,
-                                            JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
-                                        );
-                                        let (st_lbl, st_bg, st_fg) = match job.status {
-                                            JobStatus::Encoding => ("Encoding", Palette::accent_soft(), Palette::accent_text()),
-                                            JobStatus::Verifying => ("Verifying", Palette::accent_soft(), Palette::accent_text()),
-                                            JobStatus::Publishing => ("Publishing", Palette::accent_soft(), Palette::accent_text()),
-                                            JobStatus::Ready | JobStatus::Queued => ("Queued", Palette::surface_elevated(), Palette::text()),
-                                            JobStatus::Probing => ("Probing", Palette::surface_elevated(), Palette::muted()),
-                                            JobStatus::Completed => ("Completed", Palette::ok_soft(), Palette::ok()),
-                                            JobStatus::BelowSavingsTarget => ("Kept Orig", Palette::warn_soft(), Palette::warn()),
-                                            JobStatus::Failed => ("Failed", Palette::danger_soft(), Palette::danger()),
-                                            JobStatus::Interrupted => ("Interrupted", Palette::warn_soft(), Palette::warn()),
-                                            JobStatus::NeedsAttention => ("Attention", Palette::warn_soft(), Palette::warn()),
-                                            JobStatus::Canceled => ("Canceled", Palette::surface_elevated(), Palette::muted()),
-                                            JobStatus::Listed => ("Listed", Palette::surface_elevated(), Palette::muted()),
-                                        };
-                                        let out_lbl = match job.output_bytes {
-                                            Some(out) if out > 0 && job.input_bytes > 0 => {
-                                                let pct = ((1.0 - (out as f64 / job.input_bytes as f64)) * 100.0).round() as i64;
-                                                format!("{} ({}%)", format_bytes(out), if pct >= 0 { format!("-{pct}") } else { format!("+{}", -pct) })
-                                            }
-                                            Some(out) if out > 0 => format_bytes(out),
-                                            _ => "—".to_string(),
-                                        };
-                                        div()
-                                            .id(SharedString::from(format!("qp-row-{row_i}")))
-                                            .flex()
-                                            .items_center()
-                                            .w_full()
-                                            .h(px(42.0))
-                                            .px(px(12.0))
-                                            .gap(px(10.0))
-                                            .border_b_1()
-                                            .border_color(Palette::border())
-                                            .bg(if is_sel || is_checked { Palette::accent_soft() } else { Palette::surface() })
-                                            .hover(|s| s.bg(Palette::surface_elevated()))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                                if !is_processing && ev.modifiers().shift {
-                                                    this.toggle_queue_selection_with_shift(&id, true, &sel_vis_row);
-                                                }
-                                                this.selected_job_id = Some(id.clone());
-                                                this.selected_job_index = Some(job_ix);
-                                                this.sidebar_tab = SidebarTab::JobDetails;
-                                                this.sidebar_open = true;
-                                                this.ensure_detail_job_loaded(&id, cx);
-                                                this.sync_inline_preview_for_selected(cx);
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .w(px(26.0))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        div()
-                                                            .id(SharedString::from(format!("qp-chk-{row_i}")))
-                                                            .w(px(16.0))
-                                                            .h(px(16.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded(px(4.5))
-                                                            .border_1()
-                                                            .border_color(if is_processing {
-                                                                Palette::border()
-                                                            } else if is_checked {
-                                                                Palette::accent()
-                                                            } else {
-                                                                Palette::border_strong()
-                                                            })
-                                                            .bg(if is_checked && !is_processing {
-                                                                Palette::accent()
-                                                            } else {
-                                                                Palette::surface()
-                                                            })
-                                                            .when(!is_processing, |d| {
-                                                                d.cursor_pointer().on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.toggle_queue_selection_with_shift(&id_chk, ev.modifiers().shift, &sel_vis_chk);
-                                                                    cx.notify();
-                                                                }))
-                                                            })
-                                                            .when(is_checked && !is_processing, |d| {
-                                                                d.child(lucide_icon(IconName::Check, 11.0, Palette::accent_fg()))
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(div().w(px(34.0)).flex_shrink_0().text_xs().text_color(Palette::muted()).child(format!("#{}", row_i + 1)))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(Palette::text()).truncate().child(fname))
-                                                    .child(div().text_xs().text_color(Palette::muted()).truncate().child(rel)),
-                                            )
-                                            .child(div().w(px(82.0)).flex_shrink_0().flex().justify_end().text_xs().text_color(Palette::text()).child(format_bytes(job.input_bytes)))
-                                            .child(div().w(px(136.0)).flex_shrink_0().flex().justify_end().text_xs().text_color(Palette::muted()).child(out_lbl))
-                                            .child(
-                                                div()
-                                                    .w(px(96.0))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .justify_end()
-                                                    .child(
-                                                        div()
-                                                            .px(px(7.0))
-                                                            .py(px(2.0))
-                                                            .rounded_full()
-                                                            .bg(st_bg)
-                                                            .text_xs()
-                                                            .text_color(st_fg)
-                                                            .child(st_lbl),
-                                                    ),
-                                            )
-                                            .child({
-                                                let vis_clone_up = vis_for_list.clone();
-                                                let vis_clone_dn = vis_for_list.clone();
-                                                let jid_up = job.id.clone();
-                                                let jid_dn = job.id.clone();
-                                                let jid_deq = job.id.clone();
-                                                let jid_ret = job.id.clone();
-                                                let jid_rst = job.id.clone();
-                                                let is_retryable = matches!(
-                                                    job.status,
-                                                    JobStatus::Failed | JobStatus::Interrupted | JobStatus::NeedsAttention | JobStatus::Canceled
-                                                );
-                                                let is_restartable = matches!(
-                                                    job.status,
-                                                    JobStatus::Completed | JobStatus::BelowSavingsTarget
-                                                );
-                                                let can_reorder = matches!(job.status, JobStatus::Ready | JobStatus::Queued);
-                                                let can_remove = !is_processing;
-                                                div()
-                                                    .w(px(156.0))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_end()
-                                                    .gap(px(4.0))
-                                                    .when(can_reorder, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .id(SharedString::from(format!("qp-up-{row_i}")))
-                                                                .p(px(3.0))
-                                                                .rounded(px(4.0))
-                                                                .cursor_pointer()
-                                                                .hover(|s| s.bg(Palette::surface_elevated()))
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    let qid = this.active_queue_id();
-                                                                    if let Some(rows) = this.active_rows() {
-                                                                        let all_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-                                                                        let vis_ids: Vec<String> = vis_clone_up
-                                                                            .iter()
-                                                                            .filter_map(|&ix| rows.get(ix).map(|r| r.id.clone()))
-                                                                            .collect();
-                                                                        if let Some(ordered) = reorder_visible_swap(&all_ids, &vis_ids, &jid_up, true) {
-                                                                            let _ = this.backend.reorder_jobs(&qid, &ordered);
-                                                                            this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                                        }
-                                                                    }
-                                                                }))
-                                                                .child(lucide_icon(IconName::ArrowUp, 11.0, Palette::muted())),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id(SharedString::from(format!("qp-dn-{row_i}")))
-                                                                .p(px(3.0))
-                                                                .rounded(px(4.0))
-                                                                .cursor_pointer()
-                                                                .hover(|s| s.bg(Palette::surface_elevated()))
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    let qid = this.active_queue_id();
-                                                                    if let Some(rows) = this.active_rows() {
-                                                                        let all_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-                                                                        let vis_ids: Vec<String> = vis_clone_dn
-                                                                            .iter()
-                                                                            .filter_map(|&ix| rows.get(ix).map(|r| r.id.clone()))
-                                                                            .collect();
-                                                                        if let Some(ordered) = reorder_visible_swap(&all_ids, &vis_ids, &jid_dn, false) {
-                                                                            let _ = this.backend.reorder_jobs(&qid, &ordered);
-                                                                            this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                                        }
-                                                                    }
-                                                                }))
-                                                                .child(lucide_icon(IconName::ArrowDown, 11.0, Palette::muted())),
-                                                        )
-                                                    })
-                                                    .when(is_processing, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .id(SharedString::from(format!("qp-stop-{row_i}")))
-                                                                .px(px(6.0))
-                                                                .py(px(2.0))
-                                                                .rounded(px(4.0))
-                                                                .cursor_pointer()
-                                                                .bg(Palette::danger_soft())
-                                                                .text_size(px(10.0))
-                                                                .text_color(Palette::danger())
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    let _ = this.backend.cancel_current_file();
-                                                                    this.reload_meta_only(cx);
-                                                                }))
-                                                                .child("Cancel"),
-                                                        )
-                                                    })
-                                                    .when(is_retryable, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .id(SharedString::from(format!("qp-ret-{row_i}")))
-                                                                .px(px(6.0))
-                                                                .py(px(2.0))
-                                                                .rounded(px(4.0))
-                                                                .cursor_pointer()
-                                                                .bg(Palette::accent_soft())
-                                                                .text_size(px(10.0))
-                                                                .text_color(Palette::accent_text())
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    match this.backend.retry_jobs(&[jid_ret.clone()]) {
-                                                                        Ok(_) => {
-                                                                            this.queue_checked_ids.remove(&jid_ret);
-                                                                            let qid = this.active_queue_id();
-                                                                            this.reload_meta_only(cx);
-                                                                            this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                                        }
-                                                                        Err(e) => this.set_error(e),
-                                                                    }
-                                                                    cx.notify();
-                                                                }))
-                                                                .child("Retry"),
-                                                        )
-                                                    })
-                                                    .when(is_restartable, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .id(SharedString::from(format!("qp-rst-{row_i}")))
-                                                                .px(px(6.0))
-                                                                .py(px(2.0))
-                                                                .rounded(px(4.0))
-                                                                .cursor_pointer()
-                                                                .bg(Palette::surface_elevated())
-                                                                .text_size(px(10.0))
-                                                                .text_color(Palette::text())
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    let qid = this.active_queue_id();
-                                                                    if !qid.is_empty() {
-                                                                        this.queue_checked_ids.remove(&jid_rst);
-                                                                        this.run_enqueue_with_consent(&qid, &[jid_rst.clone()], None, cx);
-                                                                    }
-                                                                }))
-                                                                .child("Restart"),
-                                                        )
-                                                    })
-                                                    .when(can_remove, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .id(SharedString::from(format!("qp-deq-{row_i}")))
-                                                                .px(px(6.0))
-                                                                .py(px(2.0))
-                                                                .rounded(px(4.0))
-                                                                .cursor_pointer()
-                                                                .bg(Palette::surface_elevated())
-                                                                .text_size(px(10.0))
-                                                                .text_color(Palette::muted())
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    match this.backend.dequeue_jobs(&[jid_deq.clone()]) {
-                                                                        Ok(_) => {
-                                                                            this.queue_checked_ids.remove(&jid_deq);
-                                                                            let qid = this.active_queue_id();
-                                                                            this.reload_meta_only(cx);
-                                                                            this.ensure_tab_rows_loaded(&qid, true, cx);
-                                                                        }
-                                                                        Err(e) => this.set_error(e),
-                                                                    }
-                                                                    cx.notify();
-                                                                }))
-                                                                .child("Remove"),
-                                                        )
-                                                    })
-                                            })
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.queue_scroll_handle),
-                            )
-                            .child(Scrollbar::new(&self.queue_scroll_handle).axis(ScrollbarAxis::Vertical)),
-                    )
-                    .into_any_element()
-            })
-    }
-
     fn stop_inline_preview(&mut self) {
         self.preview_playing = false;
         self.preview_frame_loading = false;
@@ -10954,11 +10066,22 @@ impl MediaShackApp {
         self.ui_settings.preview_player != "external"
     }
 
+    pub(super) fn selected_job_summary(&self) -> Option<&JobRowSummary> {
+        self.selected_job_index
+            .and_then(|ix| self.active_rows()?.get(ix))
+            .or_else(|| {
+                self.selected_job_id
+                    .as_deref()
+                    .and_then(|id| self.active_rows()?.iter().find(|r| r.id == id))
+            })
+    }
+
     pub(super) fn sync_inline_preview_for_selected(&mut self, cx: &mut Context<Self>) {
         if !self.ui_settings.show_inline_preview {
             self.stop_inline_preview();
             return;
         }
+        self.sync_inline_delta_for_selected(cx);
         let job = self
             .selected_job_index
             .and_then(|ix| self.active_rows()?.get(ix))
@@ -11399,7 +10522,7 @@ impl MediaShackApp {
         .detach();
     }
 
-    fn render_inline_video_player_card(
+    pub(super) fn render_inline_video_player_card(
         &self,
         job: &JobRowSummary,
         cx: &mut Context<Self>,
@@ -15348,6 +14471,62 @@ impl MediaShackApp {
                                 .pt(px(2.0))
                                 .border_t_1()
                                 .border_color(Palette::border())
+                                // Parallel Queue Items
+                                .child({
+                                    let cur_par = self
+                                        .meta
+                                        .as_ref()
+                                        .map(|m| m.parallel_encode_limit)
+                                        .unwrap_or(1);
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Parallel queue items"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .p(px(2.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::seg_track())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .children([1usize, 2, 3, 4, 6, 8].into_iter().map(|n| {
+                                                    let on = cur_par == n;
+                                                    div()
+                                                        .id(SharedString::from(format!("par-enc-{n}")))
+                                                        .px(px(7.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .bg(if on {
+                                                            Palette::seg_active()
+                                                        } else {
+                                                            rgba(0x00000000)
+                                                        })
+                                                        .text_color(if on {
+                                                            Palette::text()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if this.backend.set_parallel_encode_limit(n).is_ok() {
+                                                                this.reload_meta_only(cx);
+                                                            }
+                                                        }))
+                                                        .child(format!("{n}"))
+                                                })),
+                                        )
+                                })
                                 // CPU Priority
                                 .child(
                                     div()
@@ -15693,7 +14872,23 @@ impl MediaShackApp {
             job.video_codec.clone()
         };
 
-        let mut out = el.child(self.render_inline_video_player_card(&job, cx));
+        let show_delta_card = active_mode == TabType::Encode
+            && (self.queue_view_active
+                || self.inline_compare.can_compare
+                || job.status == JobStatus::Encoding);
+        let mut out = if show_delta_card && !self.inline_compare.show_video_player {
+            el.child(self.render_inline_delta_preview_card(&job, cx))
+        } else if show_delta_card {
+            el.child(self.render_inline_delta_mode_bar(
+                job.id.clone(),
+                self.inline_compare.can_compare,
+                true,
+                cx,
+            ))
+            .child(self.render_inline_video_player_card(&job, cx))
+        } else {
+            el.child(self.render_inline_video_player_card(&job, cx))
+        };
         let show_rel_path = !job.source_rel_path.is_empty() && job.source_rel_path != fname;
         out = out.child(
             div()
@@ -17530,8 +16725,104 @@ impl MediaShackApp {
                                                     .child("Automatically check for new releases when Media Shack starts"),
                                             ),
                                     )
-                                    .child(render_toggle_pill(s.auto_update_check)),
-                            ),
+                                     .child(render_toggle_pill(s.auto_update_check)),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child({
+                                let auto_retry = self
+                                    .meta
+                                    .as_ref()
+                                    .map(|m| m.auto_retry_interrupted_jobs)
+                                    .unwrap_or(false);
+                                let auto_resume = self
+                                    .meta
+                                    .as_ref()
+                                    .map(|m| m.auto_resume_queue_on_launch)
+                                    .unwrap_or(false);
+                                div()
+                                    .id("st-auto-retry-interrupted")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this
+                                            .backend
+                                            .set_queue_recovery_settings(!auto_retry, auto_resume)
+                                            .is_ok()
+                                        {
+                                            this.reload_meta_only(cx);
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Auto-retry interrupted queue tasks"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Move interrupted encoding tasks back to Ready on app restart"),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(auto_retry))
+                            })
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
+                            .child({
+                                let auto_retry = self
+                                    .meta
+                                    .as_ref()
+                                    .map(|m| m.auto_retry_interrupted_jobs)
+                                    .unwrap_or(false);
+                                let auto_resume = self
+                                    .meta
+                                    .as_ref()
+                                    .map(|m| m.auto_resume_queue_on_launch)
+                                    .unwrap_or(false);
+                                div()
+                                    .id("st-auto-resume-queue")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this
+                                            .backend
+                                            .set_queue_recovery_settings(auto_retry, !auto_resume)
+                                            .is_ok()
+                                        {
+                                            this.reload_meta_only(cx);
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Auto-resume queue on launch"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Continue active or waiting encode queues automatically when Media Shack starts"),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(auto_resume))
+                            }),
                     )
                     // 3. Media Tools & Catalog Database Card
                     .child(

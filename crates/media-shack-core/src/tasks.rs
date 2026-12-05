@@ -439,6 +439,25 @@ impl TaskManager {
         Ok(())
     }
 
+    pub fn cancel_all_tasks(&self) -> Result<usize, String> {
+        if let Ok(cf) = self.cancel_flags.lock() {
+            for flag in cf.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        let now = Utc::now().timestamp();
+        let conn = self.db.lock_conn()?;
+        let updated = conn
+            .execute(
+                "UPDATE analysis_jobs SET state = 'canceled', updated_at = ?1, completed_at = COALESCE(completed_at, ?1)
+                 WHERE state NOT IN ('completed', 'failed', 'canceled')",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        self.notify_waiters();
+        Ok(updated)
+    }
+
     pub fn set_task_priority(&self, task_id: &str, priority: i32) -> Result<(), String> {
         let conn = self.db.lock_conn()?;
         conn.execute(
@@ -501,11 +520,7 @@ impl TaskManager {
                 return;
             }
             let paused = pause_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false);
-            let transcode_active = scheduler
-                .active_cancel_flag
-                .lock()
-                .map(|g| g.is_some())
-                .unwrap_or(false);
+            let transcode_active = scheduler.has_active_encode();
             let throttle = self.should_throttle_for_transcode(transcode_active);
             if !paused && !throttle {
                 return;

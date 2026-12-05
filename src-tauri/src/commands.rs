@@ -92,6 +92,11 @@ pub fn enqueue_background_probes(
                 .map(|c| PathBuf::from(&c.ffprobe_path));
         }
 
+        let workers_max = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+
         for (qid, ids) in by_queue {
             let queue_jobs = sched.db.list_jobs_for_queue(&qid).unwrap_or_default();
             let already_probed = queue_jobs
@@ -99,87 +104,122 @@ pub fn enqueue_background_probes(
                 .filter(|j| j.probe.is_some() || j.error_message.is_some())
                 .count();
             let grand_total = already_probed + ids.len();
-            let mut last_prog_emit = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now);
+            let worker_count = workers_max.min(ids.len().max(1));
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let done_count = std::sync::atomic::AtomicUsize::new(0);
+            let last_prog_emit = std::sync::Mutex::new(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now),
+            );
+            let app_ref = &app;
+            let sched_ref = &sched;
+            let fp_ref = &fp_opt;
+            let qid_ref = &qid;
+            let ids_ref = &ids;
 
-            for (idx, jid) in ids.iter().enumerate() {
-                let done_overall = already_probed + idx;
-                let Ok(Some(mut job)) = sched.db.get_job(jid) else {
-                    continue;
-                };
-                if job.probe.is_some() || job.error_message.is_some() {
-                    if let Ok(mut set) = active_probe_set().lock() {
-                        set.remove(jid);
-                    }
-                    continue;
-                }
-                let src = PathBuf::from(&job.source_path);
-                let fname = src
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| job.source_rel_path.clone());
-
-                if idx == 0 || last_prog_emit.elapsed() >= std::time::Duration::from_millis(120) {
-                    let _ = app.emit(
-                        "probe_stats_progress",
-                        ProbeStatsProgress {
-                            queue_id: qid.clone(),
-                            done: done_overall,
-                            total: grand_total,
-                            current_file: fname.clone(),
-                        },
-                    );
-                    last_prog_emit = std::time::Instant::now();
-                }
-
-                if let Some(ref fp_bin) = fp_opt {
-                    match probe_file(fp_bin, &src) {
-                        Ok(pr) => {
-                            let pl = build_track_plan(
-                                &src,
-                                &pr,
-                                &job.recipe,
-                                &job.compat_overrides,
-                            );
-                            if !pl.is_ready {
-                                job.status = JobStatus::NeedsAttention;
-                                job.error_stage = Some("planning".to_string());
-                                job.error_message = pl.issues.first().map(|i| i.summary.clone());
-                            } else {
-                                if !matches!(job.status, JobStatus::Queued | JobStatus::Ready) {
-                                    job.status = JobStatus::Listed;
-                                }
-                                job.error_stage = None;
-                                job.error_message = None;
-                            }
-                            job.probe = Some(pr);
-                            job.plan = Some(pl);
-                            job.status_reason = None;
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= ids_ref.len() {
+                            break;
                         }
-                        Err(err) => {
+                        let jid = &ids_ref[idx];
+                        let Ok(Some(mut job)) = sched_ref.db.get_job(jid) else {
+                            continue;
+                        };
+                        if job.probe.is_some() || job.error_message.is_some() {
+                            if let Ok(mut set) = active_probe_set().lock() {
+                                set.remove(jid);
+                            }
+                            continue;
+                        }
+                        let src = PathBuf::from(&job.source_path);
+                        let fname = src
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| job.source_rel_path.clone());
+
+                        let should_emit = if idx == 0 {
+                            true
+                        } else if let Ok(mut last) = last_prog_emit.lock() {
+                            if last.elapsed() >= std::time::Duration::from_millis(120) {
+                                *last = std::time::Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if should_emit {
+                            let done_now = done_count.load(Ordering::Relaxed);
+                            let _ = app_ref.emit(
+                                "probe_stats_progress",
+                                ProbeStatsProgress {
+                                    queue_id: qid_ref.clone(),
+                                    done: already_probed + done_now,
+                                    total: grand_total,
+                                    current_file: fname.clone(),
+                                },
+                            );
+                        }
+
+                        if let Some(ref fp_bin) = fp_ref {
+                            match probe_file(fp_bin, &src) {
+                                Ok(pr) => {
+                                    let pl = build_track_plan(
+                                        &src,
+                                        &pr,
+                                        &job.recipe,
+                                        &job.compat_overrides,
+                                    );
+                                    if !pl.is_ready {
+                                        job.status = JobStatus::NeedsAttention;
+                                        job.error_stage = Some("planning".to_string());
+                                        job.error_message =
+                                            pl.issues.first().map(|i| i.summary.clone());
+                                    } else {
+                                        if !matches!(
+                                            job.status,
+                                            JobStatus::Queued | JobStatus::Ready
+                                        ) {
+                                            job.status = JobStatus::Listed;
+                                        }
+                                        job.error_stage = None;
+                                        job.error_message = None;
+                                    }
+                                    job.probe = Some(pr);
+                                    job.plan = Some(pl);
+                                    job.status_reason = None;
+                                }
+                                Err(err) => {
+                                    job.status = JobStatus::NeedsAttention;
+                                    job.status_reason = None;
+                                    job.error_stage = Some("probe".to_string());
+                                    job.error_message = Some(err);
+                                }
+                            }
+                        } else {
                             job.status = JobStatus::NeedsAttention;
                             job.status_reason = None;
                             job.error_stage = Some("probe".to_string());
-                            job.error_message = Some(err);
+                            job.error_message = Some("ffprobe not configured yet.".to_string());
                         }
-                    }
-                } else {
-                    job.status = JobStatus::NeedsAttention;
-                    job.status_reason = None;
-                    job.error_stage = Some("probe".to_string());
-                    job.error_message = Some("ffprobe not configured yet.".to_string());
+                        job.updated_at = Utc::now().timestamp();
+                        let _ = sched_ref.db.upsert_job(&job);
+                        done_count.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut set) = active_probe_set().lock() {
+                            set.remove(jid);
+                        }
+                        let _ = app_ref.emit(
+                            "job_stats_updated",
+                            serde_json::json!({ "job": job }),
+                        );
+                    });
                 }
-                job.updated_at = Utc::now().timestamp();
-                let _ = sched.db.upsert_job(&job);
-                if let Ok(mut set) = active_probe_set().lock() {
-                    set.remove(jid);
-                }
-                let _ = app.emit(
-                    "job_stats_updated",
-                    serde_json::json!({ "job": job }),
-                );
-            }
+            });
 
             let _ = app.emit(
                 "probe_stats_progress",
@@ -1027,13 +1067,7 @@ pub fn update_queue_settings(
     q.cleanup_policy = patch.cleanup_policy;
     q.full_decode_verify = patch.full_decode_verify;
     state.scheduler.db.upsert_queue(&q)?;
-    if let Ok(guard) = state.scheduler.active_encode_pid.lock() {
-        if let Some((ref active_qid, pid)) = *guard {
-            if active_qid == &q.id {
-                let _ = crate::platform::apply_process_group_priority(pid, q.priority);
-            }
-        }
-    }
+    state.scheduler.apply_priority_for_queue(&q.id, q.priority);
     state.scheduler.emit_snapshot_changed();
     Ok(q)
 }
@@ -1678,14 +1712,48 @@ pub fn pause_after_current(state: State<'_, AppState>, queue_id: String) -> Resu
 
 #[tauri::command]
 pub fn cancel_current_file(state: State<'_, AppState>, job_id: Option<String>) -> Result<(), String> {
-    if let Ok(cf) = state.scheduler.active_cancel_flag.lock() {
-        if let Some((active_id, flag)) = cf.as_ref() {
-            if job_id.as_ref().map(|id| id == active_id).unwrap_or(true) {
-                flag.store(true, Ordering::Relaxed);
-            }
-        }
+    if let Some(id) = job_id.as_deref() {
+        crate::queue_ops::stop_job_in_scheduler(&state.scheduler, id)
+    } else {
+        state.scheduler.cancel_active_job(None);
+        Ok(())
     }
-    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_job(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    crate::queue_ops::stop_job_in_scheduler(&state.scheduler, &job_id)
+}
+
+#[tauri::command]
+pub fn stop_all_queue_jobs(state: State<'_, AppState>, queue_id: String) -> Result<usize, String> {
+    crate::queue_ops::stop_all_queue_jobs_in_scheduler(&state.scheduler, &queue_id)
+}
+
+#[tauri::command]
+pub fn get_parallel_encode_limit(state: State<'_, AppState>) -> usize {
+    state.scheduler.get_parallel_encode_limit()
+}
+
+#[tauri::command]
+pub fn set_parallel_encode_limit(state: State<'_, AppState>, limit: usize) -> Result<usize, String> {
+    state.scheduler.set_parallel_encode_limit(limit)
+}
+
+#[tauri::command]
+pub fn get_queue_recovery_settings(state: State<'_, AppState>) -> (bool, bool) {
+    state.scheduler.get_queue_recovery_settings()
+}
+
+#[tauri::command]
+pub fn set_queue_recovery_settings(
+    state: State<'_, AppState>,
+    auto_retry_interrupted: bool,
+    auto_resume_queue: bool,
+) -> Result<(bool, bool), String> {
+    state
+        .scheduler
+        .set_queue_recovery_settings(auto_retry_interrupted, auto_resume_queue)
 }
 
 #[tauri::command]
@@ -1858,14 +1926,11 @@ pub fn request_sample_preview(
         .db
         .get_job(&job_id)?
         .ok_or_else(|| "Job not found".to_string())?;
-    let active = state
-        .scheduler
-        .active_cancel_flag
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(id, _)| id.clone()));
-
-    let waiting_reason = active.map(|_| "Waiting for current encode to finish (shares single encoder)".to_string());
+    let waiting_reason = if state.scheduler.has_active_encode() {
+        Some("Waiting for active encode to finish (shares encoder budget)".to_string())
+    } else {
+        None
+    };
     let pending_state = SamplePreviewState {
         job_id: job.id.clone(),
         start_secs: start_secs.unwrap_or(0.0),
@@ -2020,10 +2085,18 @@ pub fn start_live_preview(
         .ok_or_else(|| "ffmpeg is not configured".to_string())?;
     let cur_t = state
         .scheduler
-        .active_progress
+        .active_progresses
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|p| p.out_time_secs))
+        .and_then(|m| m.get(&job_id).map(|p| p.out_time_secs))
+        .or_else(|| {
+            state
+                .scheduler
+                .active_progress
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|p| p.out_time_secs))
+        })
         .unwrap_or(0.0);
     state
         .scheduler
@@ -2167,6 +2240,102 @@ pub fn get_sample_comparison_pair(
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct JobComparisonAvailability {
+    pub job_id: String,
+    pub job_status: String,
+    pub is_encoding: bool,
+    pub source_path: String,
+    pub encoded_path: Option<String>,
+    pub original_available: bool,
+    pub encoded_available: bool,
+    pub can_compare: bool,
+    pub duration_secs: f64,
+    pub reason: Option<String>,
+}
+
+#[tauri::command]
+pub fn get_job_comparison_availability(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<JobComparisonAvailability, String> {
+    let job = state
+        .scheduler
+        .db
+        .get_job(&job_id)?
+        .ok_or_else(|| format!("Job not found: {job_id}"))?;
+    let is_encoding = job.status == JobStatus::Encoding;
+    let is_mock = job.source_path.starts_with("mock://");
+    let source_exists = !is_mock && Path::new(&job.source_path).is_file();
+    let encoded_path = job
+        .staged_path
+        .as_ref()
+        .filter(|p| !p.is_empty() && Path::new(p).is_file())
+        .cloned()
+        .or_else(|| {
+            if job.status == JobStatus::Completed
+                && !job.destination_path.is_empty()
+                && Path::new(&job.destination_path).is_file()
+            {
+                Some(job.destination_path.clone())
+            } else {
+                None
+            }
+        });
+    let same_file = !is_encoding
+        && source_exists
+        && encoded_path.as_ref().is_some_and(|ep| {
+            let sp = Path::new(&job.source_path);
+            let ep_p = Path::new(ep);
+            if sp == ep_p {
+                true
+            } else {
+                match (sp.canonicalize(), ep_p.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                }
+            }
+        });
+    let original_available = source_exists && (is_encoding || !same_file);
+    let encoded_available = is_encoding || encoded_path.is_some();
+    let can_compare = if is_encoding {
+        source_exists
+    } else {
+        original_available && encoded_path.is_some()
+    };
+    let duration_secs = job
+        .probe
+        .as_ref()
+        .and_then(|p| p.format.duration_secs)
+        .unwrap_or(0.0);
+    let reason = if is_mock {
+        Some("Synthetic mock video has no disk media to compare.".to_string())
+    } else if !is_encoding && encoded_path.is_none() {
+        Some("Encoded output is not available yet.".to_string())
+    } else if !original_available {
+        Some("Original video is no longer available on disk (it may have been moved to Trash or replaced).".to_string())
+    } else {
+        None
+    };
+    let job_status = serde_json::to_value(&job.status)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    Ok(JobComparisonAvailability {
+        job_id: job.id,
+        job_status,
+        is_encoding,
+        source_path: job.source_path,
+        encoded_path,
+        original_available,
+        encoded_available,
+        can_compare,
+        duration_secs,
+        reason,
+    })
+}
+
 #[tauri::command]
 pub fn check_close_status(state: State<'_, AppState>) -> Result<bool, String> {
     crate::queue_ops::check_close_status_in_scheduler(&state.scheduler)
@@ -2307,9 +2476,19 @@ pub fn forward_resources_to_tab(
         .set_workspace_json("ws_tab_meta", &meta_map)?;
 
     let existing_in_dest = state.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
-    let mut existing_paths: HashSet<String> = existing_in_dest
+    let mut existing_keys: HashSet<String> = existing_in_dest
         .iter()
-        .map(|j| j.source_path.to_ascii_lowercase())
+        .map(|j| {
+            if dest_tab.tab_type == TabType::Encode {
+                format!(
+                    "{}|{}",
+                    j.source_path.to_ascii_lowercase(),
+                    serde_json::to_string(&j.recipe).unwrap_or_default()
+                )
+            } else {
+                j.source_path.to_ascii_lowercase()
+            }
+        })
         .collect();
     let mut reserved: HashSet<String> = state
         .scheduler
@@ -2344,21 +2523,6 @@ pub fn forward_resources_to_tab(
             src_job.source_path.clone()
         };
 
-        if existing_paths.contains(&resolved_src_str.to_ascii_lowercase()) {
-            continue;
-        }
-        existing_paths.insert(resolved_src_str.to_ascii_lowercase());
-
-        let src_path = PathBuf::from(&resolved_src_str);
-        let rel_path = Path::new(&resolved_src_str)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| src_job.source_rel_path.clone());
-        let input_bytes = std::fs::metadata(&src_path)
-            .map(|m| m.len())
-            .unwrap_or(src_job.input_bytes);
-        let fp = capture_file_identity(&src_path).ok().or(src_job.source_fingerprint.clone());
-
         let decision = dec_map.get(&jid).cloned();
         let recipe = match decision.as_deref() {
             Some("compress_compact") => EncodeRecipe::default_for(
@@ -2370,6 +2534,29 @@ pub fn forward_resources_to_tab(
             Some("compress_balanced") => EncodeRecipe::archive_balanced_default(),
             _ => dest_tab.recipe.clone(),
         };
+
+        let dedup_key = if dest_tab.tab_type == TabType::Encode {
+            format!(
+                "{}|{}",
+                resolved_src_str.to_ascii_lowercase(),
+                serde_json::to_string(&recipe).unwrap_or_default()
+            )
+        } else {
+            resolved_src_str.to_ascii_lowercase()
+        };
+        if !existing_keys.insert(dedup_key) {
+            continue;
+        }
+
+        let src_path = PathBuf::from(&resolved_src_str);
+        let rel_path = Path::new(&resolved_src_str)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| src_job.source_rel_path.clone());
+        let input_bytes = std::fs::metadata(&src_path)
+            .map(|m| m.len())
+            .unwrap_or(src_job.input_bytes);
+        let fp = capture_file_identity(&src_path).ok().or(src_job.source_fingerprint.clone());
 
         let dest_root = dest_tab
             .destination_root
@@ -3606,12 +3793,7 @@ pub async fn download_and_install_update(
     let self_install = auto_install.unwrap_or(launch);
 
     if self_install {
-        let has_active = state
-            .scheduler
-            .active_cancel_flag
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false);
+        let has_active = state.scheduler.has_active_encode();
         let any_running = state
             .scheduler
             .db
@@ -3645,11 +3827,7 @@ pub async fn download_and_install_update(
             );
         }
         if force_quit_active == Some(true) {
-            if let Ok(cf) = state.scheduler.active_cancel_flag.lock() {
-                if let Some((_, ref flag)) = *cf {
-                    flag.store(true, Ordering::Relaxed);
-                }
-            }
+            state.scheduler.cancel_active_job(None);
             for mut q in state.scheduler.db.list_queues()? {
                 if q.is_running {
                     q.is_running = false;

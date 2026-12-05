@@ -7,6 +7,7 @@
   type Props = QueuePageViewState & {
     onToggle: (id: string, checked: boolean) => void;
     onToggleAll: (checked: boolean) => void;
+    onSelect: (id: string) => void;
     onAction: (id: string, action: string) => void;
   };
 
@@ -15,6 +16,7 @@
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
   let openMenuRowId = $state<string | null>(null);
+  let openMenuTriggerEl: HTMLElement | null = null;
   const openLogRowIds = new SvelteSet<string>();
   let master: HTMLInputElement;
 
@@ -50,7 +52,7 @@
       }
       for (const id of progressById.keys()) if (!ids.has(id)) progressById.delete(id);
       for (const id of compressionById.keys()) if (!ids.has(id)) compressionById.delete(id);
-      if (openMenuRowId && !ids.has(openMenuRowId)) openMenuRowId = null;
+      if (openMenuRowId && !ids.has(openMenuRowId)) closeMenu();
     });
   }
 
@@ -62,15 +64,61 @@
 
   export function getTable(): HTMLTableElement | null { return table || null; }
 
+  function closeMenu(): void {
+    openMenuRowId = null;
+    openMenuTriggerEl = null;
+  }
+
+  function toggleRowMenu(rowId: string, trigger: HTMLElement): void {
+    if (openMenuRowId === rowId) {
+      closeMenu();
+    } else {
+      openMenuTriggerEl = trigger;
+      openMenuRowId = rowId;
+    }
+  }
+
+  function positionMenu(node: HTMLElement): void {
+    const trigger = openMenuTriggerEl;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const menuRect = node.getBoundingClientRect();
+    const pad = 8;
+    let left = rect.right - menuRect.width;
+    if (left < pad) left = pad;
+    if (left + menuRect.width > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - menuRect.width - pad);
+    }
+    let top = rect.bottom + 4;
+    if (top + menuRect.height > window.innerHeight - pad && rect.top - menuRect.height - 4 >= pad) {
+      top = rect.top - menuRect.height - 4;
+    } else if (top + menuRect.height > window.innerHeight - pad) {
+      top = Math.max(pad, window.innerHeight - menuRect.height - pad);
+    }
+    node.style.left = `${Math.round(left)}px`;
+    node.style.top = `${Math.round(top)}px`;
+  }
+
+  $effect(() => {
+    if (!openMenuRowId) return;
+    const onScrollOrResize = () => closeMenu();
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  });
+
   function handleWindowClick(event: MouseEvent): void {
     if (!openMenuRowId) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('.qp-row-menu-wrap')) return;
-    openMenuRowId = null;
+    closeMenu();
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape' && openMenuRowId) openMenuRowId = null;
+    if (event.key === 'Escape' && openMenuRowId) closeMenu();
   }
 </script>
 
@@ -94,7 +142,10 @@
     {@const progress = progressById.get(row.id) ?? row.progress}
     {@const compression = compressionById.get(row.id) ?? row.compression}
     <tbody>
-      <tr class="tc-row" class:menu-open={openMenuRowId === row.id} hidden={!row.visible} data-job-id={row.id}>
+      <tr class="tc-row" class:selected={row.selected} class:menu-open={openMenuRowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" onclick={(event) => {
+        if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
+        props.onSelect(row.id);
+      }}>
         <td class="col-chk" onclick={(event) => {
           if (event.target instanceof Element && event.target.closest('input')) return;
           if (!row.busy) props.onToggle(row.id, !row.checked);
@@ -125,19 +176,19 @@
           {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
           {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
         </td>
-        <td class="col-actions" style="text-align:right;"><div class="inline-row" style="justify-content:flex-end;gap:4px;">
-          {#each row.actions as action (action.id)}<button type="button" class={action.className} title={action.title} aria-label={action.title} onclick={() => props.onAction(row.id, action.id)}>
+        <td class="col-actions" style="text-align:right;"><div class="inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;">
+          {#each row.actions as action (action.id)}<button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={(event) => { event.stopPropagation(); if (!action.disabled) props.onAction(row.id, action.id); }}>
             {#if action.id === 'reveal-source'}
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
             {:else}{action.label}{/if}
           </button>{/each}
           {#if row.overflowActions && row.overflowActions.length > 0}
             <div class="qp-row-menu-wrap">
-              <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); openMenuRowId = openMenuRowId === row.id ? null : row.id; }}>⋯</button>
+              <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
               {#if openMenuRowId === row.id}
-                <div class="qp-row-menu" role="menu">
+                <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
                   {#each row.overflowActions as action (action.id)}
-                    <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); openMenuRowId = null; props.onAction(row.id, action.id); }}>{action.label}</button>
+                    <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); props.onAction(row.id, action.id); }}>{action.label}</button>
                   {/each}
                 </div>
               {/if}

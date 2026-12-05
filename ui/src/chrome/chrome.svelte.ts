@@ -65,7 +65,7 @@ export type ModalBody = HTMLElement
   | { kind: "prompt"; label: string; value: string; submit: () => Promise<void> }
   | { kind: "profiles"; profiles: Profile[]; save: (profile: Profile) => Promise<void>; remove: (profile: Profile) => Promise<void> }
   | { kind: "sample"; jobId: string; sourcePath: string; duration: number; initialSample: SamplePreviewState | null }
-  | { kind: "live"; jobId: string; duration: number; progress: JobProgressEvent | null };
+  | { kind: "live"; jobId: string; duration: number; progress: JobProgressEvent | null; jobStatus?: string };
 
 export interface ModalView {
   title: string;
