@@ -31,20 +31,20 @@ pub(super) struct QueuePageColWidths {
 impl Default for QueuePageColWidths {
     fn default() -> Self {
         Self {
-            rank: 48.0,
-            recipe: 140.0,
-            source: 68.0,
-            compression: 148.0,
-            status: 104.0,
-            actions: 176.0,
+            rank: 32.0,
+            recipe: 126.0,
+            source: 64.0,
+            compression: 132.0,
+            status: 86.0,
+            actions: 150.0,
         }
     }
 }
 
 impl QueuePageColWidths {
     pub fn min_table_width(&self) -> f32 {
-        // checkbox (26) + rank + video min (120) + recipe + source + compression + status + actions + gaps (42) + padding (20)
-        26.0 + self.rank + 120.0 + self.recipe + self.source + self.compression + self.status + self.actions + 62.0
+        // checkbox (24) + rank + video min (120) + recipe + source + compression + status + actions + gaps (42) + padding (20)
+        24.0 + self.rank + 120.0 + self.recipe + self.source + self.compression + self.status + self.actions + 62.0
     }
 }
 
@@ -306,15 +306,15 @@ impl MediaShackApp {
                     }
                 }
             }
-            if let Some(cols_val) = val.get("gpui_queue_cols_v2") {
+            if let Some(cols_val) = val.get("gpui_queue_cols_v3") {
                 if let Ok(parsed) = serde_json::from_value::<QueuePageColWidths>(cols_val.clone()) {
                     self.queue_ui.col_widths = QueuePageColWidths {
-                        rank: parsed.rank.clamp(40.0, 140.0),
+                        rank: parsed.rank.clamp(26.0, 100.0),
                         recipe: parsed.recipe.clamp(96.0, 420.0),
-                        source: parsed.source.clamp(56.0, 180.0),
-                        compression: parsed.compression.clamp(110.0, 380.0),
-                        status: parsed.status.clamp(82.0, 260.0),
-                        actions: parsed.actions.clamp(140.0, 380.0),
+                        source: parsed.source.clamp(52.0, 180.0),
+                        compression: parsed.compression.clamp(100.0, 380.0),
+                        status: parsed.status.clamp(72.0, 260.0),
+                        actions: parsed.actions.clamp(120.0, 380.0),
                     };
                 }
             }
@@ -332,7 +332,7 @@ impl MediaShackApp {
             .backend
             .save_ui_filters("gpui_queue_filters", serde_json::Value::Object(map));
         if let Ok(cols_json) = serde_json::to_value(self.queue_ui.col_widths) {
-            let _ = self.backend.save_ui_filters("gpui_queue_cols_v2", cols_json);
+            let _ = self.backend.save_ui_filters("gpui_queue_cols_v3", cols_json);
         }
     }
 
@@ -421,7 +421,7 @@ impl MediaShackApp {
         .detach();
     }
 
-    fn reload_active_queue_data(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reload_active_queue_data(&mut self, cx: &mut Context<Self>) {
         let qid = self.active_queue_id();
         self.reload_meta_only(cx);
         if !qid.is_empty() {
@@ -685,15 +685,15 @@ impl MediaShackApp {
                         let dx = f32::from(ev.position.x) - start_x;
                         let next = (start_w + dx).round();
                         match col_key {
-                            "rank" => this.queue_ui.col_widths.rank = next.clamp(40.0, 140.0),
+                            "rank" => this.queue_ui.col_widths.rank = next.clamp(26.0, 100.0),
                             "recipe" => this.queue_ui.col_widths.recipe = next.clamp(96.0, 420.0),
-                            "source" => this.queue_ui.col_widths.source = next.clamp(56.0, 180.0),
+                            "source" => this.queue_ui.col_widths.source = next.clamp(52.0, 180.0),
                             "compression" => {
-                                this.queue_ui.col_widths.compression = next.clamp(110.0, 380.0)
+                                this.queue_ui.col_widths.compression = next.clamp(100.0, 380.0)
                             }
-                            "status" => this.queue_ui.col_widths.status = next.clamp(82.0, 260.0),
+                            "status" => this.queue_ui.col_widths.status = next.clamp(72.0, 260.0),
                             "actions" => {
-                                this.queue_ui.col_widths.actions = next.clamp(140.0, 380.0)
+                                this.queue_ui.col_widths.actions = next.clamp(120.0, 380.0)
                             }
                             _ => {}
                         }
@@ -710,40 +710,65 @@ impl MediaShackApp {
                     }),
                 )
             })
-            // 1. Compact Single-Row Queue Header (Back + Parallel/CPU Priority + CTAs + Hamburger Menu)
+            // 1. Compact Single-Row Queue Toolbar (Filter Tabs + Parallel/CPU Priority + Resolve/Retry + Menu)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .pb(px(6.0))
-                    .border_b_1()
-                    .border_color(Palette::border())
                     .child(
                         div()
-                            .id("qp-back-btn")
                             .flex()
                             .items_center()
-                            .h(px(30.0))
-                            .px(px(10.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .bg(Palette::surface_elevated())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .hover(|s| s.bg(Palette::hover_bg()))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Palette::text())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.queue_view_active = false;
-                                this.queue_ui.open_menu_job_id = None;
-                                this.queue_ui.priority_menu_open = false;
-                                this.queue_ui.more_menu_open = false;
-                                cx.notify();
-                            }))
-                            .child("← Back"),
+                            .gap(px(4.0))
+                            .children(filter_pills.into_iter().map(|(key, lbl, cnt, warn_cnt)| {
+                                let on = active_filter == key;
+                                div()
+                                    .id(SharedString::from(format!("qp-flt-{key}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if on {
+                                        Palette::surface_elevated()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .when(!on, |d| d.hover(|s| s.bg(Palette::hover_bg())))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_active_queue_page_filter(key);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_weight(if on {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if on {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .child(lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(if warn_cnt {
+                                                Palette::warn()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .child(format!("{cnt}")),
+                                    )
+                            })),
                     )
                     .child(
                         div()
@@ -751,92 +776,6 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(self.render_queue_perf_dropdown(cur_parallel, tab_priority, cx))
-                            .when(encoding_now_job.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .id("qp-pause-btn")
-                                        .flex()
-                                        .items_center()
-                                        .h(px(30.0))
-                                        .px(px(10.0))
-                                        .rounded(px(8.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::warn_soft())
-                                        .border_1()
-                                        .border_color(Palette::warn())
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(Palette::warn())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !qid_pause.is_empty() {
-                                                let _ = this.backend.pause_after_current(&qid_pause);
-                                                this.reload_active_queue_data(cx);
-                                            }
-                                        }))
-                                        .child("Pause After File"),
-                                )
-                            })
-                            .when(active_cnt > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("qp-stop-all-btn")
-                                        .flex()
-                                        .items_center()
-                                        .h(px(30.0))
-                                        .px(px(10.0))
-                                        .rounded(px(8.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::danger_soft())
-                                        .border_1()
-                                        .border_color(Palette::danger())
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(Palette::danger())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !qid_stop_all.is_empty() {
-                                                match this.backend.stop_all_queue_jobs(&qid_stop_all) {
-                                                    Ok(n) => {
-                                                        this.set_status(format!(
-                                                            "Stopped {n} job(s)."
-                                                        ));
-                                                        this.reload_active_queue_data(cx);
-                                                    }
-                                                    Err(e) => this.set_error(e),
-                                                }
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child("Stop All"),
-                                )
-                            })
-                            .when(encoding_now_job.is_none() && has_paused_waiting, |el| {
-                                el.child(
-                                    div()
-                                        .id("qp-resume-btn")
-                                        .flex()
-                                        .items_center()
-                                        .h(px(30.0))
-                                        .px(px(11.0))
-                                        .rounded(px(8.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::accent())
-                                        .border_1()
-                                        .border_color(Palette::accent())
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::accent_fg())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if !qid_resume.is_empty() {
-                                                this.run_start_queue_with_consent(
-                                                    &qid_resume,
-                                                    None,
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child("Resume Queue"),
-                                )
-                            })
                             .when(
                                 checked_recoverable_ids.is_empty() && all_recoverable_ids.len() > 1,
                                 |el| {
@@ -906,69 +845,25 @@ impl MediaShackApp {
                             .child(self.render_queue_more_menu(finished_all_ids, cx)),
                     ),
             )
-            // 2. Clean Filter Bar
+
+            // Scrollable Page Body (Dual Progress + Live Telemetry + Selection Bar + Queue Table)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .children(filter_pills.into_iter().map(|(key, lbl, cnt, warn_cnt)| {
-                        let on = active_filter == key;
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
                         div()
-                            .id(SharedString::from(format!("qp-flt-{key}")))
+                            .id("qp-page-vscroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.queue_ui.scroll_handle)
                             .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if on {
-                                Palette::surface_elevated()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .when(!on, |d| d.hover(|s| s.bg(Palette::hover_bg())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_active_queue_page_filter(key);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .font_weight(if on {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if on {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .child(lbl),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(if warn_cnt {
-                                        Palette::warn()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .child(format!("{cnt}")),
-                            )
-                    })),
-            )
-            // 3. Dual Progress Summary Card
-            .when(!all_queued.is_empty(), |el| {
-                el.child(self.render_dual_progress_card(
-                    active_tab.as_ref(),
-                    &all_queued,
-                    active_prog.as_ref(),
-                    cx,
-                ))
-            })
+                            .flex_col()
+                            .gap(px(10.0))
+                            .pb(px(12.0))
+
             // 4. Live Telemetry Card + Charts (while encoding/verifying/publishing)
             .when_some(encoding_now_job.as_ref(), |el, active_job| {
                 el.child(self.render_live_telemetry_card(
@@ -1238,8 +1133,9 @@ impl MediaShackApp {
                     .relative()
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_h_0()
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .w_full()
                     .rounded(px(12.0))
                     .bg(Palette::surface())
                     .border_1()
@@ -1249,8 +1145,9 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("qp-table-hscroll")
-                            .flex_1()
-                            .min_h_0()
+                            .flex()
+                            .flex_row()
+                            .min_w_0()
                             .w_full()
                             .overflow_x_scroll()
                             .track_scroll(&self.queue_ui.h_scroll_handle)
@@ -1258,9 +1155,9 @@ impl MediaShackApp {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_shrink_0()
                                     .min_w(px(table_min_w))
                                     .w_full()
-                                    .h_full()
                                     // Resizable Table Header
                                     .child(self.render_queue_table_header(
                                         cols,
@@ -1269,38 +1166,27 @@ impl MediaShackApp {
                                         some_vis_checked,
                                         cx,
                                     ))
-                                    // Scrollable Variable-Height Rows (supports inline error subrows + FFmpeg log drawer)
+                                    // Variable-Height Rows (scroll vertically with page, horizontally with table)
                                     .child(
                                         div()
-                                            .relative()
-                                            .flex_1()
-                                            .min_h_0()
+                                            .flex()
+                                            .flex_col()
                                             .w_full()
-                                            .child(
-                                                div()
-                                                    .id("qp-rows-scroll")
-                                                    .size_full()
-                                                    .overflow_y_scroll()
-                                                    .track_scroll(&self.queue_ui.scroll_handle)
-                                                    .children(visible_jobs.into_iter().enumerate().map(|(row_i, job)| {
-                                                        self.render_queue_row(
-                                                            row_i,
-                                                            job,
-                                                            tab_is_paused,
-                                                            cols,
-                                                            &sel_vis_arc,
-                                                            &all_queued_arc,
-                                                            &waiting_ids_arc,
-                                                            &waiting_pos_map,
-                                                            &error_group_counts,
-                                                            cx,
-                                                        )
-                                                    })),
-                                            )
-                                            .child(
-                                                Scrollbar::new(&self.queue_ui.scroll_handle)
-                                                    .axis(ScrollbarAxis::Vertical),
-                                            ),
+                                            .pb(px(10.0))
+                                            .children(visible_jobs.into_iter().enumerate().map(|(row_i, job)| {
+                                                self.render_queue_row(
+                                                    row_i,
+                                                    job,
+                                                    tab_is_paused,
+                                                    cols,
+                                                    &sel_vis_arc,
+                                                    &all_queued_arc,
+                                                    &waiting_ids_arc,
+                                                    &waiting_pos_map,
+                                                    &error_group_counts,
+                                                    cx,
+                                                )
+                                            })),
                                     ),
                             ),
                     )
@@ -1309,7 +1195,13 @@ impl MediaShackApp {
                             .axis(ScrollbarAxis::Horizontal),
                     )
                     .into_any_element()
-            })
+            }),
+                    )
+                    .child(
+                        Scrollbar::new(&self.queue_ui.scroll_handle)
+                            .axis(ScrollbarAxis::Vertical),
+                    ),
+            )
     }
 
     fn render_queue_perf_dropdown(
@@ -1963,144 +1855,155 @@ impl MediaShackApp {
                         )
                     }),
             )
-            .when(show_current_bar, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(14.0))
+                    .w_full()
+                    .when(show_current_bar, |el| {
+                        el.child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .text_xs()
+                                .flex_col()
+                                .gap(px(4.0))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
-                                        .min_w_0()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .text_xs()
                                         .child(
                                             div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Palette::text())
-                                                .flex_shrink_0()
-                                                .child("Current Video:"),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::text())
+                                                        .flex_shrink_0()
+                                                        .child("Current Video:"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(Palette::text())
+                                                        .truncate()
+                                                        .child(cur_title),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_color(Palette::text())
-                                                .truncate()
-                                                .child(cur_title),
+                                                .flex_shrink_0()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::muted())
+                                                .child(cur_stat),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::muted())
-                                        .child(cur_stat),
+                                        .h(px(6.0))
+                                        .w_full()
+                                        .rounded_full()
+                                        .bg(Palette::canvas())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((cur_pct / 100.0) as f32))
+                                                .rounded_full()
+                                                .bg(cur_bar_color),
+                                        ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .h(px(6.0))
-                                .w_full()
-                                .rounded_full()
-                                .bg(Palette::canvas())
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative((cur_pct / 100.0) as f32))
-                                        .rounded_full()
-                                        .bg(cur_bar_color),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .text_xs()
+                            .flex_col()
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .min_w_0()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_xs()
                                     .child(
                                         div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::text())
-                                            .flex_shrink_0()
-                                            .child("Total Progress:"),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .flex_shrink_0()
+                                                    .child("Total Progress:"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(Palette::text())
+                                                    .truncate()
+                                                    .child(tot_title),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_color(Palette::text())
-                                            .truncate()
-                                            .child(tot_title),
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child(format!("{tot_pct:.1}%")),
                                     ),
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::muted())
-                                    .child(format!("{tot_pct:.1}%")),
+                                    .flex()
+                                    .h(px(6.0))
+                                    .w_full()
+                                    .rounded_full()
+                                    .bg(Palette::canvas())
+                                    .overflow_hidden()
+                                    .when(tot_ok_pct > 0.0, |d| {
+                                        d.child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((tot_ok_pct / 100.0) as f32))
+                                                .bg(Palette::ok()),
+                                        )
+                                    })
+                                    .when(tot_active_pct > 0.0, |d| {
+                                        d.child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((tot_active_pct / 100.0) as f32))
+                                                .bg(Palette::accent()),
+                                        )
+                                    })
+                                    .when(tot_err_pct > 0.0, |d| {
+                                        d.child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((tot_err_pct / 100.0) as f32))
+                                                .bg(Palette::danger()),
+                                        )
+                                    })
+                                    .when(tot_warn_pct > 0.0, |d| {
+                                        d.child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((tot_warn_pct / 100.0) as f32))
+                                                .bg(Palette::warn()),
+                                        )
+                                    }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .h(px(6.0))
-                            .w_full()
-                            .rounded_full()
-                            .bg(Palette::canvas())
-                            .overflow_hidden()
-                            .when(tot_ok_pct > 0.0, |d| {
-                                d.child(
-                                    div()
-                                        .h_full()
-                                        .w(relative((tot_ok_pct / 100.0) as f32))
-                                        .bg(Palette::ok()),
-                                )
-                            })
-                            .when(tot_active_pct > 0.0, |d| {
-                                d.child(
-                                    div()
-                                        .h_full()
-                                        .w(relative((tot_active_pct / 100.0) as f32))
-                                        .bg(Palette::accent()),
-                                )
-                            })
-                            .when(tot_err_pct > 0.0, |d| {
-                                d.child(
-                                    div()
-                                        .h_full()
-                                        .w(relative((tot_err_pct / 100.0) as f32))
-                                        .bg(Palette::danger()),
-                                )
-                            })
-                            .when(tot_warn_pct > 0.0, |d| {
-                                d.child(
-                                    div()
-                                        .h_full()
-                                        .w(relative((tot_warn_pct / 100.0) as f32))
-                                        .bg(Palette::warn()),
-                                )
-                            }),
                     ),
             )
     }
