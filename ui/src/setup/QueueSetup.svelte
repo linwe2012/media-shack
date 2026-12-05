@@ -224,7 +224,7 @@
         </div>
       </div>
 
-      <div class="field-block">
+      <div class="field-block" class:hidden={av1}>
         <div class="setup-row-between" style="gap:6px;">
           <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
             <span>Fine-Tuning</span>

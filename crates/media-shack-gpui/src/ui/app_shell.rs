@@ -4648,7 +4648,10 @@ impl MediaShackApp {
                         .children(sources.iter().enumerate().map(|(idx, src)| {
                             let is_folder = src.kind == "folder";
                             let src_path = src.path.clone();
+                            let src_path_rm = src.path.clone();
+                            let src_kind_rm = src.kind.clone();
                             let qid_row = qid_drawer.clone();
+                            let qid_rm = qid_drawer.clone();
                             div()
                                 .id(SharedString::from(format!("lineage-src-{idx}")))
                                 .flex()
@@ -4727,11 +4730,95 @@ impl MediaShackApp {
                                                         },
                                                     )),
                                             )
-                                        }),
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("lineage-src-remove-{idx}")))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(4.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(Palette::danger_soft()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_remove_tab_source(
+                                                        qid_rm.clone(),
+                                                        src_path_rm.clone(),
+                                                        src_kind_rm.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(lucide_icon(
+                                                    IconName::Trash,
+                                                    11.5,
+                                                    Palette::muted(),
+                                                )),
+                                        ),
                                 )
                         })),
                 )
             })
+    }
+
+    fn start_remove_tab_source(
+        &mut self,
+        qid: String,
+        source_path: String,
+        kind: String,
+        cx: &mut Context<Self>,
+    ) {
+        if qid.is_empty() || source_path.is_empty() {
+            return;
+        }
+        self.status_message = Some(format!("Removing {source_path} from tab…"));
+        cx.notify();
+        let backend = self.backend.clone();
+        let qid_bg = qid.clone();
+        let src_bg = source_path.clone();
+        let kind_bg = kind.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let removed = backend.remove_tab_source(&qid_bg, &src_bg, &kind_bg)?;
+                    let meta = backend.ui_meta_snapshot()?;
+                    let rows = backend.load_tab_rows(&qid_bg)?;
+                    Ok::<_, String>((removed, meta, rows))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok((removed, meta, rows)) => {
+                        let remaining_ids: std::collections::HashSet<String> =
+                            rows.iter().map(|r| r.id.clone()).collect();
+                        app.selected_ids.retain(|id| remaining_ids.contains(id));
+                        app.active_progress = meta.active_progress.clone();
+                        app.meta = Some(meta);
+                        app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                        app.last_from_cache = false;
+                        app.rebuild_filtered_cache();
+                        app.refresh_organize_overview(&qid);
+                        app.status_message = Some(if removed > 0 {
+                            format!(
+                                "Removed {} ({} {} removed from tab).",
+                                source_path,
+                                format_thousands(removed),
+                                if removed == 1 { "item" } else { "items" }
+                            )
+                        } else {
+                            format!("No removable items found for {source_path} (active jobs are skipped).")
+                        });
+                    }
+                    Err(err) => {
+                        app.status_message = Some(format!("Remove folder failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_delta_rescan(
@@ -13438,11 +13525,12 @@ impl MediaShackApp {
                                     }),
                             )
                             // Fine-Tuning (HEVC only: Anime Preset + Content Tune + AQ Mode)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
+                            .when(!is_av1, |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
                                     .child(
                                         div()
                                             .flex()
@@ -13515,14 +13603,6 @@ impl MediaShackApp {
                                                 )
                                             }),
                                     )
-                                    .when(is_av1, |d| {
-                                        d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(Palette::muted())
-                                                .child("Content Tune & AQ Mode apply to HEVC (x265) only."),
-                                        )
-                                    })
                                     .when(!is_av1, |d| {
                                         let current_tune_lbl = tune_opts
                                             .iter()
@@ -13801,7 +13881,8 @@ impl MediaShackApp {
                                                 .child("HEVC Fine-Tuning: Animation (-tune animation) preserves flat cel art & crisp lines; AQ 3 (aq-mode=3) allocates extra bits to dark shadows to prevent banding; Film/Grain keeps organic grain."),
                                         )
                                     }),
-                            )
+                                )
+                            })
                             // 10-bit Color Depth toggle
                             .child(
                                 div()
