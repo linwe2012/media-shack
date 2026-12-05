@@ -104,7 +104,7 @@ impl MediaShackApp {
         };
 
         if self.inline_compare.job_id.as_deref() == Some(job.id.as_str())
-            && self.inline_compare.job_status == Some(job.status.clone())
+            && self.inline_compare.job_status == Some(job.status)
         {
             return;
         }
@@ -151,7 +151,7 @@ impl MediaShackApp {
 
         self.inline_compare = InlinePreviewCompareState {
             job_id: Some(job.id.clone()),
-            job_status: Some(job.status.clone()),
+            job_status: Some(job.status),
             source_path: Some(job.source_path.clone()),
             encoded_path,
             is_encoding,

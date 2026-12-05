@@ -327,7 +327,14 @@
                       title="Configure visible table columns"
                       onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = false; encMetricMenuOpen = false; encColsMenuOpen = !encColsMenuOpen; }}
                     >Columns ▾</button>
-                    <div class="qp-row-menu" class:hidden={!encColsMenuOpen} role="menu" onclick={(e) => e.stopPropagation()}>
+                    <div
+                      class="qp-row-menu"
+                      class:hidden={!encColsMenuOpen}
+                      role="menu"
+                      tabindex="-1"
+                      onclick={(e) => e.stopPropagation()}
+                      onkeydown={(e) => { if (e.key === 'Escape') encColsMenuOpen = false; }}
+                    >
                       <button type="button" class="qp-row-menu-item" data-enc-col="rowNum" role="menuitemcheckbox" aria-checked="true">Row #</button>
                       <button type="button" class="qp-row-menu-item" data-enc-col="preview" role="menuitemcheckbox" aria-checked="true">Preview</button>
                       <button type="button" class="qp-row-menu-item" data-enc-col="codec" role="menuitemcheckbox" aria-checked="true">Codec</button>
