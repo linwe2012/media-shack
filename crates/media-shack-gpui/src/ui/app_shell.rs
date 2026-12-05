@@ -17377,48 +17377,38 @@ impl MediaShackApp {
                                                     .child(lbl)
                                             }))
                                             .when(!models_ready, |row| {
-                                                row.child(
-                                                    div()
-                                                        .id("st-ocr-download")
-                                                        .px(px(9.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(6.0))
-                                                        .cursor_pointer()
-                                                        .bg(Palette::accent())
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(Palette::accent_fg())
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if this.ocr_downloading {
-                                                                return;
-                                                            }
-                                                            this.ocr_downloading = true;
-                                                            this.ocr_download_error = None;
-                                                            this.start_model_download_poll_timer(cx);
-                                                            cx.notify();
-                                                            let backend = this.backend.clone();
-                                                            cx.spawn(async move |this, cx| {
-                                                                let res = cx
-                                                                    .background_executor()
-                                                                    .spawn(async move { backend.download_ppocrv6_models() })
-                                                                    .await;
-                                                                let _ = this.update(cx, |app, cx| {
-                                                                    app.ocr_downloading = false;
-                                                                    match res {
-                                                                        Ok(st) => app.ocr_engine = Some(st),
-                                                                        Err(e) => app.ocr_download_error = Some(e),
-                                                                    }
-                                                                    cx.notify();
-                                                                });
-                                                            })
-                                                            .detach();
-                                                        }))
-                                                        .child(if self.ocr_downloading {
-                                                            "Downloading PP-OCRv6…"
-                                                        } else {
-                                                            "Download AI OCR Models"
-                                                        }),
-                                                )
+                                                row.child(Self::render_model_download_btn(
+                                                    "st-ocr-download",
+                                                    "ocr",
+                                                    self.ocr_downloading,
+                                                    "Download AI OCR Models",
+                                                    "Downloading PP-OCRv6…",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if this.ocr_downloading {
+                                                            return;
+                                                        }
+                                                        this.ocr_downloading = true;
+                                                        this.ocr_download_error = None;
+                                                        this.start_model_download_poll_timer(cx);
+                                                        cx.notify();
+                                                        let backend = this.backend.clone();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let res = cx
+                                                                .background_executor()
+                                                                .spawn(async move { backend.download_ppocrv6_models() })
+                                                                .await;
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                app.ocr_downloading = false;
+                                                                match res {
+                                                                    Ok(st) => app.ocr_engine = Some(st),
+                                                                    Err(e) => app.ocr_download_error = Some(e),
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }),
+                                                ))
                                             })
                                             .when(models_ready, |row| {
                                                 row.child(
@@ -17429,13 +17419,6 @@ impl MediaShackApp {
                                                 )
                                             }),
                                     )
-                                    .when(self.ocr_downloading, |row| {
-                                        if let Some(bar) = Self::render_model_download_progress_bar("ocr") {
-                                            row.child(bar)
-                                        } else {
-                                            row
-                                        }
-                                    })
                                     .when_some(self.ocr_download_error.clone(), |row, err| {
                                         row.child(div().text_xs().text_color(Palette::danger()).child(err))
                                     })

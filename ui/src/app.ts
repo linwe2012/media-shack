@@ -8380,14 +8380,13 @@ export function startApp() {
               <button type="button" class="tab-mode-btn ${!ocrIsAi ? "active" : ""}" data-side-ocr-mode="heuristic_only">Classical</button>
             </div>
             ${ocrIsAi ? `
-              <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+              <div style="margin-top:8px;">
                 ${ocrEng && !ocrEng.rust_models_ready
-                  ? `<button type="button" id="side-set-ocr-dl" class="btn btn-sm btn-primary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading PP-OCRv6…" : "Download AI OCR Models"}</button>`
+                  ? renderSideModelDownloadBtnHtml("side-set-ocr-dl", "ocr", settingsView.ocrDownloading, "Download AI OCR Models", "Downloading PP-OCRv6…", settingsView.ocrDownloadProgress)
                   : ocrEng?.rust_models_ready
                     ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
                     : ""}
               </div>
-              ${renderSideModelDownloadProgressHtml("ocr", settingsView.ocrDownloading, settingsView.ocrDownloadProgress)}
             ` : ""}
             ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
           </div>
@@ -8402,14 +8401,13 @@ export function startApp() {
               <button type="button" class="tab-mode-btn ${!visionIsAi ? "active" : ""}" data-side-vision-mode="fast_rust">Classical</button>
             </div>
             ${visionIsAi ? `
-              <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+              <div style="margin-top:8px;">
                 ${visionEng && !visionEng.rust_model_ready
-                  ? `<button type="button" id="side-set-vision-dl" class="btn btn-sm btn-primary" ${settingsView.visionDownloading ? "disabled" : ""}>${settingsView.visionDownloading ? "Downloading SigLIP 2…" : "Download Vision Model"}</button>`
+                  ? renderSideModelDownloadBtnHtml("side-set-vision-dl", "vision", settingsView.visionDownloading, "Download Vision Model", "Downloading SigLIP 2…", settingsView.visionDownloadProgress)
                   : visionEng?.rust_model_ready
                     ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
                     : ""}
               </div>
-              ${renderSideModelDownloadProgressHtml("vision", settingsView.visionDownloading, settingsView.visionDownloadProgress)}
             ` : ""}
             ${settingsView.visionDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.visionDownloadError)}</div>` : ""}
           </div>
@@ -8449,14 +8447,13 @@ export function startApp() {
                 <button type="button" class="tab-mode-btn ${!faceIsQuality ? "active" : ""}" data-side-face-mode="ai_fast">Fast (MobileFaceNet)</button>
                 <button type="button" class="tab-mode-btn ${faceIsQuality ? "active" : ""}" data-side-face-mode="ai_quality">Best (ArcFace)</button>
               </div>
-              <div class="inline-row" style="gap:6px;margin-top:8px;flex-wrap:wrap;">
+              <div style="margin-top:8px;">
                 ${faceEng && !faceSelectedReady
-                  ? `<button type="button" id="side-set-face-dl" class="btn btn-sm btn-primary" ${settingsView.faceDownloading ? "disabled" : ""}>${settingsView.faceDownloading ? "Downloading…" : faceIsQuality ? "Download ArcFace Models" : "Download Fast Face Models"}</button>`
+                  ? renderSideModelDownloadBtnHtml("side-set-face-dl", "face", settingsView.faceDownloading, faceIsQuality ? "Download ArcFace Models" : "Download Fast Face Models", faceIsQuality ? "Downloading ArcFace…" : "Downloading Face Models…", settingsView.faceDownloadProgress)
                   : faceEng && faceSelectedReady
                     ? `<span class="muted mono" style="font-size:11px;">${faceIsQuality ? "YuNet + ArcFace" : "YuNet + MobileFaceNet"} ready (${fmtBytes(faceSelectedBytes)})</span>`
                     : ""}
               </div>
-              ${renderSideModelDownloadProgressHtml("face", settingsView.faceDownloading, settingsView.faceDownloadProgress)}
             ` : ""}
             ${settingsView.faceDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.faceDownloadError)}</div>` : ""}
             <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Catalog People.</div>
@@ -9033,13 +9030,16 @@ export function startApp() {
       });
     }
     if (settingsView.ocrDownloading) {
-      tasks.push({ id: "ocr-dl", label: "Downloading OCR models…", percent: null, tone: "neutral" });
+      const pct = settingsView.ocrDownloadProgress?.percent ?? null;
+      tasks.push({ id: "ocr-dl", label: "Downloading OCR models…", percent: pct, tone: "accent" });
     }
     if (settingsView.visionDownloading) {
-      tasks.push({ id: "vision-dl", label: "Downloading Vision model…", percent: null, tone: "neutral" });
+      const pct = settingsView.visionDownloadProgress?.percent ?? null;
+      tasks.push({ id: "vision-dl", label: "Downloading Vision model…", percent: pct, tone: "accent" });
     }
     if (settingsView.faceDownloading) {
-      tasks.push({ id: "face-dl", label: "Downloading Face AI models…", percent: null, tone: "neutral" });
+      const pct = settingsView.faceDownloadProgress?.percent ?? null;
+      tasks.push({ id: "face-dl", label: "Downloading Face AI models…", percent: pct, tone: "accent" });
     }
     if (settingsView.updateChecking) {
       tasks.push({ id: "update-chk", label: "Checking for updates…", percent: null, tone: "neutral" });
@@ -10989,22 +10989,28 @@ export function startApp() {
     return `${filePart} · ${bytesPart}`;
   }
 
-  function renderSideModelDownloadProgressHtml(
+  function renderSideModelDownloadBtnHtml(
+    btnId: string,
     kind: string,
     downloading: boolean,
+    idleLabel: string,
+    activeLabel: string,
     prog: SettingsModelDownloadProgress | null,
   ): string {
-    if (!downloading) return "";
+    if (!downloading) {
+      return `<button type="button" id="${btnId}" class="btn btn-sm btn-primary">${escapeHtml(idleLabel)}</button>`;
+    }
     const meta = prog ? formatModelDownloadMeta(prog) : "Starting download…";
     const pctText = prog?.percent != null ? `${prog.percent.toFixed(0)}%` : "…";
-    const widthPct = prog?.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "35";
+    const widthPct = prog?.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "12";
     return `
-      <div id="side-dl-prog-${kind}" style="margin-top:8px;">
-        <div class="muted" style="font-size:11px;display:flex;justify-content:space-between;gap:6px;">
-          <span data-dl-meta style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(meta)}</span>
-          <span data-dl-pct class="mono" style="flex-shrink:0;color:var(--accent);font-weight:600;">${pctText}</span>
-        </div>
-        <div class="update-progress-track"><div data-dl-fill class="update-progress-fill" style="width:${widthPct}%;"></div></div>
+      <div id="side-dl-prog-${kind}">
+        <button type="button" id="${btnId}" class="btn btn-sm btn-dl-progress" style="width:100%;" disabled>
+          <span data-dl-fill class="btn-dl-progress-fill" style="width:${widthPct}%;"></span>
+          <span class="btn-dl-progress-label">${escapeHtml(activeLabel)}</span>
+          <span data-dl-pct class="btn-dl-progress-pct mono">${pctText}</span>
+        </button>
+        <div data-dl-meta class="btn-dl-progress-meta">${escapeHtml(meta)}</div>
       </div>
     `;
   }
@@ -11012,17 +11018,14 @@ export function startApp() {
   function patchSideModelDownloadProgressDom(kind: string, prog: SettingsModelDownloadProgress | null): void {
     const host = document.getElementById(`side-dl-prog-${kind}`);
     if (!host) return;
-    if (!prog || !prog.active) {
-      host.remove();
-      return;
-    }
+    if (!prog || !prog.active) return;
     const metaEl = host.querySelector("[data-dl-meta]");
     if (metaEl) metaEl.textContent = formatModelDownloadMeta(prog);
     const pctEl = host.querySelector("[data-dl-pct]");
     if (pctEl) pctEl.textContent = prog.percent != null ? `${prog.percent.toFixed(0)}%` : "…";
     const fillEl = host.querySelector("[data-dl-fill]") as HTMLElement | null;
     if (fillEl) {
-      const widthPct = prog.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "35";
+      const widthPct = prog.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "12";
       fillEl.style.width = `${widthPct}%`;
     }
   }
@@ -11040,6 +11043,7 @@ export function startApp() {
       updateSettingsView({ faceDownloadProgress: val });
     }
     patchSideModelDownloadProgressDom(p.kind, val);
+    syncFooterTasks();
   });
   function updateTabProgressState(prog: JobProgressEvent) {
     if (!prog?.queue_id || !snapshot) return;

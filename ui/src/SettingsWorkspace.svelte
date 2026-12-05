@@ -459,12 +459,20 @@
             </div>
             {#if ocrIsAi}
               {#if !settingsView.ocrEngine.rust_models_ready}
-                <button
-                  class="btn btn-primary btn-sm"
-                  type="button"
-                  disabled={settingsView.ocrDownloading}
-                  onclick={() => emit('ms-settings-ocr-download')}
-                >{settingsView.ocrDownloading ? 'Downloading PP-OCRv6…' : 'Download AI OCR Models'}</button>
+                {#if settingsView.ocrDownloading}
+                  {@const dl = settingsView.ocrDownloadProgress}
+                  <button class="btn btn-sm btn-dl-progress" type="button" disabled>
+                    <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, dl?.percent ?? 12)).toFixed(1)}%;`}></span>
+                    <span class="btn-dl-progress-label">Downloading PP-OCRv6…</span>
+                    <span class="btn-dl-progress-pct mono">{dl?.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
+                  </button>
+                {:else}
+                  <button
+                    class="btn btn-primary btn-sm"
+                    type="button"
+                    onclick={() => emit('ms-settings-ocr-download')}
+                  >Download AI OCR Models</button>
+                {/if}
               {:else}
                 <span class="muted mono" style="font-size:11px;">PP-OCRv6 ready ({formatBytes(settingsView.ocrEngine.rust_models_bytes)})</span>
               {/if}
@@ -472,13 +480,7 @@
           </div>
           {#if settingsView.ocrDownloading && settingsView.ocrDownloadProgress}
             {@const dl = settingsView.ocrDownloadProgress}
-            <div style="margin-top:8px;">
-              <div class="muted" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">
-                <span>{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</span>
-                <span class="mono">{dl.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
-              </div>
-              <div class="update-progress-track"><div class="update-progress-fill" style={`width:${(dl.percent ?? 35).toFixed(1)}%;`}></div></div>
-            </div>
+            <div class="btn-dl-progress-meta">{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</div>
           {/if}
           {#if settingsView.ocrDownloadError}
             <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.ocrDownloadError}</div>
@@ -522,12 +524,20 @@
             </div>
             {#if visionIsAi}
               {#if !settingsView.visionEngine.rust_model_ready}
-                <button
-                  class="btn btn-primary btn-sm"
-                  type="button"
-                  disabled={settingsView.visionDownloading}
-                  onclick={() => emit('ms-settings-vision-download')}
-                >{settingsView.visionDownloading ? 'Downloading SigLIP 2…' : 'Download Vision Model'}</button>
+                {#if settingsView.visionDownloading}
+                  {@const dl = settingsView.visionDownloadProgress}
+                  <button class="btn btn-sm btn-dl-progress" type="button" disabled>
+                    <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, dl?.percent ?? 12)).toFixed(1)}%;`}></span>
+                    <span class="btn-dl-progress-label">Downloading SigLIP 2…</span>
+                    <span class="btn-dl-progress-pct mono">{dl?.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
+                  </button>
+                {:else}
+                  <button
+                    class="btn btn-primary btn-sm"
+                    type="button"
+                    onclick={() => emit('ms-settings-vision-download')}
+                  >Download Vision Model</button>
+                {/if}
               {:else}
                 <span class="muted mono" style="font-size:11px;">SigLIP 2 ready ({formatBytes(settingsView.visionEngine.rust_model_bytes)})</span>
               {/if}
@@ -535,13 +545,7 @@
           </div>
           {#if settingsView.visionDownloading && settingsView.visionDownloadProgress}
             {@const dl = settingsView.visionDownloadProgress}
-            <div style="margin-top:8px;">
-              <div class="muted" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">
-                <span>{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</span>
-                <span class="mono">{dl.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
-              </div>
-              <div class="update-progress-track"><div class="update-progress-fill" style={`width:${(dl.percent ?? 35).toFixed(1)}%;`}></div></div>
-            </div>
+            <div class="btn-dl-progress-meta">{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</div>
           {/if}
           {#if settingsView.visionDownloadError}
             <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.visionDownloadError}</div>
@@ -606,14 +610,20 @@
                 >Best Quality (YuNet + ArcFace)</button>
               </div>
               {#if !selectedReady}
-                <button
-                  class="btn btn-primary btn-sm"
-                  type="button"
-                  disabled={settingsView.faceDownloading}
-                  onclick={() => emit('ms-settings-face-download', { profile: settingsView.faceEngine?.mode })}
-                >{settingsView.faceDownloading
-                  ? (faceIsQuality ? 'Downloading ArcFace…' : 'Downloading MobileFaceNet…')
-                  : (faceIsQuality ? 'Download ArcFace Models' : 'Download Fast Face Models')}</button>
+                {#if settingsView.faceDownloading}
+                  {@const dl = settingsView.faceDownloadProgress}
+                  <button class="btn btn-sm btn-dl-progress" type="button" disabled>
+                    <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, dl?.percent ?? 12)).toFixed(1)}%;`}></span>
+                    <span class="btn-dl-progress-label">{faceIsQuality ? 'Downloading ArcFace…' : 'Downloading MobileFaceNet…'}</span>
+                    <span class="btn-dl-progress-pct mono">{dl?.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
+                  </button>
+                {:else}
+                  <button
+                    class="btn btn-primary btn-sm"
+                    type="button"
+                    onclick={() => emit('ms-settings-face-download', { profile: settingsView.faceEngine?.mode })}
+                  >{faceIsQuality ? 'Download ArcFace Models' : 'Download Fast Face Models'}</button>
+                {/if}
               {:else}
                 <span class="muted mono" style="font-size:11px;">{faceIsQuality ? 'YuNet + ArcFace' : 'YuNet + MobileFaceNet'} ready ({formatBytes(selectedBytes)})</span>
               {/if}
@@ -621,13 +631,7 @@
           </div>
           {#if settingsView.faceDownloading && settingsView.faceDownloadProgress}
             {@const dl = settingsView.faceDownloadProgress}
-            <div style="margin-top:8px;">
-              <div class="muted" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">
-                <span>{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</span>
-                <span class="mono">{dl.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
-              </div>
-              <div class="update-progress-track"><div class="update-progress-fill" style={`width:${(dl.percent ?? 35).toFixed(1)}%;`}></div></div>
-            </div>
+            <div class="btn-dl-progress-meta">{dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}</div>
           {/if}
           {#if settingsView.faceDownloadError}
             <div style="color:var(--err);font-size:11.5px;margin-top:4px;">{settingsView.faceDownloadError}</div>
