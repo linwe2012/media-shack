@@ -123,7 +123,7 @@ impl OrganizeUiState {
         let custom_vocab_default = initial_custom_vocab.join(", ");
         let custom_vocab_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Extra prompts (e.g. cosplay, guitar, neon)")
+                .placeholder("Keywords to auto-tag (e.g. cosplay, guitar, neon)")
                 .default_value(custom_vocab_default)
         });
         let face_label_input =
@@ -5354,18 +5354,18 @@ impl MediaShackApp {
                 el = el
                     .child(
                         org_sb_card()
-                            .child(org_sb_status_row("OCR Engine (Global)", &ocr_label, ocr_ai_active))
+                            .child(org_sb_status_row("Text & Watermark Recognition", &ocr_label, ocr_ai_active))
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(Palette::muted())
-                                    .child("Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics."),
+                                    .child("Reads on-screen text, channel logos, and corner watermarks from videos (50+ languages) so you can turn them into tags."),
                             )
                             .child(sidebar_seg_pair(
                                 "sb-ocr-mode-ai",
-                                "AI (PP-OCRv6)",
+                                "AI (Accurate)",
                                 "sb-ocr-mode-classical",
-                                "Classical",
+                                "Basic (Fast)",
                                 ocr_is_ai,
                                 cx.listener(|this, _, _, cx| {
                                     match this.backend.set_ocr_engine_mode("rust_ai") {
@@ -5389,14 +5389,12 @@ impl MediaShackApp {
                                 }),
                             ))
                             .when(ocr_is_ai && !ocr_ready, |card| {
-                                card.child(modal_btn(
+                                card.child(Self::render_model_download_btn(
                                     "sb-ocr-download",
-                                    if self.ocr_downloading {
-                                        "Downloading PP-OCRv6…"
-                                    } else {
-                                        "Download AI OCR Models"
-                                    },
-                                    true,
+                                    "ocr",
+                                    self.ocr_downloading,
+                                    "Download Text Recognition AI",
+                                    "Downloading Text AI…",
                                     cx.listener(|this, _, _, cx| {
                                         if this.ocr_downloading {
                                             return;
@@ -5423,20 +5421,13 @@ impl MediaShackApp {
                                         .detach();
                                     }),
                                 ))
-                                .when(self.ocr_downloading, |card| {
-                                    if let Some(bar) = Self::render_model_download_progress_bar("ocr") {
-                                        card.child(bar)
-                                    } else {
-                                        card
-                                    }
-                                })
                             })
                             .when(ocr_is_ai && ocr_ready, |card| {
                                 card.child(
                                     div()
                                         .text_size(px(11.0))
                                         .text_color(Palette::ok())
-                                        .child(format!("PP-OCRv6 ready ({})", format_bytes_pub(ocr_bytes))),
+                                        .child(format!("AI text recognition ready ({})", format_bytes_pub(ocr_bytes))),
                                 )
                             })
                             .when_some(self.ocr_download_error.clone(), |card, err| {
@@ -5446,7 +5437,7 @@ impl MediaShackApp {
                     .child(
                         org_sb_card()
                             .child(org_sb_status_row(
-                                "Visual Tagging Engine (Global)",
+                                "Visual Tag Suggestions",
                                 &vis_label,
                                 vis_ai_active,
                             ))
@@ -5454,13 +5445,13 @@ impl MediaShackApp {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(Palette::muted())
-                                    .child("Native Rust SigLIP 2 ONNX embeddings or fast zero-download classical vectors."),
+                                    .child("Looks at video scenes and objects to suggest tags — learns from tags you already added and matches custom keywords."),
                             )
                             .child(sidebar_seg_pair(
                                 "sb-vis-mode-ai",
-                                "AI (SigLIP 2)",
+                                "AI (Smart)",
                                 "sb-vis-mode-classical",
-                                "Classical",
+                                "Basic (Fast)",
                                 vis_is_ai,
                                 cx.listener(|this, _, _, cx| {
                                     match this.backend.vision_set_engine_mode("rust_ai") {
@@ -5492,16 +5483,16 @@ impl MediaShackApp {
                                             .unwrap_or(false)),
                                 |card| {
                                     let needs_text_only = vis_ready;
-                                    card.child(modal_btn(
+                                    card.child(Self::render_model_download_btn(
                                         "sb-vis-download",
-                                        if org.vision_downloading {
-                                            "Downloading SigLIP 2…"
-                                        } else if needs_text_only {
-                                            "Download Open-Vocab Text Encoder"
+                                        "vision",
+                                        org.vision_downloading,
+                                        if needs_text_only {
+                                            "Download Keyword Tag Matcher"
                                         } else {
-                                            "Download SigLIP 2 Open-Vocab"
+                                            "Download Visual Tagging AI"
                                         },
-                                        true,
+                                        "Downloading Tagging AI…",
                                         cx.listener(|this, _, _, cx| {
                                             if this.organize_ui.vision_downloading {
                                                 return;
@@ -5533,15 +5524,6 @@ impl MediaShackApp {
                                             .detach();
                                         }),
                                     ))
-                                    .when(org.vision_downloading, |card| {
-                                        if let Some(bar) =
-                                            Self::render_model_download_progress_bar("vision")
-                                        {
-                                            card.child(bar)
-                                        } else {
-                                            card
-                                        }
-                                    })
                                 },
                             )
                             .when(
@@ -5562,7 +5544,7 @@ impl MediaShackApp {
                                             .text_size(px(11.0))
                                             .text_color(Palette::ok())
                                             .child(format!(
-                                                "SigLIP 2 Open-Vocab ready ({})",
+                                                "Visual & keyword tagging ready ({})",
                                                 format_bytes_pub(total_b)
                                             )),
                                     )
@@ -5585,7 +5567,7 @@ impl MediaShackApp {
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::muted())
-                                            .child("CUSTOM OPEN-VOCAB TAG PROMPTS"),
+                                            .child("Custom Keywords to Detect"),
                                     )
                                     .child(
                                         Input::new(&org.custom_vocab_input)
@@ -5593,7 +5575,7 @@ impl MediaShackApp {
                                     )
                                     .child(modal_btn(
                                         "sb-vis-save-vocab",
-                                        "Save Custom Prompts",
+                                        "Save Keywords",
                                         false,
                                         cx.listener(|this, _, _, cx| {
                                             let raw = this
@@ -5610,7 +5592,7 @@ impl MediaShackApp {
                                             match this.backend.set_visual_tag_custom_vocab(&tags) {
                                                 Ok(saved) => {
                                                     this.set_status(format!(
-                                                        "Saved {} custom open-vocabulary prompt(s).",
+                                                        "Saved {} custom tag keyword(s).",
                                                         saved.len()
                                                     ));
                                                 }
@@ -5763,16 +5745,20 @@ impl MediaShackApp {
                                 }),
                             ))
                             .when(!face_ready, |c2| {
-                                c2.child(modal_btn(
+                                c2.child(Self::render_model_download_btn(
                                     "sb-face-download",
-                                    if org.face_downloading {
-                                        "Downloading…"
-                                    } else if face_is_quality {
+                                    "face",
+                                    org.face_downloading,
+                                    if face_is_quality {
                                         "Download ArcFace Models"
                                     } else {
                                         "Download Fast Face Models"
                                     },
-                                    true,
+                                    if face_is_quality {
+                                        "Downloading ArcFace…"
+                                    } else {
+                                        "Downloading Face Models…"
+                                    },
                                     cx.listener(|this, _, _, cx| {
                                         if this.organize_ui.face_downloading {
                                             return;
@@ -5799,13 +5785,6 @@ impl MediaShackApp {
                                         .detach();
                                     }),
                                 ))
-                                .when(org.face_downloading, |c2| {
-                                    if let Some(bar) = Self::render_model_download_progress_bar("face") {
-                                        c2.child(bar)
-                                    } else {
-                                        c2
-                                    }
-                                })
                             })
                             .when(face_ready, |c2| {
                                 c2.child(
@@ -6202,10 +6181,16 @@ impl MediaShackApp {
         .detach();
     }
 
-    pub(super) fn render_model_download_progress_bar(kind: &str) -> Option<Div> {
-        let p = crate::intelligence::get_model_download_progress(kind)?;
-        if !p.active {
-            return None;
+    pub(super) fn render_model_download_btn(
+        id: impl Into<ElementId>,
+        kind: &str,
+        downloading: bool,
+        idle_label: &'static str,
+        active_label: &'static str,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        if !downloading {
+            return div().child(modal_btn(id, idle_label, true, on_click));
         }
         fn fmt_dl_bytes(b: u64) -> String {
             const MB: f64 = 1024.0 * 1024.0;
@@ -6218,62 +6203,82 @@ impl MediaShackApp {
                 format!("{b} B")
             }
         }
-        let file_part = if p.file_count > 1 {
-            format!("{} ({}/{})", p.file_label, p.file_index, p.file_count)
-        } else {
-            p.file_label.clone()
-        };
-        let bytes_part = match p.total_bytes {
-            Some(total) => format!("{} / {}", fmt_dl_bytes(p.downloaded_bytes), fmt_dl_bytes(total)),
-            None => fmt_dl_bytes(p.downloaded_bytes),
-        };
-        let pct_part = match p.percent {
-            Some(pct) => format!("{pct:.0}%"),
-            None => "…".to_string(),
-        };
-        let fill_frac = p
-            .percent
+        let prog = crate::intelligence::get_model_download_progress(kind).filter(|p| p.active);
+        let fill_frac = prog
+            .as_ref()
+            .and_then(|p| p.percent)
             .map(|pct| (pct / 100.0).clamp(0.03, 1.0) as f32)
-            .unwrap_or(0.35);
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .mt(px(6.0))
-                .w_full()
-                .child(
+            .unwrap_or(0.12);
+        let pct_part = prog
+            .as_ref()
+            .and_then(|p| p.percent)
+            .map(|pct| format!("{pct:.0}%"))
+            .unwrap_or_else(|| "…".to_string());
+        let detail = prog.map(|p| {
+            let file_part = if p.file_count > 1 {
+                format!("{} ({}/{})", p.file_label, p.file_index, p.file_count)
+            } else {
+                p.file_label
+            };
+            let bytes_part = match p.total_bytes {
+                Some(total) => format!("{} / {}", fmt_dl_bytes(p.downloaded_bytes), fmt_dl_bytes(total)),
+                None => fmt_dl_bytes(p.downloaded_bytes),
+            };
+            format!("{file_part} · {bytes_part}")
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .w_full()
+            .child(
+                div()
+                    .id(id.into())
+                    .relative()
+                    .overflow_hidden()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(Palette::surface_elevated())
+                    .border_1()
+                    .border_color(Palette::accent())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::text())
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(relative(fill_frac))
+                            .bg(Palette::accent_soft()),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .w_full()
+                            .child(div().min_w_0().truncate().child(active_label))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(Palette::accent())
+                                    .child(pct_part),
+                            ),
+                    ),
+            )
+            .when_some(detail, |col, txt| {
+                col.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
                         .text_size(px(10.5))
                         .text_color(Palette::muted())
-                        .child(div().min_w_0().truncate().child(format!("{file_part} · {bytes_part}")))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::accent())
-                                .child(pct_part),
-                        ),
+                        .truncate()
+                        .child(txt),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(5.0))
-                        .rounded(px(999.0))
-                        .bg(Palette::border())
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(fill_frac))
-                                .rounded(px(999.0))
-                                .bg(Palette::accent()),
-                        ),
-                ),
-        )
+            })
     }
 }
