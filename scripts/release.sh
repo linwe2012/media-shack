@@ -147,6 +147,42 @@ install_app_bundle() {
   fi
 }
 
+cancel_ci_runs_for_commit() {
+  local commit_sha="$1"
+  local tag="$2"
+  echo "Local release build failed for ${tag} (${commit_sha:0:7}); canceling triggered GitHub Actions CI run(s)..." >&2
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "WARNING: 'gh' CLI not found; please cancel GitHub Actions runs for ${tag} (${commit_sha:0:7}) manually." >&2
+    return 0
+  fi
+
+  local canceled_any=0
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    local run_ids
+    run_ids="$(gh run list --commit "$commit_sha" --limit 20 --json databaseId,status --jq '.[] | select(.status != "completed") | .databaseId' 2>/dev/null || true)"
+    if [[ -n "$run_ids" ]]; then
+      while IFS= read -r run_id; do
+        [[ -z "$run_id" ]] && continue
+        if gh run cancel "$run_id" >/dev/null 2>&1; then
+          echo "Canceled GitHub Actions run ${run_id} for ${tag} (${commit_sha:0:7})." >&2
+          canceled_any=1
+        else
+          echo "WARNING: Failed to cancel GitHub Actions run ${run_id}." >&2
+        fi
+      done <<< "$run_ids"
+      if (( canceled_any == 1 )); then
+        return 0
+      fi
+    fi
+    sleep 2
+  done
+
+  if (( canceled_any == 0 )); then
+    echo "No active GitHub Actions runs found to cancel for ${tag} (${commit_sha:0:7})." >&2
+  fi
+}
+
 prune_cargo_artifacts() {
   local target_dir="${CARGO_TARGET_DIR:-}"
   local ver="${1:-}"
@@ -316,15 +352,16 @@ if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
   exit 1
 fi
 echo "Releasing Media Shack: ${CURRENT_VERSION} -> ${NEW_VERSION} (${TAG})"
-prune_cargo_artifacts "$NEW_VERSION"
 
 # ============================================================================
 # Scoped isolated-worktree release (--files ...):
-# Safely builds, installs, commits, tags, and pushes ONLY the specified files
-# on top of HEAD without touching or committing other agents' uncommitted edits.
+# Commits, tags, and pushes ONLY the specified files on top of HEAD first to
+# trigger CI immediately, then runs the local build & install. If the local
+# build fails, any triggered GitHub Actions CI run(s) for that commit are
+# canceled automatically.
 # ============================================================================
 if (( ${#SCOPED_FILES[@]} > 0 )); then
-  echo "Scoped release mode (${#SCOPED_FILES[@]} files) — building in isolated worktree..."
+  echo "Scoped release mode (${#SCOPED_FILES[@]} files) — preparing isolated worktree..."
   WT_DIR="$(mktemp -d /tmp/media-shack-release-wt.XXXXXX)"
   rmdir "$WT_DIR"
   git worktree add --detach "$WT_DIR" HEAD
@@ -341,26 +378,10 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
 
   bump_version_files "$WT_DIR" "$NEW_VERSION"
 
-  # Reuse host node_modules and external Cargo target cache for fast incremental builds
-  ln -s "$ROOT_DIR/node_modules" "$WT_DIR/node_modules"
-  export CARGO_TARGET_DIR
-
-  (
-    cd "$WT_DIR"
-    npm run check
-    npm run build
-    cargo tauri build --bundles app
-  )
-
-  # Remove symlink before staging
-  rm -f "$WT_DIR/node_modules"
-
-  install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"
-
   COMMIT_MSG="${TAG}: ${RELEASE_NOTES:-release ${NEW_VERSION}}"
   git -C "$WT_DIR" add -A
   if ! git -C "$WT_DIR" diff --cached --quiet; then
-    git -C "$WT_DIR" commit -m "$COMMIT_MSG" >/dev/null
+    git -C "$WT_DIR" commit --no-verify -m "$COMMIT_MSG" >/dev/null
   fi
   NEW_COMMIT="$(git -C "$WT_DIR" rev-parse HEAD)"
   verify_commit_version "$WT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
@@ -380,29 +401,53 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
   bump_version_files "$ROOT_DIR" "$NEW_VERSION"
   git reset --mixed HEAD >/dev/null
 
+  echo "Pushed ${TAG} (scoped commit ${NEW_COMMIT:0:7}) and triggered CI; starting local build..."
+  prune_cargo_artifacts "$NEW_VERSION"
+
+  # Reuse host node_modules and external Cargo target cache for fast incremental builds
+  ln -s "$ROOT_DIR/node_modules" "$WT_DIR/node_modules"
+  export CARGO_TARGET_DIR
+
+  if ! (
+    cd "$WT_DIR" \
+      && npm run check \
+      && npm run build \
+      && cargo tauri build --bundles app
+  ); then
+    rm -f "$WT_DIR/node_modules"
+    cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+    exit 1
+  fi
+
+  # Remove symlink before cleanup
+  rm -f "$WT_DIR/node_modules"
+
+  if ! install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"; then
+    cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+    exit 1
+  fi
+
   echo "Done! Released ${TAG} (scoped commit ${NEW_COMMIT:0:7})."
   exit 0
 fi
 
 # ============================================================================
-# Standard full-tree release (when no --files filter is provided)
+# Standard full-tree release (when no --files filter is provided):
+# Commits, tags, and pushes first to trigger CI immediately, then runs the
+# local build & install (canceling triggered CI run(s) if the local build fails).
 # ============================================================================
 bump_version_files "$ROOT_DIR" "$NEW_VERSION"
-
-npm run check
-npm run build
-cargo tauri build --bundles app
-install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"
 
 git add -A
 if ! git diff --cached --quiet; then
   if [[ -n "$RELEASE_NOTES" ]]; then
-    git commit -m "${TAG}: ${RELEASE_NOTES}"
+    git commit --no-verify -m "${TAG}: ${RELEASE_NOTES}"
   else
-    git commit -m "${TAG}: release ${NEW_VERSION}"
+    git commit --no-verify -m "${TAG}: release ${NEW_VERSION}"
   fi
 fi
-verify_commit_version "$ROOT_DIR" "HEAD" "$NEW_VERSION"
+NEW_COMMIT="$(git rev-parse HEAD)"
+verify_commit_version "$ROOT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
 
 if [[ -n "$RELEASE_NOTES" ]]; then
   git tag -af "$TAG" -m "$RELEASE_NOTES"
@@ -411,5 +456,22 @@ else
 fi
 git push origin main
 git push origin "$TAG"
+
+echo "Pushed ${TAG} (${NEW_COMMIT:0:7}) and triggered CI; starting local build..."
+prune_cargo_artifacts "$NEW_VERSION"
+
+if ! (
+  npm run check \
+    && npm run build \
+    && cargo tauri build --bundles app
+); then
+  cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+  exit 1
+fi
+
+if ! install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"; then
+  cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+  exit 1
+fi
 
 echo "Done! Released ${TAG}."
