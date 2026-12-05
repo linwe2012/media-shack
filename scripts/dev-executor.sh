@@ -99,7 +99,7 @@ Request file format (.dev-executor/requests/<id>.req or .dev-executor/readonly/<
 
 Options:
   -a, --allow-release      Allow 'release' command (runs ./scripts/release.sh)
-  -s, --start-apps         Start GPUI and Tauri apps in background (--release, auto-restart)
+  -s, --start-apps         Build & launch Media Shack Dev.app + Media Shack GPUI Dev.app (--release)
   -i, --interval <sec>     Poll interval in seconds (default: 1)
   -j, --max-readonly <n>   Max concurrent read-only jobs (default: 6)
   -n, --dry-run            Validate and print commands without executing
@@ -1025,20 +1025,32 @@ echo "  Responses dir    : $RESPONSES_DIR/<id>.{state,log}"
 echo "  Legacy request   : $REQUEST_FILE"
 echo "  Poll interval    : ${POLL_INTERVAL}s"
 if [[ "$START_APPS" -eq 1 ]]; then
-  echo "  Auto-start apps  : enabled (gpui-release + tauri-release, --release, AUTO_RESTART=1)"
-  cat > "$BG_DIR/gpui-release.req" <<'EOF'
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "  Auto-start apps  : enabled (Media Shack Dev.app + Media Shack GPUI Dev.app via dev-app --release --build)"
+    cat > "$REQUESTS_DIR/00-startup-tauri-devapp.req" <<'EOF'
+ID=startup-tauri-devapp
+CMD=dev-app --tauri --release --build
+EOF
+    cat > "$REQUESTS_DIR/01-startup-gpui-devapp.req" <<'EOF'
+ID=startup-gpui-devapp
+CMD=dev-app --gpui --release --build
+EOF
+  else
+    echo "  Auto-start apps  : enabled (gpui-release + tauri-release, --release, AUTO_RESTART=1)"
+    cat > "$BG_DIR/gpui-release.req" <<'EOF'
 ID=gpui-release
 CWD=crates/media-shack-gpui
 AUTO_RESTART=1
 CMD=cargo run --release -p media-shack-gpui
 EOF
-  cat > "$BG_DIR/tauri-release.req" <<'EOF'
+    cat > "$BG_DIR/tauri-release.req" <<'EOF'
 ID=tauri-release
 CWD=src-tauri
 AUTO_RESTART=1
 PRE_BUILD_UI=1
 CMD=cargo run --release -p media-shack
 EOF
+  fi
 fi
 echo "Press Ctrl+C to stop."
 
