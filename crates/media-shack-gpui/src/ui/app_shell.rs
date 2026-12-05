@@ -230,6 +230,8 @@ pub struct MediaShackApp {
     pub(super) preview_popup_open: bool,
     queue_page_filter: &'static str,
     queue_checked_ids: HashSet<String>,
+    pub(super) last_checked_anchor: Option<String>,
+    queue_checked_anchor: Option<String>,
     tab_drive_status: Option<media_shack_core::platform::TabDriveStatus>,
     tab_drive_status_queue_id: Option<String>,
     tab_drive_checking: bool,
@@ -791,6 +793,8 @@ impl MediaShackApp {
             preview_popup_open: false,
             queue_page_filter: "all",
             queue_checked_ids: HashSet::new(),
+            last_checked_anchor: None,
+            queue_checked_anchor: None,
             tab_drive_status: None,
             tab_drive_status_queue_id: None,
             tab_drive_checking: false,
@@ -1168,6 +1172,103 @@ impl MediaShackApp {
         if !qid.is_empty() {
             self.backend.save_checked_jobs(&qid, &self.selected_ids);
         }
+    }
+
+    /// Shared click / Shift+Click range-selection primitive used across list, gallery,
+    /// queue, organize, and library views.
+    pub(super) fn apply_shift_range_selection(
+        selected: &mut HashSet<String>,
+        anchor: &mut Option<String>,
+        id: &str,
+        shift: bool,
+        ordered_ids: &[String],
+    ) {
+        if shift {
+            if let Some(anchor_id) = anchor.as_deref() {
+                if let (Some(a_pos), Some(t_pos)) = (
+                    ordered_ids.iter().position(|x| x == anchor_id),
+                    ordered_ids.iter().position(|x| x == id),
+                ) {
+                    let target_checked = if selected.contains(anchor_id) {
+                        true
+                    } else {
+                        !selected.contains(id)
+                    };
+                    let (lo, hi) = if a_pos <= t_pos {
+                        (a_pos, t_pos)
+                    } else {
+                        (t_pos, a_pos)
+                    };
+                    for item_id in &ordered_ids[lo..=hi] {
+                        if target_checked {
+                            selected.insert(item_id.clone());
+                        } else {
+                            selected.remove(item_id);
+                        }
+                    }
+                    *anchor = Some(id.to_string());
+                    return;
+                }
+            }
+        }
+        if !selected.remove(id) {
+            selected.insert(id.to_string());
+        }
+        *anchor = Some(id.to_string());
+    }
+
+    pub(super) fn toggle_job_selection_with_shift(
+        &mut self,
+        id: &str,
+        shift: bool,
+        ordered_ids: &[String],
+    ) {
+        if shift && self.last_checked_anchor.is_none() {
+            self.last_checked_anchor = self.selected_job_id.clone();
+        }
+        Self::apply_shift_range_selection(
+            &mut self.selected_ids,
+            &mut self.last_checked_anchor,
+            id,
+            shift,
+            ordered_ids,
+        );
+        self.persist_selected_ids();
+    }
+
+    pub(super) fn toggle_filtered_job_selection(&mut self, id: &str, shift: bool) {
+        if shift {
+            let ordered_ids: Vec<String> = self
+                .active_rows()
+                .map(|rows| {
+                    self.cached_filtered_indices
+                        .iter()
+                        .filter_map(|&ix| rows.get(ix).map(|j| j.id.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.toggle_job_selection_with_shift(id, true, &ordered_ids);
+        } else {
+            self.toggle_job_selection_with_shift(id, false, &[]);
+        }
+    }
+
+    fn toggle_queue_selection_with_shift(
+        &mut self,
+        id: &str,
+        shift: bool,
+        ordered_ids: &[String],
+    ) {
+        if shift && self.queue_checked_anchor.is_none() {
+            self.queue_checked_anchor = self.selected_job_id.clone();
+        }
+        Self::apply_shift_range_selection(
+            &mut self.queue_checked_ids,
+            &mut self.queue_checked_anchor,
+            id,
+            shift,
+            ordered_ids,
+        );
     }
 
     pub(super) fn refresh_tab_drive_status(&mut self, queue_id: &str, cx: &mut Context<Self>) {
@@ -3234,12 +3335,7 @@ impl MediaShackApp {
                 }
                 "space" if !self.settings_open => {
                     if let Some(id) = self.selected_job_id.clone() {
-                        if self.selected_ids.contains(&id) {
-                            self.selected_ids.remove(&id);
-                        } else {
-                            self.selected_ids.insert(id);
-                        }
-                        self.persist_selected_ids();
+                        self.toggle_filtered_job_selection(&id, false);
                         cx.notify();
                     }
                 }
@@ -3689,6 +3785,8 @@ impl MediaShackApp {
                                 this.detail_job_record = None;
                                 this.preflight_report = None;
                                 this.queue_checked_ids.clear();
+                                this.queue_checked_anchor = None;
+                                this.last_checked_anchor = None;
                                 this.tab_drive_status = None;
                                 this.selected_ids = this.backend.load_checked_jobs(&qid_select);
                                 if this.tab_rows_cache.contains_key(&qid_select) {
@@ -5376,6 +5474,7 @@ impl MediaShackApp {
                                     .text_color(Palette::muted())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.selected_ids.clear();
+                                        this.last_checked_anchor = None;
                                         this.persist_selected_ids();
                                         this.forward_menu_open = false;
                                         this.enc_actions_menu_open = false;
@@ -7867,7 +7966,10 @@ impl MediaShackApp {
                                     .when(!is_checked && !is_active_row, |el| {
                                         el.hover(|s| s.bg(Palette::hover_bg()))
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, ev, _, cx| {
+                                        if ev.modifiers().shift {
+                                            this.toggle_filtered_job_selection(&id_row, true);
+                                        }
                                         this.selected_job_id = Some(id_row.clone());
                                         this.selected_job_index = Some(job_ix);
                                         this.sidebar_tab = SidebarTab::JobDetails;
@@ -7904,14 +8006,9 @@ impl MediaShackApp {
                                                     } else {
                                                         rgba(0x00000000)
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                    .on_click(cx.listener(move |this, ev, _, cx| {
                                                         cx.stop_propagation();
-                                                        if this.selected_ids.contains(&id_chk) {
-                                                            this.selected_ids.remove(&id_chk);
-                                                        } else {
-                                                            this.selected_ids.insert(id_chk.clone());
-                                                        }
-                                                        this.persist_selected_ids();
+                                                        this.toggle_filtered_job_selection(&id_chk, ev.modifiers().shift);
                                                         this.selected_job_id = Some(id_chk.clone());
                                                         this.selected_job_index = Some(job_ix);
                                                         cx.notify();
@@ -9654,7 +9751,10 @@ impl MediaShackApp {
                                                 } else {
                                                     Palette::border()
                                                 })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, ev, _, cx| {
+                                                    if ev.modifiers().shift {
+                                                        this.toggle_filtered_job_selection(&id_card, true);
+                                                    }
                                                     this.selected_job_id = Some(id_card.clone());
                                                     this.selected_job_index = Some(job_ix);
                                                     this.sidebar_tab = SidebarTab::JobDetails;
@@ -9706,14 +9806,9 @@ impl MediaShackApp {
                                                                 } else {
                                                                     rgba(0x0F1218A6)
                                                                 })
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                .on_click(cx.listener(move |this, ev, _, cx| {
                                                                     cx.stop_propagation();
-                                                                    if this.selected_ids.contains(&id_chk) {
-                                                                        this.selected_ids.remove(&id_chk);
-                                                                    } else {
-                                                                        this.selected_ids.insert(id_chk.clone());
-                                                                    }
-                                                                    this.persist_selected_ids();
+                                                                    this.toggle_filtered_job_selection(&id_chk, ev.modifiers().shift);
                                                                     cx.notify();
                                                                 }))
                                                                 .when(is_checked, |el| {
@@ -9957,6 +10052,7 @@ impl MediaShackApp {
         let total_queued = all_queued_indices.len();
         let visible_count = visible_indices.len();
         let visible_arc = Arc::new(visible_indices);
+        let selectable_vis_arc = Arc::new(selectable_visible_ids.clone());
         let all_vis_checked = !selectable_visible_ids.is_empty()
             && selectable_visible_ids
                 .iter()
@@ -10352,6 +10448,7 @@ impl MediaShackApp {
                                         .text_color(Palette::muted())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.queue_checked_ids.clear();
+                                            this.queue_checked_anchor = None;
                                             cx.notify();
                                         }))
                                         .child("Clear"),
@@ -10494,6 +10591,8 @@ impl MediaShackApp {
                                     .map(|(row_i, job_ix, job)| {
                                         let id = job.id.clone();
                                         let id_chk = job.id.clone();
+                                        let sel_vis_row = Arc::clone(&selectable_vis_arc);
+                                        let sel_vis_chk = Arc::clone(&selectable_vis_arc);
                                         let fname = job.filename_ref().to_string();
                                         let rel = job.source_rel_path.clone();
                                         let is_sel = this.selected_job_id.as_deref() == Some(job.id.as_str());
@@ -10537,7 +10636,10 @@ impl MediaShackApp {
                                             .bg(if is_sel || is_checked { Palette::accent_soft() } else { Palette::surface() })
                                             .hover(|s| s.bg(Palette::surface_elevated()))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, ev, _, cx| {
+                                                if !is_processing && ev.modifiers().shift {
+                                                    this.toggle_queue_selection_with_shift(&id, true, &sel_vis_row);
+                                                }
                                                 this.selected_job_id = Some(id.clone());
                                                 this.selected_job_index = Some(job_ix);
                                                 this.sidebar_tab = SidebarTab::JobDetails;
@@ -10576,13 +10678,9 @@ impl MediaShackApp {
                                                                 Palette::surface()
                                                             })
                                                             .when(!is_processing, |d| {
-                                                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                                                d.cursor_pointer().on_click(cx.listener(move |this, ev, _, cx| {
                                                                     cx.stop_propagation();
-                                                                    if this.queue_checked_ids.contains(&id_chk) {
-                                                                        this.queue_checked_ids.remove(&id_chk);
-                                                                    } else {
-                                                                        this.queue_checked_ids.insert(id_chk.clone());
-                                                                    }
+                                                                    this.toggle_queue_selection_with_shift(&id_chk, ev.modifiers().shift, &sel_vis_chk);
                                                                     cx.notify();
                                                                 }))
                                                             })
@@ -20311,5 +20409,38 @@ mod app_shell_tests {
             &retry_after,
         );
         assert_eq!(next_wake, Some(d_b));
+    }
+
+    #[test]
+    fn shift_range_selection_forward_reverse_and_deselect() {
+        let ordered: Vec<String> = (1..=6).map(|n| format!("j{n}")).collect();
+        let mut sel = HashSet::new();
+        let mut anchor: Option<String> = None;
+
+        // Plain click selects j2 and sets anchor.
+        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
+        assert_eq!(sel, HashSet::from(["j2".to_string()]));
+        assert_eq!(anchor.as_deref(), Some("j2"));
+
+        // Shift+Click forward to j5 selects j2..=j5.
+        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j5", true, &ordered);
+        assert_eq!(
+            sel,
+            HashSet::from(["j2", "j3", "j4", "j5"].map(String::from))
+        );
+        assert_eq!(anchor.as_deref(), Some("j5"));
+
+        // Shift+Click backward to j1 extends selection to j1..=j5.
+        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j1", true, &ordered);
+        assert_eq!(
+            sel,
+            HashSet::from(["j1", "j2", "j3", "j4", "j5"].map(String::from))
+        );
+
+        // Uncheck j2, then Shift+Click checked j4 to deselect j2..=j4.
+        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
+        assert!(!sel.contains("j2"));
+        MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j4", true, &ordered);
+        assert_eq!(sel, HashSet::from(["j1".to_string(), "j5".to_string()]));
     }
 }

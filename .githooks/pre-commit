@@ -24,10 +24,17 @@ fi
 echo "[lint] Checking JSON configs..."
 if command -v python3 >/dev/null 2>&1; then
   python3 -c "
-import json
+import json, re, sys
 for p in ['src-tauri/tauri.conf.json', 'src-tauri/tauri.bundle.json', 'src-tauri/capabilities/default.json']:
     with open(p, 'r', encoding='utf-8') as f:
         json.load(f)
+versions = {'src-tauri/tauri.conf.json': json.load(open('src-tauri/tauri.conf.json', encoding='utf-8'))['version']}
+for rel in ['src-tauri/Cargo.toml', 'crates/media-shack-core/Cargo.toml', 'crates/media-shack-gpui/Cargo.toml']:
+    m = re.search(r'\[package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"', open(rel, encoding='utf-8').read(), re.M)
+    versions[rel] = m.group(1) if m else ''
+if len(set(versions.values())) != 1:
+    print('[lint] ERROR: Version mismatch across manifests:', versions, file=sys.stderr)
+    sys.exit(1)
 "
   if [ -f scripts/check-ui-parity.py ]; then
     echo "[lint] Running UI/Core parity guard..."

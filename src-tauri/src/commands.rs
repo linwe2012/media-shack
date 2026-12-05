@@ -3246,6 +3246,7 @@ pub fn tab_get_organize_overview(
 #[tauri::command]
 pub async fn tab_extract_watermarks(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     queue_id: String,
 ) -> Result<usize, String> {
     let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
@@ -3255,22 +3256,128 @@ pub async fn tab_extract_watermarks(
         (PathBuf::from(&caps.ffmpeg_path), Some(PathBuf::from(&caps.ffprobe_path)))
     };
     let db = state.scheduler.db.clone();
+    let qid_emit = queue_id.clone();
+    let app_emit = app.clone();
     let count = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let total = jobs.len();
         let mut hits = 0usize;
-        for j in jobs {
+        let mut completed = 0usize;
+        let started_at = std::time::Instant::now();
+        for (idx, j) in jobs.into_iter().enumerate() {
+            let fname = Path::new(&j.source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&j.source_path)
+                .to_string();
+            let pct_start = if total > 0 {
+                (idx as f64 / total as f64) * 98.0
+            } else {
+                98.0
+            };
+            let elapsed_now = started_at.elapsed().as_secs_f64();
+            let speed_now = if completed >= 1 && elapsed_now >= 0.25 {
+                Some(completed as f64 / elapsed_now)
+            } else {
+                None
+            };
+            let eta_now = speed_now.and_then(|r| {
+                let rem = total.saturating_sub(completed);
+                if rem > 0 && r > 0.0 {
+                    Some((rem as f64 / r).round() as u64)
+                } else {
+                    None
+                }
+            });
+            let _ = app_emit.emit(
+                "tab-tag-extract-progress",
+                serde_json::json!({
+                    "queue_id": qid_emit,
+                    "done": idx + 1,
+                    "completed": completed,
+                    "total": total,
+                    "percent": pct_start,
+                    "speed_per_sec": speed_now,
+                    "eta_secs": eta_now,
+                    "current_file": fname,
+                    "active": true,
+                }),
+            );
+            let mut video_tags: Vec<String> = Vec::new();
+            let mut seen_lower: HashSet<String> = HashSet::new();
             let p = Path::new(&j.source_path);
-            if !p.exists() {
-                continue;
-            }
-            if let Ok((fk, _)) = crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref()) {
-                if let Ok(recs) = crate::intelligence::run_ocr_and_watermark_analysis(&db, &ff, &fk) {
-                    hits += recs.len();
+            if p.exists() {
+                if let Ok((fk, aid)) = crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref()) {
+                    if let Ok(recs) = crate::intelligence::run_ocr_and_watermark_analysis(&db, &ff, &fk) {
+                        hits += recs.len();
+                        for r in &recs {
+                            let t = if !r.normalized_text.trim().is_empty() {
+                                r.normalized_text.trim().to_string()
+                            } else {
+                                r.raw_text.trim().to_string()
+                            };
+                            if !t.is_empty() && seen_lower.insert(t.to_ascii_lowercase()) {
+                                video_tags.push(t);
+                            }
+                        }
+                    }
+                    if let Ok(vtags) = crate::intelligence::extract_visual_tags_for_file(&db, &ff, &fk, 5) {
+                        hits += vtags;
+                    }
+                    for t in crate::intelligence::list_extracted_tags_for_asset(&db, &aid, 8) {
+                        if seen_lower.insert(t.to_ascii_lowercase()) {
+                            video_tags.push(t);
+                        }
+                    }
                 }
-                if let Ok(vtags) = crate::intelligence::extract_visual_tags_for_file(&db, &ff, &fk, 5) {
-                    hits += vtags;
-                }
             }
+            completed += 1;
+            let elapsed = started_at.elapsed().as_secs_f64();
+            let speed = if completed >= 1 && elapsed >= 0.25 {
+                Some(completed as f64 / elapsed)
+            } else {
+                None
+            };
+            let eta = speed.and_then(|r| {
+                let rem = total.saturating_sub(completed);
+                if rem > 0 && r > 0.0 {
+                    Some((rem as f64 / r).round() as u64)
+                } else {
+                    None
+                }
+            });
+            let pct_done = if total > 0 {
+                (completed as f64 / total as f64) * 98.0
+            } else {
+                98.0
+            };
+            let _ = app_emit.emit(
+                "tab-tag-extract-progress",
+                serde_json::json!({
+                    "queue_id": qid_emit,
+                    "done": completed,
+                    "completed": completed,
+                    "total": total,
+                    "percent": pct_done,
+                    "speed_per_sec": speed,
+                    "eta_secs": eta,
+                    "current_file": fname,
+                    "recent_file": fname,
+                    "recent_tags": video_tags,
+                    "active": true,
+                }),
+            );
         }
+        let _ = app_emit.emit(
+            "tab-tag-extract-progress",
+            serde_json::json!({
+                "queue_id": qid_emit,
+                "done": total,
+                "completed": total,
+                "total": total,
+                "percent": 100.0,
+                "active": false,
+            }),
+        );
         Ok(hits)
     })
     .await

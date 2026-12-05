@@ -134,15 +134,16 @@
                 onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
                 title="Windows translucent Acrylic frosted glass backdrop (falls back to Blur on older builds)"
               >Acrylic</button>
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={settingsView.windowMaterial === 'mica'}
-                aria-pressed={settingsView.windowMaterial === 'mica'}
-                disabled={!settingsView.supportsMica}
-                onclick={() => emit('ms-settings-window-material', { mode: 'mica' })}
-                title="Windows 11 Mica wallpaper-tinted translucent material"
-              >Mica</button>
+              {#if settingsView.supportsMica}
+                <button
+                  type="button"
+                  class="tab-mode-btn"
+                  class:active={settingsView.windowMaterial === 'mica'}
+                  aria-pressed={settingsView.windowMaterial === 'mica'}
+                  onclick={() => emit('ms-settings-window-material', { mode: 'mica' })}
+                  title="Windows 11 Mica wallpaper-tinted translucent material"
+                >Mica</button>
+              {/if}
             {:else}
               <button
                 type="button"
@@ -152,15 +153,16 @@
                 onclick={() => emit('ms-settings-window-material', { mode: 'blur' })}
                 title="Classic macOS NSVisualEffectView frosted blur"
               >Classic Blur</button>
-              <button
-                type="button"
-                class="tab-mode-btn"
-                class:active={settingsView.windowMaterial === 'liquid_glass'}
-                aria-pressed={settingsView.windowMaterial === 'liquid_glass'}
-                disabled={!settingsView.supportsLiquidGlass}
-                onclick={() => emit('ms-settings-window-material', { mode: 'liquid_glass' })}
-                title={settingsView.supportsLiquidGlass ? 'macOS 26+ NSGlassEffectView Liquid Glass' : `Requires macOS 26 or later${settingsView.windowMaterialMacosMajor ? ` (detected macOS ${settingsView.windowMaterialMacosMajor})` : ''}`}
-              >Liquid Glass{#if !settingsView.supportsLiquidGlass} <span class="muted" style="font-size:10px;">(26+)</span>{/if}</button>
+              {#if settingsView.supportsLiquidGlass}
+                <button
+                  type="button"
+                  class="tab-mode-btn"
+                  class:active={settingsView.windowMaterial === 'liquid_glass'}
+                  aria-pressed={settingsView.windowMaterial === 'liquid_glass'}
+                  onclick={() => emit('ms-settings-window-material', { mode: 'liquid_glass' })}
+                  title="macOS 26+ NSGlassEffectView Liquid Glass"
+                >Liquid Glass</button>
+              {/if}
             {/if}
           </div>
         </div>

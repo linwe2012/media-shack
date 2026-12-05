@@ -159,6 +159,95 @@ fn apply_queue_config_to_job(
     Ok(())
 }
 
+/// Repairs any waiting/ready jobs whose `destination_path` still aliases `source_path`
+/// in TemplateFolder mode (e.g., placeholder paths from initial folder scan or mode switches).
+fn repair_aliased_template_destinations(
+    db: &Database,
+    q: &QueueTab,
+    jobs: &mut [JobRecord],
+) -> Result<bool, String> {
+    let needs_repair = jobs.iter().any(|j| {
+        matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+            && j.output_mode == OutputMode::TemplateFolder
+            && Path::new(&j.destination_path) == Path::new(&j.source_path)
+    });
+    if !needs_repair {
+        return Ok(false);
+    }
+    let mut reserved = db.list_all_destination_paths()?;
+    let mut changed = false;
+    let now = Utc::now().timestamp();
+    for j in jobs.iter_mut() {
+        if !matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+            || j.output_mode != OutputMode::TemplateFolder
+            || Path::new(&j.destination_path) != Path::new(&j.source_path)
+        {
+            continue;
+        }
+        if q.output_config.mode == OutputMode::ReplaceOriginal {
+            j.output_mode = OutputMode::ReplaceOriginal;
+            j.replace_behavior = q.output_config.replace_behavior;
+            j.updated_at = now;
+            db.upsert_job(j)?;
+            changed = true;
+            continue;
+        }
+        let src = Path::new(&j.source_path);
+        let dest_root = q
+            .destination_root
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                src.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf()
+            });
+        let mut resolved = resolve_destination_path_with_config(
+            src,
+            Path::new(&j.source_rel_path),
+            &dest_root,
+            &j.recipe,
+            &q.output_config,
+            &mut reserved,
+        )
+        .ok();
+        if resolved.as_deref() == Some(src) || resolved.is_none() {
+            // Fall back to default non-aliasing template (`<stem>.<tag>.<ext>`)
+            let fallback_cfg = OutputConfig {
+                mode: OutputMode::TemplateFolder,
+                replace_behavior: q.output_config.replace_behavior,
+                path_template: None,
+                regex_find: q.output_config.regex_find.clone(),
+                regex_replace: q.output_config.regex_replace.clone(),
+            };
+            resolved = resolve_destination_path_with_config(
+                src,
+                Path::new(&j.source_rel_path),
+                &dest_root,
+                &j.recipe,
+                &fallback_cfg,
+                &mut reserved,
+            )
+            .ok();
+        }
+        if let Some(new_dest) = resolved {
+            if new_dest != src {
+                j.destination_path = new_dest.to_string_lossy().to_string();
+                if let Some(dp) = new_dest.parent() {
+                    if let Ok(vs) = disk_space_for_path(dp) {
+                        j.dest_volume_id = Some(vs.volume_id);
+                    }
+                }
+                j.updated_at = now;
+                db.upsert_job(j)?;
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Validates output path safety and destination write permissions before starting jobs.
 pub fn validate_preflight_before_run(q: &QueueTab, jobs: &[&JobRecord]) -> Result<(), String> {
     apply_output_regex_to_stem("check", &q.output_config)?;
@@ -353,13 +442,11 @@ pub fn enqueue_jobs_in_db(
     }
 
     let mut next_pos = db.next_job_position(queue_id)?;
+    // Only preflight-validate the jobs being enqueued right now so an unrelated/unselected
+    // job sitting in the tab never blocks adding the user's selected video(s).
     let preflight_targets: Vec<&JobRecord> = staged_candidates
         .iter()
         .map(|(_, j)| j)
-        .chain(
-            jobs.iter()
-                .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued)),
-        )
         .collect();
     validate_preflight_before_run(&q, &preflight_targets)?;
 
@@ -490,6 +577,8 @@ pub fn start_queue_in_scheduler(
         .ok_or_else(|| "Queue not found".to_string())?;
     let mut jobs = sched.db.list_jobs_for_queue(queue_id)?;
 
+    let ffprobe_opt = ffprobe_from_scheduler(sched);
+    let mut reserved = sched.db.list_all_destination_paths()?;
     if let Some(sel_ids) = selected_job_ids {
         let sel_set: HashSet<String> = sel_ids.into_iter().collect();
         let mut changed = false;
@@ -500,17 +589,26 @@ pub fn start_queue_in_scheduler(
                     j.status,
                     JobStatus::Listed | JobStatus::Canceled | JobStatus::Failed | JobStatus::Interrupted
                 )
-                && j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
             {
-                j.status = JobStatus::Ready;
-                j.status_reason = None;
-                j.error_stage = None;
-                j.error_message = None;
-                j.position = next_pos;
-                next_pos += 1;
-                j.updated_at = Utc::now().timestamp();
-                sched.db.upsert_job(j)?;
-                changed = true;
+                let _ = apply_queue_config_to_job(
+                    &q,
+                    j,
+                    &mut reserved,
+                    ffprobe_opt.as_ref(),
+                    true,
+                    false,
+                );
+                if j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
+                    j.status = JobStatus::Ready;
+                    j.status_reason = None;
+                    j.error_stage = None;
+                    j.error_message = None;
+                    j.position = next_pos;
+                    next_pos += 1;
+                    j.updated_at = Utc::now().timestamp();
+                    sched.db.upsert_job(j)?;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -527,6 +625,10 @@ pub fn start_queue_in_scheduler(
         if selected_ready.is_empty() {
             return Err("No checked ready files selected to encode.".to_string());
         }
+    }
+
+    if repair_aliased_template_destinations(&sched.db, &q, &mut jobs)? {
+        sched.emit_snapshot_changed();
     }
 
     let ready_jobs: Vec<JobRecord> = jobs
@@ -742,7 +844,8 @@ pub fn start_all_ready_queues_in_scheduler(
     if candidate_queues.is_empty() {
         return Err("No items waiting in the Encode Queue.".to_string());
     }
-    for (q, q_ready) in &candidate_queues {
+    for (q, q_ready) in &mut candidate_queues {
+        let _ = repair_aliased_template_destinations(&sched.db, q, q_ready)?;
         let refs: Vec<&JobRecord> = q_ready.iter().collect();
         validate_preflight_before_run(q, &refs)?;
     }

@@ -233,6 +233,32 @@ enum StatusTone {
     Done,
 }
 
+fn tag_origin_badge(source: &str) -> (&'static str, Rgba, Rgba) {
+    match source {
+        "ocr_watermark" => ("OCR Watermark", Palette::warn_soft(), Palette::warn()),
+        "ocr_text" => ("OCR Text", Palette::surface_elevated(), Palette::muted()),
+        "ai_vision" | "ai_vision_accepted" => (
+            "Visual AI",
+            Palette::accent_soft(),
+            Palette::accent_text(),
+        ),
+        "ai_suggested" => ("Learned", Palette::ok_soft(), Palette::ok()),
+        "face_group" => ("Face", Palette::accent_soft(), Palette::accent_text()),
+        _ => ("Manual", Palette::surface_elevated(), Palette::muted()),
+    }
+}
+
+fn tag_origin_short(source: &str) -> &'static str {
+    match source {
+        "ocr_watermark" => "OCR",
+        "ocr_text" => "Text",
+        "ai_vision" | "ai_vision_accepted" => "Visual AI",
+        "ai_suggested" => "Learned",
+        "face_group" => "Face",
+        _ => "Manual",
+    }
+}
+
 impl MediaShackApp {
     fn start_organize_op_poller(
         &mut self,
@@ -245,6 +271,8 @@ impl MediaShackApp {
         let prog_poll = shared.clone();
         let flight_poll = in_flight.clone();
         cx.spawn(async move |this, cx| {
+            let mut last_overview_rev: u64 = 0;
+            let mut last_overview_refresh = std::time::Instant::now();
             while flight_poll.load(Ordering::Relaxed) {
                 cx.background_executor()
                     .timer(Duration::from_millis(80))
@@ -253,9 +281,26 @@ impl MediaShackApp {
                     break;
                 }
                 let snap = prog_poll.lock().ok().map(|p| p.clone());
+                let should_refresh_overview = snap.as_ref().is_some_and(|s| {
+                    s.kind == OrganizeOpKind::Watermarks
+                        && s.items_completed_rev > last_overview_rev
+                        && last_overview_refresh.elapsed() >= Duration::from_millis(800)
+                });
+                if should_refresh_overview {
+                    if let Some(ref s) = snap {
+                        last_overview_rev = s.items_completed_rev;
+                    }
+                    last_overview_refresh = std::time::Instant::now();
+                }
                 let res = this.update(cx, |app, cx| {
                     if let Some(s) = snap {
                         app.organize_ui.active_ops.insert(s.kind, s);
+                    }
+                    if should_refresh_overview {
+                        let qid = app.active_queue_id();
+                        if !qid.is_empty() {
+                            app.refresh_organize_overview(&qid);
+                        }
                     }
                     app.organize_ui.op_poll_tick = app.organize_ui.op_poll_tick.wrapping_add(1);
                     cx.notify();
@@ -293,6 +338,40 @@ impl MediaShackApp {
             format!("{}/{}", format_thousands(prog.done), format_thousands(prog.total))
         } else {
             String::new()
+        };
+        let completed = if prog.completed_items > 0 {
+            prog.completed_items
+        } else {
+            prog.done
+        };
+        let elapsed = if prog.active_elapsed_secs > 0.0 {
+            prog.active_elapsed_secs
+        } else {
+            prog.started_at.elapsed().as_secs_f64()
+        };
+        let (speed_str, eta_str) = if !is_paused && completed >= 1 && elapsed >= 0.25 && prog.total > 0 {
+            let rate = completed as f64 / elapsed;
+            let spd = if rate >= 1.0 {
+                format!("{rate:.1} files/s")
+            } else {
+                format!("{:.1} files/min", rate * 60.0)
+            };
+            let rem = prog.total.saturating_sub(completed);
+            let eta = if rem > 0 && rate > 0.0 {
+                let secs = (rem as f64 / rate).round() as u64;
+                if secs >= 3600 {
+                    format!("ETA {}h {:02}m", secs / 3600, (secs % 3600) / 60)
+                } else if secs >= 60 {
+                    format!("ETA {}m {:02}s", secs / 60, secs % 60)
+                } else {
+                    format!("ETA {secs}s")
+                }
+            } else {
+                String::new()
+            };
+            (spd, eta)
+        } else {
+            (String::new(), String::new())
         };
         let pct_str = if is_paused {
             "Paused".to_string()
@@ -366,6 +445,32 @@ impl MediaShackApp {
                             .when(!count_str.is_empty(), |d| {
                                 d.child(div().text_color(Palette::muted()).child(count_str))
                             })
+                            .when(prog.cached_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(Palette::ok_soft())
+                                        .text_size(px(10.0))
+                                        .text_color(Palette::ok())
+                                        .child(format!("{} cached", format_thousands(prog.cached_count))),
+                                )
+                            })
+                            .when(!speed_str.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_color(Palette::muted())
+                                        .child(format!("· {speed_str}")),
+                                )
+                            })
+                            .when(!eta_str.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_color(Palette::muted())
+                                        .child(format!("· {eta_str}")),
+                                )
+                            })
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -377,6 +482,11 @@ impl MediaShackApp {
                                     .child(pct_str),
                             )
                             .when(has_controls, |d| {
+                                let op_noun = match kind {
+                                    OrganizeOpKind::Watermarks => "AI tag extraction",
+                                    OrganizeOpKind::Faces => "face scan",
+                                    _ => "duplicate scan",
+                                };
                                 d.child(
                                     div()
                                         .id(SharedString::from(format!("org-op-pause-{kind:?}")))
@@ -403,9 +513,9 @@ impl MediaShackApp {
                                                     op.paused = next;
                                                 }
                                                 this.set_status(if next {
-                                                    "Paused duplicate scan."
+                                                    format!("Paused {op_noun}.")
                                                 } else {
-                                                    "Resumed duplicate scan."
+                                                    format!("Resumed {op_noun}.")
                                                 });
                                                 cx.notify();
                                             }
@@ -431,7 +541,7 @@ impl MediaShackApp {
                                             {
                                                 cancel.store(true, Ordering::Relaxed);
                                                 pause.store(false, Ordering::Relaxed);
-                                                this.set_status("Stopping duplicate scan…");
+                                                this.set_status(format!("Stopping {op_noun}…"));
                                                 cx.notify();
                                             }
                                         }))
@@ -466,6 +576,87 @@ impl MediaShackApp {
                         .text_color(Palette::muted())
                         .truncate()
                         .child(prog.current_file.clone()),
+                )
+            })
+            .when(!prog.live_feed.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .pt(px(5.0))
+                        .mt(px(2.0))
+                        .border_t_1()
+                        .border_color(Palette::border())
+                        .children(prog.live_feed.iter().take(5).map(|entry| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .text_size(px(10.5))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_color(Palette::muted())
+                                                .truncate()
+                                                .child(entry.filename.clone()),
+                                        )
+                                        .when(entry.from_cache, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(Palette::ok_soft())
+                                                    .text_size(px(9.5))
+                                                    .text_color(Palette::ok())
+                                                    .flex_shrink_0()
+                                                    .child("Cached"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap(px(4.0))
+                                        .flex_shrink_0()
+                                        .when(entry.tags.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(Palette::muted())
+                                                    .child("No tags"),
+                                            )
+                                        })
+                                        .children(entry.tags.iter().take(5).map(|t| {
+                                            let (_, bg, fg) = tag_origin_badge(&t.kind);
+                                            let short = tag_origin_short(&t.kind);
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(999.0))
+                                                .bg(bg)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(fg)
+                                                .child(format!("{short} · {}", t.name))
+                                        })),
+                                )
+                        })),
                 )
             })
     }
@@ -1140,6 +1331,12 @@ impl MediaShackApp {
                             "org-largest-list",
                             item_count,
                             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let ordered_ids_arc: Arc<Vec<String>> = Arc::new(
+                                    sorted_arc
+                                        .iter()
+                                        .filter_map(|&ix| rows.get(ix).map(|j| j.id.clone()))
+                                        .collect(),
+                                );
                                 let mut out = Vec::with_capacity(range.len());
                                 for pos in range {
                                     let Some(&row_ix) = sorted_arc.get(pos) else {
@@ -1156,6 +1353,8 @@ impl MediaShackApp {
                                         as f32;
                                     let jid_chk = job.id.clone();
                                     let jid_sel = job.id.clone();
+                                    let ord_row = Arc::clone(&ordered_ids_arc);
+                                    let ord_chk = Arc::clone(&ordered_ids_arc);
                                     let tags = job_tags_arc
                                         .get(&job.id)
                                         .cloned()
@@ -1187,7 +1386,10 @@ impl MediaShackApp {
                                             .when(!is_selected, |el| {
                                                 el.hover(|s| s.bg(Palette::hover_bg()))
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, ev, _, cx| {
+                                                if ev.modifiers().shift {
+                                                    this.toggle_job_selection_with_shift(&jid_sel, true, &ord_row);
+                                                }
                                                 this.selected_job_id = Some(jid_sel.clone());
                                                 this.selected_job_index = Some(row_ix);
                                                 this.sidebar_tab = SidebarTab::JobDetails;
@@ -1231,15 +1433,9 @@ impl MediaShackApp {
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation();
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                    .on_click(cx.listener(move |this, ev, _, cx| {
                                                         cx.stop_propagation();
-                                                        if this.selected_ids.contains(&jid_chk) {
-                                                            this.selected_ids.remove(&jid_chk);
-                                                        } else {
-                                                            this.selected_ids
-                                                                .insert(jid_chk.clone());
-                                                        }
-                                                        this.persist_selected_ids();
+                                                        this.toggle_job_selection_with_shift(&jid_chk, ev.modifiers().shift, &ord_chk);
                                                         cx.notify();
                                                     }))
                                                     .when(is_checked, |c| {
@@ -1637,7 +1833,17 @@ impl MediaShackApp {
                                 ),
                         )
                     })
-                    .children(groups.iter().enumerate().map(|(gi, grp)| {
+                    .children({
+                        let dupe_ordered_ids: Arc<Vec<String>> = Arc::new(
+                            groups
+                                .iter()
+                                .flat_map(|g| g.items.iter())
+                                .filter(|it| !it.trashed && !protected_set.contains(it.path.as_str()))
+                                .map(|it| it.job_id.clone())
+                                .collect(),
+                        );
+                        groups.iter().enumerate().map(move |(gi, grp)| {
+                            let dupe_ord_grp = Arc::clone(&dupe_ordered_ids);
                         div()
                             .id(SharedString::from(format!("org-dg-{gi}")))
                             .flex()
@@ -1681,12 +1887,15 @@ impl MediaShackApp {
                                             .child(format!("{} copies", grp.items.len())),
                                     ),
                             )
-                            .children(grp.items.iter().enumerate().map(|(mi, item)| {
+                            .children(grp.items.iter().enumerate().map(move |(mi, item)| {
                                 let is_prot = protected_set.contains(item.path.as_str());
                                 let is_keep = mi == 0 || item.role == "keep" || is_prot;
                                 let is_checked = self.selected_ids.contains(&item.job_id);
+                                let can_select = !item.trashed && !is_prot;
                                 let jid_chk = item.job_id.clone();
                                 let jid_sel = item.job_id.clone();
+                                let ord_row = Arc::clone(&dupe_ord_grp);
+                                let ord_chk = Arc::clone(&dupe_ord_grp);
                                 div()
                                     .id(SharedString::from(format!("org-dg-{gi}-m-{mi}")))
                                     .flex()
@@ -1704,7 +1913,10 @@ impl MediaShackApp {
                                     } else {
                                         Palette::border()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, ev, _, cx| {
+                                        if can_select && ev.modifiers().shift {
+                                            this.toggle_job_selection_with_shift(&jid_sel, true, &ord_row);
+                                        }
                                         this.selected_job_id = Some(jid_sel.clone());
                                         this.sidebar_tab = SidebarTab::JobDetails;
                                         this.sidebar_open = true;
@@ -1747,19 +1959,9 @@ impl MediaShackApp {
                                                             |_, _, cx| cx.stop_propagation(),
                                                         )
                                                         .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
+                                                            move |this, ev, _, cx| {
                                                                 cx.stop_propagation();
-                                                                if this
-                                                                    .selected_ids
-                                                                    .contains(&jid_chk)
-                                                                {
-                                                                    this.selected_ids
-                                                                        .remove(&jid_chk);
-                                                                } else {
-                                                                    this.selected_ids
-                                                                        .insert(jid_chk.clone());
-                                                                }
-                                                                this.persist_selected_ids();
+                                                                this.toggle_job_selection_with_shift(&jid_chk, ev.modifiers().shift, &ord_chk);
                                                                 cx.notify();
                                                             },
                                                         ))
@@ -1896,6 +2098,7 @@ impl MediaShackApp {
                                             Ok(res) => {
                                                 this.organize_ui.trash_preview = None;
                                                 this.selected_ids.clear();
+                                                this.last_checked_anchor = None;
                                                 this.persist_selected_ids();
                                                 this.set_status(format!(
                                                     "Moved {} file(s) to OS Trash ({} failed).",
@@ -1938,6 +2141,7 @@ impl MediaShackApp {
         let org = &self.organize_ui;
         let hits = ov.map(|o| o.ocr_detections.as_slice()).unwrap_or(&[]);
         let job_tags = ov.map(|o| &o.job_tags);
+        let job_tag_sources = ov.map(|o| &o.job_tag_sources);
         let qid_ocr = qid.to_string();
         let qid_sug = qid.to_string();
         let qid_batch = qid.to_string();
@@ -2248,6 +2452,17 @@ impl MediaShackApp {
                                                         .text_color(Palette::text())
                                                         .child(cand.tag_name.clone()),
                                                 )
+                                                .child({
+                                                    let (lbl, bg, fg) = tag_origin_badge(&cand.source);
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(bg)
+                                                        .text_size(px(10.0))
+                                                        .text_color(fg)
+                                                        .child(lbl)
+                                                })
                                                 .child(
                                                     div()
                                                         .px(px(5.0))
@@ -2377,6 +2592,16 @@ impl MediaShackApp {
                                                     div()
                                                         .px(px(5.0))
                                                         .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(Palette::ok_soft())
+                                                        .text_size(px(10.0))
+                                                        .text_color(Palette::ok())
+                                                        .child("Learned"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
                                                         .rounded_full()
                                                         .bg(Palette::ok_soft())
                                                         .text_color(Palette::ok())
@@ -2413,9 +2638,10 @@ impl MediaShackApp {
                                                         .map(|r| r.id.clone())
                                                 });
                                                 if let Some(jid) = job_id {
-                                                    let _ = this.backend.tab_tag_resources(
+                                                    let _ = this.backend.tab_tag_resources_with_source(
                                                         std::slice::from_ref(&jid),
                                                         std::slice::from_ref(&tag_acc),
+                                                        "ai_suggested",
                                                     );
                                                     this.organize_ui.tag_suggestions.retain(|x| {
                                                         !(x.path == fpath && x.tag_name == tag_acc)
@@ -2524,15 +2750,23 @@ impl MediaShackApp {
                                                     .text_color(Palette::ok())
                                                     .child(format!("{:.0}%", h.confidence * 100.0)),
                                             )
-                                            .child(
+                                            .child({
+                                                let (badge_lbl, badge_bg, badge_fg) = if h.classification == "watermark" {
+                                                    ("OCR Watermark", Palette::warn_soft(), Palette::warn())
+                                                } else if h.classification == "subtitle" {
+                                                    ("OCR Subtitle", Palette::surface_elevated(), Palette::muted())
+                                                } else {
+                                                    ("OCR Text", Palette::surface_elevated(), Palette::muted())
+                                                };
                                                 div()
                                                     .px(px(5.0))
                                                     .py(px(1.0))
                                                     .rounded(px(4.0))
-                                                    .bg(Palette::surface_elevated())
-                                                    .text_color(Palette::muted())
-                                                    .child(h.classification.clone()),
-                                            ),
+                                                    .bg(badge_bg)
+                                                    .text_size(px(10.0))
+                                                    .text_color(badge_fg)
+                                                    .child(badge_lbl)
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -2555,9 +2789,10 @@ impl MediaShackApp {
                                                 .map(|r| r.id.clone())
                                         });
                                         if let Some(jid) = job_id {
-                                            match this.backend.tab_tag_resources(
+                                            match this.backend.tab_tag_resources_with_source(
                                                 std::slice::from_ref(&jid),
                                                 std::slice::from_ref(&suggested),
+                                                "ocr_watermark",
                                             ) {
                                                 Ok(_) => {
                                                     this.set_status(format!(
@@ -2695,6 +2930,17 @@ impl MediaShackApp {
                                         let jid_u = j.id.clone();
                                         let q_u = q_untag.clone();
                                         let t_u = t.clone();
+                                        let src = job_tag_sources
+                                            .and_then(|m| m.get(&j.id))
+                                            .and_then(|tm| tm.get(&t))
+                                            .map(String::as_str)
+                                            .unwrap_or("manual");
+                                        let (_, pill_bg, pill_fg) = tag_origin_badge(src);
+                                        let pill_label = if src == "manual" {
+                                            t.clone()
+                                        } else {
+                                            format!("{} · {t}", tag_origin_short(src))
+                                        };
                                         div()
                                             .id(SharedString::from(format!("org-wm-ut-{i}-{ti}")))
                                             .flex()
@@ -2704,9 +2950,9 @@ impl MediaShackApp {
                                             .py(px(1.5))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .bg(Palette::accent_soft())
+                                            .bg(pill_bg)
                                             .text_size(px(10.5))
-                                            .text_color(Palette::accent_text())
+                                            .text_color(pill_fg)
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
@@ -2716,11 +2962,11 @@ impl MediaShackApp {
                                                 this.refresh_organize_overview(&q_u);
                                                 cx.notify();
                                             }))
-                                            .child(t)
+                                            .child(pill_label)
                                             .child(lucide_icon(
                                                 IconName::X,
                                                 9.5,
-                                                Palette::accent_text(),
+                                                pill_fg,
                                             ))
                                     })),
                             )
@@ -5072,11 +5318,11 @@ impl MediaShackApp {
                                                         .justify_between()
                                                         .gap(px(6.0))
                                                         .text_xs()
-                                                        .child(
-                                                            div()
-                                                                .text_color(Palette::muted())
-                                                                .child("Windows"),
-                                                        )
+                                                        .child(org_label_with_hint(
+                                                            "org-sb-win-hint",
+                                                            "Windows",
+                                                            "Number of evenly spaced 3D-DCT temporal windows sampled across each video. More windows (7–10) improve accuracy for long videos and partial sub-clips; fewer (3–5) scan faster.",
+                                                        ))
                                                         .child(
                                                             div()
                                                                 .flex()
@@ -5106,11 +5352,11 @@ impl MediaShackApp {
                                                         .justify_between()
                                                         .gap(px(6.0))
                                                         .text_xs()
-                                                        .child(
-                                                            div()
-                                                                .text_color(Palette::muted())
-                                                                .child("Intro Skip"),
-                                                        )
+                                                        .child(org_label_with_hint(
+                                                            "org-sb-skip-hint",
+                                                            "Intro Skip",
+                                                            "Seconds skipped from the start of each video before sampling windows. Helps ignore differing studio logos, channel intros, or title cards when matching duplicates (automatically reduced for short clips).",
+                                                        ))
                                                         .child(
                                                             div()
                                                                 .flex()
@@ -6054,6 +6300,58 @@ impl MediaShackApp {
         }
         cards
     }
+}
+
+struct HoverTooltip {
+    text: SharedString,
+}
+
+impl Render for HoverTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(260.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(7.0))
+            .bg(Palette::surface_elevated())
+            .border_1()
+            .border_color(Palette::border_strong())
+            .shadow_md()
+            .text_xs()
+            .text_color(Palette::text())
+            .child(self.text.clone())
+    }
+}
+
+fn org_label_with_hint(
+    id: &'static str,
+    label: &'static str,
+    hint: &'static str,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_default()
+        .tooltip(move |_window, cx| cx.new(|_| HoverTooltip { text: hint.into() }).into())
+        .child(div().text_color(Palette::muted()).child(label))
+        .child(
+            div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(Palette::surface_elevated())
+                .border_1()
+                .border_color(Palette::border())
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Palette::muted())
+                .child("?"),
+        )
 }
 
 /// Unified ChatGPT-style minimal pill choice button: borderless muted text when

@@ -204,7 +204,16 @@ pub fn run() {
                 let _ = main_window.show();
                 let _ = main_window.set_focus();
                 #[cfg(target_os = "macos")]
-                activate_macos_app();
+                activate_macos_window(&main_window);
+                eprintln!(
+                    "[media-shack] setup window: pos={:?} size={:?} visible={:?} minimized={:?}",
+                    main_window.outer_position(),
+                    main_window.outer_size(),
+                    main_window.is_visible(),
+                    main_window.is_minimized()
+                );
+            } else {
+                eprintln!("[media-shack] setup warning: main webview window not found");
             }
 
             Ok(())
@@ -441,8 +450,14 @@ pub fn run() {
                         let _ = win.unminimize();
                         let _ = win.show();
                         let _ = win.set_focus();
-                        activate_macos_app();
-                        eprintln!("[media-shack] window ready");
+                        activate_macos_window(&win);
+                        eprintln!(
+                            "[media-shack] window ready: pos={:?} size={:?} visible={:?} minimized={:?}",
+                            win.outer_position(),
+                            win.outer_size(),
+                            win.is_visible(),
+                            win.is_minimized()
+                        );
                     }
                 }
                 tauri::RunEvent::Reopen { .. } => {
@@ -451,7 +466,7 @@ pub fn run() {
                         let _ = win.unminimize();
                         let _ = win.show();
                         let _ = win.set_focus();
-                        activate_macos_app();
+                        activate_macos_window(&win);
                     }
                 }
                 _ => {}
@@ -548,13 +563,22 @@ fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<t
 }
 
 #[cfg(target_os = "macos")]
-fn activate_macos_app() {
+fn activate_macos_window(window: &tauri::WebviewWindow) {
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         if !app.is_null() {
+            let _: Bool = msg_send![app, setActivationPolicy: 0isize];
             let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
+        }
+        if let Ok(ns_win_ptr) = window.ns_window() {
+            let ns_win = ns_win_ptr as *mut AnyObject;
+            if !ns_win.is_null() {
+                let _: () = msg_send![ns_win, orderFrontRegardless];
+                let nil: *mut AnyObject = std::ptr::null_mut();
+                let _: () = msg_send![ns_win, makeKeyAndOrderFront: nil];
+            }
         }
     }
 }

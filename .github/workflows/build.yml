@@ -47,6 +47,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Verify tag matches all package manifests
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED="${GITHUB_REF_NAME#v}"
+          python3 - "$EXPECTED" <<'PY'
+          import json, re, sys
+          expected = sys.argv[1]
+          tauri_ver = json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"]
+          errors = []
+          if tauri_ver != expected:
+              errors.append(f"src-tauri/tauri.conf.json has '{tauri_ver}' (expected '{expected}')")
+          for rel in ["src-tauri/Cargo.toml", "crates/media-shack-core/Cargo.toml", "crates/media-shack-gpui/Cargo.toml"]:
+              src = open(rel, encoding="utf-8").read()
+              m = re.search(r'\[package\][\s\S]*?^version\s*=\s*"([^"]+)"', src, re.M)
+              ver = m.group(1) if m else ""
+              if ver != expected:
+                  errors.append(f"{rel} has '{ver}' (expected '{expected}')")
+          if errors:
+              print("ERROR: Release tag mismatch:", *errors, sep="\n  - ", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified all 4 manifests match tag v{expected}.")
+          PY
+
       - name: Exclude build paths from Windows Defender
         if: runner.os == 'Windows'
         shell: pwsh

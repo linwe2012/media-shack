@@ -929,6 +929,22 @@ export function startApp() {
   const tagSuggestingQueues = new Set<string>();
   const tabTagSuggestionsByQueue = new Map<string, TagSuggestionRecord[]>();
   const tabDedupeProgressByQueue = new Map<string, DedupeProgress>(); // queue_id -> { phase, done, total, pct, current_file }
+  interface TabTagExtractProgress {
+    queue_id: string;
+    done: number;
+    completed: number;
+    total: number;
+    percent: number;
+    speed_per_sec?: number | null;
+    eta_secs?: number | null;
+    current_file?: string;
+    recent_file?: string;
+    recent_tags?: string[];
+    active: boolean;
+    feed: Array<{ file: string; tags: string[] }>;
+  }
+  const tabTagExtractProgressByQueue = new Map<string, TabTagExtractProgress>();
+  let lastLiveTagOverviewRefreshMs = 0;
   const tabDedupeCompletedQueues = new Set<string>();
   const tabOcrCompletedQueues = new Set<string>();
   const tabFacesCompletedQueues = new Set<string>();
@@ -6911,8 +6927,9 @@ export function startApp() {
           : { text: "Not started", cls: "is-idle" };
 
     const ocrCount = (ov.ocr_detections || []).length;
+    const ocrProg = tabTagExtractProgressByQueue.get(q.id);
     const ocrStatus = qOcrScanning
-      ? { text: "Running…", cls: "is-running" }
+      ? { text: ocrProg?.total ? `Running ${Math.round(ocrProg.percent || 0)}%` : "Running…", cls: "is-running" }
       : ocrCount > 0
         ? { text: `${ocrCount} found`, cls: "is-done" }
         : tabOcrCompletedQueues.has(q.id)
@@ -7511,6 +7528,7 @@ export function startApp() {
             <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${qOcrScanning || totalTabCount === 0 ? "disabled" : ""}>${qOcrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
           </div>
         </div>
+        ${qOcrScanning ? renderTabTagExtractProgressBannerHtml(tabTagExtractProgressByQueue.get(q.id) || null) : ""}
         ${tagSuggestions.length > 0 ? `
           <div class="setup-card">
             <span class="setup-kicker">Suggested Tags · Learned from Your Tags (${tagSuggestions.length})</span>
@@ -9011,7 +9029,19 @@ export function startApp() {
       });
     }
     if (ocrScanningQueues.size > 0) {
-      tasks.push({ id: "ocr-scan", label: "Extracting watermarks…", percent: null, tone: "neutral" });
+      const firstQid = Array.from(ocrScanningQueues)[0];
+      const tp = tabTagExtractProgressByQueue.get(firstQid);
+      const pct = tp?.total ? Math.max(0, Math.min(100, Math.round(tp.percent || 0))) : null;
+      const spd = tp?.speed_per_sec ? formatExtractSpeed(tp.speed_per_sec) : "";
+      const eta = tp?.eta_secs != null ? formatExtractEta(tp.eta_secs) : "";
+      const extra = [spd, eta].filter(Boolean).join(" · ");
+      tasks.push({
+        id: "ocr-scan",
+        label: extra ? `Extracting tags (${extra})…` : "Extracting tags…",
+        detail: tp?.current_file,
+        percent: pct,
+        tone: "accent",
+      });
     }
     if (faceScanningQueues.size > 0) {
       tasks.push({ id: "face-scan", label: "Detecting people…", percent: null, tone: "neutral" });
@@ -11030,7 +11060,109 @@ export function startApp() {
     }
   }
 
+  function formatExtractSpeed(rate: number): string {
+    if (!(rate > 0)) return "";
+    return rate >= 1 ? `${rate.toFixed(1)} files/s` : `${(rate * 60).toFixed(1)} files/min`;
+  }
+
+  function formatExtractEta(secs: number): string {
+    const s = Math.max(0, Math.round(secs));
+    if (s >= 3600) return `ETA ${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+    if (s >= 60) return `ETA ${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+    return `ETA ${s}s`;
+  }
+
+  function renderTabTagExtractProgressBannerHtml(p: TabTagExtractProgress | null): string {
+    const pct = p?.total ? Math.max(2, Math.min(100, p.percent || 0)) : 5;
+    const countStr = p?.total ? `${p.done.toLocaleString()}/${p.total.toLocaleString()}` : "";
+    const spd = p?.speed_per_sec ? formatExtractSpeed(p.speed_per_sec) : "";
+    const eta = p?.eta_secs != null ? formatExtractEta(p.eta_secs) : "";
+    const metaParts = [countStr, spd, eta].filter(Boolean).join(" · ");
+    const feed = p?.feed || [];
+    return `
+      <div id="org-tag-extract-banner" class="setup-card" style="border-color:var(--accent-border, var(--accent));">
+        <div class="setup-row-between" style="gap:8px;">
+          <strong style="font-size:12px;">Extracting AI Tags &amp; Watermarks</strong>
+          <span class="mono" style="font-size:11px;color:var(--muted);">
+            <span data-te-meta>${escapeHtml(metaParts)}</span>
+            <strong data-te-pct style="color:var(--accent);margin-left:6px;">${Math.round(pct)}%</strong>
+          </span>
+        </div>
+        <div class="update-progress-track" style="margin-top:6px;"><div data-te-fill class="update-progress-fill" style="width:${pct.toFixed(1)}%;"></div></div>
+        <div data-te-file class="muted truncate" style="font-size:11px;margin-top:5px;">${escapeHtml(p?.current_file || "Preparing files…")}</div>
+        <div data-te-feed style="margin-top:6px;display:flex;flex-direction:column;gap:4px;${feed.length ? "border-top:1px solid var(--border);padding-top:6px;" : "display:none;"}">
+          ${feed.slice(0, 5).map((item) => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;">
+              <span class="muted truncate" style="min-width:0;flex:1;">${escapeHtml(item.file)}</span>
+              <span style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;">
+                ${item.tags.length ? item.tags.slice(0, 5).map((t) => `<span class="tag-chip" style="font-size:10px;padding:1px 6px;">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:10px;">No tags</span>`}
+              </span>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+  }
+
   event.listen("snapshot_changed", () => scheduleRefreshSnapshot(180));
+  event.listen<TabTagExtractProgress>("tab-tag-extract-progress", (e) => {
+    const p = e.payload;
+    if (!p?.queue_id) return;
+    if (!p.active) {
+      tabTagExtractProgressByQueue.delete(p.queue_id);
+      syncFooterTasks();
+      return;
+    }
+    const prev = tabTagExtractProgressByQueue.get(p.queue_id);
+    const feed = prev ? [...prev.feed] : [];
+    let addedTags = false;
+    if (p.recent_file) {
+      const tags = Array.isArray(p.recent_tags) ? p.recent_tags : [];
+      feed.unshift({ file: p.recent_file, tags });
+      if (feed.length > 6) feed.length = 6;
+      addedTags = tags.length > 0;
+    }
+    const next: TabTagExtractProgress = { ...p, feed };
+    tabTagExtractProgressByQueue.set(p.queue_id, next);
+    syncFooterTasks();
+    const aq = activeQueue();
+    if (aq && aq.id === p.queue_id && activeMode(aq) === "organize" && organizeSideTab === "watermarks") {
+      const banner = document.getElementById("org-tag-extract-banner");
+      if (banner) {
+        const pct = next.total ? Math.max(2, Math.min(100, next.percent || 0)) : 5;
+        const countStr = next.total ? `${next.done.toLocaleString()}/${next.total.toLocaleString()}` : "";
+        const spd = next.speed_per_sec ? formatExtractSpeed(next.speed_per_sec) : "";
+        const eta = next.eta_secs != null ? formatExtractEta(next.eta_secs) : "";
+        const metaEl = banner.querySelector("[data-te-meta]");
+        if (metaEl) metaEl.textContent = [countStr, spd, eta].filter(Boolean).join(" · ");
+        const pctEl = banner.querySelector("[data-te-pct]");
+        if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
+        const fillEl = banner.querySelector("[data-te-fill]") as HTMLElement | null;
+        if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+        const fileEl = banner.querySelector("[data-te-file]");
+        if (fileEl) fileEl.textContent = next.current_file || "";
+        const feedEl = banner.querySelector("[data-te-feed]") as HTMLElement | null;
+        if (feedEl && feed.length > 0) {
+          feedEl.style.display = "flex";
+          feedEl.style.borderTop = "1px solid var(--border)";
+          feedEl.style.paddingTop = "6px";
+          feedEl.innerHTML = feed.slice(0, 5).map((item) => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;">
+              <span class="muted truncate" style="min-width:0;flex:1;">${escapeHtml(item.file)}</span>
+              <span style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;">
+                ${item.tags.length ? item.tags.slice(0, 5).map((t) => `<span class="tag-chip" style="font-size:10px;padding:1px 6px;">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:10px;">No tags</span>`}
+              </span>
+            </div>
+          `).join("");
+        }
+      }
+      const nowMs = Date.now();
+      if (addedTags && nowMs - lastLiveTagOverviewRefreshMs >= 1500) {
+        lastLiveTagOverviewRefreshMs = nowMs;
+        void loadOrganizeOverview(p.queue_id, true);
+      }
+    }
+  });
   event.listen<SettingsModelDownloadProgress>("model-download-progress", (e) => {
     const p = e.payload;
     if (!p?.kind) return;

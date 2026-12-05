@@ -83,6 +83,19 @@ pub enum OrganizeOpKind {
 }
 
 #[derive(Debug, Clone)]
+pub struct LiveExtractedTag {
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveFeedEntry {
+    pub filename: String,
+    pub tags: Vec<LiveExtractedTag>,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct OrganizeOpProgress {
     pub kind: OrganizeOpKind,
     pub label: String,
@@ -92,6 +105,12 @@ pub struct OrganizeOpProgress {
     pub pct: Option<f64>,
     pub current_file: String,
     pub paused: bool,
+    pub started_at: std::time::Instant,
+    pub completed_items: usize,
+    pub active_elapsed_secs: f64,
+    pub live_feed: Vec<LiveFeedEntry>,
+    pub items_completed_rev: u64,
+    pub cached_count: usize,
 }
 
 impl OrganizeOpProgress {
@@ -105,6 +124,12 @@ impl OrganizeOpProgress {
             pct: Some(2.0),
             current_file: String::new(),
             paused: false,
+            started_at: std::time::Instant::now(),
+            completed_items: 0,
+            active_elapsed_secs: 0.0,
+            live_feed: Vec::new(),
+            items_completed_rev: 0,
+            cached_count: 0,
         }
     }
 }
@@ -1527,17 +1552,21 @@ impl Backend {
         let total = jobs.len();
         let mut ocr_hits = 0usize;
         let mut visual_hits = 0usize;
+        let mut completed_count = 0usize;
+        let mut cached_count = 0usize;
+        let mut active_elapsed = 0.0f64;
         for (idx, j) in jobs.into_iter().enumerate() {
             if media_shack_core::duplicates::wait_while_paused(&cancel, pause_flag.as_deref()) {
                 break;
             }
+            let file_t0 = std::time::Instant::now();
             let fname = Path::new(&j.source_path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&j.source_path)
                 .to_string();
             let pct = if total > 0 {
-                ((idx + 1) as f64 / total as f64) * 98.0
+                (idx as f64 / total as f64) * 98.0
             } else {
                 98.0
             };
@@ -1547,24 +1576,91 @@ impl Backend {
                 idx + 1,
                 total,
                 Some(pct),
-                fname,
+                fname.clone(),
             );
+            let mut video_tags: Vec<LiveExtractedTag> = Vec::new();
+            let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut from_cache = false;
             let p = Path::new(&j.source_path);
-            if !p.is_file() {
-                continue;
-            }
-            if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
-                if let Ok(recs) = run_ocr_and_watermark_analysis(&self.scheduler.db, &ff, &fk) {
-                    ocr_hits += recs.len();
-                }
-                if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let Ok(vh) = media_shack_core::intelligence::extract_visual_tags_for_file(
+            if p.is_file() {
+                if let Ok((fk, aid)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
+                    from_cache = media_shack_core::intelligence::is_file_ai_extraction_cached(
                         &self.scheduler.db,
-                        &ff,
                         &fk,
                         5,
-                    ) {
-                        visual_hits += vh;
+                    );
+                    if from_cache {
+                        cached_count += 1;
+                    }
+                    if let Ok(recs) = run_ocr_and_watermark_analysis(&self.scheduler.db, &ff, &fk) {
+                        ocr_hits += recs.len();
+                        for r in &recs {
+                            let t = if !r.normalized_text.trim().is_empty() {
+                                r.normalized_text.trim().to_string()
+                            } else {
+                                r.raw_text.trim().to_string()
+                            };
+                            let kind = if r.classification == "watermark" {
+                                "ocr_watermark".to_string()
+                            } else {
+                                "ocr_text".to_string()
+                            };
+                            if !t.is_empty() && seen_lower.insert(t.to_ascii_lowercase()) {
+                                video_tags.push(LiveExtractedTag { name: t, kind });
+                            }
+                        }
+                    }
+                    if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Ok(vh) = media_shack_core::intelligence::extract_visual_tags_for_file(
+                            &self.scheduler.db,
+                            &ff,
+                            &fk,
+                            5,
+                        ) {
+                            visual_hits += vh;
+                        }
+                        for (t, src) in media_shack_core::intelligence::list_extracted_tags_with_sources_for_asset(
+                            &self.scheduler.db,
+                            &aid,
+                            8,
+                        ) {
+                            if seen_lower.insert(t.to_ascii_lowercase()) {
+                                video_tags.push(LiveExtractedTag {
+                                    name: t,
+                                    kind: src,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            completed_count += 1;
+            active_elapsed += file_t0.elapsed().as_secs_f64();
+            let done_pct = if total > 0 {
+                (completed_count as f64 / total as f64) * 98.0
+            } else {
+                98.0
+            };
+            if let Some(ref prog) = progress {
+                if let Ok(mut g) = prog.lock() {
+                    g.done = completed_count;
+                    g.total = total;
+                    g.pct = Some(done_pct.clamp(0.0, 100.0));
+                    g.completed_items = completed_count;
+                    g.active_elapsed_secs = active_elapsed;
+                    g.cached_count = cached_count;
+                    let has_tags = !video_tags.is_empty();
+                    g.live_feed.insert(
+                        0,
+                        LiveFeedEntry {
+                            filename: fname,
+                            tags: video_tags,
+                            from_cache,
+                        },
+                    );
+                    g.live_feed.truncate(6);
+                    if has_tags {
+                        g.items_completed_rev = g.items_completed_rev.wrapping_add(1);
                     }
                 }
             }
@@ -1658,6 +1754,15 @@ impl Backend {
     }
 
     pub fn tab_tag_resources(&self, job_ids: &[String], tag_names: &[String]) -> Result<usize, String> {
+        self.tab_tag_resources_with_source(job_ids, tag_names, "manual")
+    }
+
+    pub fn tab_tag_resources_with_source(
+        &self,
+        job_ids: &[String],
+        tag_names: &[String],
+        source: &str,
+    ) -> Result<usize, String> {
         let (_, fp_opt) = self.tool_paths();
         let mut asset_ids = Vec::new();
         for jid in job_ids {
@@ -1680,7 +1785,7 @@ impl Backend {
         if asset_ids.is_empty() || clean_tags.is_empty() {
             return Ok(0);
         }
-        let n = assign_tags_bulk(&self.scheduler.db, &asset_ids, &clean_tags, "manual", 1.0)?;
+        let n = assign_tags_bulk(&self.scheduler.db, &asset_ids, &clean_tags, source, 1.0)?;
         self.scheduler.emit_snapshot_changed();
         Ok(n)
     }

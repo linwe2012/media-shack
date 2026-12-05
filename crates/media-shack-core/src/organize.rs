@@ -2187,6 +2187,7 @@ pub fn tab_get_organize_overview_in_db(
 ) -> Result<TabOrganizeOverview, String> {
     let hash_cache = db.get_hash_cache_stats().unwrap_or_default();
     let mut job_tags: HashMap<String, Vec<String>> = HashMap::new();
+    let mut job_tag_sources: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut avail_set: HashSet<String> = HashSet::new();
     let mut fkey_to_job: HashMap<String, String> = HashMap::new();
     let mut path_to_job: HashMap<String, String> = HashMap::new();
@@ -2246,13 +2247,19 @@ pub fn tab_get_organize_overview_in_db(
             if !asset_to_jobs.is_empty() {
                 let mut tstmt = conn
                     .prepare(
-                        "SELECT mt.asset_id, t.name FROM media_tags mt
+                        "SELECT mt.asset_id, t.name, mt.source FROM media_tags mt
                          JOIN tags t ON t.id = mt.tag_id
                          WHERE mt.status = 'active'",
                     )
                     .map_err(|e| e.to_string())?;
-                for (aid, tname) in tstmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                for (aid, tname, source) in tstmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
                     .map_err(|e| e.to_string())?
                     .flatten()
                 {
@@ -2263,6 +2270,10 @@ pub fn tab_get_organize_overview_in_db(
                             if !list.contains(&tname) {
                                 list.push(tname.clone());
                             }
+                            job_tag_sources
+                                .entry(jid.clone())
+                                .or_default()
+                                .insert(tname.clone(), source.clone());
                         }
                     }
                 }
@@ -2354,6 +2365,7 @@ pub fn tab_get_organize_overview_in_db(
     available_tags.sort();
     Ok(TabOrganizeOverview {
         job_tags,
+        job_tag_sources,
         available_tags,
         ocr_detections,
         face_groups,
@@ -2363,7 +2375,7 @@ pub fn tab_get_organize_overview_in_db(
 }
 
 /// Promotes an AI-extracted candidate tag to an active user-confirmed tag (which also
-/// feeds into Suggest Tags learning).
+/// feeds into Suggest Tags learning while preserving its visual AI origin).
 pub fn accept_candidate_tag(db: &Database, asset_id: &str, tag_name: &str) -> Result<(), String> {
     let (norm, _, _) = parse_tag_parts(tag_name);
     if norm.is_empty() {
@@ -2372,7 +2384,11 @@ pub fn accept_candidate_tag(db: &Database, asset_id: &str, tag_name: &str) -> Re
     let now = Utc::now().timestamp();
     let conn = db.lock_conn()?;
     conn.execute(
-        "UPDATE media_tags SET status = 'active', source = 'manual', confidence = 1.0, updated_at = ?1
+        "UPDATE media_tags
+         SET status = 'active',
+             source = CASE WHEN source = 'ai_vision' THEN 'ai_vision_accepted' ELSE 'manual' END,
+             confidence = 1.0,
+             updated_at = ?1
          WHERE asset_id = ?2 AND tag_id IN (SELECT id FROM tags WHERE LOWER(name) = LOWER(?3))",
         params![now, asset_id, norm],
     )

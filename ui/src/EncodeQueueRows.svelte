@@ -7,7 +7,7 @@
   type Props = EncodeQueueSurfaceState & {
     onAction: (id: string, action: string) => void;
     onSelect: (id: string) => void;
-    onToggleSelection: (id: string, checked: boolean) => void;
+    onToggleSelection: (id: string, checked: boolean, shiftKey?: boolean) => void;
     onToggleAll: (checked: boolean) => void;
     onSort: (column: string) => void;
     onFilter: (column: string, button: HTMLButtonElement) => void;
@@ -223,15 +223,23 @@
     });
   }
 
+  let lastCheckboxShiftKey = false;
+
   function onTableClick(event: MouseEvent) {
     if (!(event.target instanceof Element)) return;
     const target = event.target;
+    const directChk = target.closest<HTMLInputElement>('input.job-chk');
+    if (directChk) {
+      lastCheckboxShiftKey = event.shiftKey;
+      return;
+    }
     const chkCell = target.closest<HTMLTableCellElement>('td.col-chk');
     if (chkCell && !target.closest('input')) {
       const chk = chkCell.querySelector<HTMLInputElement>('input.job-chk');
       const rowId = chkCell.closest<HTMLTableRowElement>('tr[data-job-id]')?.dataset.jobId;
       if (chk && !chk.disabled && rowId) {
-        props.onToggleSelection(rowId, !chk.checked);
+        if (event.shiftKey) window.getSelection()?.removeAllRanges();
+        props.onToggleSelection(rowId, !chk.checked, event.shiftKey);
       }
       return;
     }
@@ -243,6 +251,13 @@
       openMenuRowId = null;
       props.onAction(id, button.dataset.rowAction);
     } else if (!button && !target.closest('input') && !target.closest('.qp-row-menu-wrap') && row?.dataset.jobId) {
+      if (event.shiftKey) {
+        window.getSelection()?.removeAllRanges();
+        const chk = row.querySelector<HTMLInputElement>('input.job-chk');
+        if (chk && !chk.disabled) {
+          props.onToggleSelection(id, !chk.checked, true);
+        }
+      }
       props.onSelect(id);
     }
   }
@@ -251,7 +266,9 @@
     const input = event.target;
     if (!(input instanceof HTMLInputElement) || !input.classList.contains('job-chk')) return;
     const id = input.closest<HTMLTableRowElement>('tr[data-job-id]')?.dataset.jobId;
-    if (id) props.onToggleSelection(id, input.checked);
+    const shift = lastCheckboxShiftKey;
+    lastCheckboxShiftKey = false;
+    if (id) props.onToggleSelection(id, input.checked, shift);
   }
 
   function delegateRowEvents(table: HTMLTableElement) {
@@ -314,6 +331,10 @@
               onclick={(event) => {
                 const target = event.target as Element | null;
                 if (target?.closest('button, input, label')) return;
+                if (event.shiftKey && row.selectable) {
+                  window.getSelection()?.removeAllRanges();
+                  props.onToggleSelection(row.id, !state.checked, true);
+                }
                 props.onSelect(row.id);
               }}
               onkeydown={(event) => {
@@ -328,7 +349,7 @@
                   <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
                 {/if}
                 <label class="tc-card-chk" title={row.selectable ? `Select ${row.name}` : 'Already queued'}>
-                  <input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} onchange={(event) => props.onToggleSelection(row.id, event.currentTarget.checked)} />
+                  <input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} onclick={(event) => { lastCheckboxShiftKey = event.shiftKey; }} onchange={(event) => { const shift = lastCheckboxShiftKey; lastCheckboxShiftKey = false; props.onToggleSelection(row.id, event.currentTarget.checked, shift); }} />
                 </label>
                 <span class="badge tc-card-status"
                   class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
@@ -344,6 +365,9 @@
                 </div>
               </div>
               <div class="tc-gallery-body">
+                {#if metricBarMode !== 'off' && row.metricPercent > 0}
+                  <div class="tc-gallery-metric-bg" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`} aria-hidden="true"></div>
+                {/if}
                 <div class="tc-gallery-title truncate" title={row.sourcePath}>{row.name}</div>
                 <div class="tc-gallery-sub tabular-nums">
                   <strong>{row.size}</strong>
@@ -367,11 +391,6 @@
                   {/each}
                 </div>
               </div>
-              {#if metricBarMode !== 'off'}
-                <div class="tc-card-metric-wrap" title={row.metricLabel}>
-                  <div class="tc-card-metric-fill" class:is-bitrate={metricBarMode === 'bitrate'} class:is-duration={metricBarMode === 'duration'} style:width={`${row.metricPercent}%`}></div>
-                </div>
-              {/if}
             </article>
           {/if}
         {/if}

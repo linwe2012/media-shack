@@ -108,6 +108,26 @@ bump_version_files() {
   " "$target_dir" "$ver"
 }
 
+verify_commit_version() {
+  local repo_dir="$1"
+  local commit_ref="$2"
+  local expected="$3"
+  local tauri_ver
+  tauri_ver="$(git -C "$repo_dir" show "${commit_ref}:src-tauri/tauri.conf.json" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.version);")"
+  if [[ "$tauri_ver" != "$expected" ]]; then
+    echo "ERROR: Refusing to tag v${expected} on commit ${commit_ref}: src-tauri/tauri.conf.json has version '${tauri_ver}' (expected '${expected}')." >&2
+    exit 1
+  fi
+  for rel in src-tauri/Cargo.toml crates/media-shack-core/Cargo.toml crates/media-shack-gpui/Cargo.toml; do
+    local pkg_ver
+    pkg_ver="$(git -C "$repo_dir" show "${commit_ref}:${rel}" | node -e "const s = require('fs').readFileSync(0,'utf8'); const m = s.match(/\[package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"/m); console.log(m ? m[1] : '');")"
+    if [[ "$pkg_ver" != "$expected" ]]; then
+      echo "ERROR: Refusing to tag v${expected} on commit ${commit_ref}: ${rel} has version '${pkg_ver}' (expected '${expected}')." >&2
+      exit 1
+    fi
+  done
+}
+
 install_app_bundle() {
   local bundle_path="$1"
   if [[ -d "$INSTALL_PATH" ]]; then
@@ -277,10 +297,24 @@ if [[ "$LOCAL_ONLY" == true ]]; then
 fi
 
 if [[ -z "$NEW_VERSION" ]]; then
-  IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT_VERSION"
+  LATEST_TAG_VER="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 | sed 's/^v//' || true)"
+  BASE_VERSION="$(node -e '
+    const parse = (v) => (v || "0.0.0").split(".").map((n) => parseInt(n, 10) || 0);
+    const a = parse(process.argv[1]);
+    const b = parse(process.argv[2]);
+    for (let i = 0; i < 3; i++) {
+      if (a[i] !== b[i]) { console.log(a[i] > b[i] ? process.argv[1] : process.argv[2]); process.exit(0); }
+    }
+    console.log(process.argv[1]);
+  ' "$CURRENT_VERSION" "$LATEST_TAG_VER")"
+  IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VERSION"
   NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
 fi
 TAG="v${NEW_VERSION}"
+if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+  echo "ERROR: Tag ${TAG} already exists. Pass a newer version number explicitly." >&2
+  exit 1
+fi
 echo "Releasing Media Shack: ${CURRENT_VERSION} -> ${NEW_VERSION} (${TAG})"
 prune_cargo_artifacts "$NEW_VERSION"
 
@@ -324,14 +358,12 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
   install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"
 
   COMMIT_MSG="${TAG}: ${RELEASE_NOTES:-release ${NEW_VERSION}}"
-  NEW_COMMIT="$(
-    cd "$WT_DIR"
-    git add -A
-    if ! git diff --cached --quiet; then
-      git commit -m "$COMMIT_MSG" >/dev/null
-    fi
-    git rev-parse HEAD
-  )"
+  git -C "$WT_DIR" add -A
+  if ! git -C "$WT_DIR" diff --cached --quiet; then
+    git -C "$WT_DIR" commit -m "$COMMIT_MSG" >/dev/null
+  fi
+  NEW_COMMIT="$(git -C "$WT_DIR" rev-parse HEAD)"
+  verify_commit_version "$WT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
 
   if [[ -n "$RELEASE_NOTES" ]]; then
     git -C "$WT_DIR" tag -af "$TAG" -m "$RELEASE_NOTES"
@@ -370,6 +402,7 @@ if ! git diff --cached --quiet; then
     git commit -m "${TAG}: release ${NEW_VERSION}"
   fi
 fi
+verify_commit_version "$ROOT_DIR" "HEAD" "$NEW_VERSION"
 
 if [[ -n "$RELEASE_NOTES" ]]; then
   git tag -af "$TAG" -m "$RELEASE_NOTES"

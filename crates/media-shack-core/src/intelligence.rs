@@ -597,11 +597,152 @@ fn run_rust_ai_ocr_on_frames(
     Ok(out)
 }
 
+fn file_identity_for_cache(db: &Database, file_key: &str) -> Option<(u64, i64)> {
+    let conn = db.lock_conn().ok()?;
+    conn.query_row(
+        "SELECT size_bytes, mtime_ns FROM media_files WHERE file_key = ?1 LIMIT 1",
+        params![file_key],
+        |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn ocr_cache_signature(db: &Database) -> String {
+    let status = get_ocr_engine_status(db).ok();
+    let active = status
+        .as_ref()
+        .map(|s| s.active_engine.as_str())
+        .unwrap_or(OCR_MODE_HEURISTIC_ONLY);
+    let mut aliases: Vec<(String, String)> = get_creator_aliases(db)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    aliases.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ocr_v1:");
+    hasher.update(active.as_bytes());
+    for (k, v) in aliases {
+        hasher.update(b"|");
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+    }
+    format!("ocr_v1:{active}:{}", &hasher.finalize().to_hex()[..16])
+}
+
+pub fn visual_tags_cache_signature(db: &Database, max_tags: usize) -> String {
+    let mut vocab = active_visual_tag_vocabulary(db);
+    vocab.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"vis_v1:");
+    hasher.update(RUST_NEURAL_VISION_MODEL_VERSION.as_bytes());
+    hasher.update(format!(":{max_tags}:").as_bytes());
+    for term in vocab {
+        hasher.update(term.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("vis_v1:{}", &hasher.finalize().to_hex()[..16])
+}
+
+/// Returns true when both OCR and (if SigLIP 2 models are ready) visual tag extraction
+/// are already cached in SQLite for this file's current size/mtime and engine/vocab config.
+pub fn is_file_ai_extraction_cached(db: &Database, file_key: &str, max_tags: usize) -> bool {
+    let Some((size_bytes, mtime_ns)) = file_identity_for_cache(db, file_key) else {
+        return false;
+    };
+    let ocr_sig = ocr_cache_signature(db);
+    let ocr_ok = db
+        .is_ai_extraction_cached(file_key, "ocr", &ocr_sig, size_bytes, mtime_ns)
+        .ok()
+        .flatten()
+        .is_some();
+    if !ocr_ok {
+        return false;
+    }
+    let vision_ready = is_vision_model_ready(&vision_model_path(db))
+        && is_text_model_ready(&vision_text_model_path(db), &vision_tokenizer_path(db));
+    if !vision_ready {
+        return true;
+    }
+    let vis_sig = visual_tags_cache_signature(db, max_tags);
+    db.is_ai_extraction_cached(file_key, "visual_tags", &vis_sig, size_bytes, mtime_ns)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+pub fn list_ocr_detections_for_file(
+    db: &Database,
+    file_key: &str,
+) -> Result<Vec<OcrDetectionRecord>, String> {
+    let conn = db.lock_conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT o.id, o.file_key, COALESCE(fl.path, ''), o.raw_text, o.normalized_text,
+                    o.confidence, o.timestamp_secs, o.bbox_json, o.frequency, o.classification, o.review_status
+             FROM ocr_detections o
+             LEFT JOIN file_locations fl ON fl.file_key = o.file_key AND fl.is_current = 1
+             WHERE o.file_key = ?1
+             ORDER BY o.frequency DESC, o.confidence DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![file_key], |r| {
+            let raw: String = r.get(3)?;
+            let norm_stored: String = r.get(4)?;
+            let norm = strip_subtitle_markup(&norm_stored);
+            let cls: String = r.get(9)?;
+            let conf: f64 = r.get(5)?;
+            let suggested = if cls == "watermark"
+                && !raw.starts_with("[persistent_overlay")
+                && conf >= 0.65
+                && !norm.is_empty()
+            {
+                Some(format!("creator:{}", norm.trim_start_matches('@')))
+            } else {
+                None
+            };
+            Ok(OcrDetectionRecord {
+                id: r.get(0)?,
+                file_key: r.get(1)?,
+                path: r.get(2)?,
+                raw_text: raw,
+                normalized_text: norm,
+                confidence: conf,
+                timestamp_secs: r.get(6)?,
+                bbox_json: r.get(7)?,
+                frequency: r.get(8)?,
+                classification: cls,
+                review_status: r.get(10)?,
+                suggested_creator_tag: suggested,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
 pub fn run_ocr_and_watermark_analysis(
     db: &Database,
     ffmpeg_path: &Path,
     file_key: &str,
 ) -> Result<Vec<OcrDetectionRecord>, String> {
+    let cache_id = file_identity_for_cache(db, file_key);
+    let cache_sig = ocr_cache_signature(db);
+    if let Some((size_bytes, mtime_ns)) = cache_id {
+        if db
+            .is_ai_extraction_cached(file_key, "ocr", &cache_sig, size_bytes, mtime_ns)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return list_ocr_detections_for_file(db, file_key);
+        }
+    }
+
     let frames = extract_sampled_frames(
         db,
         ffmpeg_path,
@@ -790,6 +931,17 @@ pub fn run_ocr_and_watermark_analysis(
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    drop(conn);
+    if let Some((size_bytes, mtime_ns)) = cache_id {
+        let _ = db.upsert_ai_extraction_cache(
+            file_key,
+            "ocr",
+            &cache_sig,
+            size_bytes,
+            mtime_ns,
+            out.len(),
+        );
+    }
     Ok(out)
 }
 
@@ -988,7 +1140,7 @@ pub fn review_ocr_detections_batch(
         }
     }
     for (aid, tname, conf) in tag_ops {
-        let _ = assign_tags_bulk(db, &[aid], &[tname], "ai_suggested", conf);
+        let _ = assign_tags_bulk(db, &[aid], &[tname], "ocr_watermark", conf);
     }
     Ok(updated)
 }
@@ -1540,6 +1692,17 @@ pub fn extract_visual_tags_for_file(
     if !is_vision_model_ready(&vision_path) || !is_text_model_ready(&text_path, &tok_path) {
         return Ok(0);
     }
+    let cache_id = file_identity_for_cache(db, file_key);
+    let cache_sig = visual_tags_cache_signature(db, max_tags);
+    if let Some((size_bytes, mtime_ns)) = cache_id {
+        if let Some(cached_cnt) = db
+            .is_ai_extraction_cached(file_key, "visual_tags", &cache_sig, size_bytes, mtime_ns)
+            .ok()
+            .flatten()
+        {
+            return Ok(cached_cnt);
+        }
+    }
 
     // Ensure SigLIP 2 frame embeddings exist for this file
     let existing_vecs: Vec<Vec<f32>> = {
@@ -1693,7 +1856,52 @@ pub fn extract_visual_tags_for_file(
         inserted += 1;
     }
 
+    if let Some((size_bytes, mtime_ns)) = cache_id {
+        let _ = db.upsert_ai_extraction_cache(
+            file_key,
+            "visual_tags",
+            &cache_sig,
+            size_bytes,
+            mtime_ns,
+            inserted,
+        );
+    }
     Ok(inserted)
+}
+
+/// Lists candidate and active tag names currently recorded for an asset (highest confidence first).
+pub fn list_extracted_tags_for_asset(db: &Database, asset_id: &str, limit: usize) -> Vec<String> {
+    list_extracted_tags_with_sources_for_asset(db, asset_id, limit)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Lists `(tag_name, source)` pairs currently recorded for an asset (highest confidence first).
+pub fn list_extracted_tags_with_sources_for_asset(
+    db: &Database,
+    asset_id: &str,
+    limit: usize,
+) -> Vec<(String, String)> {
+    let Ok(conn) = db.lock_conn() else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT t.name, mt.source
+         FROM media_tags mt
+         JOIN tags t ON t.id = mt.tag_id
+         WHERE mt.asset_id = ?1 AND mt.status IN ('candidate', 'active')
+         ORDER BY mt.confidence DESC, mt.updated_at DESC
+         LIMIT ?2",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![asset_id, limit as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
 }
 
 fn get_or_init_rust_vision_model(model_path: &Path) -> Result<VisionTractRunnable, String> {
@@ -2132,7 +2340,14 @@ pub fn suggest_tags_from_user_history(
                     .or_default()
                     .insert(tname.to_ascii_lowercase());
             } else if status == "active" {
-                let w = if src == "manual" { 1.0 } else { 0.55 };
+                let w = if matches!(
+                    src.as_str(),
+                    "manual" | "ai_vision_accepted" | "ocr_watermark"
+                ) {
+                    1.0
+                } else {
+                    0.55
+                };
                 active_tags.entry(aid).or_default().push((tname, w));
             }
         }
@@ -4438,5 +4653,51 @@ mod tests {
             .unwrap();
         assert_eq!(st_a, "active");
         assert_eq!(st_b, "dismissed");
+    }
+
+    #[test]
+    fn ai_extraction_cache_hits_and_invalidates_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(tmp.path()).expect("open db");
+        let f1 = tmp.path().join("cached_clip.mp4");
+        std::fs::write(&f1, b"video bytes for cache test").unwrap();
+        let (fk, _aid) = crate::catalog::ensure_path_in_catalog(&db, &f1, None).unwrap();
+        let (size_bytes, mtime_ns) = file_identity_for_cache(&db, &fk).unwrap();
+
+        // Seed an OCR detection row + cache marker
+        let now = Utc::now().timestamp();
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "INSERT INTO ocr_detections (
+                    id, file_key, raw_text, normalized_text, confidence, timestamp_secs,
+                    bbox_json, frequency, classification, review_status, created_at
+                 ) VALUES (?1, ?2, '@StudioX', 'StudioX', 0.94, 1.5, '{}', 4, 'watermark', 'pending', ?3)",
+                params![Uuid::new_v4().to_string(), fk, now],
+            )
+            .unwrap();
+        }
+        let ocr_sig = ocr_cache_signature(&db);
+        db.upsert_ai_extraction_cache(&fk, "ocr", &ocr_sig, size_bytes, mtime_ns, 1)
+            .unwrap();
+        assert!(is_file_ai_extraction_cached(&db, &fk, 5));
+
+        // Even with a non-existent ffmpeg path, OCR analysis hits SQLite cache and returns stored rows
+        let cached_recs =
+            run_ocr_and_watermark_analysis(&db, Path::new("/nonexistent/ffmpeg"), &fk).unwrap();
+        assert_eq!(cached_recs.len(), 1);
+        assert_eq!(cached_recs[0].normalized_text, "StudioX");
+        assert_eq!(cached_recs[0].classification, "watermark");
+
+        // Changing custom visual vocab changes the visual tags cache signature
+        let vis_sig_before = visual_tags_cache_signature(&db, 5);
+        set_visual_tag_custom_vocab(&db, &["synthwave".to_string()]).unwrap();
+        let vis_sig_after = visual_tags_cache_signature(&db, 5);
+        assert_ne!(vis_sig_before, vis_sig_after);
+
+        // Changing creator aliases invalidates the OCR cache signature
+        save_creator_alias(&db, "StudioX", "StudioX Official").unwrap();
+        assert_ne!(ocr_sig, ocr_cache_signature(&db));
+        assert!(!is_file_ai_extraction_cached(&db, &fk, 5));
     }
 }

@@ -344,6 +344,9 @@
                 </div>
               </div>
               <div class="tc-gallery-body">
+                {#if view.metricBar !== 'off' && row.metricPercent > 0}
+                  <div class="tc-gallery-metric-bg" class:is-bitrate={view.metricBar === 'bitrate'} class:is-duration={view.metricBar === 'duration'} style:width={`${row.metricPercent}%`} aria-hidden="true"></div>
+                {/if}
                 <div class="tc-gallery-title truncate" title={row.source}>{row.name}</div>
                 <div class="tc-gallery-sub tabular-nums">
                   <strong>{formatBytes(row.bytes)}</strong>
@@ -360,11 +363,6 @@
                   {/each}
                 </div>
               </div>
-              {#if view.metricBar !== 'off'}
-                <div class="tc-card-metric-wrap" title={row.metricLabel}>
-                  <div class="tc-card-metric-fill" class:is-bitrate={view.metricBar === 'bitrate'} class:is-duration={view.metricBar === 'duration'} style:width={`${row.metricPercent}%`}></div>
-                </div>
-              {/if}
             </article>
           {/each}
         </div>

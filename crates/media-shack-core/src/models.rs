@@ -1102,6 +1102,8 @@ pub struct AiCandidateTagRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabOrganizeOverview {
     pub job_tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub job_tag_sources: HashMap<String, HashMap<String, String>>,
     pub available_tags: Vec<String>,
     pub ocr_detections: Vec<crate::intelligence::OcrDetectionRecord>,
     pub face_groups: Vec<TabFaceGroupView>,

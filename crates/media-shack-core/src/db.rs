@@ -749,6 +749,16 @@ impl Database {
                  perceptual_json TEXT,
                  updated_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS ai_extraction_cache (
+                 file_key TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 signature TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 result_count INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (file_key, kind)
+             );
              CREATE TABLE IF NOT EXISTS tab_dir_mtimes (
                  queue_id TEXT NOT NULL REFERENCES queues(id) ON DELETE CASCADE,
                  dir_path TEXT NOT NULL,
@@ -2872,6 +2882,74 @@ impl Database {
             .execute("DELETE FROM tab_hash_cache", [])
             .map_err(|e| e.to_string())?;
         let _ = conn.execute("DELETE FROM fingerprints", []);
+        Ok(deleted)
+    }
+
+    pub fn is_ai_extraction_cached(
+        &self,
+        file_key: &str,
+        kind: &str,
+        signature: &str,
+        size_bytes: u64,
+        mtime_ns: i64,
+    ) -> Result<Option<usize>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let row: Option<i64> = conn
+            .query_row(
+                "SELECT result_count FROM ai_extraction_cache
+                 WHERE file_key = ?1 AND kind = ?2 AND signature = ?3
+                   AND size_bytes = ?4 AND mtime_ns = ?5",
+                params![file_key, kind, signature, size_bytes as i64, mtime_ns],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row.map(|c| c.max(0) as usize))
+    }
+
+    pub fn upsert_ai_extraction_cache(
+        &self,
+        file_key: &str,
+        kind: &str,
+        signature: &str,
+        size_bytes: u64,
+        mtime_ns: i64,
+        result_count: usize,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO ai_extraction_cache
+             (file_key, kind, signature, size_bytes, mtime_ns, result_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(file_key, kind) DO UPDATE SET
+                 signature = excluded.signature,
+                 size_bytes = excluded.size_bytes,
+                 mtime_ns = excluded.mtime_ns,
+                 result_count = excluded.result_count,
+                 updated_at = excluded.updated_at",
+            params![
+                file_key,
+                kind,
+                signature,
+                size_bytes as i64,
+                mtime_ns,
+                result_count as i64,
+                Utc::now().timestamp()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_ai_extraction_cache(&self, kind: Option<&str>) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let deleted = if let Some(k) = kind {
+            conn.execute("DELETE FROM ai_extraction_cache WHERE kind = ?1", params![k])
+                .map_err(|e| e.to_string())?
+        } else {
+            conn.execute("DELETE FROM ai_extraction_cache", [])
+                .map_err(|e| e.to_string())?
+        };
         Ok(deleted)
     }
 

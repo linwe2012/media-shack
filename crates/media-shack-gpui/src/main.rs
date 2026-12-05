@@ -234,11 +234,16 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(860.0), px(580.0))),
                 window_background: initial_bg,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Media Shack".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.0), px(12.0))),
+                    traffic_light_position: if cfg!(target_os = "macos") {
+                        Some(point(px(12.0), px(12.0)))
+                    } else {
+                        None
+                    },
                 }),
                 ..WindowOptions::default()
             };

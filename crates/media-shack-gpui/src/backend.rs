@@ -546,9 +546,11 @@ impl Backend {
             .get_queue(queue_id)?
             .ok_or_else(|| "Queue tab not found".to_string())?;
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
+        let mut reserved = self.scheduler.db.list_all_destination_paths()?;
         let mut updated = 0usize;
         for mut job in jobs {
             if job.status.is_pending_editable() {
+                reserved.remove(&job.destination_path.to_ascii_lowercase());
                 job.recipe = q.recipe.clone();
                 job.cleanup_policy = q.cleanup_policy;
                 job.min_savings_enabled = q.min_savings_enabled;
@@ -556,6 +558,27 @@ impl Backend {
                 job.min_savings_mb = q.min_savings_mb;
                 job.output_mode = q.output_config.mode;
                 job.replace_behavior = q.output_config.replace_behavior;
+                let src = Path::new(&job.source_path);
+                let dest_root = q
+                    .destination_root
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        src.parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
+                    });
+                if let Ok(new_dest) = media_shack_core::planner::resolve_destination_path_with_config(
+                    src,
+                    Path::new(&job.source_rel_path),
+                    &dest_root,
+                    &job.recipe,
+                    &q.output_config,
+                    &mut reserved,
+                ) {
+                    job.destination_path = new_dest.to_string_lossy().to_string();
+                }
                 self.scheduler.db.upsert_job(&job)?;
                 updated += 1;
             }
@@ -1214,6 +1237,69 @@ impl Backend {
 
     pub fn delta_rescan_tab(&self, queue_id: &str) -> Result<DeltaScanReport, String> {
         self.delta_rescan_tab_source(queue_id, None)
+    }
+
+    pub fn remove_tab_source(
+        &self,
+        queue_id: &str,
+        source_path: &str,
+        kind: &str,
+    ) -> Result<usize, String> {
+        let target = source_path.trim();
+        let is_folder = kind == "folder";
+        if target.is_empty() {
+            return Ok(0);
+        }
+        let db = &self.scheduler.db;
+        let existing_jobs = db.list_jobs_for_queue(queue_id)?;
+        let target_p = Path::new(target);
+        let mut to_remove_ids: Vec<String> = Vec::new();
+        let mut remaining_roots: Vec<String> = Vec::new();
+        for j in &existing_jobs {
+            let matches_target = if is_folder {
+                j.source_root.as_deref().map(str::trim) == Some(target)
+                    || Path::new(&j.source_path).starts_with(target_p)
+            } else {
+                j.source_path == target
+            };
+            let is_busy = matches!(
+                j.status,
+                JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+            );
+            if matches_target && !is_busy {
+                to_remove_ids.push(j.id.clone());
+            } else if let Some(ref sr) = j.source_root {
+                let s = sr.trim();
+                if !s.is_empty() && !remaining_roots.iter().any(|r| r == s) {
+                    remaining_roots.push(s.to_string());
+                }
+            }
+        }
+        if to_remove_ids.is_empty() {
+            return Ok(0);
+        }
+        db.delete_jobs_batch(&to_remove_ids)?;
+        if is_folder {
+            if let Ok(prev_mtimes) = db.get_tab_dir_mtimes(queue_id) {
+                let kept: HashMap<String, i64> = prev_mtimes
+                    .into_iter()
+                    .filter(|(dir_str, _)| !Path::new(dir_str).starts_with(target_p))
+                    .collect();
+                let _ = db.replace_tab_dir_mtimes(queue_id, &kept);
+            }
+        }
+        if let Ok(mut meta_map) =
+            db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
+        {
+            if let Some(m) = meta_map.get_mut(queue_id) {
+                if m.resource_source.as_deref().map(str::trim) == Some(target) {
+                    m.resource_source = remaining_roots.into_iter().next();
+                    let _ = db.set_workspace_json("ws_tab_meta", &meta_map);
+                }
+            }
+        }
+        self.scheduler.emit_snapshot_changed();
+        Ok(to_remove_ids.len())
     }
 
     pub fn delta_rescan_tab_source(

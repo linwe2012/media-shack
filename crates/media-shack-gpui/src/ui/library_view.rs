@@ -21,6 +21,7 @@ pub struct LibraryUiState {
     pub active_collection_id: Option<String>,
     pub page: Option<CatalogPage>,
     pub selected_keys: HashSet<String>,
+    pub last_checked_anchor: Option<String>,
     pub active_key: Option<String>,
     pub active_detail: Option<AssetDetail>,
     pub semantic_mode: bool,
@@ -70,6 +71,7 @@ impl LibraryUiState {
             active_collection_id: None,
             page: None,
             selected_keys: HashSet::new(),
+            last_checked_anchor: None,
             active_key: None,
             active_detail: None,
             semantic_mode: false,
@@ -833,10 +835,15 @@ impl MediaShackApp {
                             })
                             .when(lib.semantic_hits.is_empty(), |d| {
                                 let entries = lib.page.as_ref().map(|p| p.items.clone()).unwrap_or_default();
-                                d.children(entries.into_iter().enumerate().map(|(i, e)| {
+                                let ordered_keys: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
+                                    entries.iter().map(|e| e.file_key.clone()).collect(),
+                                );
+                                d.children(entries.into_iter().enumerate().map(move |(i, e)| {
                                     let checked = lib.selected_keys.contains(&e.file_key);
                                     let fk_row = e.file_key.clone();
                                     let fk_chk = e.file_key.clone();
+                                    let ord_row = std::sync::Arc::clone(&ordered_keys);
+                                    let ord_chk = std::sync::Arc::clone(&ordered_keys);
                                     div()
                                         .id(SharedString::from(format!("lib-row-{i}")))
                                         .flex()
@@ -848,7 +855,19 @@ impl MediaShackApp {
                                         .border_color(Palette::border())
                                         .cursor_pointer()
                                         .bg(if checked { Palette::accent_soft() } else { Palette::surface() })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, ev, _, cx| {
+                                            if ev.modifiers().shift {
+                                                if this.library_ui.last_checked_anchor.is_none() {
+                                                    this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
+                                                }
+                                                MediaShackApp::apply_shift_range_selection(
+                                                    &mut this.library_ui.selected_keys,
+                                                    &mut this.library_ui.last_checked_anchor,
+                                                    &fk_row,
+                                                    true,
+                                                    &ord_row,
+                                                );
+                                            }
                                             this.library_ui.active_key = Some(fk_row.clone());
                                             this.library_ui.active_detail = this.backend.catalog_get_asset_detail(&fk_row).ok();
                                             cx.notify();
@@ -871,11 +890,18 @@ impl MediaShackApp {
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, ev, _, cx| {
                                                             cx.stop_propagation();
-                                                            if !this.library_ui.selected_keys.remove(&fk_chk) {
-                                                                this.library_ui.selected_keys.insert(fk_chk.clone());
+                                                            if ev.modifiers().shift && this.library_ui.last_checked_anchor.is_none() {
+                                                                this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
                                                             }
+                                                            MediaShackApp::apply_shift_range_selection(
+                                                                &mut this.library_ui.selected_keys,
+                                                                &mut this.library_ui.last_checked_anchor,
+                                                                &fk_chk,
+                                                                ev.modifiers().shift,
+                                                                &ord_chk,
+                                                            );
                                                             cx.notify();
                                                         }))
                                                         .when(checked, |c| c.child(lucide_icon(IconName::Check, 10.0, Palette::accent_fg()))),
