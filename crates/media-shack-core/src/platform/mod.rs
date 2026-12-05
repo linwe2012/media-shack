@@ -95,12 +95,7 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let arg = format!("/select,{}", path.display());
-        std::process::Command::new("explorer")
-            .arg(arg)
-            .spawn()
-            .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))?;
-        return Ok(());
+        return windows::reveal_in_explorer(path);
     }
     #[cfg(target_os = "linux")]
     {
