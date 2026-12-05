@@ -31,13 +31,20 @@ pub(super) struct QueuePageColWidths {
 impl Default for QueuePageColWidths {
     fn default() -> Self {
         Self {
-            rank: 72.0,
-            recipe: 188.0,
-            source: 84.0,
-            compression: 196.0,
-            status: 132.0,
-            actions: 228.0,
+            rank: 48.0,
+            recipe: 140.0,
+            source: 68.0,
+            compression: 148.0,
+            status: 104.0,
+            actions: 176.0,
         }
+    }
+}
+
+impl QueuePageColWidths {
+    pub fn min_table_width(&self) -> f32 {
+        // checkbox (26) + rank + video min (120) + recipe + source + compression + status + actions + gaps (42) + padding (20)
+        26.0 + self.rank + 120.0 + self.recipe + self.source + self.compression + self.status + self.actions + 62.0
     }
 }
 
@@ -55,6 +62,7 @@ pub(super) struct QueuePageState {
     pub col_widths: QueuePageColWidths,
     pub resizing_col: Option<(&'static str, f32, f32)>,
     pub scroll_handle: ScrollHandle,
+    pub h_scroll_handle: ScrollHandle,
 }
 
 impl Default for QueuePageState {
@@ -73,6 +81,7 @@ impl Default for QueuePageState {
             col_widths: QueuePageColWidths::default(),
             resizing_col: None,
             scroll_handle: ScrollHandle::new(),
+            h_scroll_handle: ScrollHandle::new(),
         }
     }
 }
@@ -287,15 +296,15 @@ impl MediaShackApp {
                     }
                 }
             }
-            if let Some(cols_val) = val.get("gpui_queue_cols") {
+            if let Some(cols_val) = val.get("gpui_queue_cols_v2") {
                 if let Ok(parsed) = serde_json::from_value::<QueuePageColWidths>(cols_val.clone()) {
                     self.queue_ui.col_widths = QueuePageColWidths {
-                        rank: parsed.rank.clamp(54.0, 140.0),
-                        recipe: parsed.recipe.clamp(120.0, 420.0),
-                        source: parsed.source.clamp(68.0, 180.0),
-                        compression: parsed.compression.clamp(140.0, 380.0),
-                        status: parsed.status.clamp(100.0, 260.0),
-                        actions: parsed.actions.clamp(180.0, 380.0),
+                        rank: parsed.rank.clamp(40.0, 140.0),
+                        recipe: parsed.recipe.clamp(96.0, 420.0),
+                        source: parsed.source.clamp(56.0, 180.0),
+                        compression: parsed.compression.clamp(110.0, 380.0),
+                        status: parsed.status.clamp(82.0, 260.0),
+                        actions: parsed.actions.clamp(140.0, 380.0),
                     };
                 }
             }
@@ -313,7 +322,7 @@ impl MediaShackApp {
             .backend
             .save_ui_filters("gpui_queue_filters", serde_json::Value::Object(map));
         if let Ok(cols_json) = serde_json::to_value(self.queue_ui.col_widths) {
-            let _ = self.backend.save_ui_filters("gpui_queue_cols", cols_json);
+            let _ = self.backend.save_ui_filters("gpui_queue_cols_v2", cols_json);
         }
     }
 
@@ -690,15 +699,15 @@ impl MediaShackApp {
                         let dx = f32::from(ev.position.x) - start_x;
                         let next = (start_w + dx).round();
                         match col_key {
-                            "rank" => this.queue_ui.col_widths.rank = next.clamp(54.0, 140.0),
-                            "recipe" => this.queue_ui.col_widths.recipe = next.clamp(120.0, 420.0),
-                            "source" => this.queue_ui.col_widths.source = next.clamp(68.0, 180.0),
+                            "rank" => this.queue_ui.col_widths.rank = next.clamp(40.0, 140.0),
+                            "recipe" => this.queue_ui.col_widths.recipe = next.clamp(96.0, 420.0),
+                            "source" => this.queue_ui.col_widths.source = next.clamp(56.0, 180.0),
                             "compression" => {
-                                this.queue_ui.col_widths.compression = next.clamp(140.0, 380.0)
+                                this.queue_ui.col_widths.compression = next.clamp(110.0, 380.0)
                             }
-                            "status" => this.queue_ui.col_widths.status = next.clamp(100.0, 260.0),
+                            "status" => this.queue_ui.col_widths.status = next.clamp(82.0, 260.0),
                             "actions" => {
-                                this.queue_ui.col_widths.actions = next.clamp(180.0, 380.0)
+                                this.queue_ui.col_widths.actions = next.clamp(140.0, 380.0)
                             }
                             _ => {}
                         }
@@ -1404,7 +1413,9 @@ impl MediaShackApp {
                 let sel_vis_arc = Arc::new(selectable_visible_ids.clone());
                 let all_queued_arc = Arc::new(all_queued.clone());
                 let waiting_ids_arc = Arc::new(waiting_ids);
+                let table_min_w = cols.min_table_width();
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -1414,46 +1425,68 @@ impl MediaShackApp {
                     .border_1()
                     .border_color(Palette::border())
                     .overflow_hidden()
-                    // Resizable Table Header
-                    .child(self.render_queue_table_header(
-                        cols,
-                        selectable_visible_ids,
-                        all_vis_checked,
-                        some_vis_checked,
-                        cx,
-                    ))
-                    // Scrollable Variable-Height Rows (supports inline error subrows + FFmpeg log drawer)
+                    // Horizontally scrollable wrapper so Header + Rows stay aligned and Actions is never clipped
                     .child(
                         div()
-                            .relative()
+                            .id("qp-table-hscroll")
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.queue_ui.h_scroll_handle)
                             .child(
                                 div()
-                                    .id("qp-rows-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.queue_ui.scroll_handle)
-                                    .children(visible_jobs.into_iter().enumerate().map(|(row_i, job)| {
-                                        self.render_queue_row(
-                                            row_i,
-                                            job,
-                                            tab_is_paused,
-                                            cols,
-                                            &sel_vis_arc,
-                                            &all_queued_arc,
-                                            &waiting_ids_arc,
-                                            &waiting_pos_map,
-                                            &error_group_counts,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            .child(
-                                Scrollbar::new(&self.queue_ui.scroll_handle)
-                                    .axis(ScrollbarAxis::Vertical),
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(table_min_w))
+                                    .w_full()
+                                    .h_full()
+                                    // Resizable Table Header
+                                    .child(self.render_queue_table_header(
+                                        cols,
+                                        selectable_visible_ids,
+                                        all_vis_checked,
+                                        some_vis_checked,
+                                        cx,
+                                    ))
+                                    // Scrollable Variable-Height Rows (supports inline error subrows + FFmpeg log drawer)
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .child(
+                                                div()
+                                                    .id("qp-rows-scroll")
+                                                    .size_full()
+                                                    .overflow_y_scroll()
+                                                    .track_scroll(&self.queue_ui.scroll_handle)
+                                                    .children(visible_jobs.into_iter().enumerate().map(|(row_i, job)| {
+                                                        self.render_queue_row(
+                                                            row_i,
+                                                            job,
+                                                            tab_is_paused,
+                                                            cols,
+                                                            &sel_vis_arc,
+                                                            &all_queued_arc,
+                                                            &waiting_ids_arc,
+                                                            &waiting_pos_map,
+                                                            &error_group_counts,
+                                                            cx,
+                                                        )
+                                                    })),
+                                            )
+                                            .child(
+                                                Scrollbar::new(&self.queue_ui.scroll_handle)
+                                                    .axis(ScrollbarAxis::Vertical),
+                                            ),
+                                    ),
                             ),
+                    )
+                    .child(
+                        Scrollbar::new(&self.queue_ui.h_scroll_handle)
+                            .axis(ScrollbarAxis::Horizontal),
                     )
                     .into_any_element()
             })
@@ -2934,7 +2967,7 @@ impl MediaShackApp {
                     .child("#")
                     .child(self.render_col_resize_handle("rank", cols.rank, cx)),
             )
-            .child(div().flex_1().min_w(px(160.0)).child("Video"))
+            .child(div().flex_1().min_w(px(120.0)).child("Video"))
             .child(
                 div()
                     .w(px(cols.recipe))
@@ -3442,7 +3475,7 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(7.0))
                             .flex_1()
-                            .min_w(px(160.0))
+                            .min_w(px(120.0))
                             .child(lucide_icon(st_icon, 13.0, st_icon_col))
                             .child(
                                 div()
