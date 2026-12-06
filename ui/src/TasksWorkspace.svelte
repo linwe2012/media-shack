@@ -41,31 +41,35 @@
         <button id="btn-stop-all-tasks" class="btn btn-danger-outline btn-sm" type="button" onclick={() => emit('ms-task-cancel-all')}>Stop All ({activeTasksCount})</button>
       {/if}
     </div>
-    <table class="table-simple">
-      <thead><tr><th>Task</th><th>Category</th><th>Priority</th><th>State</th><th>Progress / Throughput</th><th>Controls</th></tr></thead>
-      <tbody>
-        {#each tasksView.tasks as task (task.id)}
-          {@const isStoppable = ['queued', 'running', 'paused'].includes(task.state)}
-          <tr>
-            <td>{task.task_type}</td>
-            <td>{task.category} ({task.resource_kind})</td>
-            <td>{task.priority}</td>
-            <td><strong>{task.state}</strong>{#if task.error_message}<div class="muted">{task.error_message}</div>{/if}</td>
-            <td>{Math.round(task.progress_pct)}% {#if task.throughput_label}· {task.throughput_label}{/if}</td>
-            <td>
-              {#if isStoppable}
-                {#if task.state === 'paused'}
-                  <button class="btn btn-ghost btn-sm" data-tresume={task.id} type="button" onclick={() => emit('ms-task-resume', { taskId: task.id })}>Resume</button>
-                {:else}
-                  <button class="btn btn-ghost btn-sm" data-tpause={task.id} type="button" onclick={() => emit('ms-task-pause', { taskId: task.id })}>Pause</button>
+    {#if tasksView.tasks.length === 0}
+      <div class="muted" style="font-size:12px;padding:8px 0;">No background tasks running or queued.</div>
+    {:else}
+      <table class="table-simple">
+        <thead><tr><th>Task</th><th>Category</th><th>Priority</th><th>State</th><th>Progress / Throughput</th><th>Controls</th></tr></thead>
+        <tbody>
+          {#each tasksView.tasks as task (task.id)}
+            {@const isStoppable = ['queued', 'running', 'paused'].includes(task.state)}
+            <tr>
+              <td>{task.task_type}</td>
+              <td>{task.category} ({task.resource_kind})</td>
+              <td>{task.priority}</td>
+              <td><strong>{task.state}</strong>{#if task.error_message}<div class="muted">{task.error_message}</div>{/if}</td>
+              <td>{Math.round(task.progress_pct)}% {#if task.throughput_label}· {task.throughput_label}{/if}</td>
+              <td>
+                {#if isStoppable}
+                  {#if task.state === 'paused'}
+                    <button class="btn btn-ghost btn-sm" data-tresume={task.id} type="button" onclick={() => emit('ms-task-resume', { taskId: task.id })}>Resume</button>
+                  {:else}
+                    <button class="btn btn-ghost btn-sm" data-tpause={task.id} type="button" onclick={() => emit('ms-task-pause', { taskId: task.id })}>Pause</button>
+                  {/if}
+                  <button class="btn btn-danger-outline btn-sm" data-tcancel={task.id} type="button" onclick={() => emit('ms-task-cancel', { taskId: task.id })}>Stop</button>
                 {/if}
-                <button class="btn btn-danger-outline btn-sm" data-tcancel={task.id} type="button" onclick={() => emit('ms-task-cancel', { taskId: task.id })}>Stop</button>
-              {/if}
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
   </div>
 {:else}
   <div class="muted">Loading tasks and resource budgets…</div>

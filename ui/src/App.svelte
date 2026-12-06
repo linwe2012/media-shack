@@ -763,7 +763,7 @@
                       </div>
                       <div class="toolbar-right">
                         <button id="btn-org-preview" class="btn btn-secondary btn-sm" type="button">Preview Changes</button>
-                        <button id="btn-org-execute" class="btn btn-primary btn-sm" type="button" disabled>Execute Operation</button>
+                        <button id="btn-org-execute" class="btn btn-primary btn-sm" type="button" disabled title="Run Preview Changes first to review and enable execution">Execute Operation</button>
                       </div>
                     </section>
                     <div id="org-controls-panel" class="config-strip"></div>
@@ -809,7 +809,7 @@
                     </section>
                     <div id="archival-repair-workspace" class="panel-workspace">
                       <div id="repair-result-panel" class="card-panel">
-                        <p class="muted">Choose a damaged video (or right-click a file in Catalog Library → Send to Repair) to inspect MP4 atoms (`ftyp`/`moov`/`mdat`), FFprobe readability, and recovery options.</p>
+                        <p class="muted">Choose a damaged video (or right-click a file in Catalog Library → Send to Repair) to inspect MP4 atoms (<code>ftyp</code>/<code>moov</code>/<code>mdat</code>), FFprobe readability, and recovery options.</p>
                       </div>
                       <div id="integrity-history-panel" class="card-panel"></div>
                     </div>

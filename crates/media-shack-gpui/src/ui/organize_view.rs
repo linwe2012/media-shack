@@ -162,9 +162,12 @@ impl OrganizeUiState {
             let MediaSliderEvent::Change(val) = *ev;
             this.organize_ui.similario_settings.duration_tolerance_pct =
                 (val as f64).round().clamp(5.0, 100.0);
-            let _ = this
+            if let Err(e) = this
                 .backend
-                .set_similario_settings(&this.organize_ui.similario_settings);
+                .set_similario_settings(&this.organize_ui.similario_settings)
+            {
+                this.set_error(e);
+            }
             cx.notify();
         })
         .detach();
@@ -849,7 +852,7 @@ impl MediaShackApp {
                 (OrganizeSideTab::Library, "Library", IconName::Database, None),
                 (
                     OrganizeSideTab::CatalogDups,
-                    "Duplicates",
+                    "Catalog Duplicates",
                     IconName::Layers,
                     Some(cat_dup_status),
                 ),
@@ -2519,9 +2522,11 @@ impl MediaShackApp {
                                                     "Dismiss",
                                                     false,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        let _ = this.backend.dismiss_candidate_tag(
+                                                        if let Err(e) = this.backend.dismiss_candidate_tag(
                                                             &aid_dis, &tag_dis,
-                                                        );
+                                                        ) {
+                                                            this.set_error(e);
+                                                        }
                                                         this.refresh_organize_overview(&q_dis);
                                                         cx.notify();
                                                     }),
@@ -2639,14 +2644,17 @@ impl MediaShackApp {
                                                         .map(|r| r.id.clone())
                                                 });
                                                 if let Some(jid) = job_id {
-                                                    let _ = this.backend.tab_tag_resources_with_source(
+                                                    if let Err(e) = this.backend.tab_tag_resources_with_source(
                                                         std::slice::from_ref(&jid),
                                                         std::slice::from_ref(&tag_acc),
                                                         "ai_suggested",
-                                                    );
-                                                    this.organize_ui.tag_suggestions.retain(|x| {
-                                                        !(x.path == fpath && x.tag_name == tag_acc)
-                                                    });
+                                                    ) {
+                                                        this.set_error(e);
+                                                    } else {
+                                                        this.organize_ui.tag_suggestions.retain(|x| {
+                                                            !(x.path == fpath && x.tag_name == tag_acc)
+                                                        });
+                                                    }
                                                     this.refresh_organize_overview(&q2);
                                                     cx.notify();
                                                 }
@@ -2657,12 +2665,16 @@ impl MediaShackApp {
                                             "Dismiss",
                                             false,
                                             cx.listener(move |this, _, _, cx| {
-                                                let _ = this
+                                                if let Err(e) = this
                                                     .backend
-                                                    .dismiss_tag_suggestion(&aid_dis, &tag_dis);
-                                                this.organize_ui.tag_suggestions.retain(|x| {
-                                                    !(x.asset_id == aid_dis && x.tag_name == tag_dis)
-                                                });
+                                                    .dismiss_tag_suggestion(&aid_dis, &tag_dis)
+                                                {
+                                                    this.set_error(e);
+                                                } else {
+                                                    this.organize_ui.tag_suggestions.retain(|x| {
+                                                        !(x.asset_id == aid_dis && x.tag_name == tag_dis)
+                                                    });
+                                                }
                                                 cx.notify();
                                             }),
                                         )),
@@ -2959,7 +2971,9 @@ impl MediaShackApp {
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                let _ = this.backend.tab_untag_resource(&jid_u, &t_u);
+                                                if let Err(e) = this.backend.tab_untag_resource(&jid_u, &t_u) {
+                                                    this.set_error(e);
+                                                }
                                                 this.refresh_organize_overview(&q_u);
                                                 cx.notify();
                                             }))
@@ -5228,9 +5242,11 @@ impl MediaShackApp {
                                                             cx.listener(|this, _, _, cx| {
                                                                 this.organize_ui.similario_settings.cropdetect =
                                                                     !this.organize_ui.similario_settings.cropdetect;
-                                                                let _ = this.backend.set_similario_settings(
+                                                                if let Err(e) = this.backend.set_similario_settings(
                                                                     &this.organize_ui.similario_settings,
-                                                                );
+                                                                ) {
+                                                                    this.set_error(e);
+                                                                }
                                                                 cx.notify();
                                                             }),
                                                         ))
@@ -5241,9 +5257,11 @@ impl MediaShackApp {
                                                             cx.listener(|this, _, _, cx| {
                                                                 this.organize_ui.similario_settings.use_audio =
                                                                     !this.organize_ui.similario_settings.use_audio;
-                                                                let _ = this.backend.set_similario_settings(
+                                                                if let Err(e) = this.backend.set_similario_settings(
                                                                     &this.organize_ui.similario_settings,
-                                                                );
+                                                                ) {
+                                                                    this.set_error(e);
+                                                                }
                                                                 cx.notify();
                                                             }),
                                                         )),
@@ -5299,9 +5317,11 @@ impl MediaShackApp {
                                                                                             this.organize_ui.duration_tol_slider.update(cx, |s, cx| {
                                                                                                 s.set_value(20.0, cx);
                                                                                             });
-                                                                                            let _ = this.backend.set_similario_settings(
+                                                                                            if let Err(e) = this.backend.set_similario_settings(
                                                                                                 &this.organize_ui.similario_settings,
-                                                                                            );
+                                                                                            ) {
+                                                                                                this.set_error(e);
+                                                                                            }
                                                                                             cx.notify();
                                                                                         }))
                                                                                         .child("Reset"),
@@ -5337,9 +5357,11 @@ impl MediaShackApp {
                                                                         active,
                                                                         cx.listener(move |this, _, _, cx| {
                                                                             this.organize_ui.similario_settings.window_count = w;
-                                                                            let _ = this.backend.set_similario_settings(
+                                                                            if let Err(e) = this.backend.set_similario_settings(
                                                                                 &this.organize_ui.similario_settings,
-                                                                            );
+                                                                            ) {
+                                                                                this.set_error(e);
+                                                                            }
                                                                             cx.notify();
                                                                         }),
                                                                     )
@@ -5371,9 +5393,11 @@ impl MediaShackApp {
                                                                         active,
                                                                         cx.listener(move |this, _, _, cx| {
                                                                             this.organize_ui.similario_settings.skip_secs = sec as f64;
-                                                                            let _ = this.backend.set_similario_settings(
+                                                                            if let Err(e) = this.backend.set_similario_settings(
                                                                                 &this.organize_ui.similario_settings,
-                                                                            );
+                                                                            ) {
+                                                                                this.set_error(e);
+                                                                            }
                                                                             cx.notify();
                                                                         }),
                                                                     )
@@ -5391,7 +5415,7 @@ impl MediaShackApp {
                                     } else {
                                         "Run Duplicate Scan"
                                     },
-                                    true,
+                                    false,
                                     cx.listener(move |this, _, _, cx| {
                                         if this
                                             .organize_ui
@@ -5498,25 +5522,32 @@ impl MediaShackApp {
                                         format_bytes_pub(cache_db)
                                     )),
                             )
-                            .child(modal_btn(
-                                "org-sb-clear-hash-cache",
-                                "Delete Hash Cache",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    match this.backend.clear_hash_cache() {
-                                        Ok(n) => {
-                                            this.set_status(format!(
-                                                "Deleted {n} cached SQLite file hash entry(ies)."
-                                            ));
-                                            if !qid_clear.is_empty() {
-                                                this.refresh_organize_overview(&qid_clear);
+                            .child(
+                                div()
+                                    .when(cache_entries == 0, |d| d.opacity(0.45))
+                                    .child(modal_btn(
+                                        "org-sb-clear-hash-cache",
+                                        "Delete Hash Cache",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if cache_entries == 0 {
+                                                return;
                                             }
-                                        }
-                                        Err(e) => this.set_error(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
+                                            match this.backend.clear_hash_cache() {
+                                                Ok(n) => {
+                                                    this.set_status(format!(
+                                                        "Deleted {n} cached SQLite file hash entry(ies)."
+                                                    ));
+                                                    if !qid_clear.is_empty() {
+                                                        this.refresh_organize_overview(&qid_clear);
+                                                    }
+                                                }
+                                                Err(e) => this.set_error(e),
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
                     );
             }
             OrganizeSideTab::Largest => {
@@ -6283,7 +6314,9 @@ impl MediaShackApp {
                                         .text_xs()
                                         .text_color(Palette::accent_text())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = this.backend.tab_untag_resource(&j2, &t2);
+                                            if let Err(e) = this.backend.tab_untag_resource(&j2, &t2) {
+                                                this.set_error(e);
+                                            }
                                             this.refresh_organize_overview(&q2);
                                             cx.notify();
                                         }))

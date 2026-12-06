@@ -2689,6 +2689,20 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+
+.setup-row-between > span:first-child {
+  flex-shrink: 0;
+}
+
+.setup-row-between > .badge {
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .setup-kicker {

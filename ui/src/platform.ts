@@ -1,4 +1,5 @@
 import { mount, type Component } from 'svelte';
+import { showToast } from './chrome/chrome.svelte';
 import LibraryItems from './LibraryItems.svelte';
 import PeopleGroups from './PeopleGroups.svelte';
 import PeopleDetail from './PeopleDetail.svelte';
@@ -634,6 +635,7 @@ export function startPlatform() {
       updateSelectionPill();
     } catch (err) {
       console.error("refreshLibrary error:", err);
+      showToast(`Failed to refresh library: ${String(err)}`, "warn");
     } finally {
       libRefreshInFlight = false;
       if (libRefreshQueued) {
@@ -1641,18 +1643,25 @@ export function startPlatform() {
 
   $("btn-org-execute").onclick = async () => {
     if (!state.orgPreview) return;
+    const execBtn = $("btn-org-execute") as HTMLButtonElement | null;
+    if (execBtn?.disabled) return;
+    const prevText = execBtn?.textContent || "Execute Operation";
+    if (execBtn) { execBtn.disabled = true; execBtn.textContent = "Executing…"; }
     try {
       const res = await invoke<OrganizationExecuteResult>("organize_execute_batch", {
         items: state.orgPreview.plan_id ? null : state.orgPreview.items,
         summary: `${state.orgMode} (${state.orgPreview.items.length} items)`,
         planId: state.orgPreview.plan_id || null,
       });
-      const errNote = res.errors && res.errors.length ? `\n\nNotes:\n${res.errors.join("\n")}` : "";
-      alert(`Executed: ${res.succeeded} succeeded, ${res.failed} failed.${errNote}`);
+      const errNote = res.errors && res.errors.length ? ` (${res.errors[0]})` : "";
+      showToast(`Executed: ${res.succeeded} succeeded, ${res.failed} failed.${errNote}`, res.failed > 0 ? "warn" : "success");
       state.orgPreview = null;
       refreshLibrary();
       renderOrganizeView();
-    } catch (err) { alert(err); }
+    } catch (err) {
+      showToast(String(err), "warn");
+      if (execBtn) { execBtn.disabled = false; execBtn.textContent = prevText; }
+    }
   };
 
   // =========================================================================
@@ -1662,18 +1671,35 @@ export function startPlatform() {
   $("btn-people-refresh").onclick = refreshPeopleView;
   $("btn-people-scan-selected").onclick = async () => {
     const keys = Array.from(state.selectedFileKeys);
-    if (!keys.length) return alert("Select files in Library first.");
+    if (!keys.length) return showToast("Select files in Library first.", "warn");
+    const scanBtn = $("btn-people-scan-selected") as HTMLButtonElement | null;
+    if (scanBtn?.disabled) return;
+    const prevText = scanBtn?.textContent || "Group Faces in Selected Library Files";
+    if (scanBtn) { scanBtn.disabled = true; scanBtn.textContent = "Grouping Faces…"; }
     try {
       const n = await invoke("faces_run_grouping", { fileKeys: keys });
-      alert(`Detected ${n} face observation(s).`);
+      showToast(`Detected ${n} face observation(s).`, "success");
       refreshPeopleView();
-    } catch (err) { alert(err); }
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (scanBtn) { scanBtn.disabled = false; scanBtn.textContent = prevText; }
+    }
   };
   $("btn-people-purge").onclick = async () => {
     if (!confirm("Permanently delete all locally stored face crops, embeddings, and person groups?")) return;
-    const n = await invoke("faces_purge_all_biometrics");
-    alert(`Deleted ${n} biometric observations.`);
-    refreshPeopleView();
+    const purgeBtn = $("btn-people-purge") as HTMLButtonElement | null;
+    if (purgeBtn?.disabled) return;
+    if (purgeBtn) purgeBtn.disabled = true;
+    try {
+      const n = await invoke("faces_purge_all_biometrics");
+      showToast(`Deleted ${n} biometric observations.`, "info");
+      refreshPeopleView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (purgeBtn) purgeBtn.disabled = false;
+    }
   };
 
   async function refreshPeopleView() {
@@ -1709,7 +1735,11 @@ export function startPlatform() {
   };
   $("btn-rep-run").onclick = async () => {
     const damagedPath = control("inp-rep-damaged").value.trim();
-    if (!damagedPath) return alert("Select a damaged video file first.");
+    if (!damagedPath) return showToast("Select a damaged video file first.", "warn");
+    const repBtn = $("btn-rep-run") as HTMLButtonElement | null;
+    if (repBtn?.disabled) return;
+    const prevText = repBtn?.textContent || "Repair (Non-Destructive)";
+    if (repBtn) { repBtn.disabled = true; repBtn.textContent = "Repairing…"; }
     try {
       const res = await invoke<RepairResultData>("repair_execute", {
         damagedPath,
@@ -1720,27 +1750,53 @@ export function startPlatform() {
       setRepairResult(res);
       refreshLibrary();
       refreshRepairView();
-    } catch (err) { alert(err); }
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (repBtn) { repBtn.disabled = false; repBtn.textContent = prevText; }
+    }
   };
   $("btn-int-par2").onclick = async () => {
     const target = control("inp-rep-damaged").value.trim();
-    if (!target) return alert("Select a file path first.");
+    if (!target) return showToast("Select a file path first.", "warn");
+    const parBtn = $("btn-int-par2") as HTMLButtonElement | null;
+    if (parBtn?.disabled) return;
+    const prevText = parBtn?.textContent || "Create PAR2 Parity";
+    if (parBtn) { parBtn.disabled = true; parBtn.textContent = "Creating PAR2…"; }
     try {
       const msg = await invoke("integrity_create_par2", { targetPath: target, redundancyPct: 10 });
-      alert(msg);
-    } catch (err) { alert(err); }
+      showToast(String(msg), "success");
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (parBtn) { parBtn.disabled = false; parBtn.textContent = prevText; }
+    }
   };
   $("btn-int-export").onclick = async () => {
-    const dest = await dialog.save({ defaultPath: "mediashack-checksums.json" });
-    if (!dest) return;
-    const fmt = dest.endsWith(".sha256") ? "sha256sum" : "json";
-    const cnt = await invoke("integrity_export_manifest", { destPath: dest, format: fmt, fileKeys: null });
-    alert(`Exported ${cnt} checksum entries to ${dest}.`);
+    const expBtn = $("btn-int-export") as HTMLButtonElement | null;
+    if (expBtn?.disabled) return;
+    const prevText = expBtn?.textContent || "Export Checksum Manifest";
+    if (expBtn) { expBtn.disabled = true; expBtn.textContent = "Exporting…"; }
+    try {
+      const dest = await dialog.save({ defaultPath: "mediashack-checksums.json" });
+      if (!dest) return;
+      const fmt = dest.endsWith(".sha256") ? "sha256sum" : "json";
+      const cnt = await invoke("integrity_export_manifest", { destPath: dest, format: fmt, fileKeys: null });
+      showToast(`Exported ${cnt} checksum entries to ${dest}.`, "success");
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (expBtn) { expBtn.disabled = false; expBtn.textContent = prevText; }
+    }
   };
 
   async function refreshRepairView() {
-    const history = await invoke<IntegrityHistoryRecord[]>("integrity_list_history", { limit: 50 });
-    setIntegrityHistory(history);
+    try {
+      const history = await invoke<IntegrityHistoryRecord[]>("integrity_list_history", { limit: 50 });
+      setIntegrityHistory(history);
+    } catch (err) {
+      showToast(`Failed to load integrity history: ${String(err)}`, "warn");
+    }
   }
 
   // =========================================================================
@@ -1749,16 +1805,35 @@ export function startPlatform() {
 
   $("btn-tasks-refresh").onclick = refreshTasksView;
   $("btn-cache-evict").onclick = async () => {
-    const stats = await invoke<CacheStats>("cache_get_stats");
-    const freed = await invoke("cache_evict", { maxBytes: stats.budget_bytes });
-    alert(`Evicted ${fmtBytes(freed)} from analysis cache.`);
-    refreshTasksView();
+    const evictBtn = $("btn-cache-evict") as HTMLButtonElement | null;
+    if (evictBtn?.disabled) return;
+    const prevText = evictBtn?.textContent || "Enforce Cache Budget";
+    if (evictBtn) { evictBtn.disabled = true; evictBtn.textContent = "Evicting…"; }
+    try {
+      const stats = await invoke<CacheStats>("cache_get_stats");
+      const freed = await invoke<number>("cache_evict", { maxBytes: stats.budget_bytes });
+      showToast(`Evicted ${fmtBytes(freed)} from analysis cache.`, "info");
+      refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (evictBtn) { evictBtn.disabled = false; evictBtn.textContent = prevText; }
+    }
   };
   $("btn-cache-clear").onclick = async () => {
-    if (!confirm("Clear all cached thumbnails and extracted frames?")) return;
-    const freed = await invoke("cache_clear");
-    alert(`Cleared ${fmtBytes(freed)}.`);
-    refreshTasksView();
+    const clearBtn = $("btn-cache-clear") as HTMLButtonElement | null;
+    if (clearBtn?.disabled) return;
+    const prevText = clearBtn?.textContent || "Clear Visual Cache";
+    if (clearBtn) { clearBtn.disabled = true; clearBtn.textContent = "Clearing…"; }
+    try {
+      const freed = await invoke<number>("cache_clear");
+      showToast(`Cleared ${fmtBytes(freed)} from visual cache.`, "info");
+      refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    } finally {
+      if (clearBtn) { clearBtn.disabled = false; clearBtn.textContent = prevText; }
+    }
   };
 
   async function refreshTasksView() {
@@ -1776,24 +1851,28 @@ export function startPlatform() {
 
   window.addEventListener("ms-tasks-save-budgets", async (event) => {
     const budgets = (event as CustomEvent<{ budgets: ResourceBudgets }>).detail.budgets;
-    await invoke("tasks_save_budgets", { budgets });
-    alert("Saved resource budgets.");
-    refreshTasksView();
+    try {
+      await invoke("tasks_save_budgets", { budgets });
+      showToast("Saved resource budgets.", "success");
+      refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
   });
   window.addEventListener("ms-task-pause", (event) => {
     const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
-    void invoke("tasks_pause", { taskId }).then(refreshTasksView);
+    void invoke("tasks_pause", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
   window.addEventListener("ms-task-resume", (event) => {
     const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
-    void invoke("tasks_resume", { taskId }).then(refreshTasksView);
+    void invoke("tasks_resume", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
   window.addEventListener("ms-task-cancel", (event) => {
     const { taskId } = (event as CustomEvent<{ taskId: string }>).detail;
-    void invoke("tasks_cancel", { taskId }).then(refreshTasksView);
+    void invoke("tasks_cancel", { taskId }).then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
   window.addEventListener("ms-task-cancel-all", () => {
-    void invoke("tasks_cancel_all").then(refreshTasksView);
+    void invoke("tasks_cancel_all").then(refreshTasksView).catch((err) => showToast(String(err), "warn"));
   });
 
   // =========================================================================
@@ -2132,38 +2211,91 @@ export function startPlatform() {
     }
   });
   window.addEventListener("ms-settings-backup-catalog", async () => {
-    const destination = await dialog.save({ defaultPath: "media_shack_backup.db" });
-    if (!destination) return;
-    await invoke("catalog_backup_database", { destPath: destination });
-    alert(`Catalog backed up cleanly to ${destination}`);
+    try {
+      const destination = await dialog.save({ defaultPath: "media_shack_backup.db" });
+      if (!destination) return;
+      await invoke("catalog_backup_database", { destPath: destination });
+      showToast(`Catalog backed up to ${destination}`, "success");
+    } catch (err) {
+      showToast(`Catalog backup failed: ${String(err)}`, "warn");
+    }
   });
   window.addEventListener("ms-settings-faces-enabled", async (event) => {
     const enabled = (event as CustomEvent<{ enabled: boolean }>).detail.enabled;
-    await invoke("faces_set_enabled", { enabled });
-    updateSettingsView({ facesEnabled: enabled });
-    window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled } }));
+    try {
+      await invoke("faces_set_enabled", { enabled });
+      updateSettingsView({ facesEnabled: enabled });
+      window.dispatchEvent(new CustomEvent("ms-faces-enabled-changed", { detail: { enabled } }));
+    } catch (err) {
+      updateSettingsView({ facesEnabled: !enabled });
+      showToast(`Failed to update Face Grouping setting: ${String(err)}`, "warn");
+    }
   });
   window.addEventListener("ms-settings-save-llm", async (event) => {
+    if (settingsRune.llmSaving) return;
     const config = (event as CustomEvent<{ config: SettingsLlmConfig }>).detail.config;
-    await invoke("llm_save_config", { config });
-    alert("Saved local LLM config.");
+    updateSettingsView({ llmSaving: true });
+    try {
+      await invoke("llm_save_config", { config });
+      showToast(config.enabled ? "Saved Local LLM configuration." : "Local LLM Assistant disabled (settings kept).", "success");
+    } catch (err) {
+      showToast(`Failed to save LLM config: ${String(err)}`, "warn");
+    } finally {
+      updateSettingsView({ llmSaving: false });
+    }
   });
   window.addEventListener("ms-settings-ocr-approve-all", async () => {
+    if (settingsRune.ocrReviewBusy) return;
     const ids = settingsRune.ocr.filter((item) => item.suggested_creator_tag).map((item) => item.id);
-    if (!ids.length) return alert("No pending detections have reliable creator tag suggestions.");
-    const count = await invoke<number>("ocr_review_batch", { detectionIds: ids, approve: true, tagPrefix: "creator" });
-    alert(`Approved ${count} creator suggestion(s).`);
-    refreshSettingsView();
+    if (!ids.length) return showToast("No pending detections have reliable creator tag suggestions.", "info");
+    updateSettingsView({ ocrReviewBusy: true });
+    try {
+      const count = await invoke<number>("ocr_review_batch", { detectionIds: ids, approve: true, tagPrefix: "creator" });
+      showToast(`Approved ${count} creator suggestion(s).`, "success");
+      await refreshSettingsView();
+    } catch (err) {
+      showToast(`Failed to approve creator suggestions: ${String(err)}`, "warn");
+    } finally {
+      updateSettingsView({ ocrReviewBusy: false });
+    }
   });
   window.addEventListener("ms-settings-add-alias", async (event) => {
-    const { alias, canonical } = (event as CustomEvent<{ alias: string; canonical: string }>).detail;
-    await invoke("ocr_save_creator_alias", { alias, canonical });
-    refreshSettingsView();
+    if (settingsRune.aliasSaving) return;
+    const raw = (event as CustomEvent<{ alias: string; canonical: string }>).detail;
+    const alias = (raw?.alias ?? "").trim();
+    const canonical = (raw?.canonical ?? "").trim();
+    if (!alias || !canonical) {
+      showToast("Enter both an OCR alias and a canonical creator name.", "warn");
+      return;
+    }
+    updateSettingsView({ aliasSaving: true });
+    try {
+      await invoke("ocr_save_creator_alias", { alias, canonical });
+      const fromEl = document.getElementById("settings-alias-from");
+      const toEl = document.getElementById("settings-alias-to");
+      if (fromEl instanceof HTMLInputElement) fromEl.value = "";
+      if (toEl instanceof HTMLInputElement) toEl.value = "";
+      showToast(`Saved alias ${alias} → ${canonical}.`, "success");
+      await refreshSettingsView();
+    } catch (err) {
+      showToast(`Failed to save alias: ${String(err)}`, "warn");
+    } finally {
+      updateSettingsView({ aliasSaving: false });
+    }
   });
   window.addEventListener("ms-settings-ocr-review", async (event) => {
+    if (settingsRune.ocrReviewBusy) return;
     const { id, approve } = (event as CustomEvent<{ id: string; approve: boolean }>).detail;
-    await invoke("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
-    refreshSettingsView();
+    updateSettingsView({ ocrReviewBusy: true });
+    try {
+      await invoke("ocr_review_batch", { detectionIds: [id], approve, tagPrefix: approve ? "creator" : null });
+      showToast(approve ? "Approved OCR detection." : "Rejected OCR detection.", "info");
+      await refreshSettingsView();
+    } catch (err) {
+      showToast(`Failed to review OCR detection: ${String(err)}`, "warn");
+    } finally {
+      updateSettingsView({ ocrReviewBusy: false });
+    }
   });
   window.addEventListener("ms-settings-ocr-mode", async (event) => {
     const { mode } = (event as CustomEvent<{ mode: OcrEngineMode }>).detail;

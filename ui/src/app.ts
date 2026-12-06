@@ -965,6 +965,7 @@ export function startApp() {
   let movePreserveSubfolders = false;
   let moveCollisionPolicy: "keep_existing" | "number" | "skip" = "keep_existing";
   let movePreviewResult: (MoveByTagResult & { _queueId: string }) | null = null;
+  let moveByTagRunning = false;
   let settingsTabOpen = false;
   let currentPlatformView = "transcode";
 
@@ -1841,31 +1842,16 @@ export function startApp() {
       actions.startLabel = compCount > 0 ? `Send ${compCount} to Transcode` : "Tag Videos to Compress";
     } else if (mode === "organize") {
       const trashCount = getOrgSelectedSet(q.id).size;
-      actions.startHidden = Boolean(EMBEDDED_ORG_PANELS[organizeSideTab]);
+      const hasInlineCta = organizeSideTab === "duplicates" || organizeSideTab === "watermarks" || organizeSideTab === "faces" || organizeSideTab === "folder";
+      actions.startHidden = Boolean(EMBEDDED_ORG_PANELS[organizeSideTab]) || (hasInlineCta && !(organizeSideTab === "duplicates" && trashCount > 0)) || (organizeSideTab === "largest" && trashCount === 0);
       const qDedupeBusy = dedupeScanningQueues.has(q.id);
       const qOcrBusy = ocrScanningQueues.has(q.id);
       const qFaceBusy = faceScanningQueues.has(q.id);
       actions.startDisabled = jobs.length === 0 || qDedupeBusy || qOcrBusy || qFaceBusy;
-      switch (organizeSideTab) {
-        case "duplicates":
-          if (qDedupeBusy) actions.startLabel = "Scanning…";
-          else if (trashCount > 0) actions.startLabel = `Delete ${trashCount} Selected`;
-          else {
-            actions.startLabel = "Scan Duplicates";
-            actions.startDisabled = jobs.length < 2;
-          }
-          break;
-        case "watermarks":
-          actions.startLabel = qOcrBusy ? "Extracting…" : "Extract Watermarks";
-          break;
-        case "faces":
-          actions.startLabel = qFaceBusy ? "Grouping…" : "Detect People";
-          break;
-        case "folder":
-          actions.startLabel = "Preview Move/Copy";
-          break;
-        default:
-          actions.startLabel = trashCount > 0 ? `Delete ${trashCount} Selected` : "Scan Duplicates";
+      if (trashCount > 0 && (organizeSideTab === "largest" || organizeSideTab === "duplicates")) {
+        actions.startLabel = `Delete ${trashCount} Selected`;
+      } else {
+        actions.startLabel = "Organize";
       }
     } else {
       const repairItems = snapshot.tab_repair_items;
@@ -7573,7 +7559,7 @@ export function startApp() {
     ];
     const toolSideItems = [
       { id: "library", label: "Library", statusText: null, statusCls: "" },
-      { id: "catalog_dups", label: "Duplicates", statusText: catDupBadge.text, statusCls: catDupBadge.cls },
+      { id: "catalog_dups", label: "Catalog Duplicates", statusText: catDupBadge.text, statusCls: catDupBadge.cls },
       { id: "batch", label: "Batch Rename", statusText: null, statusCls: "" },
       ...(catalogFacesEnabled ? [{ id: "catalog_people", label: "People", statusText: null, statusCls: "" }] : []),
       { id: "integrity", label: "Integrity", statusText: null, statusCls: "" },
@@ -7921,7 +7907,7 @@ export function startApp() {
             <span class="tabular-nums">${(cacheStats.entry_count || 0).toLocaleString()} files cached · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed · ${fmtBytes(cacheStats.cache_bytes_estimate || 0)} cache DB</span>
           </div>
           <div class="inline-row" style="gap:8px;">
-            <button type="button" id="org-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""}>Delete Hash Cache</button>
+            <button type="button" id="org-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""} title="${(cacheStats.entry_count || 0) === 0 ? "Hash cache is already empty" : ""}">Delete Hash Cache</button>
           </div>
         </div>
         <div class="summary-hero-card">
@@ -7930,7 +7916,7 @@ export function startApp() {
             <div class="muted" style="font-size:12px;margin-top:3px;">Uses cached BLAKE3/SHA-256 + perceptual frame/image hashes in SQLite. Exact copies can be bulk-selected safely; visually similar clips require manual review before Trashing.</div>
           </div>
           <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            <button type="button" id="btn-tab-dedupe-scan" class="btn btn-sm btn-secondary" ${qDedupeScanning || totalTabCount < 2 ? "disabled" : ""}>${qDedupeScanning ? `Scanning (${Math.round(dedupeProg?.pct || 0)}%)…` : "Scan Duplicates & Similar"}</button>
+            ${totalGroupsCount === 0 ? `<button type="button" id="btn-tab-dedupe-scan" class="btn btn-sm btn-primary" ${qDedupeScanning || totalTabCount < 2 ? "disabled" : ""} title="${totalTabCount < 2 ? "Attach at least 2 files to scan for duplicates" : ""}">${qDedupeScanning ? `Scanning (${Math.round(dedupeProg?.pct || 0)}%)…` : "Scan Duplicates & Similar"}</button>` : ""}
             ${recommendedCount > 0 ? `<button type="button" id="org-select-redundant" class="btn btn-sm btn-secondary">Select Recommended (${recommendedCount.toLocaleString()})</button>` : ""}
             ${selectedCount > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Review Trash (${selectedCount.toLocaleString()} · ${fmtBytes(selectedBytes)})</button>` : ""}
           </div>
@@ -8234,13 +8220,13 @@ export function startApp() {
             <div class="muted" style="font-size:12px;margin-top:3px;">Detects &amp; clusters faces locally on your Mac. Name a person once to automatically apply their <code class="mono">person:Name</code> tag to all matching clips.</div>
           </div>
           <div class="inline-row" style="gap:8px;">
-            <button type="button" id="org-face-scan" class="btn btn-sm btn-primary" ${qFaceScanning || jobs.length === 0 ? "disabled" : ""}>${qFaceScanning ? "Detecting Faces…" : "Detect People"}</button>
+            <button type="button" id="org-face-scan" class="btn btn-sm btn-primary" ${qFaceScanning || jobs.length === 0 || !settingsView.facesEnabled ? "disabled" : ""} title="${!settingsView.facesEnabled ? "Enable Anonymous Face Grouping in the Rules sidebar first" : jobs.length === 0 ? "Attach videos or images first" : ""}">${qFaceScanning ? "Detecting Faces…" : "Detect People"}</button>
           </div>
         </div>
         ${clusters.length === 0 ? `
           <div class="setup-card" style="padding:24px;text-align:center;">
-            <strong style="font-size:13px;">No face clusters detected in this tab yet</strong>
-            <p class="muted" style="font-size:12px;margin:4px 0 0;">Click <strong>Detect People</strong> above to sample frames &amp; group recurring faces privately offline.</p>
+            <strong style="font-size:13px;">${!settingsView.facesEnabled ? "Anonymous Face Grouping is currently disabled" : "No face clusters detected in this tab yet"}</strong>
+            <p class="muted" style="font-size:12px;margin:4px 0 0;">${!settingsView.facesEnabled ? "Enable <strong>Anonymous Face Grouping</strong> in the Rules sidebar on the right to detect and group recurring faces locally." : "Click <strong>Detect People</strong> above to sample frames &amp; group recurring faces privately offline."}</p>
           </div>
         ` : `
           <div class="face-cluster-grid">
@@ -8317,8 +8303,8 @@ export function startApp() {
           <div class="setup-row-between" style="flex-wrap:wrap;gap:8px;">
             <label class="check-row" style="gap:8px;"><input type="checkbox" id="org-move-copy" class="switch-chk" ${moveCopyOnly ? "checked" : ""} /><span>Copy files instead of moving them</span></label>
             <div class="inline-row" style="gap:8px;">
-              <button type="button" id="org-move-preview" class="btn btn-sm btn-secondary" ${!moveSelectedTag || !moveFolderTargetDir ? "disabled" : ""}>Preview Matching Files</button>
-              ${prevRes && validMoveCount > 0 && prevRes.plan_id ? `<button type="button" id="org-move-exec" class="btn btn-sm btn-primary">${moveCopyOnly ? "Copy" : "Move"} ${validMoveCount} Matching File(s)</button>` : ""}
+              <button type="button" id="org-move-preview" class="btn btn-sm btn-secondary" ${moveByTagRunning || !moveSelectedTag || !moveFolderTargetDir ? "disabled" : ""} title="${!moveSelectedTag || !moveFolderTargetDir ? "Select a tag and destination folder first" : ""}">${moveByTagRunning ? "Working…" : "Preview Matching Files"}</button>
+              ${prevRes && validMoveCount > 0 && prevRes.plan_id ? `<button type="button" id="org-move-exec" class="btn btn-sm btn-primary" ${moveByTagRunning ? "disabled" : ""}>${moveByTagRunning ? (moveCopyOnly ? "Copying…" : "Moving…") : `${moveCopyOnly ? "Copy" : "Move"} ${validMoveCount} Matching File(s)`}</button>` : ""}
             </div>
           </div>
         </div>
@@ -8513,10 +8499,24 @@ export function startApp() {
 
     queryHtml(el, "#btn-tab-dedupe-scan")?.addEventListener("click", () => triggerTabDedupeScan(q));
 
-    queryHtml(el, "#org-clear-cache")?.addEventListener("click", async () => {
-      const removed = await invoke("clear_hash_cache");
-      showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
-      await loadOrganizeOverview(q.id, true);
+    queryHtml(el, "#org-clear-cache")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement | null;
+      if (btn?.disabled) return;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Deleting…";
+      }
+      try {
+        const removed = await invoke("clear_hash_cache");
+        showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
+        await loadOrganizeOverview(q.id, true);
+      } catch (err) {
+        showToast(String(err), "warn");
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Delete Hash Cache";
+        }
+      }
     });
 
     queryHtml(el, "#org-ocr-scan")?.addEventListener("click", () => triggerTabWatermarkScan(q));
@@ -8526,51 +8526,80 @@ export function startApp() {
     });
     queryHtmlAll(el, "[data-accept-tab-sug]").forEach((btn) => {
       btn.onclick = async () => {
+        if ((btn as HTMLButtonElement).disabled) return;
         const raw = btn.getAttribute("data-accept-tab-sug") || "";
         const parts = raw.split("::");
         const jobId = parts[0];
         const assetId = parts[1];
         const tag = parts.slice(2).join("::");
         if (!jobId || !tag) return;
-        await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
-        const cur = tabTagSuggestionsByQueue.get(q.id) || [];
-        tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
-        showToast(`Applied tag "${tag}"`, "success");
-        await loadOrganizeOverview(q.id, true);
+        (btn as HTMLButtonElement).disabled = true;
+        try {
+          await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
+          const cur = tabTagSuggestionsByQueue.get(q.id) || [];
+          tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
+          showToast(`Applied tag "${tag}"`, "success");
+          await loadOrganizeOverview(q.id, true);
+        } catch (err) {
+          showToast(String(err), "warn");
+          (btn as HTMLButtonElement).disabled = false;
+        }
       };
     });
     queryHtmlAll(el, "[data-dismiss-tab-sug]").forEach((btn) => {
       btn.onclick = async () => {
+        if ((btn as HTMLButtonElement).disabled) return;
         const raw = btn.getAttribute("data-dismiss-tab-sug") || "";
         const parts = raw.split("::");
         const assetId = parts[0];
         const tag = parts.slice(1).join("::");
         if (!assetId || !tag) return;
-        await invoke("tags_dismiss_suggestion", { assetId, tagName: tag });
-        const cur = tabTagSuggestionsByQueue.get(q.id) || [];
-        tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
-        renderOrganizeView(q, jobs);
+        (btn as HTMLButtonElement).disabled = true;
+        try {
+          await invoke("tags_dismiss_suggestion", { assetId, tagName: tag });
+          const cur = tabTagSuggestionsByQueue.get(q.id) || [];
+          tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
+          renderOrganizeView(q, jobs);
+        } catch (err) {
+          showToast(String(err), "warn");
+          (btn as HTMLButtonElement).disabled = false;
+        }
       };
     });
 
     queryHtmlAll(el, "[data-apply-wm-tag]").forEach((btn) => {
       btn.onclick = async () => {
+        if ((btn as HTMLButtonElement).disabled) return;
         const [jobId, ...rest] = btn.getAttribute("data-apply-wm-tag").split("::");
         const tag = rest.join("::");
-        await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
-        showToast(`Tagged file with "${tag}"`, "success");
-        await loadOrganizeOverview(q.id, true);
+        (btn as HTMLButtonElement).disabled = true;
+        try {
+          await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
+          showToast(`Tagged file with "${tag}"`, "success");
+          await loadOrganizeOverview(q.id, true);
+        } catch (err) {
+          showToast(String(err), "warn");
+          (btn as HTMLButtonElement).disabled = false;
+        }
       };
     });
 
-    queryHtml(el, "#org-batch-tag-btn")?.addEventListener("click", async () => {
+    queryHtml(el, "#org-batch-tag-btn")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement | null;
+      if (btn?.disabled) return;
       const val = queryHtml(el, "#org-batch-tag-input")?.value.trim();
       if (!val) return showToast("Enter a tag name first.", "warn");
       const s = getOrgSelectedSet(q.id);
       const targets = s.size > 0 ? Array.from(s) : jobs.map((j) => j.id);
-      const count = await invoke("tab_tag_resources", { jobIds: targets, tagNames: [val] });
-      showToast(`Tagged ${count} item(s) with "${val}".`, "success");
-      await loadOrganizeOverview(q.id, true);
+      if (btn) btn.disabled = true;
+      try {
+        const count = await invoke("tab_tag_resources", { jobIds: targets, tagNames: [val] });
+        showToast(`Tagged ${count} item(s) with "${val}".`, "success");
+        await loadOrganizeOverview(q.id, true);
+      } catch (err) {
+        showToast(String(err), "warn");
+        if (btn) btn.disabled = false;
+      }
     });
 
     queryHtml(el, "#org-face-scan")?.addEventListener("click", () => triggerTabFaceScan(q));
@@ -8583,14 +8612,21 @@ export function startApp() {
 
     queryHtmlAll(el, "[data-label-face]").forEach((btn) => {
       btn.onclick = async () => {
+        if ((btn as HTMLButtonElement).disabled) return;
         const gid = btn.getAttribute("data-label-face");
         if (!gid) return;
         const inp = queryHtmlAs<HTMLInputElement>(el, `#face-name-${CSS.escape(gid)}`);
         const label = inp?.value.trim();
         if (!label) return showToast("Enter a person name first.", "warn");
-        const tagged = await invoke("tab_label_face_and_tag", { queueId: q.id, groupId: gid, label });
-        showToast(`Named "${label}" and tagged ${tagged} matching file(s).`, "success");
-        await loadOrganizeOverview(q.id, true);
+        (btn as HTMLButtonElement).disabled = true;
+        try {
+          const tagged = await invoke("tab_label_face_and_tag", { queueId: q.id, groupId: gid, label });
+          showToast(`Named "${label}" and tagged ${tagged} matching file(s).`, "success");
+          await loadOrganizeOverview(q.id, true);
+        } catch (err) {
+          showToast(String(err), "warn");
+          (btn as HTMLButtonElement).disabled = false;
+        }
       };
     });
 
@@ -8994,12 +9030,12 @@ export function startApp() {
               <input type="range" id="cfg-ded-perc-pct" min="60" max="99" step="1" value="${dedupePerceptualPct}" class="crf-range-full" style="--range-pct:${pctRange}%" aria-label="Perceptual match similarity percentage" ${dedupePerceptual ? "" : "disabled"} />
               <div class="setup-row-between muted" style="font-size:10px;"><span>60% (Broader)</span><span>Default ${DEFAULT_DEDUPE_PERCEPTUAL_PCT}%</span><span>99% (Strict)</span></div>
             </div>
-            ${sideTab === "duplicates" ? `<button type="button" id="cfg-ded-run" class="btn btn-sm btn-primary" style="margin-top:8px;" ${dedupeScanningQueues.has(q.id) || jobs.length < 2 ? "disabled" : ""}>Run Duplicate Scan</button>` : ""}
+            ${sideTab === "duplicates" ? `<button type="button" id="cfg-ded-run" class="btn btn-sm btn-secondary" style="margin-top:8px;" ${dedupeScanningQueues.has(q.id) || jobs.length < 2 ? "disabled" : ""} title="${jobs.length < 2 ? "Attach at least 2 files to scan for duplicates" : ""}">Run Duplicate Scan</button>` : ""}
           </div>
           <div class="setup-card">
             <span class="setup-kicker">SQLite Hash Cache</span>
             <div class="muted tabular-nums" style="font-size:11.5px;">${cacheStats.entry_count || 0} cached files · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed (${fmtBytes(cacheStats.cache_bytes_estimate || 0)})</div>
-            <button type="button" id="cfg-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""}>Delete Hash Cache</button>
+            <button type="button" id="cfg-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""} title="${(cacheStats.entry_count || 0) === 0 ? "Hash cache is already empty" : ""}">Delete Hash Cache</button>
           </div>
         `;
       } else if (sideTab === "largest") {
@@ -9015,8 +9051,8 @@ export function startApp() {
           <div class="setup-card">
             <span class="setup-kicker">Media Tools (Global)</span>
             <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Not installed"}</span></div>
-              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Not installed"}</span></div>
+              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}" title="${settingsView.tools.exiftool_path ? escapeHtml(settingsView.tools.exiftool_path) : "ExifTool not detected"}">${settingsView.tools.exiftool_path ? "Installed" : "Not installed"}</span></div>
+              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}" title="${settingsView.tools.par2_path ? escapeHtml(settingsView.tools.par2_path) : "PAR2 not detected"}">${settingsView.tools.par2_path ? "Installed" : "Not installed"}</span></div>
             </div>
             <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
               <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
@@ -9030,7 +9066,7 @@ export function startApp() {
           <div class="setup-card">
             <div class="setup-row-between">
               <span class="setup-kicker" style="margin:0;">OCR Engine (Global)</span>
-              ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+              ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}" title="${escapeHtml(ocrEng.active_engine_label)}">${escapeHtml(ocrEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
             </div>
             <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics.</div>
             <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="OCR Engine Method">
@@ -9051,7 +9087,7 @@ export function startApp() {
           <div class="setup-card">
             <div class="setup-row-between">
               <span class="setup-kicker" style="margin:0;">Visual Tagging Engine (Global)</span>
-              ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+              ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}" title="${escapeHtml(visionEng.active_engine_label)}">${escapeHtml(visionEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
             </div>
             <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust SigLIP 2 ONNX embeddings or fast zero-download classical vectors.</div>
             <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Vision Engine Method">
@@ -9087,7 +9123,7 @@ export function startApp() {
           <div class="setup-card">
             <div class="setup-row-between">
               <span class="setup-kicker" style="margin:0;">People &amp; Face Grouping (Global)</span>
-              ${faceEng ? `<span class="badge ${faceAiActive ? "badge-ok" : ""}">${escapeHtml(faceEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
+              ${faceEng ? `<span class="badge ${faceAiActive ? "badge-ok" : ""}" title="${escapeHtml(faceEng.active_engine_label)}">${escapeHtml(faceEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
             </div>
             <label class="check-row-card" style="cursor:pointer;margin-top:6px;">
               <div class="min-w-0">
@@ -9114,7 +9150,7 @@ export function startApp() {
               </div>
             ` : ""}
             ${settingsView.faceDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.faceDownloadError)}</div>` : ""}
-            <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Catalog People.</div>
+            <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Settings → Privacy &amp; Biometrics.</div>
           </div>
         `;
       } else if (sideTab === "folder" || sideTab === "batch" || sideTab === "library") {
@@ -9122,10 +9158,10 @@ export function startApp() {
           <div class="setup-card">
             <span class="setup-kicker">Metadata &amp; Local AI (Global)</span>
             <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-              <div class="setup-row-between"><span>ExifTool Metadata</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
-              <div class="setup-row-between"><span>Local LLM Assistant</span><span class="badge ${settingsView.llm.enabled ? "badge-ok" : ""}">${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Disabled"}</span></div>
-              <div class="setup-row-between"><span>AI OCR Engine</span><span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng?.active_engine_label || "Checking…")}</span></div>
-              <div class="setup-row-between"><span>Visual Tagging</span><span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng?.active_engine_label || "Checking…")}</span></div>
+              <div class="setup-row-between"><span>ExifTool Metadata</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}" title="${settingsView.tools.exiftool_path ? escapeHtml(settingsView.tools.exiftool_path) : "ExifTool not detected"}">${settingsView.tools.exiftool_path ? "Installed" : "Not installed"}</span></div>
+              <div class="setup-row-between"><span>Local LLM Assistant</span><span class="badge ${settingsView.llm.enabled ? "badge-ok" : ""}" title="${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Local LLM disabled"}">${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Disabled"}</span></div>
+              <div class="setup-row-between"><span>AI OCR Engine</span><span class="badge ${ocrAiActive ? "badge-ok" : ""}" title="${escapeHtml(ocrEng?.active_engine_label || "Checking…")}">${escapeHtml(ocrEng?.active_engine_label || "Checking…")}</span></div>
+              <div class="setup-row-between"><span>Visual Tagging</span><span class="badge ${visionAiActive ? "badge-ok" : ""}" title="${escapeHtml(visionEng?.active_engine_label || "Checking…")}">${escapeHtml(visionEng?.active_engine_label || "Checking…")}</span></div>
             </div>
           </div>
           ${sideTab === "folder" ? `
@@ -9142,8 +9178,8 @@ export function startApp() {
           <div class="setup-card">
             <span class="setup-kicker">Archival Tools (Global)</span>
             <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}">${settingsView.tools.exiftool_path ? "Available" : "Optional"}</span></div>
-              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}">${settingsView.tools.par2_path ? "Available" : "Optional"}</span></div>
+              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}" title="${settingsView.tools.exiftool_path ? escapeHtml(settingsView.tools.exiftool_path) : "ExifTool not detected"}">${settingsView.tools.exiftool_path ? "Installed" : "Not installed"}</span></div>
+              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}" title="${settingsView.tools.par2_path ? escapeHtml(settingsView.tools.par2_path) : "PAR2 not detected"}">${settingsView.tools.par2_path ? "Installed" : "Not installed"}</span></div>
             </div>
             <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
               <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
@@ -9160,13 +9196,25 @@ export function startApp() {
         </div>
       `;
 
-      const dedSha = queryHtml(el, "#cfg-ded-sha");
-      if (dedSha) dedSha.onchange = (e) => { dedupeAlsoSha256 = controlChecked(e); };
-      const dedPerc = queryHtml(el, "#cfg-ded-perc");
-      if (dedPerc) dedPerc.onchange = (e) => {
-        dedupePerceptual = controlChecked(e);
-        renderSidebar();
-      };
+      const dedSha = queryHtmlAs<HTMLInputElement>(el, "#cfg-ded-sha");
+      const catSha = document.getElementById("chk-dup-sha256") as HTMLInputElement | null;
+      if (dedSha) {
+        if (sideTab === "catalog_dups" && catSha) dedSha.checked = catSha.checked;
+        dedSha.onchange = (e) => {
+          dedupeAlsoSha256 = controlChecked(e);
+          if (catSha) catSha.checked = dedupeAlsoSha256;
+        };
+      }
+      const dedPerc = queryHtmlAs<HTMLInputElement>(el, "#cfg-ded-perc");
+      const catPerc = document.getElementById("chk-dup-perceptual") as HTMLInputElement | null;
+      if (dedPerc) {
+        if (sideTab === "catalog_dups" && catPerc) dedPerc.checked = catPerc.checked;
+        dedPerc.onchange = (e) => {
+          dedupePerceptual = controlChecked(e);
+          if (catPerc) catPerc.checked = dedupePerceptual;
+          renderSidebar();
+        };
+      }
       const dedPercRange = queryHtml(el, "#cfg-ded-perc-pct");
       if (dedPercRange) {
         dedPercRange.oninput = (e) => {
@@ -9187,11 +9235,20 @@ export function startApp() {
       });
       const dedRun = queryHtml(el, "#cfg-ded-run");
       if (dedRun) dedRun.onclick = () => triggerTabDedupeScan(q);
-      const clearCache = queryHtml(el, "#cfg-clear-cache");
+      const clearCache = queryHtmlAs<HTMLButtonElement>(el, "#cfg-clear-cache");
       if (clearCache) clearCache.onclick = async () => {
-        const removed = await invoke("clear_hash_cache");
-        showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
-        await loadOrganizeOverview(q.id, true);
+        if (clearCache.disabled) return;
+        clearCache.disabled = true;
+        clearCache.textContent = "Deleting…";
+        try {
+          const removed = await invoke("clear_hash_cache");
+          showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
+          await loadOrganizeOverview(q.id, true);
+        } catch (err) {
+          showToast(String(err), "warn");
+          clearCache.disabled = false;
+          clearCache.textContent = "Delete Hash Cache";
+        }
       };
       queryHtmlAll(el, "[data-side-ocr-mode]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -11073,14 +11130,17 @@ export function startApp() {
   }
 
   async function runMoveByTag(q, dryRun) {
+    if (moveByTagRunning) return;
     const tagName = moveSelectedTag.trim();
     const destDir = moveFolderTargetDir.trim();
     if (!tagName || !destDir) return showToast("Pick both a tag and a destination folder.", "warn");
+    const planId = dryRun ? null : movePreviewResult?.plan_id || null;
+    if (!dryRun && !planId) {
+      return showToast("Click Preview Matching Files first to review the exact destinations.", "warn");
+    }
+    moveByTagRunning = true;
+    renderOrganizeView(q, activeQueueJobs());
     try {
-      const planId = dryRun ? null : movePreviewResult?.plan_id || null;
-      if (!dryRun && !planId) {
-        return showToast("Click Preview Matching Files first to review the exact destinations.", "warn");
-      }
       const res = await invoke<MoveByTagResult>("tab_move_by_tag", {
         queueId: q.id,
         tagName,
@@ -11099,11 +11159,12 @@ export function startApp() {
           res.moved_count > 0 && res.errors.length === 0 ? "success" : "warn"
         );
         await refreshSnapshot();
-      } else {
-        renderOrganizeView(q, activeQueueJobs());
       }
     } catch (err) {
       showToast(String(err), "warn");
+    } finally {
+      moveByTagRunning = false;
+      renderOrganizeView(q, activeQueueJobs());
     }
   }
 
