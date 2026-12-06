@@ -5648,7 +5648,7 @@ export function startApp() {
             resetAllEncodeFilters();
             const aq = activeQueue();
             if (aq) {
-              persistActiveTabFilters(aq);
+              persistActiveTabFiltersIfChanged(aq);
               renderQueueList(aq, activeQueueJobs());
             }
           },
