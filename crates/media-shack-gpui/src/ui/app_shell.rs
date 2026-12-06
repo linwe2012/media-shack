@@ -190,6 +190,7 @@ pub struct MediaShackApp {
     metric_bar_menu_open: bool,
     tune_menu_open: bool,
     aq_menu_open: bool,
+    custom_flags_menu_open: bool,
     gallery_scroll_handle: UniformListScrollHandle,
     poster_cache_paths: HashMap<String, std::path::PathBuf>,
     poster_inflight_keys: HashSet<String>,
@@ -314,6 +315,7 @@ pub struct MediaShackApp {
     pub(super) rename_tab_input: Entity<InputState>,
     pub(super) save_name_kind: Option<SaveNameKind>,
     pub(super) save_name_input: Entity<InputState>,
+    pub(super) custom_flags_input: Entity<InputState>,
     pub(super) output_tmpl_input: Entity<InputState>,
     pub(super) regex_find_input: Entity<InputState>,
     pub(super) regex_replace_input: Entity<InputState>,
@@ -633,6 +635,14 @@ impl MediaShackApp {
         let init_rxr = init_tab_opt
             .and_then(|t| t.output_config.regex_replace.clone())
             .unwrap_or_default();
+        let init_custom_flags = init_tab_opt
+            .and_then(|t| t.recipe.custom_flags.clone())
+            .unwrap_or_default();
+        let custom_flags_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(r#"e.g. -vf "scale=-2:1080" -c:a aac -b:a 128k"#)
+                .default_value(init_custom_flags)
+        });
         let output_tmpl_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("$sourceFolder/encoded/$sourceFileName")
@@ -737,6 +747,21 @@ impl MediaShackApp {
                 this.run_library_query(cx);
             }
         });
+        let sub_custom_flags = cx.subscribe(&custom_flags_input, |this, inp, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let raw = inp.read(cx).value().trim().to_string();
+                let next_val = if raw.is_empty() { None } else { Some(raw) };
+                if let Some(tab) = this.active_tab().cloned() {
+                    if tab.recipe.custom_flags != next_val {
+                        let mut next = tab;
+                        next.recipe.custom_flags = next_val;
+                        if this.backend.update_queue_tab(&next).is_ok() {
+                            this.reload_meta_only(cx);
+                        }
+                    }
+                }
+            }
+        });
 
         let mut app = Self {
             backend,
@@ -775,6 +800,7 @@ impl MediaShackApp {
             metric_bar_menu_open: false,
             tune_menu_open: false,
             aq_menu_open: false,
+            custom_flags_menu_open: false,
             gallery_scroll_handle: UniformListScrollHandle::new(),
             poster_cache_paths: HashMap::new(),
             poster_inflight_keys: HashSet::new(),
@@ -842,7 +868,7 @@ impl MediaShackApp {
             titlebar_alpha_slider,
             bg_alpha_slider,
             preview_seek_slider,
-            _slider_subs: vec![sub_crf, sub_tb, sub_bg, sub_seek, sub_search, sub_text_rule, sub_pal, sub_ren, sub_lib_search],
+            _slider_subs: vec![sub_crf, sub_tb, sub_bg, sub_seek, sub_search, sub_text_rule, sub_pal, sub_ren, sub_lib_search, sub_custom_flags],
             codec_filter: CodecFilter::All,
             selected_codecs: HashSet::new(),
             status_filter: "all",
@@ -898,6 +924,7 @@ impl MediaShackApp {
             rename_tab_input,
             save_name_kind: None,
             save_name_input,
+            custom_flags_input,
             output_tmpl_input,
             regex_find_input,
             regex_replace_input,
@@ -3323,6 +3350,10 @@ impl MediaShackApp {
                         self.aq_menu_open = false;
                         changed = true;
                     }
+                    if self.custom_flags_menu_open {
+                        self.custom_flags_menu_open = false;
+                        changed = true;
+                    }
                     if self.queue_ui.open_menu_job_id.take().is_some() {
                         changed = true;
                     }
@@ -3765,7 +3796,12 @@ impl MediaShackApp {
                             } else {
                                 rgba(0x00000000)
                             })
-
+                            .when(is_active && Palette::is_translucent(), |el| {
+                                el.border_t_1()
+                                    .border_l_1()
+                                    .border_r_1()
+                                    .border_color(Palette::border())
+                            })
                             .text_color(if is_active {
                                 Palette::text()
                             } else {
@@ -3835,11 +3871,14 @@ impl MediaShackApp {
                                 this.enc_actions_menu_open = false;
                                 this.lineage_popover_open = false;
                                 let mut next_is_organize = false;
+                                this.custom_flags_menu_open = false;
                                 if let Some(next_tab) = this.active_tab().cloned() {
                                     next_is_organize = next_tab.tab_type == TabType::Organize;
                                     let tmpl = next_tab.output_config.path_template.unwrap_or_default();
                                     let rxf = next_tab.output_config.regex_find.unwrap_or_default();
                                     let rxr = next_tab.output_config.regex_replace.unwrap_or_default();
+                                    let cflg = next_tab.recipe.custom_flags.unwrap_or_default();
+                                    this.custom_flags_input.update(cx, |s, cx| s.set_value(cflg, window, cx));
                                     this.output_tmpl_input.update(cx, |s, cx| s.set_value(tmpl, window, cx));
                                     this.regex_find_input.update(cx, |s, cx| s.set_value(rxf, window, cx));
                                     this.regex_replace_input.update(cx, |s, cx| s.set_value(rxr, window, cx));
@@ -3858,7 +3897,7 @@ impl MediaShackApp {
                                 mode_icon,
                                 13.0,
                                 if is_active {
-                                    Palette::text()
+                                    Palette::accent_text()
                                 } else {
                                     Palette::muted()
                                 },
@@ -3960,6 +3999,12 @@ impl MediaShackApp {
                                                 } else {
                                                     rgba(0x00000000)
                                                 })
+                                                .when(is_active && Palette::is_translucent(), |el2| {
+                                                    el2.border_t_1()
+                                                        .border_l_1()
+                                                        .border_r_1()
+                                                        .border_color(Palette::border())
+                                                })
                                                 .text_color(if is_active {
                                                     Palette::text()
                                                 } else {
@@ -3985,7 +4030,7 @@ impl MediaShackApp {
                                                     IconName::Settings,
                                                     13.0,
                                                     if is_active {
-                                                        Palette::text()
+                                                        Palette::accent_text()
                                                     } else {
                                                         Palette::muted()
                                                     },
@@ -5009,11 +5054,11 @@ impl MediaShackApp {
         };
         let tot_pct = (tot_ok_pct + tot_active_pct).clamp(0.0, 100.0);
 
-        let saved_label: Option<String> = if sum_comp_in > 0 && sum_comp_out > 0 {
+        let saved_label: Option<(String, bool)> = if sum_comp_in > 0 && sum_comp_out > 0 {
             if sum_comp_in >= sum_comp_out {
-                Some(format!("{} saved", format_bytes(sum_comp_in - sum_comp_out)))
+                Some((format!("{} saved", format_bytes(sum_comp_in - sum_comp_out)), false))
             } else {
-                Some(format!("+{}", format_bytes(sum_comp_out - sum_comp_in)))
+                Some((format!("+{} larger", format_bytes(sum_comp_out - sum_comp_in)), true))
             }
         } else {
             None
@@ -5204,7 +5249,7 @@ impl MediaShackApp {
                                 )
                                 .child(
                                     div()
-                                        .w(px(66.0))
+                                        .w(px(68.0))
                                         .h(px(5.0))
                                         .rounded_full()
                                         .bg(Palette::surface_elevated())
@@ -5226,7 +5271,17 @@ impl MediaShackApp {
                         )
                         .child(div().text_color(Palette::muted()).opacity(0.55).child("·"))
                         // Total queue progress bar
-                        .child(
+                        .child({
+                            let tot_segs: Vec<(f64, Rgba)> = [
+                                (tot_ok_pct, Palette::ok()),
+                                (tot_active_pct, Palette::accent()),
+                                (tot_err_pct, Palette::danger()),
+                                (tot_warn_pct, Palette::warn()),
+                            ]
+                            .into_iter()
+                            .filter(|(pct, _)| *pct > 0.0)
+                            .collect();
+                            let seg_len = tot_segs.len();
                             div()
                                 .flex()
                                 .items_center()
@@ -5248,38 +5303,14 @@ impl MediaShackApp {
                                         .bg(Palette::surface_elevated())
                                         .overflow_hidden()
                                         .flex_shrink_0()
-                                        .when(tot_ok_pct > 0.0, |t| {
-                                            t.child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative((tot_ok_pct / 100.0) as f32))
-                                                    .bg(Palette::ok()),
-                                            )
-                                        })
-                                        .when(tot_active_pct > 0.0, |t| {
-                                            t.child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative((tot_active_pct / 100.0) as f32))
-                                                    .bg(Palette::accent()),
-                                            )
-                                        })
-                                        .when(tot_err_pct > 0.0, |t| {
-                                            t.child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative((tot_err_pct / 100.0) as f32))
-                                                    .bg(Palette::danger()),
-                                            )
-                                        })
-                                        .when(tot_warn_pct > 0.0, |t| {
-                                            t.child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative((tot_warn_pct / 100.0) as f32))
-                                                    .bg(Palette::warn()),
-                                            )
-                                        }),
+                                        .children(tot_segs.into_iter().enumerate().map(|(idx, (pct, col))| {
+                                            div()
+                                                .h_full()
+                                                .w(relative((pct / 100.0) as f32))
+                                                .bg(col)
+                                                .when(idx == 0, |d| d.rounded_l_full())
+                                                .when(idx + 1 == seg_len, |d| d.rounded_r_full())
+                                        })),
                                 )
                                 .child(
                                     div()
@@ -5288,15 +5319,19 @@ impl MediaShackApp {
                                         .flex_shrink_0()
                                         .child(format!("{tot_pct:.1}%")),
                                 )
-                                .when_some(saved_label, |d, saved| {
+                                .when_some(saved_label, |d, (saved, is_larger)| {
                                     d.child(
                                         div()
-                                            .text_color(Palette::muted())
+                                            .text_color(if is_larger {
+                                                Palette::warn()
+                                            } else {
+                                                Palette::muted()
+                                            })
                                             .truncate()
                                             .child(format!("· {saved}")),
                                     )
-                                }),
-                        ),
+                                })
+                        }),
                 )
             })
             // Right: Always-accessible queue controls (Pause After / Resume / Stop / Review)
@@ -13130,6 +13165,37 @@ impl MediaShackApp {
                             ("Deblock", r#"-x265-params "deblock=-1,-1""#),
                             ("128k AAC", "-c:a aac -b:a 128k"),
                         ];
+                        let common_flag_options: [(&str, &str); 14] = [
+                            ("Scale to 1080p", r#"-vf "scale=-2:1080""#),
+                            ("Scale to 720p", r#"-vf "scale=-2:720""#),
+                            ("Cap FPS at 30", r#"-vf "fps=30""#),
+                            ("Deinterlace (yadif)", r#"-vf "yadif""#),
+                            ("Audio: 128k AAC", "-c:a aac -b:a 128k"),
+                            ("Audio: 192k AAC", "-c:a aac -b:a 192k"),
+                            ("Audio: 128k Opus", "-c:a libopus -b:a 128k"),
+                            ("Downmix Stereo", "-ac 2"),
+                            ("Strip Audio", "-an"),
+                            ("Strip Subtitles", "-sn"),
+                            ("Strip Metadata", "-map_metadata -1"),
+                            ("HEVC Deblock (-1,-1)", r#"-x265-params "deblock=-1,-1""#),
+                            ("Keyframes every 2s (60f)", "-g 60"),
+                            ("Limit CPU Threads (4)", "-threads 4"),
+                        ];
+                        let toggle_flag_snippet = |current: Option<&str>, snippet: &str| -> Option<String> {
+                            let cur = current.unwrap_or("").trim();
+                            let next = if cur.contains(snippet) {
+                                cur.replacen(snippet, "", 1)
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            } else if cur.is_empty() {
+                                snippet.to_string()
+                            } else {
+                                format!("{cur} {snippet}")
+                            };
+                            if next.is_empty() { None } else { Some(next) }
+                        };
+                        let custom_flags_open = self.custom_flags_menu_open;
 
                         card
                             // Codec + Container side-by-side
@@ -14423,10 +14489,13 @@ impl MediaShackApp {
                                                             .cursor_pointer()
                                                             .text_color(Palette::accent_text())
                                                             .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
+                                                                move |this, _, window, cx| {
                                                                     let mut next =
                                                                         tab_clr_flags.clone();
                                                                     next.recipe.custom_flags = None;
+                                                                    this.custom_flags_input.update(cx, |s, cx| {
+                                                                        s.set_value(String::new(), window, cx);
+                                                                    });
                                                                     if this
                                                                         .backend
                                                                         .update_queue_tab(&next)
@@ -14441,27 +14510,7 @@ impl MediaShackApp {
                                                 },
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(Palette::canvas())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .text_xs()
-                                            .text_color(if recipe.custom_flags.is_some() {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .child(
-                                                recipe
-                                                    .custom_flags
-                                                    .clone()
-                                                    .unwrap_or_else(|| "None (using recipe defaults)".to_string()),
-                                            ),
-                                    )
+                                    .child(Input::new(&self.custom_flags_input).with_size(ComponentSize::XSmall))
                                     .child(
                                         div()
                                             .flex()
@@ -14502,14 +14551,14 @@ impl MediaShackApp {
                                                             Palette::muted()
                                                         })
                                                         .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
+                                                            move |this, _, window, cx| {
                                                                 let mut next = tab_f.clone();
-                                                                if on {
-                                                                    next.recipe.custom_flags = None;
-                                                                } else {
-                                                                    next.recipe.custom_flags =
-                                                                        Some(flg_s.clone());
-                                                                }
+                                                                let cur = this.custom_flags_input.read(cx).value().to_string();
+                                                                let updated = toggle_flag_snippet(Some(&cur), &flg_s);
+                                                                this.custom_flags_input.update(cx, |s, cx| {
+                                                                    s.set_value(updated.clone().unwrap_or_default(), window, cx);
+                                                                });
+                                                                next.recipe.custom_flags = updated;
                                                                 if this
                                                                     .backend
                                                                     .update_queue_tab(&next)
@@ -14519,10 +14568,137 @@ impl MediaShackApp {
                                                                 }
                                                             },
                                                         ))
-                                                        .child(format!("+ {lbl}"))
+                                                        .child(format!("{} {lbl}", if on { "✓" } else { "+" }))
                                                 },
                                             )),
                                     )
+                                    .child({
+                                        let tab_for_cflg = tab.clone();
+                                        let current_flags_str = recipe.custom_flags.clone().unwrap_or_default();
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .child(
+                                                div()
+                                                    .id("btn-common-flags-dropdown")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .h(px(28.0))
+                                                    .w_full()
+                                                    .px(px(9.0))
+                                                    .rounded(px(7.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface())
+                                                    .border_1()
+                                                    .border_color(if custom_flags_open {
+                                                        Palette::accent_border()
+                                                    } else {
+                                                        Palette::border_strong()
+                                                    })
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.custom_flags_menu_open = !this.custom_flags_menu_open;
+                                                        if this.custom_flags_menu_open {
+                                                            this.tune_menu_open = false;
+                                                            this.aq_menu_open = false;
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .truncate()
+                                                            .child("Add common flag…"),
+                                                    )
+                                                    .child(lucide_icon(
+                                                        if custom_flags_open {
+                                                            IconName::ChevronUp
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        },
+                                                        12.0,
+                                                        Palette::muted(),
+                                                    )),
+                                            )
+                                            .when(custom_flags_open, |el| {
+                                                el.child(deferred(
+                                                    div()
+                                                        .id("common-flags-popover")
+                                                        .absolute()
+                                                        .top(px(32.0))
+                                                        .left_0()
+                                                        .right_0()
+                                                        .max_h(px(260.0))
+                                                        .overflow_y_scroll()
+                                                        .p(px(4.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border_strong())
+                                                        .shadow_md()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .children(common_flag_options.into_iter().enumerate().map(|(idx, (lbl, flg))| {
+                                                            let on = current_flags_str.contains(flg);
+                                                            let tab_opt = tab_for_cflg.clone();
+                                                            let flg_s = flg.to_string();
+                                                            div()
+                                                                .id(SharedString::from(format!("cflg-opt-{idx}")))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(8.0))
+                                                                .px(px(8.0))
+                                                                .py(px(5.0))
+                                                                .rounded(px(6.0))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .bg(if on { Palette::hover_bg() } else { rgba(0x00000000) })
+                                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    this.custom_flags_menu_open = false;
+                                                                    let mut next = tab_opt.clone();
+                                                                    let cur = this.custom_flags_input.read(cx).value().to_string();
+                                                                    let updated = toggle_flag_snippet(Some(&cur), &flg_s);
+                                                                    this.custom_flags_input.update(cx, |s, cx| {
+                                                                        s.set_value(updated.clone().unwrap_or_default(), window, cx);
+                                                                    });
+                                                                    next.recipe.custom_flags = updated;
+                                                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(Palette::text())
+                                                                                .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                                                                .truncate()
+                                                                                .child(lbl),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_color(Palette::muted())
+                                                                                .truncate()
+                                                                                .child(flg),
+                                                                        ),
+                                                                )
+                                                                .when(on, |r| {
+                                                                    r.child(lucide_icon(IconName::Check, 12.0, Palette::accent_text()))
+                                                                })
+                                                        })),
+                                                ))
+                                            })
+                                    })
                                     .when(help_flags, |d| {
                                         d.child(
                                             div()
@@ -14533,7 +14709,7 @@ impl MediaShackApp {
                                                 .border_color(Palette::border())
                                                 .text_xs()
                                                 .text_color(Palette::muted())
-                                                .child("Appended to the FFmpeg output command for this queue (saved with queue profiles and presets)."),
+                                                .child("Type any FFmpeg output flags above, toggle a quick chip, or pick from the common flags dropdown (saved with queue profiles and presets)."),
                                         )
                                     }),
                             )

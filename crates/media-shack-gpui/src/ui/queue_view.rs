@@ -1955,7 +1955,17 @@ impl MediaShackApp {
                                             .child(format!("{tot_pct:.1}%")),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let tot_segs: Vec<(f64, Rgba)> = [
+                                    (tot_ok_pct, Palette::ok()),
+                                    (tot_active_pct, Palette::accent()),
+                                    (tot_err_pct, Palette::danger()),
+                                    (tot_warn_pct, Palette::warn()),
+                                ]
+                                .into_iter()
+                                .filter(|(pct, _)| *pct > 0.0)
+                                .collect();
+                                let seg_len = tot_segs.len();
                                 div()
                                     .flex()
                                     .h(px(6.0))
@@ -1963,39 +1973,15 @@ impl MediaShackApp {
                                     .rounded_full()
                                     .bg(Palette::canvas())
                                     .overflow_hidden()
-                                    .when(tot_ok_pct > 0.0, |d| {
-                                        d.child(
-                                            div()
-                                                .h_full()
-                                                .w(relative((tot_ok_pct / 100.0) as f32))
-                                                .bg(Palette::ok()),
-                                        )
-                                    })
-                                    .when(tot_active_pct > 0.0, |d| {
-                                        d.child(
-                                            div()
-                                                .h_full()
-                                                .w(relative((tot_active_pct / 100.0) as f32))
-                                                .bg(Palette::accent()),
-                                        )
-                                    })
-                                    .when(tot_err_pct > 0.0, |d| {
-                                        d.child(
-                                            div()
-                                                .h_full()
-                                                .w(relative((tot_err_pct / 100.0) as f32))
-                                                .bg(Palette::danger()),
-                                        )
-                                    })
-                                    .when(tot_warn_pct > 0.0, |d| {
-                                        d.child(
-                                            div()
-                                                .h_full()
-                                                .w(relative((tot_warn_pct / 100.0) as f32))
-                                                .bg(Palette::warn()),
-                                        )
-                                    }),
-                            ),
+                                    .children(tot_segs.into_iter().enumerate().map(|(idx, (pct, col))| {
+                                        div()
+                                            .h_full()
+                                            .w(relative((pct / 100.0) as f32))
+                                            .bg(col)
+                                            .when(idx == 0, |d| d.rounded_l_full())
+                                            .when(idx + 1 == seg_len, |d| d.rounded_r_full())
+                                    }))
+                            }),
                     ),
             )
     }

@@ -2694,7 +2694,7 @@ export function startApp() {
       const sumOut = completedJobs.reduce((s, j) => s + (j.output_bytes || 0), 0);
       if (sumIn > 0 && sumOut > 0) {
         const delta = sumIn - sumOut;
-        savedLabel = delta >= 0 ? `${fmtBytes(delta)} saved` : `+${fmtBytes(Math.abs(delta))}`;
+        savedLabel = delta >= 0 ? `${fmtBytes(delta)} saved` : `+${fmtBytes(Math.abs(delta))} larger`;
       }
     }
     chromeState.encodeStrip = {
