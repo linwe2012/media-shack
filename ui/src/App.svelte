@@ -22,10 +22,17 @@
   let encMetricMenuOpen = $state(false);
   let encColsMenuOpen = $state(false);
   let lineagePopoverOpen = $state(false);
+  let runningEncodesPopoverOpen = $state(false);
 
   $effect(() => {
     if (!chromeState.lineage || !settingsView.showStatusBar) {
       lineagePopoverOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (chromeState.runningEncodes.length === 0 || !settingsView.showStatusBar) {
+      runningEncodesPopoverOpen = false;
     }
   });
 
@@ -46,6 +53,7 @@
     if (encMetricMenuOpen) encMetricMenuOpen = false;
     if (encColsMenuOpen) encColsMenuOpen = false;
     if (lineagePopoverOpen) lineagePopoverOpen = false;
+    if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
@@ -53,6 +61,7 @@
       if (encMetricMenuOpen) encMetricMenuOpen = false;
       if (encColsMenuOpen) encColsMenuOpen = false;
       if (lineagePopoverOpen) lineagePopoverOpen = false;
+      if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
     }
   }}
 />
@@ -904,6 +913,82 @@
           ></span>
           <span id="lbl-power-status" class="status-bar-primary status-bar-hidable-status truncate">{chromeState.footer.powerStatus}</span>
         </span>
+        {#if chromeState.runningEncodes.length > 0}
+          {@const oldest = chromeState.runningEncodes[0]}
+          <div class="status-bar-encode-wrap">
+            <button
+              id="btn-status-running-encodes"
+              type="button"
+              class="footer-loading-pill status-bar-encode-btn tabular-nums"
+              class:active={runningEncodesPopoverOpen}
+              aria-expanded={runningEncodesPopoverOpen}
+              aria-haspopup="dialog"
+              title={chromeState.runningEncodes.length > 1 ? `Encoding ${oldest.fileName} (+${chromeState.runningEncodes.length - 1} more) — click to view all running tasks` : `Encoding ${oldest.fileName} — click to inspect`}
+              onclick={(e) => {
+                e.stopPropagation();
+                lineagePopoverOpen = false;
+                runningEncodesPopoverOpen = !runningEncodesPopoverOpen;
+              }}
+            >
+              <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
+              </svg>
+              <span class="truncate" style="max-width:200px;">{oldest.fileName}</span>
+              {#if oldest.percent !== null}
+                <span class="footer-progress-track"><span class="footer-progress-fill" style:width={`${Math.max(3, Math.min(100, oldest.percent))}%`}></span></span>
+                <span class="muted">{Math.round(oldest.percent)}%</span>
+              {/if}
+              {#if chromeState.runningEncodes.length > 1}
+                <span class="status-bar-encode-more tabular-nums">+{chromeState.runningEncodes.length - 1}</span>
+              {/if}
+            </button>
+            {#if runningEncodesPopoverOpen}
+              <div
+                id="status-encode-popover"
+                class="status-bar-encode-popover"
+                role="dialog"
+                aria-label="Running encoding tasks"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => { if (e.key === 'Escape') runningEncodesPopoverOpen = false; }}
+              >
+                <div class="status-lineage-pop-head">
+                  <div class="status-lineage-pop-title">
+                    <strong>Running Encodes</strong>
+                    <span class="muted tabular-nums">{chromeState.runningEncodes.length} active</span>
+                  </div>
+                </div>
+                <div class="status-encode-list">
+                  {#each chromeState.runningEncodes as item (item.jobId)}
+                    <button
+                      type="button"
+                      class="status-encode-item"
+                      onclick={() => {
+                        runningEncodesPopoverOpen = false;
+                        item.select();
+                      }}
+                    >
+                      <div class="status-encode-item-top">
+                        <span class="status-encode-item-name truncate" title={item.fileName}>{item.fileName}</span>
+                        <span class="status-encode-item-meta tabular-nums">
+                          {#if chromeState.tabs.length > 1}
+                            <span class="badge" style="font-size:10px;padding:1px 5px;">{item.queueName}</span>
+                          {/if}
+                          {#if item.speedLabel}<span>{item.speedLabel}</span>{/if}
+                          {#if item.etaLabel}<span>{item.etaLabel}</span>{/if}
+                          <strong>{item.percent !== null ? `${Math.round(item.percent)}%` : item.status}</strong>
+                        </span>
+                      </div>
+                      <div class="status-encode-item-bar">
+                        <div class="status-encode-item-fill" style:width={`${Math.max(3, Math.min(100, item.percent ?? 5))}%`}></div>
+                      </div>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
         {#if chromeState.probeProgress}
           <span id="footer-probe-progress" class="footer-progress-pill tabular-nums" title={`${chromeState.probeProgress.label} ${chromeState.probeProgress.file}`.trim()}>
             <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
@@ -949,7 +1034,7 @@
               aria-expanded={lineagePopoverOpen}
               aria-haspopup="dialog"
               title={`${chromeState.lineage.firstPath} · ${chromeState.lineage.totalBytesLabel} (Click to manage folders & rescan)`}
-              onclick={(e) => { e.stopPropagation(); lineagePopoverOpen = !lineagePopoverOpen; }}
+              onclick={(e) => { e.stopPropagation(); runningEncodesPopoverOpen = false; lineagePopoverOpen = !lineagePopoverOpen; }}
             >
               <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
               <span class="status-bar-lineage-path truncate">{chromeState.lineage.firstPath}</span>

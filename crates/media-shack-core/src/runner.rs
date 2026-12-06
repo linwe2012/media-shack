@@ -399,7 +399,8 @@ pub fn run_ffmpeg_attempt_with_pid(
     let progress_cb = Arc::new(params.on_progress);
     let progress_cb_thread = progress_cb.clone();
     let early_abort_policy = params.early_abort;
-    let early_abort_triggered: Arc<Mutex<Option<(f64, f64, u8, u64)>>> = Arc::new(Mutex::new(None));
+    type EarlyAbortHit = (f64, f64, u8, u64);
+    let early_abort_triggered: Arc<Mutex<Option<EarlyAbortHit>>> = Arc::new(Mutex::new(None));
     let early_abort_thread = early_abort_triggered.clone();
     let started = Instant::now();
 

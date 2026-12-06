@@ -9727,20 +9727,92 @@ export function startApp() {
     }
   }
 
-  function syncFooterTasks() {
-    const tasks: typeof chromeState.footerTasks = [];
-    const activeProg = snapshot?.active_progress;
-    const activeEncJob = activeProg ? snapshot?.jobs?.find((j) => j.id === activeProg.job_id && j.status === "encoding") : null;
-    if (activeProg && activeEncJob) {
-      const pct = activeProg.duration_secs && activeProg.duration_secs > 0 ? Math.max(0, Math.min(100, Math.round((activeProg.out_time_secs / activeProg.duration_secs) * 100))) : null;
-      tasks.push({
-        id: `encode-${activeEncJob.id}`,
-        label: `Encoding ${jobFileName(activeEncJob)}`,
-        detail: activeProg.eta_secs ? `ETA ${fmtDuration(activeProg.eta_secs)}` : jobFileName(activeEncJob),
-        percent: pct,
-        tone: "accent",
-      });
+  const encodeRunOrder = new Map<string, number>();
+  let nextEncodeRunSeq = 1;
+
+  function syncRunningEncodes() {
+    if (!snapshot) {
+      encodeRunOrder.clear();
+      chromeState.runningEncodes = [];
+      return;
     }
+    const activeStatuses = new Set(["encoding", "verifying", "publishing"]);
+    const progByJob = new Map<string, JobProgressEvent>();
+    if (Array.isArray(snapshot.active_progresses)) {
+      for (const p of snapshot.active_progresses) progByJob.set(p.job_id, p);
+    }
+    if (snapshot.active_progress && !progByJob.has(snapshot.active_progress.job_id)) {
+      progByJob.set(snapshot.active_progress.job_id, snapshot.active_progress);
+    }
+    const activeJobs = snapshot.jobs.filter((j) => activeStatuses.has(j.status));
+    const activeIds = new Set(activeJobs.map((j) => j.id));
+    for (const id of Array.from(encodeRunOrder.keys())) {
+      if (!activeIds.has(id)) encodeRunOrder.delete(id);
+    }
+    const unseen = activeJobs.filter((j) => !encodeRunOrder.has(j.id));
+    unseen.sort((a, b) => {
+      const ea = progByJob.get(a.id)?.elapsed_secs ?? 0;
+      const eb = progByJob.get(b.id)?.elapsed_secs ?? 0;
+      if (Math.abs(eb - ea) > 0.001) return eb - ea;
+      if (a.position !== b.position) return a.position - b.position;
+      return a.id.localeCompare(b.id);
+    });
+    for (const j of unseen) {
+      encodeRunOrder.set(j.id, nextEncodeRunSeq++);
+    }
+    activeJobs.sort((a, b) => (encodeRunOrder.get(a.id) ?? 0) - (encodeRunOrder.get(b.id) ?? 0));
+    const queueNames = new Map(snapshot.queues.map((q) => [q.id, q.name]));
+    chromeState.runningEncodes = activeJobs.map((job) => {
+      const prog = progByJob.get(job.id);
+      const pct = job.status === "verifying" || job.status === "publishing"
+        ? 99
+        : (prog && prog.duration_secs && prog.duration_secs > 0
+          ? Math.max(0, Math.min(100, Math.round((prog.out_time_secs / prog.duration_secs) * 100)))
+          : null);
+      const speedLabel = prog?.speed && prog.speed > 0 ? `${prog.speed.toFixed(2)}×` : "";
+      const etaLabel = prog?.eta_secs && prog.eta_secs > 0 ? `ETA ${fmtDuration(prog.eta_secs)}` : "";
+      const qid = job.queue_id;
+      const jid = job.id;
+      return {
+        jobId: jid,
+        queueId: qid,
+        queueName: queueNames.get(qid) || "Queue",
+        fileName: jobFileName(job),
+        percent: pct,
+        speedLabel,
+        etaLabel,
+        status: job.status,
+        select: () => {
+          void (async () => {
+            if (currentPlatformView !== "transcode") {
+              window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
+            }
+            if (snapshot && snapshot.active_queue_id !== qid) {
+              await invoke("set_active_queue", { queueId: qid }).catch((err) => showToast(String(err), "warn"));
+              await refreshSnapshot();
+            }
+            const targetQ = snapshot?.queues.find((x) => x.id === qid);
+            if (targetQ) {
+              if (activeMode(targetQ) !== "encode") {
+                await invoke("set_queue_tab_type", { queueId: targetQ.id, tabType: "encode" }).catch((err) => showToast(String(err), "warn"));
+                await refreshSnapshot();
+              }
+              setActiveEncodeSubView(targetQ, "queue");
+            }
+            selectedJobId = jid;
+            sidebarMode = "job";
+            renderWorkspace();
+            renderActionBar();
+            renderSidebar();
+          })();
+        },
+      };
+    });
+  }
+
+  function syncFooterTasks() {
+    syncRunningEncodes();
+    const tasks: typeof chromeState.footerTasks = [];
     if (activePreviewTask?.active) {
       tasks.push({
         id: "preview-selected",
@@ -9865,13 +9937,13 @@ export function startApp() {
   function renderFooter() {
     if (!snapshot) return;
     const tools = snapshot.tools;
-    const activeJob = snapshot.jobs.find((job) => job.status === "encoding");
+    const activeEncCount = snapshot.jobs.filter((job) => job.status === "encoding" || job.status === "verifying" || job.status === "publishing").length;
     const capabilities = tools.discovered ? tools.capabilities : null;
-    const keepAwake = Boolean(snapshot.power_assertion_active || activeJob);
+    const keepAwake = Boolean(snapshot.power_assertion_active || activeEncCount > 0);
     const tabCount = snapshot.queues.length;
-    const powerTone = activeJob ? "active" : keepAwake ? "awake" : "idle";
-    const powerStatus = activeJob
-      ? `Encoding ${jobFileName(activeJob)}`
+    const powerTone = activeEncCount > 0 ? "active" : keepAwake ? "awake" : "idle";
+    const powerStatus = activeEncCount > 0
+      ? (activeEncCount > 1 ? `Encoding (${activeEncCount})` : "Encoding")
       : keepAwake ? "Awake assertion active" : "Idle";
     const workspaceSummary = `${tabCount} workspace tab${tabCount === 1 ? "" : "s"}`;
 

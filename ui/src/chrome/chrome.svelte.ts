@@ -172,6 +172,18 @@ export interface FooterTaskItem {
   tone?: "accent" | "neutral";
 }
 
+export interface RunningEncodeItem {
+  jobId: string;
+  queueId: string;
+  queueName: string;
+  fileName: string;
+  percent: number | null;
+  speedLabel: string;
+  etaLabel: string;
+  status: string;
+  select: () => void;
+}
+
 interface ChromeState {
   tabs: ResourceTabView[];
   settings: SettingsTabView | null;
@@ -183,6 +195,7 @@ interface ChromeState {
   lineage: LineageView | null;
   encodeStrip: EncodeStripView | null;
   probeProgress: ProbeProgressView | null;
+  runningEncodes: RunningEncodeItem[];
   footerTasks: FooterTaskItem[];
   importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
   actions: ActionBarView;
@@ -219,6 +232,7 @@ export const chromeState: ChromeState = $state({
   lineage: null,
   encodeStrip: null,
   probeProgress: null,
+  runningEncodes: [],
   footerTasks: [],
   importScan: null,
   queueSetup: null,

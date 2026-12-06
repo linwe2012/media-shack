@@ -36,6 +36,18 @@ pub(super) enum SidebarTab {
     JobDetails,
 }
 
+#[derive(Debug, Clone)]
+struct RunningEncodeDisplay {
+    job_id: String,
+    queue_id: String,
+    queue_name: String,
+    file_name: String,
+    pct: Option<f64>,
+    speed_label: String,
+    eta_label: String,
+    status: JobStatus,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchMode {
     Name,
@@ -211,6 +223,9 @@ pub struct MediaShackApp {
     dismissed_paused_banner_tabs: HashSet<String>,
     lineage_expanded_tabs: HashSet<String>,
     lineage_popover_open: bool,
+    running_encodes_popover_open: bool,
+    encode_run_order: HashMap<String, u64>,
+    next_encode_run_seq: u64,
     armed_remove_source: Option<(String, std::time::Instant)>,
     pub(super) sidebar_open: bool,
     pub(super) sidebar_tab: SidebarTab,
@@ -625,6 +640,7 @@ impl MediaShackApp {
                         .iter()
                         .map(|p| (p.job_id.clone(), p.clone()))
                         .collect();
+                    app.sync_encode_run_order();
                     app.meta = Some(m);
                     app.sync_live_speed_history_from_meta();
                     if app.queue_view_active || app.queue_ui.queued_jobs_cache.contains_key(&active_qid) {
@@ -641,7 +657,12 @@ impl MediaShackApp {
                 }
                 if let Some(prog) = latest_progress {
                     app.record_live_speed_point(&prog);
-                    app.active_progresses.insert(prog.job_id.clone(), prog.clone());
+                    if matches!(prog.status, JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing) {
+                        app.active_progresses.insert(prog.job_id.clone(), prog.clone());
+                    } else {
+                        app.active_progresses.remove(&prog.job_id);
+                    }
+                    app.sync_encode_run_order();
                     app.active_progress = Some(prog);
                 }
                 if needs_tasks && app.tasks_modal_open {
@@ -862,6 +883,9 @@ impl MediaShackApp {
             dismissed_paused_banner_tabs: HashSet::new(),
             lineage_expanded_tabs: HashSet::new(),
             lineage_popover_open: false,
+            running_encodes_popover_open: false,
+            encode_run_order: HashMap::new(),
+            next_encode_run_seq: 1,
             armed_remove_source: None,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Setup,
@@ -2006,6 +2030,7 @@ impl MediaShackApp {
                     .iter()
                     .map(|p| (p.job_id.clone(), p.clone()))
                     .collect();
+                self.sync_encode_run_order();
                 self.meta = Some(m);
                 self.sync_live_speed_history_from_meta();
                 self.rebuild_filtered_cache();
@@ -3512,6 +3537,10 @@ impl MediaShackApp {
                         self.lineage_popover_open = false;
                         changed = true;
                     }
+                    if self.running_encodes_popover_open {
+                        self.running_encodes_popover_open = false;
+                        changed = true;
+                    }
                     if self.settings_open {
                         self.settings_open = false;
                         changed = true;
@@ -4013,6 +4042,7 @@ impl MediaShackApp {
                                 this.forward_menu_open = false;
                                 this.enc_actions_menu_open = false;
                                 this.lineage_popover_open = false;
+                                this.running_encodes_popover_open = false;
                                 let mut next_is_organize = false;
                                 this.custom_flags_menu_open = false;
                                 if let Some(next_tab) = this.active_tab().cloned() {
@@ -5728,6 +5758,7 @@ impl MediaShackApp {
                                 .hover(|s| s.bg(Palette::surface_elevated()))
                                 .tooltip(shell_tooltip(tip_text))
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    this.running_encodes_popover_open = false;
                                     this.lineage_popover_open = !this.lineage_popover_open;
                                     if !this.lineage_popover_open {
                                         this.armed_remove_source = None;
@@ -5768,6 +5799,329 @@ impl MediaShackApp {
                 .into_any_element(),
         )
     }
+
+    fn sync_encode_run_order(&mut self) {
+        let active_ids: HashSet<String> = self
+            .active_progresses
+            .iter()
+            .filter(|(_, p)| {
+                matches!(
+                    p.status,
+                    JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.encode_run_order.retain(|id, _| active_ids.contains(id));
+        let mut unseen: Vec<(String, f64)> = self
+            .active_progresses
+            .iter()
+            .filter(|(id, _)| active_ids.contains(*id) && !self.encode_run_order.contains_key(*id))
+            .map(|(id, p)| (id.clone(), p.elapsed_secs))
+            .collect();
+        unseen.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (id, _) in unseen {
+            self.encode_run_order.insert(id, self.next_encode_run_seq);
+            self.next_encode_run_seq = self.next_encode_run_seq.saturating_add(1);
+        }
+        if self.encode_run_order.is_empty() {
+            self.running_encodes_popover_open = false;
+        }
+    }
+
+    fn ordered_running_encodes(&self) -> Vec<RunningEncodeDisplay> {
+        let mut active: Vec<&JobProgressEvent> = self
+            .active_progresses
+            .values()
+            .filter(|p| {
+                matches!(
+                    p.status,
+                    JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                )
+            })
+            .collect();
+        active.sort_by(|a, b| {
+            let oa = self.encode_run_order.get(&a.job_id).copied().unwrap_or(u64::MAX);
+            let ob = self.encode_run_order.get(&b.job_id).copied().unwrap_or(u64::MAX);
+            oa.cmp(&ob)
+                .then_with(|| {
+                    b.elapsed_secs
+                        .partial_cmp(&a.elapsed_secs)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        active
+            .into_iter()
+            .map(|p| {
+                let queue_name = self
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.queues.iter().find(|q| q.id == p.queue_id))
+                    .map(|q| q.name.clone())
+                    .unwrap_or_else(|| "Queue".to_string());
+                let file_name = self
+                    .queue_ui
+                    .queued_jobs_cache
+                    .get(&p.queue_id)
+                    .and_then(|jobs| jobs.iter().find(|j| j.id == p.job_id))
+                    .map(|j| {
+                        std::path::Path::new(&j.source_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| j.source_path.clone())
+                    })
+                    .or_else(|| {
+                        self.tab_rows_cache
+                            .get(&p.queue_id)
+                            .and_then(|rows| rows.iter().find(|r| r.id == p.job_id))
+                            .map(|r| {
+                                std::path::Path::new(&r.source_path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| r.source_path.clone())
+                            })
+                    })
+                    .unwrap_or_else(|| "Encoding job".to_string());
+                let pct = match p.status {
+                    JobStatus::Verifying | JobStatus::Publishing => Some(99.0),
+                    _ => p.duration_secs.and_then(|d| {
+                        if d > 0.0 {
+                            Some(((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0))
+                        } else {
+                            None
+                        }
+                    }),
+                };
+                let speed_label = p
+                    .speed
+                    .filter(|&s| s > 0.0)
+                    .map(|s| format!("{s:.2}×"))
+                    .unwrap_or_default();
+                let eta_label = p
+                    .eta_secs
+                    .filter(|&e| e > 0.0)
+                    .map(|e| format!("ETA {}", format_duration(Some(e))))
+                    .unwrap_or_default();
+                RunningEncodeDisplay {
+                    job_id: p.job_id.clone(),
+                    queue_id: p.queue_id.clone(),
+                    queue_name,
+                    file_name,
+                    pct,
+                    speed_label,
+                    eta_label,
+                    status: p.status,
+                }
+            })
+            .collect()
+    }
+
+    fn render_running_encodes_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = self.ordered_running_encodes();
+        let multi_tab = self.meta.as_ref().map(|m| m.queues.len() > 1).unwrap_or(false);
+        let count = items.len();
+
+        div()
+            .id("status-encode-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_end()
+            .pl(px(12.0))
+            .pb(px(32.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.running_encodes_popover_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("status-encode-popover")
+                    .w(px(430.0))
+                    .max_w(relative(0.92))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .bg(Palette::surface_elevated())
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Running Encodes"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child(format!("{count} active")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("status-encode-list")
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .p(px(4.0))
+                            .max_h(px(280.0))
+                            .overflow_y_scroll()
+                            .children(items.into_iter().map(|item| {
+                                    let jid = item.job_id;
+                                    let qid = item.queue_id;
+                                    let queue_name = item.queue_name;
+                                    let file_name = item.file_name;
+                                    let pct_opt = item.pct;
+                                    let speed_lbl = item.speed_label;
+                                    let eta_lbl = item.eta_label;
+                                    let status = item.status;
+                                    let pct_text = match pct_opt {
+                                        Some(p) => format!("{:.0}%", p),
+                                        None => status.as_str().to_string(),
+                                    };
+                                    let ratio = pct_opt
+                                        .map(|p| (p.clamp(0.0, 100.0) / 100.0).clamp(0.03, 1.0) as f32)
+                                        .unwrap_or(0.05);
+                                    let jid_click = jid.clone();
+                                    let qid_click = qid.clone();
+                                    div()
+                                        .id(SharedString::from(format!("running-enc-item-{jid}")))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .px(px(9.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.running_encodes_popover_open = false;
+                                            let cur_qid = this
+                                                .meta
+                                                .as_ref()
+                                                .map(|m| m.active_queue_id.clone())
+                                                .unwrap_or_default();
+                                            if cur_qid != qid_click {
+                                                let backend_bg = this.backend.clone();
+                                                let qid_bg = qid_click.clone();
+                                                cx.background_executor()
+                                                    .spawn(async move {
+                                                        let _ = backend_bg.select_queue_tab(&qid_bg);
+                                                    })
+                                                    .detach();
+                                                if let Some(ref mut meta) = this.meta {
+                                                    meta.active_queue_id = qid_click.clone();
+                                                }
+                                            }
+                                            this.settings_open = false;
+                                            this.library_view_active = false;
+                                            this.queue_view_active = true;
+                                            this.selected_job_id = Some(jid_click.clone());
+                                            this.sidebar_tab = SidebarTab::JobDetails;
+                                            this.ensure_queue_jobs_loaded(&qid_click, true, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::text())
+                                                        .child(file_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::muted())
+                                                        .when(multi_tab, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(Palette::surface_elevated())
+                                                                    .border_1()
+                                                                    .border_color(Palette::border())
+                                                                    .text_size(px(10.0))
+                                                                    .child(queue_name),
+                                                            )
+                                                        })
+                                                        .when(!speed_lbl.is_empty(), |d| d.child(speed_lbl))
+                                                        .when(!eta_lbl.is_empty(), |d| d.child(eta_lbl))
+                                                        .child(
+                                                            div()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Palette::text())
+                                                                .child(pct_text),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(Palette::canvas())
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(ratio))
+                                                        .rounded_full()
+                                                        .bg(Palette::accent()),
+                                                ),
+                                        )
+                                },
+                            )),
+                    ),
+            )
+    }
+
 
     fn render_lineage_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab();
@@ -17656,7 +18010,11 @@ impl MediaShackApp {
                     .min_w_0()
                     .child({
                         let loading_previews = self.poster_bg_loading_active || !self.poster_inflight_keys.is_empty();
-                        let status_label = if power_active {
+                        let enc_count = self.ordered_running_encodes().len();
+                        let is_encoding = power_active || enc_count > 0;
+                        let status_label = if enc_count > 1 {
+                            format!("Encoding ({enc_count})")
+                        } else if is_encoding {
                             "Encoding".to_string()
                         } else if loading_previews {
                             let total = self.poster_warm_total.max(self.poster_inflight_keys.len());
@@ -17675,7 +18033,7 @@ impl MediaShackApp {
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .rounded_full()
-                                    .bg(if power_active || loading_previews {
+                                    .bg(if is_encoding || loading_previews {
                                         Palette::accent()
                                     } else {
                                         Palette::muted()
@@ -17684,7 +18042,7 @@ impl MediaShackApp {
                             .when(show_status_text, |el| {
                                 el.child(
                                     div()
-                                        .text_color(if loading_previews && !power_active {
+                                        .text_color(if loading_previews && !is_encoding {
                                             Palette::accent_text()
                                         } else {
                                             Palette::text()
@@ -17692,6 +18050,91 @@ impl MediaShackApp {
                                         .child(status_label),
                                 )
                             })
+                    })
+                    .when_some({
+                        let list = self.ordered_running_encodes();
+                        list.first().cloned().map(|oldest| (oldest, list.len()))
+                    }, |el, (oldest, total_running)| {
+                        let file_name = oldest.file_name;
+                        let pct_opt = oldest.pct;
+                        let extra = total_running.saturating_sub(1);
+                        let tip = if extra > 0 {
+                            format!("Encoding {file_name} (+{extra} more) — click to view all running tasks")
+                        } else {
+                            format!("Encoding {file_name} — click to inspect")
+                        };
+                        el.child(
+                            div()
+                                .id("btn-status-running-encodes")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(Palette::accent_soft())
+                                .border_1()
+                                .border_color(if self.running_encodes_popover_open {
+                                    Palette::accent()
+                                } else {
+                                    Palette::accent_border()
+                                })
+                                .hover(|s| s.border_color(Palette::accent()))
+                                .text_size(px(11.0))
+                                .text_color(Palette::accent_text())
+                                .tooltip(shell_tooltip(tip))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.lineage_popover_open = false;
+                                    this.running_encodes_popover_open = !this.running_encodes_popover_open;
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(IconName::RefreshCw, 10.0, Palette::accent_text()))
+                                .child(
+                                    div()
+                                        .max_w(px(180.0))
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(file_name),
+                                )
+                                .when_some(pct_opt, |d, pct| {
+                                    let clamped = pct.clamp(0.0, 100.0);
+                                    let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
+                                    d.child(
+                                        div()
+                                            .w(px(44.0))
+                                            .h(px(4.0))
+                                            .rounded_full()
+                                            .bg(Palette::canvas())
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(ratio))
+                                                    .rounded_full()
+                                                    .bg(Palette::accent()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .child(format!("{:.0}%", clamped)),
+                                    )
+                                })
+                                .when(extra > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .rounded_full()
+                                            .bg(Palette::accent())
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .child(format!("+{extra}")),
+                                    )
+                                }),
+                        )
                     })
 
                     .children(active_tasks.into_iter().map(|(lbl, pct_opt, accent)| {
@@ -21163,6 +21606,9 @@ impl Render for MediaShackApp {
             })
             .when(self.lineage_popover_open && self.ui_settings.show_status_bar, |el| {
                 el.child(self.render_lineage_popover(cx))
+            })
+            .when(self.running_encodes_popover_open && self.ui_settings.show_status_bar, |el| {
+                el.child(self.render_running_encodes_popover(cx))
             })
     }
 }
