@@ -5645,45 +5645,62 @@ impl MediaShackApp {
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .id("btn-pop-add-folder")
                                             .flex()
                                             .items_center()
                                             .h(px(26.0))
-                                            .px(px(8.0))
                                             .rounded(px(6.0))
-                                            .cursor_pointer()
                                             .bg(Palette::surface())
                                             .border_1()
                                             .border_color(Palette::border())
-                                            .hover(|s| s.bg(Palette::hover_bg()))
-                                            .text_xs()
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.lineage_popover_open = false;
-                                                this.trigger_add_folder(cx);
-                                            }))
-                                            .child("+ Folder"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-pop-add-files")
-                                            .flex()
-                                            .items_center()
-                                            .h(px(26.0))
-                                            .px(px(8.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::surface())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .hover(|s| s.bg(Palette::hover_bg()))
-                                            .text_xs()
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.lineage_popover_open = false;
-                                                this.trigger_add_files(cx);
-                                            }))
-                                            .child("+ Files"),
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .id("btn-pop-add-files")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .h_full()
+                                                    .px(px(8.0))
+                                                    .cursor_pointer()
+                                                    .border_r_1()
+                                                    .border_color(Palette::border())
+                                                    .hover(|s| s.bg(Palette::seg_active()))
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.lineage_popover_open = false;
+                                                        this.trigger_add_files(cx);
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::Plus,
+                                                        12.5,
+                                                        Palette::text(),
+                                                    ))
+                                                    .child("Files"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-pop-add-folder")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .h_full()
+                                                    .px(px(8.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(Palette::seg_active()))
+                                                    .text_xs()
+                                                    .text_color(Palette::text())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.lineage_popover_open = false;
+                                                        this.trigger_add_folder(cx);
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::FolderOpen,
+                                                        12.5,
+                                                        Palette::text(),
+                                                    ))
+                                                    .child("Folder"),
+                                            ),
                                     )
                                     .child(
                                         div()
