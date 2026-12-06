@@ -326,11 +326,11 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .h(px(44.0))
-                        .px(px(14.0))
+                        .h(px(52.0))
+                        .px(px(16.0))
                         .border_b_1()
                         .border_color(Palette::border())
-                        .child(lucide_icon(IconName::Command, 14.0, Palette::accent_text()))
+                        .child(lucide_icon(IconName::Command, 15.0, Palette::accent_text()))
                         .child(
                             div()
                                 .flex_1()
@@ -340,7 +340,7 @@ impl MediaShackApp {
                                 .items_center()
                                 .child(
                                     Input::new(&self.palette_input)
-                                        .with_size(ComponentSize::Small)
+                                        .with_size(ComponentSize::Medium)
                                         .appearance(false)
                                         .h_full()
                                         .w_full()

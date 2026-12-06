@@ -7639,7 +7639,7 @@ body.os-windows .window-controls-slot:empty {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 14px 16px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -7648,18 +7648,30 @@ body.os-windows .window-controls-slot:empty {
   flex-shrink: 0;
 }
 
-.cmdk-input {
+.cmdk-input-wrap input.cmdk-input {
   flex: 1;
   min-width: 0;
+  height: auto;
+  padding: 4px 0;
   border: none;
+  border-radius: 0;
   background: transparent;
+  box-shadow: none;
   color: var(--text);
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-family: inherit;
   outline: none;
 }
 
-.cmdk-input::placeholder {
+.cmdk-input-wrap input.cmdk-input:focus,
+.cmdk-input-wrap input.cmdk-input:focus-visible {
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+
+.cmdk-input-wrap input.cmdk-input::placeholder {
   color: var(--muted);
 }
 

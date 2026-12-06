@@ -16584,8 +16584,7 @@ impl MediaShackApp {
         } else {
             "Locate FFmpeg".to_string()
         };
-        let cached_tabs = self.tab_rows_cache.len();
-        let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
+
 
         // (label, optional_percent_0_to_100, accent_tone)
         let mut active_tasks: Vec<(String, Option<f64>, bool)> = Vec::new();
@@ -16740,28 +16739,7 @@ impl MediaShackApp {
                                     .child(status_label),
                             )
                     })
-                    .child(div().w(px(1.0)).h(px(12.0)).flex_shrink_0().bg(Palette::border()))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(format!(
-                                "{} rows · {} tab(s)",
-                                format_thousands(cached_rows),
-                                cached_tabs
-                            )),
-                    )
-                    .when(power_active, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .flex_shrink_0()
-                                .text_color(Palette::warn())
-                                .child(lucide_icon(IconName::Sun, 11.5, Palette::warn()))
-                                .child("Keep Awake"),
-                        )
-                    })
+
                     .children(active_tasks.into_iter().map(|(lbl, pct_opt, accent)| {
                         let fg = if accent {
                             Palette::accent_text()
