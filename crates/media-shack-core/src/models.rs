@@ -187,7 +187,9 @@ impl EncodeRecipe {
     }
 
     pub fn matches_settings(&self, other: &Self) -> bool {
-        let norm_str = |s: Option<&str>| s.map(str::trim).filter(|v| !v.is_empty());
+        fn norm_str(s: Option<&str>) -> Option<&str> {
+            s.map(str::trim).filter(|v| !v.is_empty())
+        }
         if self.family != other.family
             || self.container != other.container
             || norm_str(self.custom_flags.as_deref()) != norm_str(other.custom_flags.as_deref())

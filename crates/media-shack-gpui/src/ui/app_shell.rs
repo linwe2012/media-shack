@@ -5229,7 +5229,7 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
@@ -5239,7 +5239,7 @@ impl MediaShackApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(5.0))
                                 .flex_shrink_0()
                                 .child(
                                     div()
@@ -5249,7 +5249,7 @@ impl MediaShackApp {
                                 )
                                 .child(
                                     div()
-                                        .w(px(68.0))
+                                        .w(px(54.0))
                                         .h(px(5.0))
                                         .rounded_full()
                                         .bg(Palette::surface_elevated())
@@ -5269,7 +5269,7 @@ impl MediaShackApp {
                                         .child(cur_stat),
                                 ),
                         )
-                        .child(div().text_color(Palette::muted()).opacity(0.55).child("·"))
+                        .child(div().text_color(Palette::muted()).opacity(0.55).flex_shrink_0().child("·"))
                         // Total queue progress bar
                         .child({
                             let tot_segs: Vec<(f64, Rgba)> = [
@@ -5285,8 +5285,9 @@ impl MediaShackApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(5.0))
                                 .min_w_0()
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .text_color(Palette::muted())
@@ -5297,7 +5298,7 @@ impl MediaShackApp {
                                 .child(
                                     div()
                                         .flex()
-                                        .w(px(68.0))
+                                        .w(px(54.0))
                                         .h(px(5.0))
                                         .rounded_full()
                                         .bg(Palette::surface_elevated())
