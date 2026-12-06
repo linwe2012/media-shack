@@ -18781,14 +18781,14 @@ impl MediaShackApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .px(px(7.0))
-                                                            .py(px(1.5))
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
                                                             .rounded_full()
-                                                            .bg(Palette::surface_elevated())
-                                                            .border_1()
-                                                            .border_color(Palette::border())
-                                                            .text_xs()
-                                                            .text_color(Palette::muted())
+                                                            .bg(Palette::canvas())
+                                                            .font_family(if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" })
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
                                                             .child(format_bytes(total_bytes)),
                                                     ),
                                             )
@@ -18922,18 +18922,26 @@ impl MediaShackApp {
                                 let cat_label_clear = cat.label.clone();
                                 let prefs_for_toggle = prefs_snapshot.clone();
                                 let is_empty = cat.bytes == 0 && cat.item_count == 0;
-                                let size_pill = if cat.item_unit == "entries" {
-                                    format!(
-                                        "{} {}",
-                                        cat.item_count,
-                                        if cat.item_count == 1 { "entry" } else { "entries" }
+                                let mono_font = if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" };
+                                let (size_str, sep_str, count_str) = if cat.item_unit == "entries" {
+                                    (
+                                        String::new(),
+                                        "",
+                                        format!(
+                                            "{} {}",
+                                            cat.item_count,
+                                            if cat.item_count == 1 { "entry" } else { "entries" }
+                                        ),
                                     )
                                 } else {
-                                    format!(
-                                        "{} · {} {}",
+                                    (
                                         format_bytes(cat.bytes),
-                                        cat.item_count,
-                                        if cat.item_count == 1 { "file" } else { "files" }
+                                        "·",
+                                        format!(
+                                            "{} {}",
+                                            cat.item_count,
+                                            if cat.item_count == 1 { "file" } else { "files" }
+                                        ),
                                     )
                                 };
 
@@ -18941,8 +18949,8 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(12.0))
-                                    .py(px(6.0))
+                                    .gap(px(14.0))
+                                    .py(px(7.0))
                                     .border_b_1()
                                     .border_color(Palette::border())
                                     .child(
@@ -18954,26 +18962,10 @@ impl MediaShackApp {
                                             .min_w_0()
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(Palette::text())
-                                                            .child(cat.label.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded_full()
-                                                            .bg(Palette::surface_elevated())
-                                                            .text_xs()
-                                                            .text_color(Palette::muted())
-                                                            .child(size_pill),
-                                                    ),
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child(cat.label.clone()),
                                             )
                                             .child(
                                                 div()
@@ -18986,7 +18978,45 @@ impl MediaShackApp {
                                         div()
                                             .flex()
                                             .items_center()
+                                            .flex_shrink_0()
+                                            .px(px(9.0))
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .bg(Palette::canvas())
+                                            .font_family(mono_font)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(
+                                                div()
+                                                    .w(px(72.0))
+                                                    .flex()
+                                                    .justify_end()
+                                                    .child(size_str),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(14.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_color(Palette::muted())
+                                                    .child(sep_str),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(72.0))
+                                                    .flex()
+                                                    .justify_end()
+                                                    .child(count_str),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
                                             .gap(px(10.0))
+                                            .w(px(164.0))
                                             .flex_shrink_0()
                                             .when_some(cat.enabled, |row, enabled| {
                                                 row.child(
@@ -19091,51 +19121,77 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(12.0))
-                                    .pt(px(4.0))
+                                    .gap(px(14.0))
+                                    .pt(px(6.0))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
+                                            .flex_1()
+                                            .min_w_0()
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(Palette::text())
-                                                            .child("Tab Row RAM Cache"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded_full()
-                                                            .bg(Palette::surface_elevated())
-                                                            .text_xs()
-                                                            .text_color(Palette::muted())
-                                                            .child(format!(
-                                                                "~{:.1} MB · {} rows ({} tab(s))",
-                                                                est_ram_mb,
-                                                                format_thousands(cached_rows),
-                                                                cached_tabs
-                                                            )),
-                                                    ),
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Tab Row RAM Cache"),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(Palette::muted())
-                                                    .child("In-memory scalar rows kept for instant tab switching."),
+                                                    .child(format!(
+                                                        "In-memory scalar rows kept for instant tab switching ({cached_tabs} tab(s))."
+                                                    )),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .id("st-cache-flush-ram")
+                                            .flex()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .px(px(9.0))
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .bg(Palette::canvas())
+                                            .font_family(if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(
+                                                div()
+                                                    .w(px(72.0))
+                                                    .flex()
+                                                    .justify_end()
+                                                    .child(format!("~{est_ram_mb:.1} MB")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(14.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_color(Palette::muted())
+                                                    .child("·"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(72.0))
+                                                    .flex()
+                                                    .justify_end()
+                                                    .child(format!("{} rows", format_thousands(cached_rows))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .w(px(164.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id("st-cache-flush-ram")
                                             .px(px(8.0))
                                             .py(px(3.5))
                                             .rounded(px(6.0))
@@ -19156,7 +19212,8 @@ impl MediaShackApp {
                                                 );
                                                 cx.notify();
                                             }))
-                                            .child("Flush RAM"),
+                                                    .child("Flush RAM"),
+                                            ),
                                     ),
                             )
                     })

@@ -820,21 +820,25 @@
       {#each settingsView.cacheOverview.categories as cat (cat.id)}
         {@const isEmpty = cat.bytes === 0 && cat.item_count === 0}
         {@const isBusy = settingsView.cacheBusyId === cat.id || settingsView.cacheBusyId === 'all'}
-        <div class="settings-status-row" style="align-items:center;">
-          <div class="min-w-0">
-            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-              <span class="check-title">{cat.label}</span>
-              <span class="badge mono" style="font-size:10.5px;">
-                {#if cat.item_unit === 'entries'}
-                  {cat.item_count} {cat.item_count === 1 ? 'entry' : 'entries'}
-                {:else}
-                  {formatBytes(cat.bytes)} · {cat.item_count} {cat.item_count === 1 ? 'file' : 'files'}
-                {/if}
-              </span>
-            </div>
+        <div class="settings-status-row settings-cache-row">
+          <div class="min-w-0" style="flex:1;">
+            <div class="check-title">{cat.label}</div>
             <div class="check-sub">{cat.description}</div>
           </div>
-          <div class="settings-status-right" style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+          <div class="settings-cache-stat-col">
+            <span class="badge mono settings-cache-pill">
+              {#if cat.item_unit === 'entries'}
+                <span class="settings-cache-size"></span>
+                <span class="settings-cache-sep" aria-hidden="true"></span>
+                <span class="settings-cache-count">{cat.item_count} {cat.item_count === 1 ? 'entry' : 'entries'}</span>
+              {:else}
+                <span class="settings-cache-size">{formatBytes(cat.bytes)}</span>
+                <span class="settings-cache-sep" aria-hidden="true">·</span>
+                <span class="settings-cache-count">{cat.item_count} {cat.item_count === 1 ? 'file' : 'files'}</span>
+              {/if}
+            </span>
+          </div>
+          <div class="settings-status-right settings-cache-actions">
             {#if cat.enabled !== null}
               <label class="inline-row" style="gap:6px;cursor:pointer;" title={`Enable or disable caching for ${cat.label}`}>
                 <span class="muted" style="font-size:11px;">{cat.enabled ? 'Cache' : 'Off'}</span>
@@ -848,7 +852,7 @@
               </label>
             {/if}
             <button
-              class="btn btn-ghost btn-sm"
+              class="btn btn-ghost btn-sm settings-cache-del-btn"
               type="button"
               disabled={isEmpty || isBusy}
               onclick={() => emit('ms-settings-cache-clear', { id: cat.id, label: cat.label })}

@@ -7248,6 +7248,53 @@ body.os-windows .window-controls-slot:empty {
   padding-bottom: 2px;
 }
 
+.settings-cache-row {
+  align-items: center;
+  gap: 14px;
+}
+
+.settings-cache-stat-col {
+  display: flex;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.settings-cache-pill {
+  display: inline-grid;
+  grid-template-columns: 72px 12px 72px;
+  align-items: center;
+  padding: 2.5px 9px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-cache-size {
+  text-align: right;
+}
+
+.settings-cache-sep {
+  text-align: center;
+  color: var(--muted);
+}
+
+.settings-cache-count {
+  text-align: right;
+}
+
+.settings-cache-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 158px;
+  flex-shrink: 0;
+}
+
+.settings-cache-del-btn {
+  min-width: 64px;
+  justify-content: center;
+}
+
 .settings-status-right {
   display: inline-flex;
   align-items: center;
