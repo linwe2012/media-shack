@@ -1098,6 +1098,7 @@ export function startApp() {
     return { percent: pct, label: `${pct}% of largest` };
   }
   let queuePageFilter: "all" | "active" | "completed" | "failed" = "all";
+  let queuePageSameVideoPath: string | null = null;
   let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null } | null = null;
   let queuePageRowsMountTarget: HTMLDivElement | null = null;
   let queuePageRowsQueueId: string | null = null;
@@ -2665,6 +2666,9 @@ export function startApp() {
       if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
       if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
     });
+    const curStripStat = m.activeJob
+      ? (["verifying", "publishing"].includes(m.activeJob.status) ? "99%" : `${m.curPct.toFixed(1)}%`)
+      : m.curStat;
     queryHtmlAll(document, "[data-encode-strip-progress]").forEach((strip) => {
       const cFill = queryHtml(strip, "[data-strip-cur-fill]");
       const cStat = queryHtml(strip, "[data-strip-cur-stat]");
@@ -2677,7 +2681,7 @@ export function startApp() {
         cFill.style.width = `${m.curPct.toFixed(1)}%`;
         cFill.className = `encode-strip-fill ${m.curTone}`.trim();
       }
-      if (cStat) cStat.textContent = m.curStat;
+      if (cStat) cStat.textContent = curStripStat;
       if (tOk) tOk.style.width = `${m.totOkPct.toFixed(2)}%`;
       if (tAct) tAct.style.width = `${m.totActivePct.toFixed(2)}%`;
       if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
@@ -2732,7 +2736,9 @@ export function startApp() {
       hasPausedWaiting,
       curPct: m?.curPct ?? 0,
       curTitle: m?.curTitle ?? "",
-      curStat: m?.curStat ?? "0%",
+      curStat: m?.activeJob
+        ? (["verifying", "publishing"].includes(m.activeJob.status) ? "99%" : `${m.curPct.toFixed(1)}%`)
+        : (m?.curStat ?? "0%"),
       curTone: m?.curTone ?? "",
       totPct: m?.totPct ?? 0,
       totOkPct: m?.totOkPct ?? 0,
@@ -2861,6 +2867,7 @@ export function startApp() {
     resetAllEncodeFilters();
     encodeSort = { col: null, dir: "desc" };
     queuePageFilter = "all";
+    queuePageSameVideoPath = null;
     exploreFilterMode = "all";
     sortMode = "manual";
     if (isRecord(saved)) {
@@ -6465,10 +6472,25 @@ export function startApp() {
     );
   }
 
-  function buildQueuePageRows(q: QueueTab, allQueued: JobRecord[], visibleIds: Set<string>, progress: JobProgressEvent | null): QueuePageRow[] {
+  function buildQueuePageRows(q: QueueTab, allQueued: JobRecord[], visibleIds: Set<string>, progress: JobProgressEvent | null, activeSameVideoPath: string | null): QueuePageRow[] {
     const waitIndex = new Map<string, { position: number; total: number }>();
     const waitingByQueue = new Map<string, JobRecord[]>();
+    const sameSourceCounts = new Map<string, number>();
+    const sameSourcePresets = new Map<string, Set<string>>();
     for (const job of allQueued) {
+      const sp = (job.source_path || "").trim();
+      if (sp) {
+        sameSourceCounts.set(sp, (sameSourceCounts.get(sp) || 0) + 1);
+        const recipeKey = job.recipe.family === "remux"
+          ? `remux:${job.recipe.container}`
+          : `${job.recipe.codec}:${job.recipe.crf}:${job.recipe.container}:${job.recipe.preset_name || ""}`;
+        let presets = sameSourcePresets.get(sp);
+        if (!presets) {
+          presets = new Set<string>();
+          sameSourcePresets.set(sp, presets);
+        }
+        presets.add(recipeKey);
+      }
       if (!["ready", "queued"].includes(job.status)) continue;
       const group = waitingByQueue.get(job.queue_id) || [];
       group.push(job);
@@ -6577,6 +6599,9 @@ export function startApp() {
       const waiting = waitIndex.get(job.id);
       const recoverable = isPublishRecoverableJob(job);
       const sameCount = recoverable ? allQueued.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
+      const srcKey = (job.source_path || "").trim();
+      const sameSourceCount = srcKey ? (sameSourceCounts.get(srcKey) || 1) : 1;
+      const sameSourcePresetCount = srcKey ? (sameSourcePresets.get(srcKey)?.size || 1) : 1;
       return {
         id: job.id, rank: index + 1, visible: visibleIds.has(job.id), checked: queueCheckedIds.has(job.id), selected: job.id === selectedJobId,
         busy: isBusy, canMoveUp: Boolean(waiting && waiting.position > 0), canMoveDown: Boolean(waiting && waiting.position < waiting.total - 1),
@@ -6586,6 +6611,9 @@ export function startApp() {
         destinationPath: job.destination_path, destinationName: job.destination_path.split(/[/\\]/).pop() || "",
         sourceSize: fmtBytes(job.input_bytes), status, statusClass,
         jobStatus: job.status,
+        sameSourceCount,
+        sameSourcePresetCount,
+        sameSourceFilterActive: Boolean(activeSameVideoPath && srcKey && activeSameVideoPath === srcKey),
         progress: active ? buildProgressSummary(active, true) : null,
         compression: buildQueueCompressionView(job, active), actions, overflowActions,
         error: ["failed", "needs_attention"].includes(job.status) && (job.error_message || job.diagnostics) ? {
@@ -6624,11 +6652,19 @@ export function startApp() {
       .filter(isQueuedJob)
       .sort((a, b) => (a.position || 0) - (b.position || 0));
 
-    const activeList = allQueued.filter((j) =>
+    if (queuePageSameVideoPath && !allQueued.some((j) => (j.source_path || "").trim() === queuePageSameVideoPath)) {
+      queuePageSameVideoPath = null;
+    }
+    const scopedQueued = queuePageSameVideoPath
+      ? allQueued.filter((j) => (j.source_path || "").trim() === queuePageSameVideoPath)
+      : allQueued;
+    const sameVideoName = queuePageSameVideoPath && scopedQueued.length > 0 ? jobFileName(scopedQueued[0]) : "";
+
+    const activeList = scopedQueued.filter((j) =>
       ["ready", "queued", "probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
-    const completedList = allQueued.filter((j) => j.status === "completed");
-    const failedList = allQueued.filter((j) =>
+    const completedList = scopedQueued.filter((j) => j.status === "completed");
+    const failedList = scopedQueued.filter((j) =>
       ["failed", "interrupted", "below_savings_target", "needs_attention", "canceled"].includes(j.status)
     );
 
@@ -6638,7 +6674,7 @@ export function startApp() {
         ? completedList
         : queuePageFilter === "failed"
           ? failedList
-          : allQueued;
+          : scopedQueued;
 
     const removableVisible = visible.filter((j) =>
       !["probing", "encoding", "verifying", "publishing"].includes(j.status)
@@ -6683,11 +6719,12 @@ export function startApp() {
       <div class="queue-page-header">
         <div class="queue-page-header-left">
           <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${allQueued.length}</span></button>
+            <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${scopedQueued.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
           </div>
+          ${queuePageSameVideoPath ? `<button type="button" id="qp-clear-same-video" class="qp-same-video-chip" title="Showing only encodes of ${escapeHtml(sameVideoName)} — click to show all"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span class="truncate">${escapeHtml(sameVideoName)}</span><span class="tabular-nums">(${scopedQueued.length})</span><span class="qp-same-video-chip-x" aria-hidden="true">×</span></button>` : ""}
         </div>
         <div class="queue-page-header-right">
           <div class="qp-row-menu-wrap">
@@ -6819,6 +6856,10 @@ export function startApp() {
         queuePageFilter = nextFilter;
         renderTabQueueView(q, tabJobs);
       };
+    });
+    queryHtml(el, "#qp-clear-same-video")?.addEventListener("click", () => {
+      queuePageSameVideoPath = null;
+      renderTabQueueView(q, tabJobs);
     });
     const closeAllQpMenus = () => {
       qpPerfMenuOpen = false;
@@ -6996,7 +7037,7 @@ export function startApp() {
     queuePageAllJobs = allQueued;
     queueJobsById = new Map(allQueued.map((job) => [job.id, job]));
     const tableState: QueuePageViewState = {
-      rows: buildQueuePageRows(q, allQueued, queuePageVisibleIds, activeProg),
+      rows: buildQueuePageRows(q, allQueued, queuePageVisibleIds, activeProg, queuePageSameVideoPath),
       allChecked,
       someChecked,
       visibleCols: { ...queueTableCols },
@@ -7029,6 +7070,18 @@ export function startApp() {
         if (!currentQueue || currentQueue.id !== q.id) return;
         const job = queueJobsById.get(id);
         if (!job) return;
+        if (action === "filter-same-video") {
+          const sp = (job.source_path || "").trim();
+          if (!sp) return;
+          if (queuePageSameVideoPath === sp) {
+            queuePageSameVideoPath = null;
+          } else {
+            queuePageSameVideoPath = sp;
+            queuePageFilter = "all";
+          }
+          renderTabQueueView(currentQueue, activeQueueJobs());
+          return;
+        }
         if (action === "live") { openLivePreviewModal(id); return; }
         if (action === "stop") { await invoke("stop_job", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "show") { await invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }

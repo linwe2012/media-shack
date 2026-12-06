@@ -93,6 +93,7 @@ impl QueuePageColWidths {
 
 pub(super) struct QueuePageState {
     pub filter_by_tab: HashMap<String, &'static str>,
+    pub same_video_filter_by_tab: HashMap<String, String>,
     pub queued_jobs_cache: HashMap<String, Arc<Vec<JobRecord>>>,
     pub loading_queue_id: Option<String>,
     pub live_speed_job_id: Option<String>,
@@ -116,6 +117,7 @@ impl Default for QueuePageState {
     fn default() -> Self {
         Self {
             filter_by_tab: HashMap::new(),
+            same_video_filter_by_tab: HashMap::new(),
             queued_jobs_cache: HashMap::new(),
             loading_queue_id: None,
             live_speed_job_id: None,
@@ -596,7 +598,33 @@ impl MediaShackApp {
             })
             .unwrap_or_default();
 
-        let active_list: Vec<&JobRecord> = all_queued
+        let mut same_source_counts: HashMap<String, usize> = HashMap::new();
+        for j in &all_queued {
+            let sp = j.source_path.trim();
+            if !sp.is_empty() {
+                *same_source_counts.entry(sp.to_string()).or_insert(0) += 1;
+            }
+        }
+        let active_same_video: Option<String> = self
+            .queue_ui
+            .same_video_filter_by_tab
+            .get(&qid)
+            .filter(|sp| same_source_counts.contains_key(sp.as_str()))
+            .cloned();
+        let scoped_queued: Vec<JobRecord> = if let Some(ref sp) = active_same_video {
+            all_queued
+                .iter()
+                .filter(|j| j.source_path.trim() == sp.as_str())
+                .cloned()
+                .collect()
+        } else {
+            all_queued.clone()
+        };
+        let same_video_chip: Option<(String, usize)> = active_same_video
+            .as_ref()
+            .and_then(|_| scoped_queued.first().map(|j| (job_file_name(j).to_string(), scoped_queued.len())));
+
+        let active_list: Vec<&JobRecord> = scoped_queued
             .iter()
             .filter(|j| {
                 matches!(
@@ -610,11 +638,11 @@ impl MediaShackApp {
                 )
             })
             .collect();
-        let completed_list: Vec<&JobRecord> = all_queued
+        let completed_list: Vec<&JobRecord> = scoped_queued
             .iter()
             .filter(|j| j.status == JobStatus::Completed)
             .collect();
-        let failed_list: Vec<&JobRecord> = all_queued
+        let failed_list: Vec<&JobRecord> = scoped_queued
             .iter()
             .filter(|j| {
                 matches!(
@@ -633,7 +661,7 @@ impl MediaShackApp {
             "active" => active_list.iter().map(|j| (*j).clone()).collect(),
             "completed" => completed_list.iter().map(|j| (*j).clone()).collect(),
             "failed" => failed_list.iter().map(|j| (*j).clone()).collect(),
-            _ => all_queued.clone(),
+            _ => scoped_queued.clone(),
         };
 
         let is_busy_status = |s: JobStatus| {
@@ -782,10 +810,11 @@ impl MediaShackApp {
         let completed_cnt = completed_list.len();
         let failed_cnt = failed_list.len();
         let total_queued = all_queued.len();
+        let scoped_total = scoped_queued.len();
         let visible_count = visible_jobs.len();
 
         let filter_pills: [(&'static str, &'static str, usize, bool); 4] = [
-            ("all", "All", total_queued, false),
+            ("all", "All", scoped_total, false),
             ("active", "Active", active_cnt, false),
             ("completed", "Done", completed_cnt, false),
             ("failed", "Stopped", failed_cnt, failed_cnt > 0),
@@ -806,7 +835,7 @@ impl MediaShackApp {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap(px(10.0))
+            .gap(px(6.0))
             .when(is_resizing, |el| {
                 el.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                     if let Some((col_key, start_x, start_w)) = this.queue_ui.resizing_col {
@@ -897,7 +926,41 @@ impl MediaShackApp {
                                             })
                                             .child(format!("{cnt}")),
                                     )
-                            })),
+                            }))
+                            .when_some(same_video_chip, |el, (vid_name, vid_cnt)| {
+                                let qid_clear = qid.clone();
+                                el.child(
+                                    div()
+                                        .id("qp-clear-same-video-chip")
+                                        .ml(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .h(px(26.0))
+                                        .max_w(px(260.0))
+                                        .px(px(8.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .border_1()
+                                        .border_color(Palette::accent_border())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.queue_ui.same_video_filter_by_tab.remove(&qid_clear);
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(
+                                            IconName::Layers,
+                                            11.0,
+                                            Palette::accent_text(),
+                                        ))
+                                        .child(div().truncate().child(vid_name))
+                                        .child(div().flex_shrink_0().child(format!("({vid_cnt})")))
+                                        .child(div().flex_shrink_0().opacity(0.8).child("×")),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -991,8 +1054,8 @@ impl MediaShackApp {
                             .track_scroll(&self.queue_ui.scroll_handle)
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
-                            .pb(px(12.0))
+                            .gap(px(6.0))
+                            .pb(px(10.0))
 
             // 4. Live Telemetry Card + Charts (while encoding/verifying/publishing)
             .when_some(encoding_now_job.as_ref(), |el, active_job| {
@@ -1305,12 +1368,22 @@ impl MediaShackApp {
                                             .w_full()
                                             .pb(px(10.0))
                                             .children(visible_jobs.into_iter().enumerate().map(|(row_i, job)| {
+                                                let src_key = job.source_path.trim();
+                                                let same_src_cnt = same_source_counts
+                                                    .get(src_key)
+                                                    .copied()
+                                                    .unwrap_or(1);
+                                                let same_src_active = active_same_video
+                                                    .as_deref()
+                                                    .is_some_and(|sp| !src_key.is_empty() && sp == src_key);
                                                 self.render_queue_row(
                                                     row_i,
                                                     job,
                                                     tab_is_paused,
                                                     cols,
                                                     vis,
+                                                    same_src_cnt,
+                                                    same_src_active,
                                                     &sel_vis_arc,
                                                     &all_queued_arc,
                                                     &waiting_ids_arc,
@@ -3304,6 +3377,8 @@ impl MediaShackApp {
         tab_is_paused: bool,
         cols: QueuePageColWidths,
         vis: QueuePageVisibleCols,
+        same_source_count: usize,
+        same_source_filter_active: bool,
         sel_vis_arc: &Arc<Vec<String>>,
         all_queued_arc: &Arc<Vec<JobRecord>>,
         waiting_ids_arc: &Arc<Vec<String>>,
@@ -3790,7 +3865,7 @@ impl MediaShackApp {
                                 }),
                         )
                     })
-                    // Video (status icon + filename + media summary)
+                    // Video (status icon or clickable multi-encode marker + filename + media summary)
                     .child(
                         div()
                             .flex()
@@ -3798,7 +3873,80 @@ impl MediaShackApp {
                             .gap(px(7.0))
                             .flex_1()
                             .min_w(px(cols.video))
-                            .child(lucide_icon(st_icon, 13.0, st_icon_col))
+                            .child(if same_source_count > 1 {
+                                let src_toggle = job.source_path.trim().to_string();
+                                let fg = if same_source_filter_active {
+                                    Palette::accent_fg()
+                                } else {
+                                    st_icon_col
+                                };
+                                let bg = if same_source_filter_active {
+                                    Palette::accent()
+                                } else if job.status == JobStatus::Completed {
+                                    Palette::ok_soft()
+                                } else if matches!(
+                                    job.status,
+                                    JobStatus::Failed | JobStatus::NeedsAttention
+                                ) {
+                                    Palette::danger_soft()
+                                } else if is_busy {
+                                    Palette::accent_soft()
+                                } else if matches!(
+                                    job.status,
+                                    JobStatus::Interrupted | JobStatus::Canceled
+                                ) {
+                                    Palette::warn_soft()
+                                } else {
+                                    Palette::surface_elevated()
+                                };
+                                let bd = if same_source_filter_active {
+                                    Palette::accent()
+                                } else {
+                                    st_icon_col
+                                };
+                                div()
+                                    .id(SharedString::from(format!("qp-same-vid-{row_i}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .h(px(20.0))
+                                    .px(px(5.0))
+                                    .rounded(px(6.0))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(bd)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(fg)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let qid = this.active_queue_id();
+                                        if !qid.is_empty() && !src_toggle.is_empty() {
+                                            if this
+                                                .queue_ui
+                                                .same_video_filter_by_tab
+                                                .get(&qid)
+                                                .map(|s| s.as_str())
+                                                == Some(src_toggle.as_str())
+                                            {
+                                                this.queue_ui.same_video_filter_by_tab.remove(&qid);
+                                            } else {
+                                                this.queue_ui
+                                                    .same_video_filter_by_tab
+                                                    .insert(qid, src_toggle.clone());
+                                                this.set_active_queue_page_filter("all");
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(lucide_icon(IconName::Layers, 11.0, fg))
+                                    .child(format!("{same_source_count}"))
+                                    .into_any_element()
+                            } else {
+                                lucide_icon(st_icon, 13.0, st_icon_col).into_any_element()
+                            })
                             .child(
                                 div()
                                     .flex()
