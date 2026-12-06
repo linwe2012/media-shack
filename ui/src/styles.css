@@ -9478,16 +9478,39 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   min-width: 0;
 }
 
-.status-bar-encode-btn {
+.status-bar-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 7px 0 5px;
+  margin-left: -5px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: inherit;
   cursor: pointer;
-  border: 1px solid var(--accent-border, var(--border));
+  min-width: 0;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.status-bar-encode-btn:hover,
-.status-bar-encode-btn.active {
+.status-bar-status-btn:hover,
+.status-bar-status-btn.active {
   background: var(--accent-soft);
-  border-color: var(--accent-solid, var(--accent));
+  border-color: var(--accent-border, var(--border));
+}
+
+.status-bar-encode-verb {
+  color: var(--accent-text, var(--accent-solid));
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.status-bar-encode-pct {
+  color: var(--muted);
+  font-weight: 500;
+  flex-shrink: 0;
 }
 
 .status-bar-encode-more {

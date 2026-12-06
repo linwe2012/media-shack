@@ -903,40 +903,30 @@
     <!-- Footer Status -->
     <footer class="status-bar" class:hidden={!settingsView.showStatusBar}>
       <div class="status-bar-left" role="status" aria-live="polite">
-        <span class="status-bar-status">
-          <span
-            class="status-bar-dot"
-            class:is-idle={chromeState.footer.powerTone === "idle"}
-            class:is-active={chromeState.footer.powerTone === "active"}
-            class:is-awake={chromeState.footer.powerTone === "awake"}
-            aria-hidden="true"
-          ></span>
-          <span id="lbl-power-status" class="status-bar-primary status-bar-hidable-status truncate">{chromeState.footer.powerStatus}</span>
-        </span>
         {#if chromeState.runningEncodes.length > 0}
           {@const oldest = chromeState.runningEncodes[0]}
+          {@const verb = oldest.status === "verifying" ? "Verifying" : oldest.status === "publishing" ? "Publishing" : "Encoding"}
           <div class="status-bar-encode-wrap">
             <button
               id="btn-status-running-encodes"
               type="button"
-              class="footer-loading-pill status-bar-encode-btn tabular-nums"
+              class="status-bar-status-btn tabular-nums"
               class:active={runningEncodesPopoverOpen}
               aria-expanded={runningEncodesPopoverOpen}
               aria-haspopup="dialog"
-              title={chromeState.runningEncodes.length > 1 ? `Encoding ${oldest.fileName} (+${chromeState.runningEncodes.length - 1} more) — click to view all running tasks` : `Encoding ${oldest.fileName} — click to inspect`}
+              title={chromeState.runningEncodes.length > 1 ? `${verb} ${oldest.fileName} (+${chromeState.runningEncodes.length - 1} more) — click to view all running tasks` : `${verb} ${oldest.fileName} — click to inspect`}
               onclick={(e) => {
                 e.stopPropagation();
                 lineagePopoverOpen = false;
                 runningEncodesPopoverOpen = !runningEncodesPopoverOpen;
               }}
             >
-              <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
-                <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
-              </svg>
-              <span class="truncate" style="max-width:200px;">{oldest.fileName}</span>
+              <span class="status-bar-dot is-active" aria-hidden="true"></span>
+              <span class="status-bar-encode-verb">{verb}</span>
+              <span class="status-bar-primary truncate" style="max-width:200px;">{oldest.fileName}</span>
               {#if oldest.percent !== null}
                 <span class="footer-progress-track"><span class="footer-progress-fill" style:width={`${Math.max(3, Math.min(100, oldest.percent))}%`}></span></span>
-                <span class="muted">{Math.round(oldest.percent)}%</span>
+                <span class="status-bar-encode-pct">{Math.round(oldest.percent)}%</span>
               {/if}
               {#if chromeState.runningEncodes.length > 1}
                 <span class="status-bar-encode-more tabular-nums">+{chromeState.runningEncodes.length - 1}</span>
@@ -988,6 +978,17 @@
               </div>
             {/if}
           </div>
+        {:else}
+          <span class="status-bar-status">
+            <span
+              class="status-bar-dot"
+              class:is-idle={chromeState.footer.powerTone === "idle"}
+              class:is-active={chromeState.footer.powerTone === "active"}
+              class:is-awake={chromeState.footer.powerTone === "awake"}
+              aria-hidden="true"
+            ></span>
+            <span id="lbl-power-status" class="status-bar-primary status-bar-hidable-status truncate">{chromeState.footer.powerStatus}</span>
+          </span>
         {/if}
         {#if chromeState.probeProgress}
           <span id="footer-probe-progress" class="footer-progress-pill tabular-nums" title={`${chromeState.probeProgress.label} ${chromeState.probeProgress.file}`.trim()}>

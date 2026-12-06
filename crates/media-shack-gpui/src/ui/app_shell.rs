@@ -17986,9 +17986,24 @@ impl MediaShackApp {
             };
             active_tasks.push((lbl, pct, false));
         }
+        if self.preview_frame_loading {
+            active_tasks.push(("Loading preview…".to_string(), None, true));
+        }
+        if self.poster_bg_loading_active || !self.poster_inflight_keys.is_empty() {
+            let total = self.poster_warm_total.max(self.poster_inflight_keys.len());
+            let done = self.poster_warm_done.min(total);
+            let pct = if total > 0 {
+                Some(((done as f64 / total as f64) * 100.0).clamp(0.0, 99.0))
+            } else {
+                None
+            };
+            active_tasks.push((format!("Loading previews {done}/{total}"), pct, false));
+        }
         if self.loading_tab_id.is_some() {
             active_tasks.push(("Loading tab…".to_string(), None, false));
         }
+
+        let running_encodes = self.ordered_running_encodes();
 
         div()
             .flex()
@@ -18008,21 +18023,115 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(10.0))
                     .min_w_0()
-                    .child({
-                        let loading_previews = self.poster_bg_loading_active || !self.poster_inflight_keys.is_empty();
-                        let enc_count = self.ordered_running_encodes().len();
-                        let is_encoding = power_active || enc_count > 0;
-                        let status_label = if enc_count > 1 {
-                            format!("Encoding ({enc_count})")
-                        } else if is_encoding {
-                            "Encoding".to_string()
-                        } else if loading_previews {
-                            let total = self.poster_warm_total.max(self.poster_inflight_keys.len());
-                            let done = self.poster_warm_done.min(total);
-                            format!("Loading previews ({done}/{total})")
-                        } else {
-                            "Idle".to_string()
+                    .child(if let Some(oldest) = running_encodes.first().cloned() {
+                        let total_running = running_encodes.len();
+                        let file_name = oldest.file_name;
+                        let pct_opt = oldest.pct;
+                        let extra = total_running.saturating_sub(1);
+                        let verb = match oldest.status {
+                            JobStatus::Verifying => "Verifying",
+                            JobStatus::Publishing => "Publishing",
+                            _ => "Encoding",
                         };
+                        let tip = if extra > 0 {
+                            format!("{verb} {file_name} (+{extra} more) — click to view all running tasks")
+                        } else {
+                            format!("{verb} {file_name} — click to inspect")
+                        };
+                        div()
+                            .id("btn-status-running-encodes")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .h(px(22.0))
+                            .px(px(6.0))
+                            .ml(px(-6.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(if self.running_encodes_popover_open {
+                                Palette::accent_soft()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .border_1()
+                            .border_color(if self.running_encodes_popover_open {
+                                Palette::accent_border()
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|s| {
+                                s.bg(Palette::accent_soft())
+                                    .border_color(Palette::accent_border())
+                            })
+                            .text_size(px(11.5))
+                            .tooltip(shell_tooltip(tip))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lineage_popover_open = false;
+                                this.running_encodes_popover_open = !this.running_encodes_popover_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(Palette::accent()),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::accent_text())
+                                    .flex_shrink_0()
+                                    .child(verb),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(180.0))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Palette::text())
+                                    .child(file_name),
+                            )
+                            .when_some(pct_opt, |d, pct| {
+                                let clamped = pct.clamp(0.0, 100.0);
+                                let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
+                                d.child(
+                                    div()
+                                        .w(px(44.0))
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .bg(Palette::canvas())
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(ratio))
+                                                .rounded_full()
+                                                .bg(Palette::accent()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::muted())
+                                        .child(format!("{:.0}%", clamped)),
+                                )
+                            })
+                            .when(extra > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .rounded_full()
+                                        .bg(Palette::accent())
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child(format!("+{extra}")),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
                         div()
                             .flex()
                             .items_center()
@@ -18033,8 +18142,8 @@ impl MediaShackApp {
                                     .w(px(6.0))
                                     .h(px(6.0))
                                     .rounded_full()
-                                    .bg(if is_encoding || loading_previews {
-                                        Palette::accent()
+                                    .bg(if power_active {
+                                        Palette::warn()
                                     } else {
                                         Palette::muted()
                                     }),
@@ -18042,99 +18151,11 @@ impl MediaShackApp {
                             .when(show_status_text, |el| {
                                 el.child(
                                     div()
-                                        .text_color(if loading_previews && !is_encoding {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::text()
-                                        })
-                                        .child(status_label),
+                                        .text_color(Palette::text())
+                                        .child(if power_active { "Awake" } else { "Idle" }),
                                 )
                             })
-                    })
-                    .when_some({
-                        let list = self.ordered_running_encodes();
-                        list.first().cloned().map(|oldest| (oldest, list.len()))
-                    }, |el, (oldest, total_running)| {
-                        let file_name = oldest.file_name;
-                        let pct_opt = oldest.pct;
-                        let extra = total_running.saturating_sub(1);
-                        let tip = if extra > 0 {
-                            format!("Encoding {file_name} (+{extra} more) — click to view all running tasks")
-                        } else {
-                            format!("Encoding {file_name} — click to inspect")
-                        };
-                        el.child(
-                            div()
-                                .id("btn-status-running-encodes")
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .px(px(8.0))
-                                .py(px(1.5))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(Palette::accent_soft())
-                                .border_1()
-                                .border_color(if self.running_encodes_popover_open {
-                                    Palette::accent()
-                                } else {
-                                    Palette::accent_border()
-                                })
-                                .hover(|s| s.border_color(Palette::accent()))
-                                .text_size(px(11.0))
-                                .text_color(Palette::accent_text())
-                                .tooltip(shell_tooltip(tip))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.lineage_popover_open = false;
-                                    this.running_encodes_popover_open = !this.running_encodes_popover_open;
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon(IconName::RefreshCw, 10.0, Palette::accent_text()))
-                                .child(
-                                    div()
-                                        .max_w(px(180.0))
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(file_name),
-                                )
-                                .when_some(pct_opt, |d, pct| {
-                                    let clamped = pct.clamp(0.0, 100.0);
-                                    let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
-                                    d.child(
-                                        div()
-                                            .w(px(44.0))
-                                            .h(px(4.0))
-                                            .rounded_full()
-                                            .bg(Palette::canvas())
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(ratio))
-                                                    .rounded_full()
-                                                    .bg(Palette::accent()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(Palette::muted())
-                                            .child(format!("{:.0}%", clamped)),
-                                    )
-                                })
-                                .when(extra > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .px(px(5.0))
-                                            .rounded_full()
-                                            .bg(Palette::accent())
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xffffff))
-                                            .child(format!("+{extra}")),
-                                    )
-                                }),
-                        )
+                            .into_any_element()
                     })
 
                     .children(active_tasks.into_iter().map(|(lbl, pct_opt, accent)| {
