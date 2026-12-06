@@ -412,6 +412,7 @@
               class="btn btn-primary btn-sm"
               type="button"
               disabled={settingsView.resourceDownloadingId !== null}
+              title={settingsView.resourceDownloadingId !== null ? 'Wait for the current download to finish' : 'Download all missing required and optional resources'}
               onclick={() => emit('ms-settings-resource-download', { id: 'all_missing' })}
             >Download Missing ({missingTotal})</button>
           {/if}
@@ -503,6 +504,7 @@
                 class:btn-secondary={!item.required}
                 type="button"
                 disabled={settingsView.resourceDownloadingId !== null}
+                title={settingsView.resourceDownloadingId !== null ? 'Wait for the current download to finish' : `Download ${item.name}`}
                 onclick={() => emit('ms-settings-resource-download', { id: item.id, force: false })}
               >Download</button>
             {:else}
@@ -510,7 +512,7 @@
                 class="btn btn-secondary btn-sm"
                 type="button"
                 disabled={settingsView.resourceDownloadingId !== null}
-                title="Re-download and verify latest version"
+                title={settingsView.resourceDownloadingId !== null ? 'Wait for the current download to finish' : 'Re-download and verify latest version'}
                 onclick={() => emit('ms-settings-resource-download', { id: item.id, force: true })}
               >Reinstall</button>
             {/if}
@@ -802,6 +804,7 @@
         class="btn btn-secondary btn-sm"
         type="button"
         disabled={settingsView.cacheBusyId !== null || !settingsView.cacheOverview || (settingsView.cacheOverview.total_bytes === 0 && settingsView.cacheOverview.total_items === 0)}
+        title={settingsView.cacheBusyId !== null ? 'Wait for current cache operation to finish' : (!settingsView.cacheOverview || (settingsView.cacheOverview.total_bytes === 0 && settingsView.cacheOverview.total_items === 0)) ? 'All caches are already empty' : 'Clear all disk and database caches'}
         onclick={() => emit('ms-settings-cache-clear-all')}
       >
         <span>{settingsView.cacheBusyId === 'all' ? 'Clearing…' : 'Clear All Caches'}</span>
@@ -855,8 +858,9 @@
               class="btn btn-ghost btn-sm settings-cache-del-btn"
               type="button"
               disabled={isEmpty || isBusy}
+              title={isBusy ? 'Clearing cache…' : isEmpty ? `${cat.label} is already empty` : `Clear ${cat.label}`}
               onclick={() => emit('ms-settings-cache-clear', { id: cat.id, label: cat.label })}
-            >{isBusy ? 'Clearing…' : 'Delete'}</button>
+            >{isBusy ? 'Clearing…' : isEmpty ? 'Empty' : 'Delete'}</button>
           </div>
         </div>
       {/each}
@@ -921,7 +925,7 @@
         </div>
         <div class="settings-subpanel-foot">
           <span class="muted" style="font-size:11.5px;">Changes take effect after saving.</span>
-          <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-save-llm', { config: { ...settingsView.llm } })}>Save LLM Config</button>
+          <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.llmSaving} title={settingsView.llmSaving ? 'Saving LLM configuration…' : 'Save Local LLM settings'} onclick={() => emit('ms-settings-save-llm', { config: { ...settingsView.llm } })}>{settingsView.llmSaving ? 'Saving…' : 'Save LLM Config'}</button>
         </div>
       </div>
     {/if}
@@ -940,7 +944,7 @@
     <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
       <span class="badge">{settingsView.aliasCount} {settingsView.aliasCount === 1 ? 'alias' : 'aliases'}</span>
       {#if settingsView.ocr.length}
-        <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-ocr-approve-all')}>Approve All Creator Tags</button>
+        <button class="btn btn-primary btn-sm" type="button" disabled={settingsView.ocrReviewBusy} title={settingsView.ocrReviewBusy ? 'Processing OCR review…' : 'Approve all pending creator tag suggestions'} onclick={() => emit('ms-settings-ocr-approve-all')}>{settingsView.ocrReviewBusy ? 'Approving…' : 'Approve All Creator Tags'}</button>
       {/if}
     </div>
   </div>
@@ -949,11 +953,11 @@
     <input id="settings-alias-from" class="full-input" type="text" placeholder="OCR alias (e.g. @user_old)" />
     <span class="settings-alias-arrow" aria-hidden="true">→</span>
     <input id="settings-alias-to" class="full-input" type="text" placeholder="Canonical creator (e.g. UserName)" />
-    <button class="btn btn-secondary btn-sm" type="button" onclick={() => {
+    <button class="btn btn-secondary btn-sm" type="button" disabled={settingsView.aliasSaving} title={settingsView.aliasSaving ? 'Saving alias…' : 'Save OCR creator alias'} onclick={() => {
       const from = document.getElementById('settings-alias-from');
       const to = document.getElementById('settings-alias-to');
       if (from instanceof HTMLInputElement && to instanceof HTMLInputElement) emit('ms-settings-add-alias', { alias: from.value, canonical: to.value });
-    }}>Save Alias</button>
+    }}>{settingsView.aliasSaving ? 'Saving…' : 'Save Alias'}</button>
   </div>
 
   {#if settingsView.ocr.length === 0}
@@ -972,8 +976,8 @@
               <td class="tabular-nums">{(detection.confidence * 100).toFixed(0)}% · {detection.frequency}×</td>
               <td>{detection.suggested_creator_tag ?? '—'}</td>
               <td style="text-align:right;white-space:nowrap;">
-                <button class="btn btn-primary btn-sm" type="button" onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: true })}>Approve</button>
-                <button class="btn btn-ghost btn-sm" type="button" onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: false })}>Reject</button>
+                <button class="btn btn-secondary btn-sm" type="button" disabled={settingsView.ocrReviewBusy} onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: true })}>Approve</button>
+                <button class="btn btn-ghost btn-sm" type="button" disabled={settingsView.ocrReviewBusy} onclick={() => emit('ms-settings-ocr-review', { id: detection.id, approve: false })}>Reject</button>
               </td>
             </tr>
           {/each}

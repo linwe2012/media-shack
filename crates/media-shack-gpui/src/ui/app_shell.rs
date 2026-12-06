@@ -254,6 +254,7 @@ pub struct MediaShackApp {
     update_checking: bool,
     update_badge_text: String,
     settings_banner: Option<String>,
+    settings_banner_is_error: bool,
     crf_slider: Entity<MediaSlider>,
     titlebar_alpha_slider: Entity<MediaSlider>,
     bg_alpha_slider: Entity<MediaSlider>,
@@ -902,6 +903,7 @@ impl MediaShackApp {
             update_checking: false,
             update_badge_text: "Up to date".to_string(),
             settings_banner: None,
+            settings_banner_is_error: false,
             crf_slider,
             titlebar_alpha_slider,
             bg_alpha_slider,
@@ -17642,6 +17644,50 @@ impl MediaShackApp {
                             .child("← Back to Resource Tabs"),
                     ),
             )
+            .when_some(self.settings_banner.clone(), |el, msg| {
+                let is_err = self.settings_banner_is_error;
+                el.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .w_full()
+                        .px(px(20.0))
+                        .pt(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .max_w(px(900.0))
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(9.0))
+                                .bg(if is_err { Palette::danger_soft() } else { Palette::accent_soft() })
+                                .border_1()
+                                .border_color(if is_err { Palette::danger() } else { Palette::accent_border() })
+                                .text_xs()
+                                .text_color(if is_err { Palette::danger() } else { Palette::accent_text() })
+                                .child(msg)
+                                .child(
+                                    div()
+                                        .id("st-dismiss-banner")
+                                        .cursor_pointer()
+                                        .p(px(2.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_banner = None;
+                                            this.settings_banner_is_error = false;
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(
+                                            IconName::X,
+                                            11.5,
+                                            if is_err { Palette::danger() } else { Palette::accent_text() },
+                                        )),
+                                ),
+                        ),
+                )
+            })
             .child(
         div()
             .id("settings-scroll")
@@ -17660,34 +17706,6 @@ impl MediaShackApp {
                     .max_w(px(900.0))
                     .gap(px(14.0))
                     .pb(px(28.0))
-                    .when_some(self.settings_banner.clone(), |el, msg| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(9.0))
-                                .bg(Palette::accent_soft())
-                                .border_1()
-                                .border_color(Palette::accent_border())
-                                .text_xs()
-                                .text_color(Palette::accent_text())
-                                .child(msg)
-                                .child(
-                                    div()
-                                        .id("st-dismiss-banner")
-                                        .cursor_pointer()
-                                        .p(px(2.0))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.settings_banner = None;
-                                            cx.notify();
-                                        }))
-                                        .child(lucide_icon(IconName::X, 11.5, Palette::accent_text())),
-                                ),
-                        )
-                    })
                     // 0. Developer Sandbox Mode Card (Dev builds only — hidden in production)
                     .when(cfg!(debug_assertions), |page| {
                         let sandbox_on = !s.allow_external_files;
@@ -19437,7 +19455,8 @@ impl MediaShackApp {
                                                     ))
                                                     .child(if cache_busy { "Refreshing…" } else { "Refresh" }),
                                             )
-                                            .child(
+                                            .child({
+                                                let can_clear_all = !cache_busy && (total_bytes > 0 || total_items > 0);
                                                 div()
                                                     .id("st-cache-clear-all")
                                                     .flex()
@@ -19446,61 +19465,73 @@ impl MediaShackApp {
                                                     .px(px(10.0))
                                                     .py(px(5.0))
                                                     .rounded(px(7.0))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
-                                                    .border_color(if total_bytes > 0 || total_items > 0 {
+                                                    .border_color(if can_clear_all {
                                                         Palette::danger()
                                                     } else {
                                                         Palette::border()
                                                     })
                                                     .text_xs()
-                                                    .text_color(if total_bytes > 0 || total_items > 0 {
+                                                    .text_color(if can_clear_all {
                                                         Palette::danger()
                                                     } else {
                                                         Palette::muted()
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if this.cache_busy || (total_bytes == 0 && total_items == 0) {
-                                                            return;
-                                                        }
-                                                        this.cache_busy = true;
-                                                        cx.notify();
-                                                        let backend = this.backend.clone();
-                                                        cx.spawn(async move |this, cx| {
-                                                            let res = cx
-                                                                .background_executor()
-                                                                .spawn(async move { backend.clear_all_caches() })
-                                                                .await;
-                                                            let _ = this.update(cx, |app, cx| {
-                                                                app.cache_busy = false;
-                                                                match res {
-                                                                    Ok(cleared) => {
-                                                                        app.cache_overview = Some(cleared.overview);
-                                                                        app.settings_banner = Some(format!(
-                                                                            "Cleared all caches: freed {} ({} items).",
-                                                                            format_bytes(cleared.freed_bytes),
-                                                                            cleared.removed_items
-                                                                        ));
+                                                    .when(!can_clear_all, |d| d.opacity(0.45))
+                                                    .when(can_clear_all, |d| {
+                                                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                                            if this.cache_busy || (total_bytes == 0 && total_items == 0) {
+                                                                return;
+                                                            }
+                                                            this.cache_busy = true;
+                                                            cx.notify();
+                                                            let backend = this.backend.clone();
+                                                            cx.spawn(async move |this, cx| {
+                                                                let res = cx
+                                                                    .background_executor()
+                                                                    .spawn(async move { backend.clear_all_caches() })
+                                                                    .await;
+                                                                let _ = this.update(cx, |app, cx| {
+                                                                    app.cache_busy = false;
+                                                                    match res {
+                                                                        Ok(cleared) => {
+                                                                            app.cache_overview = Some(cleared.overview);
+                                                                            app.settings_banner_is_error = false;
+                                                                            app.settings_banner = Some(format!(
+                                                                                "Cleared all caches: freed {} ({} items).",
+                                                                                format_bytes(cleared.freed_bytes),
+                                                                                cleared.removed_items
+                                                                            ));
+                                                                        }
+                                                                        Err(e) => {
+                                                                            app.settings_banner_is_error = true;
+                                                                            app.settings_banner = Some(e);
+                                                                        }
                                                                     }
-                                                                    Err(e) => app.settings_banner = Some(e),
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                        .detach();
-                                                    }))
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .detach();
+                                                        }))
+                                                    })
                                                     .child(lucide_icon(
                                                         IconName::Trash,
                                                         12.0,
-                                                        if total_bytes > 0 || total_items > 0 {
+                                                        if can_clear_all {
                                                             Palette::danger()
                                                         } else {
                                                             Palette::muted()
                                                         },
                                                     ))
-                                                    .child("Clear All Caches"),
-                                            ),
+                                                    .child(if cache_busy {
+                                                        "Clearing…"
+                                                    } else if total_bytes == 0 && total_items == 0 {
+                                                        "All Empty"
+                                                    } else {
+                                                        "Clear All Caches"
+                                                    })
+                                            }),
                                     ),
                             )
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
@@ -19642,65 +19673,78 @@ impl MediaShackApp {
                                                         .child(render_toggle_pill(enabled)),
                                                 )
                                             })
-                                            .child(
+                                            .child({
+                                                let can_del = !is_empty && !cache_busy;
                                                 div()
                                                     .id(SharedString::from(format!("st-cache-del-{}", cat.id)))
                                                     .px(px(8.0))
                                                     .py(px(3.5))
                                                     .rounded(px(6.0))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())
                                                     .text_xs()
-                                                    .text_color(if is_empty || cache_busy {
-                                                        Palette::muted()
-                                                    } else {
+                                                    .text_color(if can_del {
                                                         Palette::text()
+                                                    } else {
+                                                        Palette::muted()
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if this.cache_busy || is_empty {
-                                                            return;
-                                                        }
-                                                        this.cache_busy = true;
-                                                        cx.notify();
-                                                        let backend = this.backend.clone();
-                                                        let cid = cat_id_clear.clone();
-                                                        let clabel = cat_label_clear.clone();
-                                                        cx.spawn(async move |this, cx| {
-                                                            let res = cx
-                                                                .background_executor()
-                                                                .spawn(async move {
-                                                                    backend.clear_cache_category(&cid)
-                                                                })
-                                                                .await;
-                                                            let _ = this.update(cx, |app, cx| {
-                                                                app.cache_busy = false;
-                                                                match res {
-                                                                    Ok(cleared) => {
-                                                                        app.cache_overview = Some(cleared.overview);
-                                                                        let detail = if cleared.freed_bytes > 0 {
-                                                                            format!(
-                                                                                "{} ({} items)",
-                                                                                format_bytes(cleared.freed_bytes),
-                                                                                cleared.removed_items
-                                                                            )
-                                                                        } else {
-                                                                            format!("{} entries", cleared.removed_items)
-                                                                        };
-                                                                        app.settings_banner = Some(format!(
-                                                                            "Cleared {clabel}: removed {detail}."
-                                                                        ));
+                                                    .when(!can_del, |d| d.opacity(0.45))
+                                                    .when(can_del, |d| {
+                                                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                                            if this.cache_busy || is_empty {
+                                                                return;
+                                                            }
+                                                            this.cache_busy = true;
+                                                            cx.notify();
+                                                            let backend = this.backend.clone();
+                                                            let cid = cat_id_clear.clone();
+                                                            let clabel = cat_label_clear.clone();
+                                                            cx.spawn(async move |this, cx| {
+                                                                let res = cx
+                                                                    .background_executor()
+                                                                    .spawn(async move {
+                                                                        backend.clear_cache_category(&cid)
+                                                                    })
+                                                                    .await;
+                                                                let _ = this.update(cx, |app, cx| {
+                                                                    app.cache_busy = false;
+                                                                    match res {
+                                                                        Ok(cleared) => {
+                                                                            app.cache_overview = Some(cleared.overview);
+                                                                            let detail = if cleared.freed_bytes > 0 {
+                                                                                format!(
+                                                                                    "{} ({} items)",
+                                                                                    format_bytes(cleared.freed_bytes),
+                                                                                    cleared.removed_items
+                                                                                )
+                                                                            } else {
+                                                                                format!("{} entries", cleared.removed_items)
+                                                                            };
+                                                                            app.settings_banner_is_error = false;
+                                                                            app.settings_banner = Some(format!(
+                                                                                "Cleared {clabel}: removed {detail}."
+                                                                            ));
+                                                                        }
+                                                                        Err(e) => {
+                                                                            app.settings_banner_is_error = true;
+                                                                            app.settings_banner = Some(e);
+                                                                        }
                                                                     }
-                                                                    Err(e) => app.settings_banner = Some(e),
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                        .detach();
-                                                    }))
-                                                    .child("Delete"),
-                                            ),
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .detach();
+                                                        }))
+                                                    })
+                                                    .child(if cache_busy {
+                                                        "Clearing…"
+                                                    } else if is_empty {
+                                                        "Empty"
+                                                    } else {
+                                                        "Delete"
+                                                    })
+                                            }),
                                     )
                             }))
                             // In-memory GPUI scalar row cache row
@@ -19876,8 +19920,26 @@ impl MediaShackApp {
                                     .justify_between()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ui_settings.llm_enabled = !this.ui_settings.llm_enabled;
+                                        let next = !this.ui_settings.llm_enabled;
+                                        this.ui_settings.llm_enabled = next;
                                         this.persist_settings();
+                                        if !next {
+                                            let key_raw = this.llm_api_key_input.read(cx).value().trim().to_string();
+                                            let cfg = crate::intelligence::LlmConfig {
+                                                enabled: false,
+                                                provider: this.ui_settings.llm_provider.clone(),
+                                                endpoint_url: this.ui_settings.llm_endpoint.clone(),
+                                                model_name: this.ui_settings.llm_model.clone(),
+                                                api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
+                                            };
+                                            if let Err(e) = this.backend.llm_save_config(&cfg) {
+                                                this.settings_banner_is_error = true;
+                                                this.settings_banner = Some(format!("Failed to disable Local LLM: {e}"));
+                                            } else {
+                                                this.settings_banner_is_error = false;
+                                                this.settings_banner = Some("Local LLM Assistant disabled (previous settings kept).".to_string());
+                                            }
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
@@ -19901,7 +19963,7 @@ impl MediaShackApp {
                                     )
                                     .child(render_toggle_pill(s.llm_enabled)),
                             )
-                            .child(
+                            .when(s.llm_enabled, |card| card.child(
                                 div()
                                     .flex()
                                     .flex_col()
@@ -20016,12 +20078,8 @@ impl MediaShackApp {
                                                         let ep = this.llm_endpoint_input.read(cx).value().trim().to_string();
                                                         let mdl = this.llm_model_input.read(cx).value().trim().to_string();
                                                         let key_raw = this.llm_api_key_input.read(cx).value().trim().to_string();
-                                                        if !ep.is_empty() {
-                                                            this.ui_settings.llm_endpoint = ep;
-                                                        }
-                                                        if !mdl.is_empty() {
-                                                            this.ui_settings.llm_model = mdl;
-                                                        }
+                                                        this.ui_settings.llm_endpoint = ep;
+                                                        this.ui_settings.llm_model = mdl;
                                                         this.persist_settings();
                                                         let cfg = crate::intelligence::LlmConfig {
                                                             enabled: this.ui_settings.llm_enabled,
@@ -20030,17 +20088,25 @@ impl MediaShackApp {
                                                             model_name: this.ui_settings.llm_model.clone(),
                                                             api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
                                                         };
-                                                        let _ = this.backend.llm_save_config(&cfg);
-                                                        this.settings_banner = Some(format!(
-                                                            "Saved Local LLM config ({} · {} · {}).",
-                                                            this.ui_settings.llm_provider, this.ui_settings.llm_endpoint, this.ui_settings.llm_model
-                                                        ));
+                                                        match this.backend.llm_save_config(&cfg) {
+                                                            Ok(_) => {
+                                                                this.settings_banner_is_error = false;
+                                                                this.settings_banner = Some(format!(
+                                                                    "Saved Local LLM config ({}).",
+                                                                    this.ui_settings.llm_provider
+                                                                ));
+                                                            }
+                                                            Err(e) => {
+                                                                this.settings_banner_is_error = true;
+                                                                this.settings_banner = Some(format!("Failed to save Local LLM config: {e}"));
+                                                            }
+                                                        }
                                                         cx.notify();
                                                     }))
                                                     .child("Save LLM Config"),
                                             ),
                                     ),
-                            ),
+                            )),
                     )
                     // 4b. Vision (SigLIP 2) & Face Recognition Engines Card
                     .child(
@@ -20063,8 +20129,15 @@ impl MediaShackApp {
                             .child({
                                 let v_mode = self.vision_engine.as_ref().map(|v| v.mode.as_str()).unwrap_or("auto");
                                 let v_ready = self.vision_engine.as_ref().map(|v| v.rust_model_ready).unwrap_or(false);
+                                let v_dl = self.organize_ui.vision_downloading;
+                                let vision_modes = [
+                                    ("auto", "Auto"),
+                                    ("rust_ai", "AI (SigLIP 2)"),
+                                    ("fast_rust", "Classical"),
+                                ];
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
@@ -20077,9 +20150,10 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(4.0))
-                                            .children(["auto", "rust", "python"].into_iter().map(|m| {
+                                            .children(vision_modes.into_iter().map(|(m, lbl)| {
                                                 let on = v_mode == m;
                                                 div()
                                                     .id(SharedString::from(format!("st-vis-mode-{m}")))
@@ -20095,21 +20169,76 @@ impl MediaShackApp {
                                                         match this.backend.vision_set_engine_mode(m) {
                                                             Ok(st) => {
                                                                 this.vision_engine = Some(st);
-                                                                this.settings_banner = Some(format!("Vision engine set to {m}."));
+                                                                this.settings_banner_is_error = false;
+                                                                this.settings_banner = Some(format!("Vision engine set to {lbl}."));
                                                             }
-                                                            Err(e) => this.settings_banner = Some(e),
+                                                            Err(e) => {
+                                                                this.settings_banner_is_error = true;
+                                                                this.settings_banner = Some(e);
+                                                            }
                                                         }
                                                         cx.notify();
                                                     }))
-                                                    .child(m)
-                                            })),
+                                                    .child(lbl)
+                                            }))
+                                            .when(!v_ready && v_mode != "fast_rust", |row| {
+                                                row.child(Self::render_model_download_btn(
+                                                    "st-vis-dl-models",
+                                                    "vision",
+                                                    v_dl,
+                                                    "Download Vision Model",
+                                                    "Downloading SigLIP 2…",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if this.organize_ui.vision_downloading {
+                                                            return;
+                                                        }
+                                                        this.organize_ui.vision_downloading = true;
+                                                        this.settings_banner_is_error = false;
+                                                        this.settings_banner = Some("Downloading SigLIP 2 vision model…".to_string());
+                                                        cx.notify();
+                                                        let backend = this.backend.clone();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let res = cx
+                                                                .background_executor()
+                                                                .spawn(async move { backend.vision_download_model() })
+                                                                .await;
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                app.organize_ui.vision_downloading = false;
+                                                                match res {
+                                                                    Ok(st) => {
+                                                                        app.vision_engine = Some(st);
+                                                                        app.settings_banner_is_error = false;
+                                                                        app.settings_banner = Some("Downloaded SigLIP 2 vision model.".to_string());
+                                                                    }
+                                                                    Err(e) => {
+                                                                        app.settings_banner_is_error = true;
+                                                                        app.settings_banner = Some(format!("Vision model download failed: {e}"));
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }),
+                                                ))
+                                            }),
                                     )
                             })
                             .child({
-                                let f_mode = self.face_engine.as_ref().map(|f| f.mode.as_str()).unwrap_or("auto");
-                                let f_ready = self.face_engine.as_ref().map(|f| f.fast_models_ready || f.quality_models_ready).unwrap_or(false);
+                                let f_mode = self.face_engine.as_ref().map(|f| f.mode.as_str()).unwrap_or("ai_fast");
+                                let f_quality = f_mode == "ai_quality";
+                                let f_selected_ready = self.face_engine.as_ref().map(|f| {
+                                    if f_quality { f.quality_models_ready } else { f.fast_models_ready }
+                                }).unwrap_or(false);
+                                let f_dl = self.organize_ui.face_downloading;
+                                let face_modes = [
+                                    ("ai_fast", "Fast (YuNet + MobileFaceNet)"),
+                                    ("ai_quality", "Best Quality (YuNet + ArcFace)"),
+                                    ("classical", "Classical"),
+                                ];
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
@@ -20117,14 +20246,15 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .text_color(Palette::text())
-                                            .child(format!("Face Recognition Engine ({})", if f_ready { "Models Ready" } else { "Not Downloaded" })),
+                                            .child(format!("Face Recognition Engine ({})", if f_selected_ready { "Models Ready" } else { "Not Downloaded" })),
                                     )
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(4.0))
-                                            .children(["auto", "rust", "python"].into_iter().map(|m| {
+                                            .children(face_modes.into_iter().map(|(m, lbl)| {
                                                 let on = f_mode == m;
                                                 div()
                                                     .id(SharedString::from(format!("st-face-mode-{m}")))
@@ -20140,14 +20270,61 @@ impl MediaShackApp {
                                                         match this.backend.faces_set_engine_mode(m) {
                                                             Ok(st) => {
                                                                 this.face_engine = Some(st);
-                                                                this.settings_banner = Some(format!("Face engine set to {m}."));
+                                                                this.settings_banner_is_error = false;
+                                                                this.settings_banner = Some(format!("Face engine set to {lbl}."));
                                                             }
-                                                            Err(e) => this.settings_banner = Some(e),
+                                                            Err(e) => {
+                                                                this.settings_banner_is_error = true;
+                                                                this.settings_banner = Some(e);
+                                                            }
                                                         }
                                                         cx.notify();
                                                     }))
-                                                    .child(m)
-                                            })),
+                                                    .child(lbl)
+                                            }))
+                                            .when(!f_selected_ready && f_mode != "classical", |row| {
+                                                let idle_lbl = if f_quality { "Download ArcFace Models" } else { "Download Fast Face Models" };
+                                                let busy_lbl = if f_quality { "Downloading ArcFace…" } else { "Downloading MobileFaceNet…" };
+                                                row.child(Self::render_model_download_btn(
+                                                    "st-face-dl-models",
+                                                    "face",
+                                                    f_dl,
+                                                    idle_lbl,
+                                                    busy_lbl,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        if this.organize_ui.face_downloading {
+                                                            return;
+                                                        }
+                                                        this.organize_ui.face_downloading = true;
+                                                        this.settings_banner_is_error = false;
+                                                        this.settings_banner = Some("Downloading face recognition models…".to_string());
+                                                        cx.notify();
+                                                        let backend = this.backend.clone();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let res = cx
+                                                                .background_executor()
+                                                                .spawn(async move { backend.faces_download_models() })
+                                                                .await;
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                app.organize_ui.face_downloading = false;
+                                                                match res {
+                                                                    Ok(st) => {
+                                                                        app.face_engine = Some(st);
+                                                                        app.settings_banner_is_error = false;
+                                                                        app.settings_banner = Some("Downloaded face recognition models.".to_string());
+                                                                    }
+                                                                    Err(e) => {
+                                                                        app.settings_banner_is_error = true;
+                                                                        app.settings_banner = Some(format!("Face model download failed: {e}"));
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    }),
+                                                ))
+                                            }),
                                     )
                             }),
                     )
@@ -20244,17 +20421,26 @@ impl MediaShackApp {
                                                 let from = this.ocr_alias_from_input.read(cx).value().trim().to_string();
                                                 let to = this.ocr_alias_to_input.read(cx).value().trim().to_string();
                                                 if from.is_empty() || to.is_empty() {
+                                                    this.settings_banner_is_error = true;
                                                     this.settings_banner = Some("Enter both OCR alias and canonical creator.".to_string());
                                                     cx.notify();
                                                     return;
                                                 }
-                                                let _ = this.backend.ocr_save_creator_alias(&from, &to);
-                                                this.ui_settings.ocr_aliases.push((from, to));
-                                                this.persist_settings();
-                                                this.ocr_alias_from_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                this.ocr_alias_to_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                this.settings_banner =
-                                                    Some("OCR creator alias saved to SQLite.".to_string());
+                                                match this.backend.ocr_save_creator_alias(&from, &to) {
+                                                    Ok(_) => {
+                                                        this.ui_settings.ocr_aliases.push((from.clone(), to.clone()));
+                                                        this.persist_settings();
+                                                        this.ocr_alias_from_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                        this.ocr_alias_to_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                        this.settings_banner_is_error = false;
+                                                        this.settings_banner =
+                                                            Some(format!("Saved OCR alias {from} → {to}."));
+                                                    }
+                                                    Err(e) => {
+                                                        this.settings_banner_is_error = true;
+                                                        this.settings_banner = Some(format!("Failed to save OCR alias: {e}"));
+                                                    }
+                                                }
                                                 cx.notify();
                                             }))
                                             .child("Save Alias"),

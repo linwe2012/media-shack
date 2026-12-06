@@ -209,6 +209,9 @@ export interface SettingsViewState {
   faceDownloadProgress: SettingsModelDownloadProgress | null;
   facesEnabled: boolean;
   llm: SettingsLlmConfig;
+  llmSaving: boolean;
+  aliasSaving: boolean;
+  ocrReviewBusy: boolean;
   ocr: SettingsOcrDetection[];
   aliasCount: number;
   cacheOverview: SettingsCacheOverview | null;
@@ -266,6 +269,9 @@ export const settingsView = $state<SettingsViewState>({
   faceDownloadProgress: null,
   facesEnabled: false,
   llm: { enabled: false, provider: 'ollama', endpoint_url: '', model_name: '', api_key: null },
+  llmSaving: false,
+  aliasSaving: false,
+  ocrReviewBusy: false,
   ocr: [],
   aliasCount: 0,
   cacheOverview: null,
