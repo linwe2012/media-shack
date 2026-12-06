@@ -260,6 +260,7 @@ fn repair_aliased_template_destinations(
                 path_template: None,
                 regex_find: q.output_config.regex_find.clone(),
                 regex_replace: q.output_config.regex_replace.clone(),
+                ..OutputConfig::default()
             };
             resolved = resolve_destination_path_with_config(
                 src,
@@ -2000,6 +2001,7 @@ pub fn batch_resolve_staged_publish_in_scheduler(
         path_template: custom_tmpl.clone(),
         regex_find: custom_regex_find.clone(),
         regex_replace: regex_replace.map(str::to_string),
+        ..OutputConfig::default()
     };
     if custom_regex_find.is_some() {
         apply_output_regex_to_stem("check", &custom_cfg)?;

@@ -206,7 +206,7 @@ impl EncodeRecipe {
         }
         if self.codec != other.codec
             || self.crf != other.crf
-            || self.effort.trim().to_ascii_lowercase() != other.effort.trim().to_ascii_lowercase()
+            || !self.effort.trim().eq_ignore_ascii_case(other.effort.trim())
             || self.ten_bit != other.ten_bit
         {
             return false;
@@ -371,7 +371,15 @@ impl ReplaceBehavior {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_early_abort_check_pct() -> u8 {
+    10
+}
+
+fn default_early_abort_min_savings_pct() -> u8 {
+    10
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputConfig {
     #[serde(default)]
     pub mode: OutputMode,
@@ -383,6 +391,27 @@ pub struct OutputConfig {
     pub regex_find: Option<String>,
     #[serde(default)]
     pub regex_replace: Option<String>,
+    #[serde(default)]
+    pub early_abort_enabled: bool,
+    #[serde(default = "default_early_abort_check_pct")]
+    pub early_abort_check_pct: u8,
+    #[serde(default = "default_early_abort_min_savings_pct")]
+    pub early_abort_min_savings_pct: u8,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            mode: OutputMode::default(),
+            replace_behavior: ReplaceBehavior::default(),
+            path_template: None,
+            regex_find: None,
+            regex_replace: None,
+            early_abort_enabled: false,
+            early_abort_check_pct: default_early_abort_check_pct(),
+            early_abort_min_savings_pct: default_early_abort_min_savings_pct(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

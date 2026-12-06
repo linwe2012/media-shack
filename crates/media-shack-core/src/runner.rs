@@ -25,6 +25,13 @@ pub enum EncodeRunOutcome {
         reserve_bytes: u64,
         diagnostics: String,
     },
+    EarlyAbortedBelowSavings {
+        progress_pct: f64,
+        est_savings_pct: f64,
+        required_savings_pct: u8,
+        est_output_bytes: u64,
+        diagnostics: String,
+    },
     Failed {
         exit_code: Option<i32>,
         error_message: String,
@@ -151,6 +158,39 @@ impl Default for PreviewPacketBuffer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyAbortPolicy {
+    pub check_at_pct: u8,
+    pub min_savings_pct: u8,
+}
+
+pub fn evaluate_early_abort(
+    policy: EarlyAbortPolicy,
+    out_time_secs: f64,
+    duration_secs: Option<f64>,
+    est_final_ratio: Option<f64>,
+    input_bytes: u64,
+) -> Option<(f64, f64, u64)> {
+    let d = duration_secs.filter(|&v| v > 0.0)?;
+    if out_time_secs < 2.0 || input_bytes == 0 {
+        return None;
+    }
+    let progress_pct = ((out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+    let check_pct = f64::from(policy.check_at_pct.clamp(1, 90));
+    if progress_pct < check_pct {
+        return None;
+    }
+    let ratio = est_final_ratio.filter(|&r| r > 0.0 && r.is_finite())?;
+    let est_savings_pct = (1.0 - (1.0 / ratio)) * 100.0;
+    let min_savings = f64::from(policy.min_savings_pct.clamp(0, 95));
+    if est_savings_pct < min_savings {
+        let est_output_bytes = ((input_bytes as f64) / ratio).round().max(0.0) as u64;
+        Some((progress_pct, est_savings_pct, est_output_bytes))
+    } else {
+        None
+    }
+}
+
 pub struct RunEncodeParams<'a> {
     pub ffmpeg_path: &'a Path,
     pub job: &'a JobRecord,
@@ -159,6 +199,7 @@ pub struct RunEncodeParams<'a> {
     pub partial_path: &'a Path,
     pub priority: ProcessPriority,
     pub reserve_bytes: u64,
+    pub early_abort: Option<EarlyAbortPolicy>,
     pub cancel_flag: &'a Arc<AtomicBool>,
     pub preview_pipe_dir: Option<&'a Path>,
     pub preview_buffer: Option<PreviewPacketBuffer>,
@@ -357,6 +398,9 @@ pub fn run_ffmpeg_attempt_with_pid(
     let partial_clone = params.partial_path.to_path_buf();
     let progress_cb = Arc::new(params.on_progress);
     let progress_cb_thread = progress_cb.clone();
+    let early_abort_policy = params.early_abort;
+    let early_abort_triggered: Arc<Mutex<Option<(f64, f64, u8, u64)>>> = Arc::new(Mutex::new(None));
+    let early_abort_thread = early_abort_triggered.clone();
     let started = Instant::now();
 
     let stdout_handle = std::thread::spawn(move || {
@@ -455,6 +499,27 @@ pub fn run_ffmpeg_attempt_with_pid(
                                 est_final_ratio,
                                 elapsed_secs: started.elapsed().as_secs_f64(),
                             });
+
+                            if let Some(policy) = early_abort_policy {
+                                if let Some((prog_pct, est_sav_pct, est_out)) = evaluate_early_abort(
+                                    policy,
+                                    out_time_secs,
+                                    duration_secs,
+                                    est_final_ratio,
+                                    input_bytes,
+                                ) {
+                                    if let Ok(mut g) = early_abort_thread.lock() {
+                                        if g.is_none() {
+                                            *g = Some((
+                                                prog_pct,
+                                                est_sav_pct,
+                                                policy.min_savings_pct.clamp(0, 95),
+                                                est_out,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -480,6 +545,20 @@ pub fn run_ffmpeg_attempt_with_pid(
 
         if params.cancel_flag.load(Ordering::Relaxed) && !was_canceled {
             was_canceled = true;
+            if let Some(ref mut stdin) = stdin_opt {
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
+            }
+            sent_quit = true;
+            quit_sent_at = Some(Instant::now());
+        }
+
+        if !sent_quit
+            && early_abort_triggered
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false)
+        {
             if let Some(ref mut stdin) = stdin_opt {
                 let _ = stdin.write_all(b"q\n");
                 let _ = stdin.flush();
@@ -553,6 +632,20 @@ pub fn run_ffmpeg_attempt_with_pid(
         let _ = std::fs::remove_file(params.partial_path);
         let _ = std::fs::remove_dir_all(params.staging_dir);
         return EncodeRunOutcome::Canceled { diagnostics };
+    }
+
+    if let Some((progress_pct, est_savings_pct, required_savings_pct, est_output_bytes)) =
+        early_abort_triggered.lock().ok().and_then(|g| *g)
+    {
+        let _ = std::fs::remove_file(params.partial_path);
+        let _ = std::fs::remove_dir_all(params.staging_dir);
+        return EncodeRunOutcome::EarlyAbortedBelowSavings {
+            progress_pct,
+            est_savings_pct,
+            required_savings_pct,
+            est_output_bytes,
+            diagnostics,
+        };
     }
 
     match exit_status {
@@ -643,7 +736,7 @@ pub fn summarize_ffmpeg_error(diagnostics: &str, exit_code: Option<i32>) -> Stri
 
 #[cfg(test)]
 mod tests {
-    use super::summarize_ffmpeg_error;
+    use super::{evaluate_early_abort, summarize_ffmpeg_error, EarlyAbortPolicy};
 
     #[test]
     fn filters_x265_info_and_summary_lines() {
@@ -676,5 +769,27 @@ Conversion failed!
         assert!(summary.contains("Svt[error]: Instance 1"));
         assert!(summary.contains("Error opening output files"));
         assert!(!summary.contains("Svt[info]:"));
+    }
+
+    #[test]
+    fn early_abort_triggers_only_past_threshold_when_savings_insufficient() {
+        let pol = EarlyAbortPolicy {
+            check_at_pct: 10,
+            min_savings_pct: 10,
+        };
+        // Before 10% progress: never triggers
+        assert!(evaluate_early_abort(pol, 9.0, Some(100.0), Some(1.02), 1_000_000).is_none());
+        // At 12% progress with 20% savings (ratio 1.25): passes
+        assert!(evaluate_early_abort(pol, 12.0, Some(100.0), Some(1.25), 1_000_000).is_none());
+        // At 12% progress with ~4.8% savings (ratio 1.05 < 10% savings): aborts
+        let hit = evaluate_early_abort(pol, 12.0, Some(100.0), Some(1.05), 1_000_000)
+            .expect("expected early abort");
+        assert!((hit.0 - 12.0).abs() < 0.01);
+        assert!(hit.1 < 10.0);
+        assert!(hit.2 > 900_000);
+        // Projected larger file (ratio 0.85 -> -17.6% savings): aborts
+        let hit_larger = evaluate_early_abort(pol, 10.5, Some(100.0), Some(0.85), 1_000_000)
+            .expect("expected early abort on larger projection");
+        assert!(hit_larger.1 < 0.0);
     }
 }

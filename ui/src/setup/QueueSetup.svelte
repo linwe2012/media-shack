@@ -462,7 +462,7 @@
             {/each}
           </select>
           <button id="btn-save-named-preset" onclick={() => setup?.savePreset()} class="btn btn-ghost btn-sm" type="button">Save…</button>
-          <button id="btn-delete-named-preset" class="btn btn-ghost btn-sm" class:hidden={!selectedNamedPreset} onclick={() => run(() => setup?.deletePreset(selectedNamedPreset))} type="button" title="Delete preset">×</button>
+          <button id="btn-delete-named-preset" class="btn btn-ghost btn-sm" class:hidden={!selectedNamedPreset} onclick={() => run(() => setup?.deletePreset(selectedNamedPreset))} type="button" title="Delete saved preset" aria-label="Delete saved preset">×</button>
         </div>
         {#if matchedPreset}
           <div class="muted" style="font-size:11px;color:var(--ok);margin-top:4px;">✓ Matches saved preset <strong>{matchedPreset.name}</strong></div>
@@ -550,14 +550,6 @@
         <span id="lbl-preflight-status" class="badge" style="font-size:10px;">Preflight ready</span>
         <div class="inline-row" style="gap:6px;">
           <button id="btn-preflight-preview" onclick={() => run(() => setup?.previewPaths())} class="btn-link" type="button" style="font-size:11px;">Preview paths…</button>
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost qp-row-menu-trigger"
-            style="height:20px;min-width:22px;padding:0 4px;font-size:12px;"
-            title="Reload ffprobe data for this tab"
-            aria-label="Reload ffprobe data for this tab"
-            onclick={() => window.dispatchEvent(new CustomEvent('ms-reload-ffprobe', { detail: { scope: 'tab' } }))}
-          >⋯</button>
         </div>
       </div>
       <div id="lbl-out-preview-sample" class="mono muted truncate" style="font-size:10.5px;margin-top:4px;">—</div>
@@ -604,10 +596,17 @@
         <button type="button" class="out-chip-btn" data-savings-preset="5:50" onclick={() => useSavingsPreset(50)} class:active={queue?.min_savings_enabled && queue.min_savings_pct === 5 && queue.min_savings_mb === 50} title="Require at least 5% AND 50 MB saved">Preset: 5% &amp; 50 MB</button>
         <button type="button" class="out-chip-btn" data-savings-preset="5:5" onclick={() => useSavingsPreset(5)} class:active={queue?.min_savings_enabled && queue.min_savings_pct === 5 && queue.min_savings_mb === 5} title="Require at least 5% AND 5 MB saved">Preset: 5% &amp; 5 MB</button>
       </div>
+      <label class="check-row-card" style="cursor:pointer;margin-top:4px;">
+        <div class="min-w-0">
+          <div class="check-title">Early abort low-savings encode</div>
+          <div class="check-sub">At <input id="inp-early-abort-check" onchange={(event) => { const v = Math.max(1, Math.min(90, Math.round(Number(event.currentTarget.value) || 10))); void setOutput("early_abort_check_pct", v); }} type="number" min="1" max="90" step="1" value={output?.early_abort_check_pct ?? 10} class="pct-inline-inp" />% done, cancel &amp; skip if est. &lt; <input id="inp-early-abort-min" onchange={(event) => { const v = Math.max(0, Math.min(95, Math.round(Number(event.currentTarget.value) || 0))); void setOutput("early_abort_min_savings_pct", v); }} type="number" min="0" max="95" step="1" value={output?.early_abort_min_savings_pct ?? 10} class="pct-inline-inp" />% smaller</div>
+        </div>
+        <input type="checkbox" id="chk-early-abort" onchange={(event) => { void setOutput("early_abort_enabled", event.currentTarget.checked); }} class="switch-chk" checked={Boolean(output?.early_abort_enabled)} />
+      </label>
     </div>
 
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-top:2px;">
-      <button type="button" id="btn-side-review-originals" onclick={() => run(() => setup?.reviewOriginals())} class="btn btn-sm btn-secondary" style="flex:1;" disabled={!setup?.completedCount}>{setup?.keptCompletedCount ? `Choose / Delete Originals (${setup.keptCompletedCount})…` : `Review Originals (${setup?.completedCount ?? 0})…`}</button>
+      <button type="button" id="btn-side-review-originals" onclick={() => run(() => setup?.reviewOriginals())} class="btn btn-sm btn-secondary" style="flex:1;" disabled={!setup?.completedCount} title={!setup?.completedCount ? 'Complete at least one encode to review or delete originals' : 'Compare encoded outputs and manage original files'}>{setup?.keptCompletedCount ? `Choose / Delete Originals (${setup.keptCompletedCount})…` : `Review Originals (${setup?.completedCount ?? 0})…`}</button>
       <button type="button" id="btn-side-resolve-staged" onclick={() => setup?.compareStaged()} class="btn btn-sm btn-primary" class:hidden={!setup?.stagedCount} style="flex:1;">{`Compare Staged (${setup?.stagedCount ?? 0})…`}</button>
     </div>
   </div>

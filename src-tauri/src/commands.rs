@@ -4097,6 +4097,7 @@ pub async fn batch_resolve_staged_publish(
             path_template: custom_tmpl.clone(),
             regex_find: custom_regex_find.clone(),
             regex_replace: regex_replace.clone(),
+            ..OutputConfig::default()
         };
         if custom_regex_find.is_some() {
             apply_output_regex_to_stem("check", &custom_cfg)?;

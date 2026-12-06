@@ -148,6 +148,9 @@ export function startApp() {
       path_template: null,
       regex_find: null,
       regex_replace: null,
+      early_abort_enabled: false,
+      early_abort_check_pct: 10,
+      early_abort_min_savings_pct: 10,
     };
   }
   function isPublishRecoverableJob(j: JobRecord): boolean {
@@ -1098,7 +1101,7 @@ export function startApp() {
     const pct = Math.max(4, Math.min(100, Math.round((100 * bytes) / maxBytes)));
     return { percent: pct, label: `${pct}% of largest` };
   }
-  let queuePageFilter: "all" | "active" | "completed" | "failed" = "all";
+  let queuePageFilter: "all" | "active" | "completed" | "undecided" | "failed" = "all";
   let queuePageSameVideoPath: string | null = null;
   let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null } | null = null;
   let queuePageRowsMountTarget: HTMLDivElement | null = null;
@@ -2676,6 +2679,7 @@ export function startApp() {
     });
   }
 
+  let stripStopBusy = false;
   function renderEncodeStrip(q: QueueTab | null, jobs: JobRecord[]) {
     if (!q || !snapshot || activeMode(q) !== "encode" || (jobs.length === 0 && !jobs.some(isQueuedJob))) {
       chromeState.encodeStrip = null;
@@ -2749,13 +2753,21 @@ export function startApp() {
         renderLineageBar();
       },
       pauseAfter: () => {
-        if (isEncodingNow) void invoke("pause_after_current", { queueId: isEncodingNow.queue_id });
+        if (isEncodingNow) void invoke("pause_after_current", { queueId: isEncodingNow.queue_id }).catch((e) => showToast(String(e), "warn"));
       },
       stopAll: () => {
+        if (stripStopBusy) return;
+        stripStopBusy = true;
         void (async () => {
-          const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
-          await refreshSnapshot();
-          showToast(stopped > 0 ? `Stopped ${stopped} queued/active job${stopped === 1 ? "" : "s"}.` : "No active jobs to stop.", "info");
+          try {
+            const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
+            await refreshSnapshot();
+            showToast(stopped > 0 ? `Stopped ${stopped} queued/active job${stopped === 1 ? "" : "s"}.` : "No active jobs to stop.", "info");
+          } catch (e) {
+            showToast(String(e), "warn");
+          } finally {
+            stripStopBusy = false;
+          }
         })();
       },
       resumeQueue: () => {
@@ -2893,7 +2905,7 @@ export function startApp() {
           dir: saved.sort.dir === "asc" ? "asc" : "desc",
         };
       }
-      queuePageFilter = isOneOf(saved.queuePageFilter, ["all", "active", "completed", "failed"]) ? saved.queuePageFilter : "all";
+      queuePageFilter = isOneOf(saved.queuePageFilter, ["all", "active", "completed", "undecided", "failed"]) ? saved.queuePageFilter : "all";
       exploreFilterMode = isOneOf(saved.exploreFilterMode, ["all", "unreviewed", "compress", "protected", "repair"]) ? saved.exploreFilterMode : "all";
       sortMode = isOneOf(saved.sortMode, ["manual", "largest", "bitrate"]) ? saved.sortMode : "manual";
     }
@@ -3321,12 +3333,7 @@ export function startApp() {
       galBtn.classList.toggle("active", encodeViewMode === "gallery");
       galBtn.setAttribute("aria-pressed", String(encodeViewMode === "gallery"));
     }
-    const prevBtn = $("btn-enc-toggle-preview");
-    if (prevBtn) {
-      prevBtn.classList.toggle("hidden", encodeViewMode !== "list");
-      prevBtn.classList.toggle("active", showEncodePreviewCol);
-      prevBtn.setAttribute("aria-pressed", String(showEncodePreviewCol));
-    }
+
     const barWrap = $("lbl-enc-metric-bar");
     if (barWrap) {
       barWrap.classList.toggle("hidden", encodeViewMode !== "gallery");
@@ -5637,6 +5644,14 @@ export function startApp() {
         target: rowsEl,
         props: {
           ...surfaceState,
+          onClearFilters: () => {
+            resetAllEncodeFilters();
+            const aq = activeQueue();
+            if (aq) {
+              persistActiveTabFilters(aq);
+              renderQueueList(aq, activeQueueJobs());
+            }
+          },
           onToggleSelection: (id, checked, shiftKey) => {
             if (shiftKey) {
               const anchor = lastEncodeCheckedId ?? selectedJobId;
@@ -5704,7 +5719,7 @@ export function startApp() {
             if (action === "reload-probe") { void reloadFfprobeData({ jobIds: [id], label: jobFileName(job) }); return; }
             if (action === "requeue") { void requeueJobsWithCurrentSetup(q, [id]); return; }
             if (action === "replace-orig") { void replaceOriginalWithCompletedJob(job); return; }
-            if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }); return; }
+            if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn")); return; }
             if (action === "retry-tolerant") {
               invoke("retry_jobs_tolerant", { jobIds: [id] })
                 .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
@@ -5713,7 +5728,7 @@ export function startApp() {
             }
             if (action === "resolve") { openResolveStagedModal(id); return; }
             if (action === "repair") { openForwardModal([id] as never, "repair", "file needing repair", false); return; }
-            if (action === "fix-mkv") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, container: "mkv" } } }); return; }
+            if (action === "fix-mkv") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, container: "mkv" } } }).then(() => void refreshSnapshot()).catch((e) => showToast(String(e), "warn")); return; }
             if (action === "fix-remux") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, family: "remux" } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
             if (action === "fix-deinterlace") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_deinterlace: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
             if (action === "fix-pix-fmt") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
@@ -5725,7 +5740,7 @@ export function startApp() {
             }
             if (action === "remove") {
               checkedJobIds.delete(id);
-              removePendingJobs({ jobIds: [id] });
+              void removePendingJobs({ jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
             }
           },
         },
@@ -6661,6 +6676,10 @@ export function startApp() {
       ["ready", "queued", "probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
     const completedList = scopedQueued.filter((j) => j.status === "completed");
+    const undecidedList = scopedQueued.filter((j) =>
+      (j.status === "completed" && j.cleanup_outcome !== "trashed" && Boolean(j.destination_path) && j.destination_path !== j.source_path)
+      || (j.status === "needs_attention" && j.error_stage === "confirm_replace")
+    );
     const failedList = scopedQueued.filter((j) =>
       ["failed", "interrupted", "below_savings_target", "needs_attention", "canceled"].includes(j.status)
     );
@@ -6669,9 +6688,11 @@ export function startApp() {
       ? activeList
       : queuePageFilter === "completed"
         ? completedList
-        : queuePageFilter === "failed"
-          ? failedList
-          : scopedQueued;
+        : queuePageFilter === "undecided"
+          ? undecidedList
+          : queuePageFilter === "failed"
+            ? failedList
+            : scopedQueued;
 
     const removableVisible = visible.filter((j) =>
       !["probing", "encoding", "verifying", "publishing"].includes(j.status)
@@ -6719,6 +6740,7 @@ export function startApp() {
             <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${scopedQueued.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
+            <button type="button" class="qp-filter-tab ${queuePageFilter === "undecided" ? "active" : ""}" data-qp-flt="undecided" title="Has both original and encoded video awaiting your keep/replace decision">Undecided <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
           </div>
           ${queuePageSameVideoPath ? `<button type="button" id="qp-clear-same-video" class="qp-same-video-chip" title="Showing only encodes of ${escapeHtml(sameVideoName)} — click to show all"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span class="truncate">${escapeHtml(sameVideoName)}</span><span class="tabular-nums">(${scopedQueued.length})</span><span class="qp-same-video-chip-x" aria-hidden="true">×</span></button>` : ""}
@@ -6748,7 +6770,7 @@ export function startApp() {
             </div>
           </div>
           <div class="qp-row-menu-wrap">
-            <button type="button" id="qp-cols-btn" class="btn btn-sm btn-secondary ${qpColsMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpColsMenuOpen}" title="Configure visible queue table columns">Columns ▾</button>
+            <button type="button" id="qp-cols-btn" class="btn btn-sm btn-secondary metric-bar-trigger ${qpColsMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpColsMenuOpen}" aria-label="Configure visible queue table columns" title="Configure visible queue table columns"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
             <div id="qp-cols-menu" class="qp-row-menu ${qpColsMenuOpen ? "" : "hidden"}" role="menu">
               <button type="button" class="qp-row-menu-item ${queueTableCols.rank ? "active" : ""}" data-qp-col="rank" role="menuitemcheckbox" aria-checked="${queueTableCols.rank}">${queueTableCols.rank ? "✓ " : "   "}Row #</button>
               <button type="button" class="qp-row-menu-item ${queueTableCols.recipe ? "active" : ""}" data-qp-col="recipe" role="menuitemcheckbox" aria-checked="${queueTableCols.recipe}">${queueTableCols.recipe ? "✓ " : "   "}Target Recipe</button>
@@ -6849,7 +6871,7 @@ export function startApp() {
     queryHtmlAll(el, "[data-qp-flt]").forEach((b) => {
       b.onclick = () => {
         const nextFilter = b.getAttribute("data-qp-flt");
-        if (!isOneOf(nextFilter, ["all", "active", "completed", "failed"])) return;
+        if (!isOneOf(nextFilter, ["all", "active", "completed", "undecided", "failed"])) return;
         queuePageFilter = nextFilter;
         renderTabQueueView(q, tabJobs);
       };
@@ -6964,12 +6986,21 @@ export function startApp() {
     queryHtml(el, "#qp-resume")?.addEventListener("click", () => {
       void resumeQueueWithConsent(q);
     });
+    let qpBatchBusy = false;
     queryHtml(el, "#qp-pause")?.addEventListener("click", () => {
-      if (isEncodingNow) invoke("pause_after_current", { queueId: isEncodingNow.queue_id });
+      if (isEncodingNow) invoke("pause_after_current", { queueId: isEncodingNow.queue_id }).catch((e) => showToast(String(e), "warn"));
     });
     queryHtml(el, "#qp-stop-all")?.addEventListener("click", async () => {
-      const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
-      showToast(stopped > 0 ? `Stopped ${stopped} job(s).` : "No active or queued jobs to stop.", "info");
+      if (qpBatchBusy) return;
+      qpBatchBusy = true;
+      try {
+        const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
+        showToast(stopped > 0 ? `Stopped ${stopped} job(s).` : "No active or queued jobs to stop.", "info");
+      } catch (error) {
+        showToast(String(error), "warn");
+      } finally {
+        qpBatchBusy = false;
+      }
     });
     queryHtml(el, "#qp-sel-same-err")?.addEventListener("click", () => {
       sameIssueExpandable.forEach((x) => queueCheckedIds.add(x.id));
@@ -6983,31 +7014,56 @@ export function startApp() {
       openBatchResolveModal(allRecoverable.map((x) => x.id));
     });
     queryHtml(el, "#qp-retry-all")?.addEventListener("click", async () => {
-      if (retryableIds.length === 0) return;
+      if (qpBatchBusy || retryableIds.length === 0) return;
+      qpBatchBusy = true;
       try {
         await invoke("retry_jobs", { jobIds: retryableIds });
         retryableIds.forEach((id) => queueCheckedIds.delete(id));
       } catch (error) {
         showToast(String(error), "warn");
+      } finally {
+        qpBatchBusy = false;
       }
     });
     queryHtml(el, "#qp-retry-checked")?.addEventListener("click", async () => {
       const ids = checkedRetryable.map((j) => j.id);
-      if (!ids.length) return;
-      await invoke("retry_jobs", { jobIds: ids });
-      ids.forEach((id) => queueCheckedIds.delete(id));
-      showToast(`Retried ${ids.length} failed item(s).`, "success");
+      if (qpBatchBusy || !ids.length) return;
+      qpBatchBusy = true;
+      try {
+        await invoke("retry_jobs", { jobIds: ids });
+        ids.forEach((id) => queueCheckedIds.delete(id));
+        showToast(`Retried ${ids.length} failed item(s).`, "success");
+      } catch (error) {
+        showToast(String(error), "warn");
+      } finally {
+        qpBatchBusy = false;
+      }
     });
     queryHtml(el, "#qp-requeue-checked")?.addEventListener("click", async () => {
       const ids = checkedRequeueable.map((j) => j.id);
-      await requeueJobsWithCurrentSetup(q, ids);
+      if (qpBatchBusy || !ids.length) return;
+      qpBatchBusy = true;
+      try {
+        await requeueJobsWithCurrentSetup(q, ids);
+      } catch (error) {
+        showToast(String(error), "warn");
+      } finally {
+        qpBatchBusy = false;
+      }
     });
     queryHtml(el, "#qp-remove-checked")?.addEventListener("click", async () => {
       const ids = checkedRemovable.map((j) => j.id);
-      if (!ids.length) return;
-      await invoke("dequeue_jobs", { jobIds: ids });
-      ids.forEach((id) => queueCheckedIds.delete(id));
-      showToast(`Removed ${ids.length} item(s) from Queue (still in Video List).`, "info");
+      if (qpBatchBusy || !ids.length) return;
+      qpBatchBusy = true;
+      try {
+        await invoke("dequeue_jobs", { jobIds: ids });
+        ids.forEach((id) => queueCheckedIds.delete(id));
+        showToast(`Removed ${ids.length} item(s) from Queue (still in Video List).`, "info");
+      } catch (error) {
+        showToast(String(error), "warn");
+      } finally {
+        qpBatchBusy = false;
+      }
     });
     queryHtml(el, "#qp-clear-checked")?.addEventListener("click", () => {
       queueCheckedIds.clear();
@@ -7016,10 +7072,17 @@ export function startApp() {
     });
     queryHtml(el, "#qp-clear-finished")?.addEventListener("click", async () => {
       qpMoreMenuOpen = false;
-      if (!finishedIds.length) return;
-      await invoke("dequeue_jobs", { jobIds: finishedIds });
-      finishedIds.forEach((id) => queueCheckedIds.delete(id));
-      showToast(`Cleared ${finishedIds.length} finished item(s) from Queue.`, "info");
+      if (qpBatchBusy || !finishedIds.length) return;
+      qpBatchBusy = true;
+      try {
+        await invoke("dequeue_jobs", { jobIds: finishedIds });
+        finishedIds.forEach((id) => queueCheckedIds.delete(id));
+        showToast(`Cleared ${finishedIds.length} finished item(s) from Queue.`, "info");
+      } catch (error) {
+        showToast(String(error), "warn");
+      } finally {
+        qpBatchBusy = false;
+      }
     });
 
     if (!wrap) {
@@ -7147,7 +7210,7 @@ export function startApp() {
         }
         if (action === "remove") {
           queueCheckedIds.delete(id);
-          await invoke("dequeue_jobs", { jobIds: [id] });
+          await invoke("dequeue_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
           return;
         }
         if (action === "open-staged") {
@@ -8919,7 +8982,28 @@ export function startApp() {
         if (preset) void patchActiveQueueSettings((patch) => { patch.recipe = { ...preset.recipe }; }, q.id).catch((error) => showToast(String(error), "warn"));
       },
       deletePreset: async (id) => {
-        if (presets.some((entry) => entry.id === id)) await invoke("delete_named_preset", { id });
+        const target = presets.find((entry) => entry.id === id);
+        if (!target) return;
+        openModal(
+          "Delete Saved Preset",
+          `<p>Delete saved preset <strong>${escapeHtml(target.name)}</strong>? This cannot be undone.</p>`,
+          [
+            { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
+            {
+              label: "Delete Preset",
+              cls: "btn btn-danger",
+              onClick: async () => {
+                closeModal();
+                try {
+                  await invoke("delete_named_preset", { id });
+                  showToast(`Deleted preset "${target.name}".`, "info");
+                } catch (error) {
+                  showToast(String(error), "warn");
+                }
+              },
+            },
+          ],
+        );
       },
     };
     schedulePreflightPreview(q, { ...defaultOutputConfig(), ...q.output_config });
@@ -11198,10 +11282,19 @@ export function startApp() {
   // 7. EVENT LISTENERS & BACKEND SUBSCRIPTIONS
   // =========================================================================
   $<HTMLButtonElement>("btn-tools-status").onclick = openToolsModal;
+  let creatingQueueTab = false;
   $<HTMLButtonElement>("btn-new-queue").onclick = async () => {
-    await invoke("create_queue_tab", { name: null, tabType: "explore" });
-    if (currentPlatformView !== "transcode") {
-      window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
+    if (creatingQueueTab) return;
+    creatingQueueTab = true;
+    try {
+      await invoke("create_queue_tab", { name: null, tabType: "encode" });
+      if (currentPlatformView !== "transcode") {
+        window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
+      }
+    } catch (err) {
+      showToast(String(err), "err");
+    } finally {
+      creatingQueueTab = false;
     }
   };
 
@@ -11415,7 +11508,9 @@ export function startApp() {
 
   $<HTMLButtonElement>("btn-forward-tab").onclick = () => openForwardModal();
 
+  let startingQueueAction = false;
   $<HTMLButtonElement>("btn-start-queue").onclick = async () => {
+    if (startingQueueAction) return;
     const q = activeQueue();
     if (!q) return;
     const mode = activeMode(q);
@@ -11432,21 +11527,29 @@ export function startApp() {
       if (getOrgSelectedSet(q.id).size > 0) return trashOrgSelected(q);
       return triggerTabDedupeScan(q);
     }
-    if (mode === "repair") {
-      const unrepaired = jobs.filter((j) => !["recovered", "partial_recovery"].includes(snapshot.tab_repair_items?.[j.id]?.status)).map((j) => j.id);
-      if (unrepaired.length > 0) await invoke("run_tab_repair_execute", { queueId: q.id, jobIds: unrepaired });
-      return;
-    }
-
-    const { readyIds: selectedIds } = resolveAuthoritativeEncodeSelection(q, jobs);
-    if (selectedIds.length === 0) {
-      if (hasPausedWaitingJobs(q, jobs)) {
-        await resumeQueueWithConsent(q);
+    startingQueueAction = true;
+    try {
+      if (mode === "repair") {
+        const unrepaired = jobs.filter((j) => !["recovered", "partial_recovery"].includes(snapshot.tab_repair_items?.[j.id]?.status)).map((j) => j.id);
+        if (unrepaired.length > 0) await invoke("run_tab_repair_execute", { queueId: q.id, jobIds: unrepaired });
         return;
       }
-      return showToast("Check at least one video in the list before adding to the Queue.", "warn");
+
+      const { readyIds: selectedIds } = resolveAuthoritativeEncodeSelection(q, jobs);
+      if (selectedIds.length === 0) {
+        if (hasPausedWaitingJobs(q, jobs)) {
+          await resumeQueueWithConsent(q);
+          return;
+        }
+        showToast("Check at least one video in the list before adding to the Queue.", "warn");
+        return;
+      }
+      await requeueJobsWithCurrentSetup(q, selectedIds);
+    } catch (err) {
+      showToast(String(err), "err");
+    } finally {
+      startingQueueAction = false;
     }
-    await requeueJobsWithCurrentSetup(q, selectedIds);
   };
 
   $<HTMLButtonElement>("btn-view-encode-stats")?.addEventListener("click", () => {
@@ -11465,8 +11568,14 @@ export function startApp() {
     renderActionBar();
   });
 
-  $<HTMLButtonElement>("btn-pause-after").onclick = () => invoke("pause_after_current", { queueId: activeQueue().id });
-  $<HTMLButtonElement>("btn-cancel-current").onclick = () => invoke("cancel_current_file", { jobId: null });
+  $<HTMLButtonElement>("btn-pause-after").onclick = () => {
+    const q = activeQueue();
+    if (!q) return;
+    invoke("pause_after_current", { queueId: q.id }).catch((err) => showToast(String(err), "err"));
+  };
+  $<HTMLButtonElement>("btn-cancel-current").onclick = () => {
+    invoke("cancel_current_file", { jobId: null }).catch((err) => showToast(String(err), "err"));
+  };
   $<HTMLButtonElement>("btn-reset-col-sort")?.addEventListener("click", () => {
     encodeSort = { col: null, dir: "desc" };
     renderQueueList(activeQueue(), activeQueueJobs());
@@ -11507,21 +11616,7 @@ export function startApp() {
   };
   $<HTMLButtonElement>("btn-enc-view-list")?.addEventListener("click", () => setEncodeViewMode("list"));
   $<HTMLButtonElement>("btn-enc-view-gallery")?.addEventListener("click", () => setEncodeViewMode("gallery"));
-  $<HTMLButtonElement>("btn-enc-toggle-preview")?.addEventListener("click", () => {
-    showEncodePreviewCol = !showEncodePreviewCol;
-    encodeTableCols.preview = showEncodePreviewCol;
-    try {
-      localStorage.setItem("ms_encode_preview_col", showEncodePreviewCol ? "1" : "0");
-      localStorage.setItem("ms_encode_table_cols", JSON.stringify(encodeTableCols));
-    } catch {}
-    syncEncodeColsMenuUi();
-    encodeRowsCache = null;
-    const q = activeQueue();
-    if (q) {
-      triggerBackgroundPosterWarm(q, activeQueueJobs());
-      renderQueueList(q, activeQueueJobs());
-    }
-  });
+
   document.querySelectorAll<HTMLButtonElement>("#lbl-enc-columns [data-enc-col]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.getAttribute("data-enc-col") as keyof EncodeTableCols | null;
@@ -11584,21 +11679,30 @@ export function startApp() {
     renderActionBar();
     renderSidebar();
   };
+  let triageSkipBusy = false;
   $<HTMLButtonElement>("btn-triage-skip-hevc").onclick = async () => {
+    if (triageSkipBusy) return;
     const ids = activeQueueJobs().filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec)).map((j) => j.id);
     if (ids.length > 0) {
-      ids.forEach((id) => checkedJobIds.delete(id));
-      await removePendingJobs({ jobIds: ids });
-      showToast(`Removed ${ids.length} already HEVC/AV1 file${ids.length === 1 ? "" : "s"} from tab`, "info");
+      triageSkipBusy = true;
+      try {
+        ids.forEach((id) => checkedJobIds.delete(id));
+        await removePendingJobs({ jobIds: ids });
+        showToast(`Removed ${ids.length} already HEVC/AV1 file${ids.length === 1 ? "" : "s"} from tab`, "info");
+      } catch (error) {
+        showToast(String(error), "warn");
+      } finally {
+        triageSkipBusy = false;
+      }
     }
   };
   $<HTMLButtonElement>("btn-retry-failed").onclick = () => {
     const ids = activeQueueJobs().filter((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status)).map((j) => j.id);
-    if (ids.length > 0) invoke("retry_jobs", { jobIds: ids });
+    if (ids.length > 0) invoke("retry_jobs", { jobIds: ids }).catch((error) => showToast(String(error), "warn"));
   };
   $<HTMLButtonElement>("btn-clear-completed").onclick = () => {
     const ids = activeQueueJobs().filter((j) => ["completed", "below_savings_target", "canceled"].includes(j.status)).map((j) => j.id);
-    if (ids.length > 0) invoke("dequeue_jobs", { jobIds: ids });
+    if (ids.length > 0) invoke("dequeue_jobs", { jobIds: ids }).catch((error) => showToast(String(error), "warn"));
   };
 
   // Drag & Drop into active Resource Tab

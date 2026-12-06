@@ -293,6 +293,7 @@ fn unit_planner_reserved_names_and_stem_preservation() {
         path_template: Some("$sourceFolder/encoded/$sourceFileName".to_string()),
         regex_find: Some("_RAW$".to_string()),
         regex_replace: Some("".to_string()),
+        ..OutputConfig::default()
     };
     let out_tmpl = resolve_destination_path_with_config(
         Path::new("/src/Trip/clip_RAW.mov"),
@@ -311,6 +312,7 @@ fn unit_planner_reserved_names_and_stem_preservation() {
         path_template: Some("$sourceFilePath/../${sourceFileNameStem}.encoded.mkv".to_string()),
         regex_find: None,
         regex_replace: None,
+        ..OutputConfig::default()
     };
     let out_rel = resolve_destination_path_with_config(
         Path::new("/src/Trip/clip.mov"),
@@ -538,6 +540,7 @@ fn integration_sample_preview_and_live_preview() {
         partial_path: &partial,
         priority: ProcessPriority::Background,
         reserve_bytes: 0,
+        early_abort: None,
         cancel_flag: &cancel,
         preview_pipe_dir: Some(app_data.path()),
         preview_buffer: Some(pbuf.clone()),
@@ -1064,6 +1067,7 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
         partial_path: &part,
         priority: ProcessPriority::Background,
         reserve_bytes: u64::MAX / 2,
+        early_abort: None,
         cancel_flag: &Arc::new(AtomicBool::new(false)),
         preview_pipe_dir: None,
         preview_buffer: None,

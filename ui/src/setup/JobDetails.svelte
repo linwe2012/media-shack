@@ -22,12 +22,23 @@
   let posterError = $state<string | null>(null);
   let lastPreviewKey = $state<string | null>(null);
   let editJobOpen = $state(false);
+  let editJobId = $state<string | null>(null);
   let editCodec = $state('hevc');
   let editContainer = $state('mkv');
   let editFamily = $state('archive');
   let editCrf = $state(20);
   let editDestPath = $state('');
+  let editInitial = $state<{ codec: string; container: string; family: string; crf: number; destPath: string } | null>(null);
   let editSaving = $state(false);
+  const editDirty = $derived(Boolean(
+    editJobOpen && editInitial && (
+      editCodec !== editInitial.codec
+      || editContainer !== editInitial.container
+      || editFamily !== editInitial.family
+      || Number(editCrf) !== editInitial.crf
+      || editDestPath.trim() !== editInitial.destPath
+    )
+  ));
 
   // Inline Original / Encoded / Delta preview state
   let previewTabMode = $state<'delta' | 'video'>('video');
@@ -56,19 +67,45 @@
   const canOpenLiveDelta = $derived(Boolean(cmpAvail?.can_compare));
   const showDeltaView = $derived(showPreview && isDeltaRelevant && previewTabMode === 'delta');
 
+  function closeJobEditor(force = false) {
+    if (!force && editDirty && !window.confirm('Discard unsaved changes to this job?')) return;
+    editJobOpen = false;
+    editJobId = null;
+    editInitial = null;
+  }
+
   function openJobEditor(targetJob: Record<string, any>) {
     if (editJobOpen) {
-      editJobOpen = false;
+      closeJobEditor();
       return;
     }
     const r = targetJob.recipe || {};
+    editJobId = String(targetJob.id || '');
     editCodec = String(r.codec || 'hevc');
     editContainer = String(r.container || 'mkv');
     editFamily = String(r.family || 'archive');
     editCrf = Number(r.crf ?? 20);
     editDestPath = String(targetJob.destination_path || '');
+    editInitial = {
+      codec: editCodec,
+      container: editContainer,
+      family: editFamily,
+      crf: editCrf,
+      destPath: editDestPath.trim(),
+    };
     editJobOpen = true;
   }
+
+  $effect(() => {
+    const currentId = job?.id ? String(job.id) : null;
+    if (editJobOpen && editJobId && currentId !== editJobId) {
+      const hadUnsaved = editDirty;
+      editJobOpen = false;
+      editJobId = null;
+      editInitial = null;
+      if (hadUnsaved) showToast('Switched jobs — unsaved job edits were discarded.', 'info');
+    }
+  });
 
   async function saveJobEditor(targetJob: Record<string, any>) {
     if (!detail) return;
@@ -90,6 +127,8 @@
       }
       await detail.updatePendingJob(patch);
       editJobOpen = false;
+      editJobId = null;
+      editInitial = null;
       showToast('Updated pending job settings.', 'ok');
     } catch (error) {
       showToast(String(error), 'warn');
@@ -603,7 +642,7 @@
             <input class="input mono" type="text" bind:value={editDestPath} />
           </label>
           <div class="inline-row" style="gap:6px;justify-content:flex-end;">
-            <button type="button" class="btn btn-sm btn-secondary" onclick={() => { editJobOpen = false; }}>Cancel</button>
+            <button type="button" class="btn btn-sm btn-secondary" onclick={() => closeJobEditor()}>Cancel</button>
             <button type="button" id="jd-edit-save" class="btn btn-sm btn-primary" disabled={editSaving} onclick={() => saveJobEditor(job)}>
               {editSaving ? 'Saving…' : 'Apply Job Changes'}
             </button>

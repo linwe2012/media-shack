@@ -16,13 +16,38 @@
   let scrollTop = $state(0);
   let viewportEl: HTMLDivElement | null = $state(null);
   let viewportH = $state(MAX_LIST_H);
+  let armedRemovePath = $state<string | null>(null);
+  let armedRemoveTimer: ReturnType<typeof setTimeout> | null = null;
   let lastQueueId = "";
+
+  function clearArmedRemove() {
+    armedRemovePath = null;
+    if (armedRemoveTimer) {
+      clearTimeout(armedRemoveTimer);
+      armedRemoveTimer = null;
+    }
+  }
+
+  function handleRemoveClick(src: LineageSourceItem) {
+    if (armedRemovePath === src.path) {
+      clearArmedRemove();
+      src.remove();
+      return;
+    }
+    clearArmedRemove();
+    armedRemovePath = src.path;
+    armedRemoveTimer = setTimeout(() => {
+      armedRemovePath = null;
+      armedRemoveTimer = null;
+    }, 4000);
+  }
 
   $effect(() => {
     if (queueId !== lastQueueId) {
       lastQueueId = queueId;
       query = "";
       scrollTop = 0;
+      clearArmedRemove();
       if (viewportEl) viewportEl.scrollTop = 0;
     }
   });
@@ -169,11 +194,12 @@
                 <button
                   type="button"
                   class="lineage-rescan-btn lineage-remove-btn"
+                  class:is-armed={armedRemovePath === src.path}
                   disabled={src.removing || src.rescanning}
-                  title={`Remove ${src.kind} from tab (keeps files on disk)`}
-                  aria-label={`Remove ${src.label} from tab`}
-                  onclick={src.remove}
-                >×</button>
+                  title={armedRemovePath === src.path ? `Click again to remove ${src.kind} from tab (keeps files on disk)` : `Remove ${src.kind} from tab (keeps files on disk)`}
+                  aria-label={armedRemovePath === src.path ? `Confirm removing ${src.label} from tab` : `Remove ${src.label} from tab`}
+                  onclick={() => handleRemoveClick(src)}
+                >{armedRemovePath === src.path ? "Confirm" : "×"}</button>
               </div>
             </div>
           {/each}

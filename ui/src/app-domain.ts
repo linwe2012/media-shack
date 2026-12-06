@@ -69,6 +69,9 @@ export interface OutputConfig {
   path_template: string | null;
   regex_find: string | null;
   regex_replace: string | null;
+  early_abort_enabled?: boolean;
+  early_abort_check_pct?: number;
+  early_abort_min_savings_pct?: number;
 }
 
 export interface JobRecord {

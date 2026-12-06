@@ -11,6 +11,7 @@
     onToggleAll: (checked: boolean) => void;
     onSort: (column: string) => void;
     onFilter: (column: string, button: HTMLButtonElement) => void;
+    onClearFilters?: () => void;
   };
 
   const VISIBLE = 1;
@@ -80,6 +81,8 @@
   const openLogRowIds = new SvelteSet<string>();
   let masterInput: HTMLInputElement | undefined = $state();
   let tableElement: HTMLTableElement | undefined = $state();
+  let hasVisibleRows = $derived(rows.some((row) => row.visible));
+  let hasSelectableVisible = $derived(rows.some((row) => row.data.selectable && row.visible));
 
   function isColVisible(key: string): boolean {
     if (key === 'codec') return visibleCols.codec;
@@ -347,11 +350,20 @@
 {#if viewMode === 'gallery'}
   <div class="tc-gallery-wrap">
     <div class="tc-gallery-head">
-      <label class="inline-row" style="gap:6px;cursor:pointer;font-size:12px;">
-        <input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} />
+      <label class="inline-row" style="gap:6px;cursor:pointer;font-size:12px;" title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'}>
+        <input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'} aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} />
         <span class="muted">Select all visible</span>
       </label>
     </div>
+    {#if rows.length > 0 && !hasVisibleRows}
+      <div class="tc-filter-empty">
+        <strong>No videos match the current filters</strong>
+        <p class="muted">Adjust or clear active search and filter rules to see all {rows.length.toLocaleString()} videos in this tab.</p>
+        {#if props.onClearFilters}
+          <button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onClearFilters?.()}>Clear Filters</button>
+        {/if}
+      </div>
+    {:else}
     {#if virtualTopPx > 0}
       <div class="tc-virtual-gallery-spacer" style:height={`${virtualTopPx}px`} aria-hidden="true"></div>
     {/if}
@@ -430,12 +442,27 @@
                   </div>
                 {/if}
                 <div class="tc-gallery-actions">
-                  {#each row.actions as action (action.id)}
-                    <button type="button" class={action.className} title={action.title} aria-label={action.title} onclick={() => props.onAction(row.id, action.id)}>
+                  {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
+                    <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) props.onAction(row.id, action.id); }}>
                       {#if action.id === 'reveal-source'}
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
                       {:else}{action.label}{/if}
                     </button>
+                  {/each}
+                  {#if row.overflowActions && row.overflowActions.length > 0}
+                    <div class="qp-row-menu-wrap">
+                      <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} aria-label={`More actions for ${row.name}`} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
+                      {#if openMenuRowId === row.id}
+                        <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
+                          {#each row.overflowActions as action (action.id)}
+                            <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); props.onAction(row.id, action.id); }}>{action.label}</button>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                  {#each row.actions.filter((a) => a.id === 'remove') as action (action.id)}
+                    <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={() => { if (!action.disabled) props.onAction(row.id, action.id); }}>{action.label}</button>
                   {/each}
                 </div>
               </div>
@@ -447,6 +474,7 @@
     {#if virtualBottomPx > 0}
       <div class="tc-virtual-gallery-spacer" style:height={`${virtualBottomPx}px`} aria-hidden="true"></div>
     {/if}
+    {/if}
   </div>
 {:else}
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact} class:tc-virtual-table={virtualTotalPx > 0}>
@@ -455,7 +483,7 @@
       <th class="col-chk" style="width:36px;" onclick={(event) => {
         if (event.target instanceof Element && event.target.closest('input')) return;
         if (masterInput && !masterInput.disabled) props.onToggleAll(!masterInput.checked);
-      }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.data.selectable && row.visible)} title="Toggle all visible selectable files" aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+      }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'} aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
       {#if visibleCols.rowNum}
         <th class="col-rownum muted tabular-nums" style="width:42px;">#</th>
       {/if}
@@ -612,7 +640,7 @@
                 </div>
               {/if}
               {#each row.actions.filter((a) => a.id === 'remove') as action (action.id)}
-                <button type="button" class={action.className} title={action.title} data-row-action={action.id}>{action.label}</button>
+                <button type="button" class={action.className} title={action.title} aria-label={action.title} data-row-action={action.id}>{action.label}</button>
               {/each}
             </div>
           {/if}
@@ -660,6 +688,21 @@
     {/each}
     </tbody>
   {/each}
+  {#if rows.length > 0 && !hasVisibleRows}
+    <tbody>
+      <tr>
+        <td colspan={colSpan}>
+          <div class="tc-filter-empty">
+            <strong>No videos match the current filters</strong>
+            <p class="muted">Adjust or clear active search and filter rules to see all {rows.length.toLocaleString()} videos in this tab.</p>
+            {#if props.onClearFilters}
+              <button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onClearFilters?.()}>Clear Filters</button>
+            {/if}
+          </div>
+        </td>
+      </tr>
+    </tbody>
+  {/if}
   {#if virtualBottomPx > 0}
     <tbody aria-hidden="true" class="tc-virtual-spacer"><tr style:height={`${virtualBottomPx}px`}><td colspan={colSpan}></td></tr></tbody>
   {/if}

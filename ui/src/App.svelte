@@ -147,7 +147,6 @@
               </button>
             {/if}
           </div>
-          <button id="btn-counts-filter" class="counts-pill hidden" type="button"><span id="lbl-counts">0 ready</span></button>
 
           <button id="btn-forward-tab" class="btn btn-secondary btn-sm action-icon-btn" disabled={actions.forwardDisabled} type="button" aria-label={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected` : "Forward selected items"} title={actions.forwardCount > 0 ? `Forward ${actions.forwardCount} selected item${actions.forwardCount === 1 ? "" : "s"} to another tab` : "Select items to forward to another tab"}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></svg>
@@ -159,7 +158,7 @@
           <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel || Boolean(encodeStrip)} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
           <button id="btn-pause-after" class="btn btn-sm btn-warn-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">{actions.pauseLabel}</button>
           <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">Cancel file</button>
-          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} type="button">{actions.startLabel}</button>
+          <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} title={actions.startDisabled ? (actions.startLabel.startsWith('Waiting') ? 'Waiting for video metadata (ffprobe) to finish' : 'Select one or more videos in the list to start encoding') : actions.startLabel} type="button">{actions.startLabel}</button>
           <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
           </button>
@@ -442,12 +441,17 @@
                     <button
                       id="btn-enc-columns"
                       type="button"
-                      class="btn btn-sm btn-secondary"
+                      class="btn btn-sm btn-secondary metric-bar-trigger"
+                      class:active={encColsMenuOpen}
                       aria-haspopup="menu"
                       aria-expanded={encColsMenuOpen}
+                      aria-label="Configure visible table columns"
                       title="Configure visible table columns"
                       onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = false; encMetricMenuOpen = false; encColsMenuOpen = !encColsMenuOpen; }}
-                    >Columns ▾</button>
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
                     <div
                       class="qp-row-menu"
                       class:hidden={!encColsMenuOpen}
@@ -466,9 +470,6 @@
                       <button type="button" class="qp-row-menu-item" data-enc-col="status" role="menuitemcheckbox" aria-checked="true">Status</button>
                     </div>
                   </div>
-                  <button id="btn-enc-toggle-preview" type="button" class="btn btn-sm btn-secondary enc-icon-btn" aria-pressed="true" title="Toggle preview thumbnails in list view" aria-label="Toggle preview thumbnails">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
-                  </button>
                   <div id="lbl-enc-metric-bar" class="qp-row-menu-wrap metric-bar-menu-wrap hidden">
                     <button
                       id="btn-enc-metric-bar"
@@ -478,7 +479,7 @@
                       aria-expanded={encMetricMenuOpen}
                       aria-label="Progress bar target"
                       title="Progress bar: Size"
-                      onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = false; encMetricMenuOpen = !encMetricMenuOpen; }}
+                      onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = false; encColsMenuOpen = false; encMetricMenuOpen = !encMetricMenuOpen; }}
                     >
                       <span id="enc-metric-bar-icon" class="metric-bar-icon-slot" aria-hidden="true">
                         <svg data-bar-icon="size" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
@@ -526,7 +527,7 @@
                       type="button"
                       aria-haspopup="menu"
                       aria-expanded={encActionsMenuOpen}
-                      onclick={(e) => { e.stopPropagation(); encActionsMenuOpen = !encActionsMenuOpen; }}
+                      onclick={(e) => { e.stopPropagation(); encColsMenuOpen = false; encMetricMenuOpen = false; encActionsMenuOpen = !encActionsMenuOpen; }}
                     >
                       <span>Actions</span>
                       <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
@@ -901,7 +902,7 @@
             class:is-awake={chromeState.footer.powerTone === "awake"}
             aria-hidden="true"
           ></span>
-          <span id="lbl-power-status" class="status-bar-primary truncate">{chromeState.footer.powerStatus}</span>
+          <span id="lbl-power-status" class="status-bar-primary status-bar-hidable-status truncate">{chromeState.footer.powerStatus}</span>
         </span>
         {#if chromeState.probeProgress}
           <span id="footer-probe-progress" class="footer-progress-pill tabular-nums" title={`${chromeState.probeProgress.label} ${chromeState.probeProgress.file}`.trim()}>
@@ -1014,13 +1015,13 @@
       {/if}
       <div class="status-bar-right">
         {#if chromeState.footer.schedulerStatus}
-          <span id="lbl-scheduler-status" class="status-bar-secondary">{chromeState.footer.schedulerStatus}</span>
-          <span class="status-bar-sep" aria-hidden="true"></span>
+          <span id="lbl-scheduler-status" class="status-bar-secondary status-bar-hidable-scheduler">{chromeState.footer.schedulerStatus}</span>
+          <span class="status-bar-sep status-bar-hidable-scheduler" aria-hidden="true"></span>
         {/if}
         {#if settingsView.isDevBuild}
           <button
             id="btn-status-sandbox"
-            class="status-bar-btn"
+            class="status-bar-btn status-bar-hidable-sandbox"
             class:sandbox-warn={!settingsView.devSandboxEnabled}
             type="button"
             title={settingsView.devSandboxEnabled ? "Sandbox Mode is ON (Dev) — click to allow external local files" : "Sandbox Mode is OFF (Dev: Local) — click to re-enable Dev Sandbox Mode"}
@@ -1034,9 +1035,9 @@
             ></span>
             <span>{settingsView.devSandboxEnabled ? "Sandbox" : "Dev: Local"}</span>
           </button>
-          <span class="status-bar-sep" aria-hidden="true"></span>
+          <span class="status-bar-sep status-bar-hidable-sandbox" aria-hidden="true"></span>
         {/if}
-        <button id="btn-tools-status" class="status-bar-btn" type="button" title="Inspect or locate FFmpeg and ffprobe">
+        <button id="btn-tools-status" class="status-bar-btn status-bar-hidable-tools" type="button" title="Inspect or locate FFmpeg and ffprobe">
           <span
             class="status-bar-dot"
             class:ok={chromeState.footer.toolsTone === "ok"}
@@ -1047,7 +1048,7 @@
           <span id="tool-label">{chromeState.footer.toolsLabel}</span>
         </button>
         {#if settingsView.showStatusBar}
-          <span class="status-bar-sep" aria-hidden="true"></span>
+          <span class="status-bar-sep status-bar-hidable-tools" aria-hidden="true"></span>
           <button
             id="btn-open-palette"
             class="status-bar-btn"

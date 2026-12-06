@@ -211,6 +211,7 @@ pub struct MediaShackApp {
     dismissed_paused_banner_tabs: HashSet<String>,
     lineage_expanded_tabs: HashSet<String>,
     lineage_popover_open: bool,
+    armed_remove_source: Option<(String, std::time::Instant)>,
     pub(super) sidebar_open: bool,
     pub(super) sidebar_tab: SidebarTab,
     search_mode: SearchMode,
@@ -277,6 +278,7 @@ pub struct MediaShackApp {
     sort_by: SortBy,
     pub(super) forward_menu_open: bool,
     enc_actions_menu_open: bool,
+    confirm_delete_preset_id: Option<String>,
     pub(super) ocr_engine: Option<crate::intelligence::OcrEngineStatus>,
     ocr_pending_count: usize,
     pub(super) vision_engine: Option<crate::intelligence::VisionEngineStatus>,
@@ -860,6 +862,7 @@ impl MediaShackApp {
             dismissed_paused_banner_tabs: HashSet::new(),
             lineage_expanded_tabs: HashSet::new(),
             lineage_popover_open: false,
+            armed_remove_source: None,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Setup,
             search_mode: SearchMode::Name,
@@ -926,6 +929,7 @@ impl MediaShackApp {
             sort_by: SortBy::Order,
             forward_menu_open: false,
             enc_actions_menu_open: false,
+            confirm_delete_preset_id: None,
             ocr_engine,
             ocr_pending_count,
             vision_engine,
@@ -2092,6 +2096,10 @@ impl MediaShackApp {
                 .px(px(8.0))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.metric_bar_menu_open = !this.metric_bar_menu_open;
+                    if this.metric_bar_menu_open {
+                        this.columns_menu_open = false;
+                        this.enc_actions_menu_open = false;
+                    }
                     cx.notify();
                 }))
                 .child(lucide_icon(
@@ -2221,6 +2229,7 @@ impl MediaShackApp {
                     this.columns_menu_open = !this.columns_menu_open;
                     if this.columns_menu_open {
                         this.metric_bar_menu_open = false;
+                        this.enc_actions_menu_open = false;
                     }
                     cx.notify();
                 }))
@@ -4239,10 +4248,16 @@ impl MediaShackApp {
                             .rounded_full()
                             .cursor_pointer()
                             .hover(|s| s.bg(Palette::surface_elevated()))
+                            .tooltip(shell_tooltip("New independent resource tab"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.persist_selected_ids();
                                 this.settings_open = false;
+                                this.library_view_active = false;
+                                this.stats_view_active = false;
+                                this.queue_view_active = false;
+                                this.lineage_popover_open = false;
+                                this.armed_remove_source = None;
                                 match this.backend.create_queue_tab(None, Some(TabType::Encode)) {
                                     Ok(new_tab) => {
                                         this.tab_rows_cache
@@ -4284,6 +4299,7 @@ impl MediaShackApp {
                                 })
                                 .border_1()
                                 .border_color(Palette::border())
+                                .tooltip(shell_tooltip("Open Settings Tab (Theme, Updates, FFmpeg, Privacy)"))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings_tab_mounted = true;
@@ -4382,7 +4398,9 @@ impl MediaShackApp {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(ref id) = qid {
-                                            let _ = this.backend.set_queue_tab_type(id, mode);
+                                            if let Err(err) = this.backend.set_queue_tab_type(id, mode) {
+                                                this.set_error(err);
+                                            }
                                             if mode == TabType::Explore
                                                 && this.sort_by == SortBy::Order
                                             {
@@ -4475,19 +4493,30 @@ impl MediaShackApp {
                             .px(px(6.0))
                             .h(px(28.0))
                             .rounded(px(7.0))
-                            .cursor_pointer()
+                            .when(sel_count > 0, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(Palette::surface_elevated()))
+                            })
+                            .when(sel_count == 0, |el| el.opacity(0.45))
                             .bg(if sel_count > 0 {
                                 Palette::accent_soft()
                             } else {
                                 rgba(0x00000000)
                             })
-                            .hover(|s| s.bg(Palette::surface_elevated()))
                             .text_xs()
                             .text_color(if sel_count > 0 {
                                 Palette::accent_text()
                             } else {
                                 Palette::muted()
                             })
+                            .tooltip(shell_tooltip(if sel_count > 0 {
+                                format!(
+                                    "Forward {sel_count} selected item{} to another tab",
+                                    if sel_count == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                "Select items to forward to another tab".to_string()
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !this.selected_ids.is_empty() {
                                     this.forward_menu_open = !this.forward_menu_open;
@@ -4521,6 +4550,7 @@ impl MediaShackApp {
                                 rgba(0x00000000)
                             })
                             .hover(|s| s.bg(Palette::surface_elevated()))
+                            .tooltip(shell_tooltip("Toggle Catalog Library"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.library_view_active = !this.library_view_active;
                                 if this.library_view_active {
@@ -4556,6 +4586,7 @@ impl MediaShackApp {
                                 rgba(0x00000000)
                             })
                             .hover(|s| s.bg(Palette::surface_elevated()))
+                            .tooltip(shell_tooltip("Task Manager & Resource Budgets"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.tasks_modal_open = !this.tasks_modal_open;
                                 if this.tasks_modal_open {
@@ -4573,39 +4604,46 @@ impl MediaShackApp {
                                 },
                             )),
                     )
-                    .child(
-                        div()
-                            .id("btn-view-encode-stats")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .bg(if self.stats_view_active {
-                                Palette::accent_soft()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|s| s.bg(Palette::surface_elevated()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stats_view_active = !this.stats_view_active;
-                                if this.stats_view_active {
-                                    this.queue_view_active = false;
-                                }
-                                cx.notify();
-                            }))
-                            .child(lucide_icon(
-                                IconName::ChartColumn,
-                                14.5,
-                                if self.stats_view_active {
-                                    Palette::accent_text()
+                    .when(active_mode == TabType::Encode && self.cached_active_count > 0, |el| {
+                        el.child(
+                            div()
+                                .id("btn-view-encode-stats")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(if self.stats_view_active {
+                                    Palette::accent_soft()
                                 } else {
-                                    Palette::muted()
-                                },
-                            )),
-                    )
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| s.bg(Palette::surface_elevated()))
+                                .tooltip(shell_tooltip(if self.stats_view_active {
+                                    "Back to Video List"
+                                } else {
+                                    "Stats & Graphs"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stats_view_active = !this.stats_view_active;
+                                    if this.stats_view_active {
+                                        this.queue_view_active = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(
+                                    IconName::ChartColumn,
+                                    14.5,
+                                    if self.stats_view_active {
+                                        Palette::accent_text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                )),
+                        )
+                    })
                     .when(is_running && active_mode != TabType::Encode, |el| {
                         let qid_pause = active_tab.as_ref().map(|t| t.id.clone());
                         el.child(
@@ -4626,7 +4664,9 @@ impl MediaShackApp {
                                 .text_color(Palette::warn())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(ref id) = qid_pause {
-                                        let _ = this.backend.pause_after_current(id);
+                                        if let Err(err) = this.backend.pause_after_current(id) {
+                                            this.set_error(err);
+                                        }
                                         this.reload_meta_only(cx);
                                     }
                                 }))
@@ -4650,7 +4690,9 @@ impl MediaShackApp {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(Palette::danger())
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.backend.cancel_current_file();
+                                    if let Err(err) = this.backend.cancel_current_file() {
+                                        this.set_error(err);
+                                    }
                                     this.reload_meta_only(cx);
                                 }))
                                 .child(lucide_icon(IconName::X, 12.5, Palette::danger()))
@@ -4717,6 +4759,7 @@ impl MediaShackApp {
                             .cursor_pointer()
                             .bg(rgba(0x00000000))
                             .hover(|s| s.bg(Palette::surface_elevated()))
+                            .tooltip(shell_tooltip("Toggle Side Panel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar_open = !this.sidebar_open;
                                 cx.notify();
@@ -5011,31 +5054,50 @@ impl MediaShackApp {
                                                     )),
                                             )
                                         })
-                                        .child(
+                                        .child({
+                                            let is_armed = self.is_remove_source_armed(&src_path_rm);
                                             div()
                                                 .id(SharedString::from(format!("lineage-src-remove-{idx}")))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .w(px(20.0))
-                                                .h(px(20.0))
+                                                .when(is_armed, |el| {
+                                                    el.h(px(20.0))
+                                                        .px(px(6.0))
+                                                        .bg(Palette::danger())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::accent_fg())
+                                                })
+                                                .when(!is_armed, |el| {
+                                                    el.w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .hover(|s| s.bg(Palette::danger_soft()))
+                                                })
                                                 .rounded(px(4.0))
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(Palette::danger_soft()))
+                                                .tooltip(shell_tooltip(if is_armed {
+                                                    "Click again to remove from tab (keeps files on disk)"
+                                                } else {
+                                                    "Remove from tab (keeps files on disk)"
+                                                }))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.start_remove_tab_source(
+                                                    this.handle_remove_source_click(
                                                         qid_rm.clone(),
                                                         src_path_rm.clone(),
                                                         src_kind_rm.clone(),
                                                         cx,
                                                     );
                                                 }))
-                                                .child(lucide_icon(
-                                                    IconName::Trash,
-                                                    11.5,
-                                                    Palette::muted(),
-                                                )),
-                                        ),
+                                                .when(is_armed, |el| el.child("Confirm"))
+                                                .when(!is_armed, |el| {
+                                                    el.child(lucide_icon(
+                                                        IconName::Trash,
+                                                        11.5,
+                                                        Palette::muted(),
+                                                    ))
+                                                })
+                                        }),
                                 )
                         })),
                 )
@@ -5595,7 +5657,7 @@ impl MediaShackApp {
             )
     }
 
-    fn render_status_bar_lineage_center(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_status_bar_lineage_center(&self, vw: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let active_tab = self.active_tab()?;
         let qid = active_tab.id.clone();
         let meta_info = self.meta.as_ref().and_then(|s| s.tab_meta.get(&qid));
@@ -5622,6 +5684,15 @@ impl MediaShackApp {
             format_bytes(total_bytes)
         };
         let extra_count = sources.len().saturating_sub(1);
+        let icon_only = vw < 560.0;
+        let path_max_w = if vw < 780.0 {
+            px(120.0)
+        } else if vw < 960.0 {
+            px(180.0)
+        } else {
+            px(260.0)
+        };
+        let tip_text = format!("{first_path} · {size_label} (Click to manage folders & rescan)");
 
         Some(
             div()
@@ -5655,37 +5726,43 @@ impl MediaShackApp {
                                     rgba(0x00000000)
                                 })
                                 .hover(|s| s.bg(Palette::surface_elevated()))
+                                .tooltip(shell_tooltip(tip_text))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.lineage_popover_open = !this.lineage_popover_open;
+                                    if !this.lineage_popover_open {
+                                        this.armed_remove_source = None;
+                                    }
                                     cx.notify();
                                 }))
                                 .child(lucide_icon(IconName::FolderOpen, 12.0, Palette::muted()))
-                                .child(
-                                    div()
-                                        .max_w(px(260.0))
-                                        .truncate()
-                                        .text_color(Palette::text())
-                                        .child(first_path),
-                                )
-                                .when(extra_count > 0, |el| {
+                                .when(!icon_only, |el| {
                                     el.child(
                                         div()
-                                            .px(px(5.0))
-                                            .rounded_full()
-                                            .bg(Palette::accent_soft())
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::accent_text())
-                                            .flex_shrink_0()
-                                            .child(format!("+{extra_count}")),
+                                            .max_w(path_max_w)
+                                            .truncate()
+                                            .text_color(Palette::text())
+                                            .child(first_path),
                                     )
-                                })
-                                .child(
-                                    div()
-                                        .text_color(Palette::muted())
-                                        .flex_shrink_0()
-                                        .child(size_label),
-                                ),
+                                    .when(extra_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .rounded_full()
+                                                .bg(Palette::accent_soft())
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::accent_text())
+                                                .flex_shrink_0()
+                                                .child(format!("+{extra_count}")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(Palette::muted())
+                                            .flex_shrink_0()
+                                            .child(size_label),
+                                    )
+                                }),
                         ),
                 )
                 .into_any_element(),
@@ -5719,6 +5796,7 @@ impl MediaShackApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.lineage_popover_open = false;
+                    this.armed_remove_source = None;
                     cx.notify();
                 }),
             )
@@ -5842,13 +5920,16 @@ impl MediaShackApp {
                                             .h(px(26.0))
                                             .px(px(9.0))
                                             .rounded(px(6.0))
-                                            .cursor_pointer()
+                                            .when(!is_rescanning, |el| el.cursor_pointer())
+                                            .when(is_rescanning, |el| el.opacity(0.55))
                                             .bg(Palette::accent())
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_fg())
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_delta_rescan(qid_rescan_all.clone(), None, cx);
+                                                if !this.is_rescanning {
+                                                    this.start_delta_rescan(qid_rescan_all.clone(), None, cx);
+                                                }
                                             }))
                                             .child(if is_rescanning {
                                                 "Rescanning…"
@@ -5947,18 +6028,23 @@ impl MediaShackApp {
                                                         .h(px(22.0))
                                                         .px(px(7.0))
                                                         .rounded(px(5.0))
-                                                        .cursor_pointer()
+                                                        .when(!is_rescanning, |el| {
+                                                            el.cursor_pointer()
+                                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                        })
+                                                        .when(is_rescanning, |el| el.opacity(0.55))
                                                         .bg(Palette::surface_elevated())
                                                         .border_1()
                                                         .border_color(Palette::border())
-                                                        .hover(|s| s.bg(Palette::hover_bg()))
                                                         .text_color(Palette::text())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.start_delta_rescan(
-                                                                qid_row.clone(),
-                                                                Some(src_path.clone()),
-                                                                cx,
-                                                            );
+                                                            if !this.is_rescanning {
+                                                                this.start_delta_rescan(
+                                                                    qid_row.clone(),
+                                                                    Some(src_path.clone()),
+                                                                    cx,
+                                                                );
+                                                            }
                                                         }))
                                                         .child(lucide_icon(
                                                             IconName::RotateCcw,
@@ -5972,7 +6058,8 @@ impl MediaShackApp {
                                                         .child("Rescan"),
                                                 )
                                             })
-                                            .child(
+                                            .child({
+                                                let is_armed = self.is_remove_source_armed(&src_path_rm);
                                                 div()
                                                     .id(SharedString::from(format!(
                                                         "pop-lineage-remove-{idx}"
@@ -5980,29 +6067,85 @@ impl MediaShackApp {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .w(px(22.0))
-                                                    .h(px(22.0))
+                                                    .when(is_armed, |el| {
+                                                        el.h(px(22.0))
+                                                            .px(px(7.0))
+                                                            .bg(Palette::danger())
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::accent_fg())
+                                                    })
+                                                    .when(!is_armed, |el| {
+                                                        el.w(px(22.0))
+                                                            .h(px(22.0))
+                                                            .hover(|s| s.bg(Palette::danger_soft()))
+                                                    })
                                                     .rounded(px(5.0))
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(Palette::danger_soft()))
+                                                    .tooltip(shell_tooltip(if is_armed {
+                                                        "Click again to remove from tab (keeps files on disk)"
+                                                    } else {
+                                                        "Remove from tab (keeps files on disk)"
+                                                    }))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.start_remove_tab_source(
+                                                        this.handle_remove_source_click(
                                                             qid_rm.clone(),
                                                             src_path_rm.clone(),
                                                             src_kind_rm.clone(),
                                                             cx,
                                                         );
                                                     }))
-                                                    .child(lucide_icon(
-                                                        IconName::Trash,
-                                                        11.5,
-                                                        Palette::muted(),
-                                                    )),
-                                            ),
+                                                    .when(is_armed, |el| el.child("Confirm"))
+                                                    .when(!is_armed, |el| {
+                                                        el.child(lucide_icon(
+                                                            IconName::Trash,
+                                                            11.5,
+                                                            Palette::muted(),
+                                                        ))
+                                                    })
+                                            }),
                                     )
                             })),
                     ),
             )
+    }
+
+    fn is_remove_source_armed(&self, source_path: &str) -> bool {
+        self.armed_remove_source
+            .as_ref()
+            .is_some_and(|(p, at)| p == source_path && at.elapsed() < Duration::from_secs(4))
+    }
+
+    fn handle_remove_source_click(
+        &mut self,
+        qid: String,
+        source_path: String,
+        kind: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_remove_source_armed(&source_path) {
+            self.armed_remove_source = None;
+            self.start_remove_tab_source(qid, source_path, kind, cx);
+            return;
+        }
+        let armed_path = source_path.clone();
+        let armed_at = std::time::Instant::now();
+        self.armed_remove_source = Some((source_path, armed_at));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .armed_remove_source
+                    .as_ref()
+                    .is_some_and(|(p, at)| p == &armed_path && *at == armed_at)
+                {
+                    app.armed_remove_source = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_remove_tab_source(
@@ -6546,6 +6689,10 @@ impl MediaShackApp {
                                     .px(px(9.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.enc_actions_menu_open = !this.enc_actions_menu_open;
+                                        if this.enc_actions_menu_open {
+                                            this.columns_menu_open = false;
+                                            this.metric_bar_menu_open = false;
+                                        }
                                         cx.notify();
                                     }))
                                     .child("Actions")
@@ -13246,6 +13393,11 @@ impl MediaShackApp {
         let tab_mb_inc = tab.clone();
         let tab_sav_50 = tab.clone();
         let tab_sav_5 = tab.clone();
+        let tab_ea_tog = tab.clone();
+        let tab_ea_chk_dec = tab.clone();
+        let tab_ea_chk_inc = tab.clone();
+        let tab_ea_min_dec = tab.clone();
+        let tab_ea_min_inc = tab.clone();
         let tab_rec = tab.clone();
         let tab_awake = tab.clone();
         let tab_decode = tab.clone();
@@ -15368,16 +15520,66 @@ impl MediaShackApp {
                                                             ))
                                                         })
                                                         .child(pr.name)
-                                                        .child(
-                                                            div()
-                                                                .id(SharedString::from(format!("del-pr-{pid_del}")))
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    let _ = this.backend.delete_named_preset(&pid_del);
-                                                                    this.reload_meta_only(cx);
-                                                                }))
-                                                                .child(lucide_icon(IconName::X, 10.0, Palette::muted())),
-                                                        )
+                                                        .child({
+                                                            let confirming = self.confirm_delete_preset_id.as_deref() == Some(pid_del.as_str());
+                                                            if confirming {
+                                                                let pid_confirm = pid_del.clone();
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!("del-pr-ok-{pid_confirm}")))
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(Palette::danger())
+                                                                            .text_color(Palette::accent_fg())
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .cursor_pointer()
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.confirm_delete_preset_id = None;
+                                                                                match this.backend.delete_named_preset(&pid_confirm) {
+                                                                                    Ok(()) => {
+                                                                                        this.reload_meta_only(cx);
+                                                                                    }
+                                                                                    Err(e) => {
+                                                                                        this.settings_banner = Some(format!("Failed to delete preset: {e}"));
+                                                                                        this.settings_banner_is_error = true;
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                }
+                                                                            }))
+                                                                            .child("Delete?"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!("del-pr-cancel-{pid_del}")))
+                                                                            .cursor_pointer()
+                                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.confirm_delete_preset_id = None;
+                                                                                cx.notify();
+                                                                            }))
+                                                                            .child(lucide_icon(IconName::X, 10.0, Palette::muted())),
+                                                                    )
+                                                                    .into_any_element()
+                                                            } else {
+                                                                div()
+                                                                    .id(SharedString::from(format!("del-pr-{pid_del}")))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.confirm_delete_preset_id = Some(pid_del.clone());
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(lucide_icon(IconName::X, 10.0, Palette::muted()))
+                                                                    .into_any_element()
+                                                            }
+                                                        })
                                                 })),
                                         )
                                     })
@@ -16372,6 +16574,209 @@ impl MediaShackApp {
                                             }))
                                             .child("Preset: 5% & 5 MB")
                                     }),
+                            )
+                            // Early abort low-savings encode
+                            .child(
+                                div()
+                                    .mt(px(4.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(Palette::border())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("toggle-early-abort")
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_ea_tog.clone();
+                                                next.output_config.early_abort_enabled =
+                                                    !next.output_config.early_abort_enabled;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("Early abort low-savings encode"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child(format!(
+                                                                "At {}% done, skip if est. < {}% smaller",
+                                                                tab.output_config.early_abort_check_pct,
+                                                                tab.output_config.early_abort_min_savings_pct
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(render_toggle_pill(
+                                                tab.output_config.early_abort_enabled,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(Palette::muted())
+                                                            .child("Check:"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-ea-chk-dec")
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_xs()
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let mut next = tab_ea_chk_dec.clone();
+                                                                next.output_config.early_abort_check_pct = next
+                                                                    .output_config
+                                                                    .early_abort_check_pct
+                                                                    .saturating_sub(5)
+                                                                    .clamp(5, 90);
+                                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            }))
+                                                            .child("−"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
+                                                            .child(format!(
+                                                                "{}%",
+                                                                tab.output_config.early_abort_check_pct
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-ea-chk-inc")
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_xs()
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let mut next = tab_ea_chk_inc.clone();
+                                                                next.output_config.early_abort_check_pct = next
+                                                                    .output_config
+                                                                    .early_abort_check_pct
+                                                                    .saturating_add(5)
+                                                                    .clamp(5, 90);
+                                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            }))
+                                                            .child("+"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(Palette::muted())
+                                                            .child("Min:"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-ea-min-dec")
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_xs()
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let mut next = tab_ea_min_dec.clone();
+                                                                next.output_config.early_abort_min_savings_pct = next
+                                                                    .output_config
+                                                                    .early_abort_min_savings_pct
+                                                                    .saturating_sub(5)
+                                                                    .clamp(0, 95);
+                                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            }))
+                                                            .child("−"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
+                                                            .child(format!(
+                                                                "{}%",
+                                                                tab.output_config.early_abort_min_savings_pct
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-ea-min-inc")
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_xs()
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let mut next = tab_ea_min_inc.clone();
+                                                                next.output_config.early_abort_min_savings_pct = next
+                                                                    .output_config
+                                                                    .early_abort_min_savings_pct
+                                                                    .saturating_add(5)
+                                                                    .clamp(0, 95);
+                                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                                    this.reload_meta_only(cx);
+                                                                }
+                                                            }))
+                                                            .child("+"),
+                                                    ),
+                                            ),
+                                    ),
                             ),
                     ),
             )
@@ -17103,7 +17508,11 @@ impl MediaShackApp {
         out
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vw: f32 = window.viewport_size().width.into();
+        let show_status_text = vw >= 780.0;
+        let show_tools = vw >= 780.0;
+        let show_sandbox = vw >= 560.0;
         let power_active = self
             .meta
             .as_ref()
@@ -17272,15 +17681,17 @@ impl MediaShackApp {
                                         Palette::muted()
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_color(if loading_previews && !power_active {
-                                        Palette::accent_text()
-                                    } else {
-                                        Palette::text()
-                                    })
-                                    .child(status_label),
-                            )
+                            .when(show_status_text, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(if loading_previews && !power_active {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::text()
+                                        })
+                                        .child(status_label),
+                                )
+                            })
                     })
 
                     .children(active_tasks.into_iter().map(|(lbl, pct_opt, accent)| {
@@ -17344,7 +17755,7 @@ impl MediaShackApp {
                             })
                     })),
             )
-            .when_some(self.render_status_bar_lineage_center(cx), |el, center| {
+            .when_some(self.render_status_bar_lineage_center(vw, cx), |el, center| {
                 el.child(center)
             })
             .child(
@@ -17353,7 +17764,7 @@ impl MediaShackApp {
                     .items_center()
                     .gap(px(0.0))
                     .h_full()
-                    .when(cfg!(debug_assertions), |el| {
+                    .when(cfg!(debug_assertions) && show_sandbox, |el| {
                         let sandbox_on = !self.ui_settings.allow_external_files;
                         el.child(
                             div()
@@ -17402,35 +17813,38 @@ impl MediaShackApp {
                         )
                         .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
                     })
-                    .child(
-                        div()
-                            .id("btn-recheck-tools")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .px(px(12.0))
-                            .h_full()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Palette::surface_elevated()))
-                            .text_color(Palette::text())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tools_modal_open = true;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(if tools_ok {
-                                        Palette::ok()
-                                    } else {
-                                        Palette::danger()
-                                    }),
-                            )
-                            .child(tools_label),
-                    )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    .when(show_tools, |el| {
+                        el.child(
+                            div()
+                                .id("btn-recheck-tools")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(12.0))
+                                .h_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(Palette::surface_elevated()))
+                                .text_color(Palette::text())
+                                .tooltip(shell_tooltip("Inspect or locate FFmpeg and ffprobe"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tools_modal_open = true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(if tools_ok {
+                                            Palette::ok()
+                                        } else {
+                                            Palette::danger()
+                                        }),
+                                )
+                                .child(tools_label),
+                        )
+                        .child(div().w(px(1.0)).h(px(12.0)).bg(Palette::border()))
+                    })
                     .child(
                         div()
                             .id("btn-open-palette")
@@ -17451,6 +17865,7 @@ impl MediaShackApp {
                             } else {
                                 Palette::muted()
                             })
+                            .tooltip(shell_tooltip("Open Command Palette (Cmd+P)"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_palette(window, cx);
                             }))
@@ -17481,6 +17896,7 @@ impl MediaShackApp {
                                 rgba(0x00000000)
                             })
                             .hover(|s| s.bg(Palette::surface_elevated()))
+                            .tooltip(shell_tooltip("Open Settings Tab (Theme, Updates, FFmpeg, Privacy)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_tab_mounted = true;
                                 this.settings_open = true;
@@ -20609,6 +21025,32 @@ impl MediaShackApp {
     }
 }
 
+struct ShellTooltip {
+    text: SharedString,
+}
+
+impl Render for ShellTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(280.0))
+            .px(px(9.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(Palette::surface_elevated())
+            .border_1()
+            .border_color(Palette::border_strong())
+            .shadow_md()
+            .text_xs()
+            .text_color(Palette::text())
+            .child(self.text.clone())
+    }
+}
+
+fn shell_tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text: SharedString = text.into();
+    move |_window, cx| cx.new(|_| ShellTooltip { text: text.clone() }).into()
+}
+
 #[cfg(test)]
 pub(crate) fn reorder_visible_swap(
     all_ids: &[String],
@@ -20703,7 +21145,7 @@ impl Render for MediaShackApp {
                             }),
                     )
                     .when(self.ui_settings.show_status_bar, |el| {
-                        el.child(self.render_status_bar(cx))
+                        el.child(self.render_status_bar(window, cx))
                     }),
             )
             .children(self.render_phase1_modals(cx))

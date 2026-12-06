@@ -12,7 +12,8 @@ use crate::platform::{
 };
 use crate::preview::PreviewManager;
 use crate::runner::{
-    run_ffmpeg_attempt_with_pid, EncodeRunOutcome, PreviewPacketBuffer, RunEncodeParams,
+    run_ffmpeg_attempt_with_pid, EarlyAbortPolicy, EncodeRunOutcome, PreviewPacketBuffer,
+    RunEncodeParams,
 };
 use crate::tools::discover_and_probe;
 use crate::verify::verify_staged_output;
@@ -1083,6 +1084,16 @@ impl Scheduler {
             partial_path: &partial_path,
             priority: queue.priority,
             reserve_bytes,
+            early_abort: if queue.output_config.early_abort_enabled
+                && job.recipe.family == PresetFamily::Archive
+            {
+                Some(EarlyAbortPolicy {
+                    check_at_pct: queue.output_config.early_abort_check_pct.clamp(1, 90),
+                    min_savings_pct: queue.output_config.early_abort_min_savings_pct.clamp(0, 95),
+                })
+            } else {
+                None
+            },
             cancel_flag: &cancel_flag,
             preview_pipe_dir: Some(&preview_pipe_dir),
             preview_buffer: pkt_buf,
@@ -1160,6 +1171,31 @@ impl Scheduler {
                 let _ = self.db.record_attempt_finish(&attempt_id, None, "canceled");
                 job.status = JobStatus::Canceled;
                 job.status_reason = Some("Canceled by user".to_string());
+                job.diagnostics = Some(diagnostics);
+                job.updated_at = Utc::now().timestamp();
+                let _ = self.db.upsert_job(&job);
+            }
+            EncodeRunOutcome::EarlyAbortedBelowSavings {
+                progress_pct,
+                est_savings_pct,
+                required_savings_pct,
+                est_output_bytes,
+                diagnostics,
+            } => {
+                let _ = self
+                    .db
+                    .record_attempt_finish(&attempt_id, None, "below_savings_early");
+                let delta_str = if est_savings_pct >= 0.0 {
+                    format!("{est_savings_pct:.1}% smaller")
+                } else {
+                    format!("+{:.1}% larger", -est_savings_pct)
+                };
+                job.status = JobStatus::BelowSavingsTarget;
+                job.output_bytes = Some(est_output_bytes);
+                job.cleanup_outcome = CleanupOutcome::Kept;
+                job.status_reason = Some(format!(
+                    "Skipped at {progress_pct:.0}% · est. {delta_str} (< {required_savings_pct}% required) · original kept"
+                ));
                 job.diagnostics = Some(diagnostics);
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(&job);

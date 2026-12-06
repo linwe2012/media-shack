@@ -391,6 +391,7 @@ fn parse_filter_key(s: &str) -> &'static str {
     match s {
         "active" => "active",
         "completed" => "completed",
+        "undecided" => "undecided",
         "failed" => "failed",
         _ => "all",
     }
@@ -647,6 +648,17 @@ impl MediaShackApp {
             .iter()
             .filter(|j| j.status == JobStatus::Completed)
             .collect();
+        let undecided_list: Vec<&JobRecord> = scoped_queued
+            .iter()
+            .filter(|j| {
+                (j.status == JobStatus::Completed
+                    && j.cleanup_outcome != CleanupOutcome::Trashed
+                    && !j.destination_path.is_empty()
+                    && j.destination_path != j.source_path)
+                    || (j.status == JobStatus::NeedsAttention
+                        && j.error_stage.as_deref() == Some("confirm_replace"))
+            })
+            .collect();
         let failed_list: Vec<&JobRecord> = scoped_queued
             .iter()
             .filter(|j| {
@@ -665,6 +677,7 @@ impl MediaShackApp {
         let visible_jobs: Vec<JobRecord> = match active_filter {
             "active" => active_list.iter().map(|j| (*j).clone()).collect(),
             "completed" => completed_list.iter().map(|j| (*j).clone()).collect(),
+            "undecided" => undecided_list.iter().map(|j| (*j).clone()).collect(),
             "failed" => failed_list.iter().map(|j| (*j).clone()).collect(),
             _ => scoped_queued.clone(),
         };
@@ -813,15 +826,17 @@ impl MediaShackApp {
 
         let active_cnt = active_list.len();
         let completed_cnt = completed_list.len();
+        let undecided_cnt = undecided_list.len();
         let failed_cnt = failed_list.len();
         let total_queued = all_queued.len();
         let scoped_total = scoped_queued.len();
         let visible_count = visible_jobs.len();
 
-        let filter_pills: [(&'static str, &'static str, usize, bool); 4] = [
+        let filter_pills: [(&'static str, &'static str, usize, bool); 5] = [
             ("all", "All", scoped_total, false),
             ("active", "Active", active_cnt, false),
             ("completed", "Done", completed_cnt, false),
+            ("undecided", "Undecided", undecided_cnt, false),
             ("failed", "Stopped", failed_cnt, failed_cnt > 0),
         ];
 
@@ -1431,9 +1446,9 @@ impl MediaShackApp {
                     .id("qp-cols-btn")
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .h(px(30.0))
-                    .px(px(9.0))
+                    .px(px(7.0))
                     .rounded(px(8.0))
                     .cursor_pointer()
                     .bg(if open {
@@ -1459,30 +1474,20 @@ impl MediaShackApp {
                     }))
                     .child(lucide_icon(
                         IconName::Columns2,
-                        12.5,
+                        13.0,
                         if open {
                             Palette::accent_text()
                         } else {
-                            Palette::muted()
+                            Palette::text()
                         },
                     ))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if open {
-                                Palette::accent_text()
-                            } else {
-                                Palette::text()
-                            })
-                            .child("Columns"),
-                    )
                     .child(lucide_icon(
                         if open {
                             IconName::ChevronUp
                         } else {
                             IconName::ChevronDown
                         },
-                        11.0,
+                        10.5,
                         Palette::muted(),
                     )),
             )
