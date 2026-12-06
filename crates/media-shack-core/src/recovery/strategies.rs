@@ -142,6 +142,7 @@ pub fn run_recovery_pipeline(
                             cmd.arg("-dst").arg(&out_cand);
                         }
                         cmd.arg(&ref_prof.file_path).arg(&copy_in);
+                        crate::analysis::apply_no_window(&mut cmd);
                         if let Ok(out) = cmd.output() {
                             // Untrunc often outputs `<input>_fixed.mp4` beside work copy if -dst wasn't used
                             let fixed_default = work_dir.join(format!("untrunc_work_{r_idx}.mp4_fixed.mp4"));
@@ -641,6 +642,7 @@ fn run_ffmpeg_remux(ffmpeg_path: &Path, input: &Path, out: &Path, video_only: bo
         cmd.args(["-map", "0:a?"]);
     }
     cmd.args(["-c", "copy", "-movflags", "+faststart"]).arg(out);
+    crate::analysis::apply_no_window(&mut cmd);
     cmd.output().map(|o| o.status.success() && out.is_file()).unwrap_or(false)
 }
 
@@ -676,6 +678,7 @@ fn mux_annex_b_video_diag(
         .args(["-c:v", "copy", "-movflags", "+faststart"]);
     append_color_and_vr_flags(&mut cmd, reference, preserve_vr);
     cmd.arg(out_mp4);
+    crate::analysis::apply_no_window(&mut cmd);
     let out = cmd.output().map_err(|e| format!("Spawn failed: {e}"))?;
     if out.status.success() && out_mp4.is_file() {
         if preserve_vr {
@@ -722,6 +725,7 @@ fn mux_annex_b_and_aac(
         ]);
     append_color_and_vr_flags(&mut cmd, reference, true);
     cmd.arg(out_mp4);
+    crate::analysis::apply_no_window(&mut cmd);
     let ok = cmd.output().map(|o| o.status.success() && out_mp4.is_file()).unwrap_or(false);
     if ok {
         if let Some(mode) = reference.and_then(|r| r.vr_info.stereo_mode.as_deref()) {
@@ -749,6 +753,7 @@ fn transcode_last_resort_hevc(
         .args(["-c:v", "libx265", "-crf", "18", "-preset", "fast", "-tag:v", "hvc1", "-movflags", "+faststart"]);
     append_color_and_vr_flags(&mut cmd, reference, true);
     cmd.arg(out_mp4);
+    crate::analysis::apply_no_window(&mut cmd);
     cmd.output().map(|o| o.status.success() && out_mp4.is_file()).unwrap_or(false)
 }
 
@@ -820,9 +825,10 @@ fn discover_untrunc_binary() -> Option<PathBuf> {
 }
 
 fn inspect_untrunc_help(bin: &Path) -> String {
-    Command::new(bin)
-        .arg("--help")
-        .output()
+    let mut cmd = Command::new(bin);
+    cmd.arg("--help");
+    crate::analysis::apply_no_window(&mut cmd);
+    cmd.output()
         .map(|o| {
             let mut s = String::from_utf8_lossy(&o.stdout).to_string();
             s.push_str(&String::from_utf8_lossy(&o.stderr));

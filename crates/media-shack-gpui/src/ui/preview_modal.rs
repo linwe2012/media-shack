@@ -718,15 +718,40 @@ impl MediaShackApp {
                     )
                 })
                 .when_some(ic.error.as_ref(), |d, err| {
+                    let jid_retry = ic.job_id.clone();
                     d.child(
                         div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
                             .px(px(8.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
                             .bg(Palette::danger_soft())
                             .text_xs()
                             .text_color(Palette::danger())
-                            .child(err.clone()),
+                            .child(div().flex_1().min_w_0().child(err.clone()))
+                            .when_some(jid_retry, |row, _jid| {
+                                row.child(modal_btn(
+                                    "inline-cmp-retry-err",
+                                    "Retry",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        if this.inline_compare.is_encoding {
+                                            this.inline_compare.error = None;
+                                            let job_id_opt = this.inline_compare.job_id.clone();
+                                            this.inline_compare.job_id = None;
+                                            if job_id_opt.is_some() {
+                                                this.sync_inline_delta_for_selected(cx);
+                                            }
+                                        } else {
+                                            this.fetch_inline_delta_frames(cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
                     )
                 })
                 .child(inline_delta_pane(
@@ -1340,13 +1365,32 @@ impl MediaShackApp {
                 .when_some(cs.error.as_ref(), |d, err| {
                     d.child(
                         div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(7.0))
                             .bg(Palette::danger_soft())
                             .text_xs()
                             .text_color(Palette::danger())
-                            .child(err.clone()),
+                            .child(div().flex_1().min_w_0().child(err.clone()))
+                            .child(modal_btn(
+                                "cmp-retry-err",
+                                "Retry",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(jid) = this.compare_state.job_id.clone() {
+                                        if this.compare_state.live_mode {
+                                            this.open_preview_compare_for_job(&jid, cx);
+                                        } else {
+                                            this.fetch_sample_comparison_frames(cx);
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
                     )
                 })
                 .child(

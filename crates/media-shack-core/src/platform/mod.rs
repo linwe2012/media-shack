@@ -126,10 +126,10 @@ pub fn open_in_default_player(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", ""]).arg(path);
+        crate::analysis::apply_no_window(&mut cmd);
+        cmd.spawn()
             .map_err(|e| format!("Failed to open file: {e}"))?;
         return Ok(());
     }

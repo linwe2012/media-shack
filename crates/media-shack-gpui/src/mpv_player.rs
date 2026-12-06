@@ -108,32 +108,13 @@ pub fn candidate_libmpv_paths() -> Vec<PathBuf> {
     paths
 }
 
-pub fn probe_libmpv_status() -> MpvStatus {
-    let install_hint = if cfg!(target_os = "macos") {
+fn libmpv_install_hint() -> String {
+    if cfg!(target_os = "macos") {
         "Install with: brew install mpv".to_string()
     } else if cfg!(target_os = "windows") {
         "Place libmpv-2.dll next to media-shack-gpui.exe or set LIBMPV_PATH".to_string()
     } else {
         "Install libmpv (e.g. apt install libmpv2)".to_string()
-    };
-
-    for path in candidate_libmpv_paths() {
-        if path.is_absolute() && !path.exists() {
-            continue;
-        }
-        if unsafe { Library::new(&path) }.is_ok() {
-            return MpvStatus {
-                available: true,
-                library_path: Some(path.to_string_lossy().to_string()),
-                install_hint,
-            };
-        }
-    }
-
-    MpvStatus {
-        available: false,
-        library_path: None,
-        install_hint,
     }
 }
 
@@ -191,16 +172,16 @@ impl Drop for MpvCore {
 }
 
 impl MpvCore {
-    fn open() -> Result<Self, String> {
+    fn open_with_path() -> Result<(Self, String), (Option<String>, String)> {
         let mut last_err = String::from("libmpv not found");
-        let mut loaded: Option<Library> = None;
+        let mut loaded: Option<(Library, String)> = None;
         for path in candidate_libmpv_paths() {
             if path.is_absolute() && !path.exists() {
                 continue;
             }
             match unsafe { Library::new(&path) } {
                 Ok(lib) => {
-                    loaded = Some(lib);
+                    loaded = Some((lib, path.to_string_lossy().to_string()));
                     break;
                 }
                 Err(e) => {
@@ -208,49 +189,50 @@ impl MpvCore {
                 }
             }
         }
-        let lib = loaded.ok_or(last_err)?;
+        let (lib, lib_path) = loaded.ok_or((None, last_err))?;
+        let found_path = Some(lib_path.clone());
 
         unsafe {
             let fn_create: FnMpvCreate = *lib
                 .get::<FnMpvCreate>(b"mpv_create\0")
-                .map_err(|e| format!("libmpv missing mpv_create: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_create: {e}")))?;
             let fn_init: FnMpvInitialize = *lib
                 .get::<FnMpvInitialize>(b"mpv_initialize\0")
-                .map_err(|e| format!("libmpv missing mpv_initialize: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_initialize: {e}")))?;
             let fn_terminate: FnMpvTerminateDestroy = *lib
                 .get::<FnMpvTerminateDestroy>(b"mpv_terminate_destroy\0")
-                .map_err(|e| format!("libmpv missing mpv_terminate_destroy: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_terminate_destroy: {e}")))?;
             let fn_set_opt: FnMpvSetOptionString = *lib
                 .get::<FnMpvSetOptionString>(b"mpv_set_option_string\0")
-                .map_err(|e| format!("libmpv missing mpv_set_option_string: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_set_option_string: {e}")))?;
             let fn_set_prop_str: FnMpvSetPropertyString = *lib
                 .get::<FnMpvSetPropertyString>(b"mpv_set_property_string\0")
-                .map_err(|e| format!("libmpv missing mpv_set_property_string: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_set_property_string: {e}")))?;
             let fn_get_prop: FnMpvGetProperty = *lib
                 .get::<FnMpvGetProperty>(b"mpv_get_property\0")
-                .map_err(|e| format!("libmpv missing mpv_get_property: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_get_property: {e}")))?;
             let fn_free: FnMpvFree = *lib
                 .get::<FnMpvFree>(b"mpv_free\0")
-                .map_err(|e| format!("libmpv missing mpv_free: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_free: {e}")))?;
             let fn_command: FnMpvCommand = *lib
                 .get::<FnMpvCommand>(b"mpv_command\0")
-                .map_err(|e| format!("libmpv missing mpv_command: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_command: {e}")))?;
             let fn_render_create: FnMpvRenderContextCreate = *lib
                 .get::<FnMpvRenderContextCreate>(b"mpv_render_context_create\0")
-                .map_err(|e| format!("libmpv missing mpv_render_context_create: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_create: {e}")))?;
             let fn_render_render: FnMpvRenderContextRender = *lib
                 .get::<FnMpvRenderContextRender>(b"mpv_render_context_render\0")
-                .map_err(|e| format!("libmpv missing mpv_render_context_render: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_render: {e}")))?;
             let fn_render_update: FnMpvRenderContextUpdate = *lib
                 .get::<FnMpvRenderContextUpdate>(b"mpv_render_context_update\0")
-                .map_err(|e| format!("libmpv missing mpv_render_context_update: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_update: {e}")))?;
             let fn_render_free: FnMpvRenderContextFree = *lib
                 .get::<FnMpvRenderContextFree>(b"mpv_render_context_free\0")
-                .map_err(|e| format!("libmpv missing mpv_render_context_free: {e}"))?;
+                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_free: {e}")))?;
 
             let handle = fn_create();
             if handle.is_null() {
-                return Err("mpv_create() returned null".to_string());
+                return Err((found_path, "mpv_create() returned null".to_string()));
             }
 
             let set_opt = |k: &str, v: &str| {
@@ -271,7 +253,7 @@ impl MpvCore {
             let rc = fn_init(handle);
             if rc < 0 {
                 fn_terminate(handle);
-                return Err(format!("mpv_initialize failed (code {rc})"));
+                return Err((found_path, format!("mpv_initialize failed (code {rc})")));
             }
 
             let api_type = CString::new("sw").unwrap();
@@ -289,29 +271,33 @@ impl MpvCore {
             let rrc = fn_render_create(&mut render_ctx, handle, params.as_mut_ptr());
             if rrc < 0 || render_ctx.is_null() {
                 fn_terminate(handle);
-                return Err(format!(
-                    "mpv_render_context_create(sw) failed (code {rrc})"
+                return Err((
+                    found_path,
+                    format!("mpv_render_context_create(sw) failed (code {rrc})"),
                 ));
             }
 
-            Ok(Self {
-                _lib: lib,
-                handle,
-                render_ctx,
-                fn_terminate,
-                fn_set_prop_str,
-                fn_get_prop,
-                fn_free,
-                fn_command,
-                fn_render_render,
-                fn_render_update,
-                fn_render_free,
-                pixel_buf: Vec::new(),
-                last_w: 0,
-                last_h: 0,
-                expected_path: None,
-                file_ready: false,
-            })
+            Ok((
+                Self {
+                    _lib: lib,
+                    handle,
+                    render_ctx,
+                    fn_terminate,
+                    fn_set_prop_str,
+                    fn_get_prop,
+                    fn_free,
+                    fn_command,
+                    fn_render_render,
+                    fn_render_update,
+                    fn_render_free,
+                    pixel_buf: Vec::new(),
+                    last_w: 0,
+                    last_h: 0,
+                    expected_path: None,
+                    file_ready: false,
+                },
+                lib_path,
+            ))
         }
     }
 
@@ -484,12 +470,41 @@ pub struct MpvPlayer {
     core: Arc<Mutex<MpvCore>>,
 }
 
+impl MpvStatus {
+    pub fn pending() -> Self {
+        Self {
+            available: false,
+            library_path: None,
+            install_hint: libmpv_install_hint(),
+        }
+    }
+}
+
 impl MpvPlayer {
-    pub fn new() -> Result<Self, String> {
-        let core = MpvCore::open()?;
-        Ok(Self {
-            core: Arc::new(Mutex::new(core)),
-        })
+    /// Loads `libmpv` at most once and returns both the detected status and an
+    /// initialized player instance when available.
+    pub fn init_with_status() -> (MpvStatus, Option<Self>) {
+        let install_hint = libmpv_install_hint();
+        match MpvCore::open_with_path() {
+            Ok((core, path)) => (
+                MpvStatus {
+                    available: true,
+                    library_path: Some(path),
+                    install_hint,
+                },
+                Some(Self {
+                    core: Arc::new(Mutex::new(core)),
+                }),
+            ),
+            Err((found_path, _err)) => (
+                MpvStatus {
+                    available: found_path.is_some(),
+                    library_path: found_path,
+                    install_hint,
+                },
+                None,
+            ),
+        }
     }
 
     pub fn load_file(&self, path: &str, autoplay: bool) {

@@ -160,7 +160,8 @@ impl PreviewManager {
         };
 
         // Extract browser-playable original reference segment (or timestamp-matched frames fallback)
-        let _ = Command::new(ffmpeg_path)
+        let mut ref_cmd = Command::new(ffmpeg_path);
+        ref_cmd
             .args([
                 "-hide_banner",
                 "-y",
@@ -189,8 +190,9 @@ impl PreviewManager {
                 "-movflags",
                 "+faststart",
             ])
-            .arg(&orig_clip)
-            .output();
+            .arg(&orig_clip);
+        crate::analysis::apply_no_window(&mut ref_cmd);
+        let _ = ref_cmd.output();
 
         // Build actual sample encode command mirroring the real recipe
         let mut args = vec![

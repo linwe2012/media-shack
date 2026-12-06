@@ -172,12 +172,26 @@ impl Backend {
         })
     }
 
-    pub fn start() -> Result<Arc<Self>, String> {
+    pub fn acquire_startup_lock() -> Result<(PathBuf, InstanceLock), String> {
         let app_data_dir = resolve_app_data_dir();
         std::fs::create_dir_all(&app_data_dir)
             .map_err(|e| format!("Failed creating app data dir: {e}"))?;
-
         let instance_lock = acquire_instance_lock(&app_data_dir)?;
+        Ok((app_data_dir, instance_lock))
+    }
+
+    pub fn start() -> Result<Arc<Self>, String> {
+        let (app_data_dir, instance_lock) = Self::acquire_startup_lock()?;
+        Self::start_with_lock(app_data_dir, instance_lock)
+    }
+
+    pub fn start_with_lock(
+        app_data_dir: PathBuf,
+        instance_lock: InstanceLock,
+    ) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&app_data_dir)
+            .map_err(|e| format!("Failed creating app data dir: {e}"))?;
+
         let database = Database::open(&app_data_dir)?;
         let _ = crate::organize::seed_builtin_collections(&database);
 
@@ -1752,24 +1766,26 @@ impl Backend {
             );
             return Ok(out_path);
         }
-        let out = std::process::Command::new(&ffmpeg_bin)
-            .args([
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                &format!("{:.2}", timestamp_secs.max(0.0)),
-                "-i",
-                source_path,
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=640:-2",
-                "-q:v",
-                "5",
-            ])
-            .arg(&out_path)
+        let mut cmd = std::process::Command::new(&ffmpeg_bin);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{:.2}", timestamp_secs.max(0.0)),
+            "-i",
+            source_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=640:-2",
+            "-q:v",
+            "5",
+        ])
+        .arg(&out_path);
+        crate::analysis::apply_no_window(&mut cmd);
+        let out = cmd
             .output()
             .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
         if !out.status.success() || !out_path.is_file() {
@@ -2166,7 +2182,7 @@ fn build_mock_job(
     }
 }
 
-fn resolve_app_data_dir() -> PathBuf {
+pub fn resolve_app_data_dir() -> PathBuf {
     if let Some(custom) = std::env::var_os("MEDIA_SHACK_DATA_DIR") {
         let p = PathBuf::from(custom);
         if !p.as_os_str().is_empty() {

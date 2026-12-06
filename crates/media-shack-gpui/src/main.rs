@@ -13,11 +13,13 @@ pub use media_shack_core::{
     scheduler, tasks, tools, updater, verify,
 };
 
-use crate::backend::Backend;
-use crate::ui::app_shell::MediaShackApp;
-use crate::ui::theme::apply_warm_charcoal_theme;
-use gpui_kit::assets::{icon_assets, Assets};
-use gpui_kit::component::Root;
+use crate::backend::{resolve_app_data_dir, Backend};
+use crate::platform::InstanceLock;
+use crate::ui::app_shell::{MediaShackApp, StartupBootBundle};
+use crate::ui::theme::{apply_warm_charcoal_theme, Palette};
+use gpui_kit::assets::{icon_assets, Assets, IconName};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{Icon, Root, Sizable, Size as ComponentSize};
 use gpui_kit::*;
 use std::borrow::Cow;
 
@@ -204,6 +206,232 @@ fn fatal_exit(context: &str, err: &dyn std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+enum BootPhase {
+    Loading { stage: &'static str },
+    Failed(String),
+    Ready(Entity<MediaShackApp>),
+}
+
+struct StartupShell {
+    phase: BootPhase,
+}
+
+impl StartupShell {
+    fn new(
+        app_data_dir: std::path::PathBuf,
+        instance_lock: InstanceLock,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.spawn_in(window, async move |this, cx| {
+            let boot_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let backend = Backend::start_with_lock(app_data_dir, instance_lock)?;
+                    Ok::<StartupBootBundle, String>(StartupBootBundle::collect(backend))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |shell, window, cx| {
+                match boot_res {
+                    Ok(bundle) => {
+                        let app = cx.new(|cx| MediaShackApp::from_boot_bundle(bundle, window, cx));
+                        shell.phase = BootPhase::Ready(app);
+                    }
+                    Err(err) => {
+                        let msg = format!("Failed to initialize Media Shack backend: {err}");
+                        eprintln!("[media-shack-gpui] {msg}");
+                        let _ = std::fs::write(crash_log_path(), format!("{msg}\n"));
+                        shell.phase = BootPhase::Failed(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        Self {
+            phase: BootPhase::Loading {
+                stage: "Opening database & loading workspace…",
+            },
+        }
+    }
+
+    fn handle_window_should_close(&self, cx: &mut App) -> bool {
+        match &self.phase {
+            BootPhase::Ready(app) => app.update(cx, |app, cx| app.handle_window_should_close(cx)),
+            BootPhase::Loading { .. } | BootPhase::Failed(_) => true,
+        }
+    }
+}
+
+impl Render for StartupShell {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.phase {
+            BootPhase::Ready(app) => div().size_full().child(app.clone()).into_any_element(),
+            BootPhase::Loading { stage } => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .bg(Palette::canvas())
+                .text_color(Palette::text())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.0))
+                        .w(px(420.0))
+                        .p(px(28.0))
+                        .rounded(px(16.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border_strong())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(52.0))
+                                .h(px(52.0))
+                                .rounded(px(14.0))
+                                .bg(Palette::accent_soft())
+                                .border_1()
+                                .border_color(Palette::accent_border())
+                                .child(
+                                    img("icons/film-shelter.png")
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded(px(8.0)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            Label::new("Media Shack")
+                                                .text_lg()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(Palette::surface_elevated())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                        ),
+                                )
+                                .child(
+                                    Label::new(*stage)
+                                        .text_xs()
+                                        .text_color(Palette::muted()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(Palette::surface_elevated())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(px(160.0))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(Palette::accent()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child(
+                                    Icon::new(IconName::Clock)
+                                        .with_size(ComponentSize::XSmall)
+                                        .text_color(Palette::accent_text()),
+                                )
+                                .child("Optional engines & media preview initialize after launch."),
+                        ),
+                )
+                .into_any_element(),
+            BootPhase::Failed(err) => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .bg(Palette::canvas())
+                .text_color(Palette::text())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .w(px(480.0))
+                        .p(px(24.0))
+                        .rounded(px(14.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::danger())
+                        .child(
+                            Label::new("Media Shack — Startup Failed")
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::danger()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::text())
+                                .child(err.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id("btn-startup-quit")
+                                        .px(px(14.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::danger_soft())
+                                        .border_1()
+                                        .border_color(Palette::danger())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::danger())
+                                        .on_click(|_, _, cx| cx.quit())
+                                        .child("Quit"),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--supervise-ffmpeg" {
@@ -213,7 +441,7 @@ fn main() {
 
     install_crash_handlers();
 
-    let backend = Backend::start()
+    let (app_data_dir, instance_lock) = Backend::acquire_startup_lock()
         .unwrap_or_else(|e| fatal_exit("Failed to initialize Media Shack backend", &e));
 
     gpui_kit::application()
@@ -225,18 +453,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             apply_macos_dock_icon();
 
-            let initial_settings = backend.load_ui_settings();
-            crate::ui::theme::Palette::set_theme_mode(&initial_settings.theme, Some(cx));
-            crate::ui::theme::Palette::set_accent_key(&initial_settings.accent, Some(cx));
-            crate::ui::theme::Palette::set_window_material(
-                &initial_settings.window_material,
-                initial_settings.titlebar_alpha,
-                initial_settings.bg_alpha,
-            );
-            crate::ui::theme::Palette::set_glass_style(&initial_settings.glass_style);
-            crate::ui::theme::Palette::sync_gpui_theme(cx);
-            let initial_bg = crate::ui::theme::Palette::desired_window_background();
-
+            let initial_bg = Palette::desired_window_background();
             let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -254,12 +471,20 @@ fn main() {
                 ..WindowOptions::default()
             };
 
-            let backend_for_window = backend.clone();
+            let data_dir = if app_data_dir.as_os_str().is_empty() {
+                resolve_app_data_dir()
+            } else {
+                app_data_dir
+            };
+            let mut lock_opt = Some(instance_lock);
             cx.open_window(options, move |window, cx| {
-                let view = cx.new(|cx| MediaShackApp::new(backend_for_window, window, cx));
+                let lock = lock_opt
+                    .take()
+                    .expect("startup lock consumed once by primary window");
+                let view = cx.new(|cx| StartupShell::new(data_dir, lock, window, cx));
                 let view_for_close = view.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
-                    view_for_close.update(cx, |app, cx| app.handle_window_should_close(cx))
+                    view_for_close.update(cx, |shell, cx| shell.handle_window_should_close(cx))
                 });
                 println!("[media-shack-gpui] window ready");
                 cx.new(|cx| Root::new(view, window, cx))

@@ -47,7 +47,8 @@ pub fn evaluate_candidate(
     }
 
     // 1. FFprobe structural validation
-    let probe_out = Command::new(ffprobe_path)
+    let mut probe_cmd = Command::new(ffprobe_path);
+    probe_cmd
         .args([
             "-v",
             "quiet",
@@ -56,8 +57,9 @@ pub fn evaluate_candidate(
             "-show_format",
             "-show_streams",
         ])
-        .arg(candidate_path)
-        .output();
+        .arg(candidate_path);
+    crate::analysis::apply_no_window(&mut probe_cmd);
+    let probe_out = probe_cmd.output();
 
     let Ok(po) = probe_out else {
         eval.rejection_reason = Some("Failed to invoke ffprobe on candidate".into());
@@ -118,7 +120,8 @@ pub fn evaluate_candidate(
     }
 
     // 2. Count decoded video frames & check decode error log (`ffmpeg -v error -i <cand> -map 0:v -map 0:a? -f null -`)
-    let decode_res = Command::new(ffmpeg_path)
+    let mut decode_cmd = Command::new(ffmpeg_path);
+    decode_cmd
         .args([
             "-v",
             "error",
@@ -126,8 +129,9 @@ pub fn evaluate_candidate(
             "-i",
         ])
         .arg(candidate_path)
-        .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"])
-        .output();
+        .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]);
+    crate::analysis::apply_no_window(&mut decode_cmd);
+    let decode_res = decode_cmd.output();
 
     if let Ok(do_out) = decode_res {
         let err_str = String::from_utf8_lossy(&do_out.stderr);
@@ -153,7 +157,8 @@ pub fn evaluate_candidate(
     }
 
     // Also count packets / IDR / DTS monotonicity via ffprobe `-show_packets` (sampled or full if fast)
-    if let Ok(pk_out) = Command::new(ffprobe_path)
+    let mut pk_cmd = Command::new(ffprobe_path);
+    pk_cmd
         .args([
             "-v",
             "quiet",
@@ -164,8 +169,9 @@ pub fn evaluate_candidate(
             "-of",
             "csv=p=0",
         ])
-        .arg(candidate_path)
-        .output()
+        .arg(candidate_path);
+    crate::analysis::apply_no_window(&mut pk_cmd);
+    if let Ok(pk_out) = pk_cmd.output()
     {
         if pk_out.status.success() {
             let txt = String::from_utf8_lossy(&pk_out.stdout);
@@ -207,11 +213,13 @@ pub fn evaluate_candidate(
     if deep_checks {
         if let Some(dur) = eval.recovered_duration_secs {
             if dur > 0.2 {
-                if let Ok(bf_out) = Command::new(ffmpeg_path)
+                let mut bf_cmd = Command::new(ffmpeg_path);
+                bf_cmd
                     .args(["-v", "info", "-t", "60", "-i"])
                     .arg(candidate_path)
-                    .args(["-vf", "blackdetect=d=0.5:pix_th=0.10", "-an", "-f", "null", "-"])
-                    .output()
+                    .args(["-vf", "blackdetect=d=0.5:pix_th=0.10", "-an", "-f", "null", "-"]);
+                crate::analysis::apply_no_window(&mut bf_cmd);
+                if let Ok(bf_out) = bf_cmd.output()
                 {
                     let log = String::from_utf8_lossy(&bf_out.stderr);
                     let mut black_secs = 0.0f64;
@@ -294,13 +302,14 @@ pub fn generate_contact_sheet(
     let dur = duration_secs.unwrap_or(10.0).max(1.0);
     let interval = (dur / 6.0).max(0.5);
     let vf = format!("fps=1/{interval:.3},scale=320:-2,tile=3x2");
-    let res = Command::new(ffmpeg_path)
+    let mut cs_cmd = Command::new(ffmpeg_path);
+    cs_cmd
         .args(["-v", "error", "-y", "-i"])
         .arg(media_path)
         .args(["-vf", &vf, "-frames:v", "1"])
-        .arg(out_image)
-        .output()
-        .ok()?;
+        .arg(out_image);
+    crate::analysis::apply_no_window(&mut cs_cmd);
+    let res = cs_cmd.output().ok()?;
     if res.status.success() && out_image.is_file() {
         Some(out_image.to_string_lossy().to_string())
     } else {

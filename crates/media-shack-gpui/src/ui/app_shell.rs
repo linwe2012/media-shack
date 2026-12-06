@@ -8,7 +8,7 @@ use crate::models::{
     JobStatus, OutputMode, PresetFamily, PresetVariant, ProcessPriority, QueuePreflightReport,
     QueueTab, ReplaceBehavior, TabType, VideoCodec,
 };
-use crate::mpv_player::{probe_libmpv_status, MpvPlayer, MpvStatus};
+use crate::mpv_player::{MpvPlayer, MpvStatus};
 use crate::ui::library_view::LibraryUiState;
 use crate::ui::organize_view::OrganizeUiState;
 use crate::ui::palette::{PendingCleanupConsent, SaveNameKind};
@@ -287,6 +287,7 @@ pub struct MediaShackApp {
     cache_overview: Option<crate::cache::CacheOverview>,
     cache_busy: bool,
     reloading_ffprobe_tab: bool,
+    mpv_initializing: bool,
     mpv_status: MpvStatus,
     pub(super) mpv_player: Option<MpvPlayer>,
     preview_job_id: Option<String>,
@@ -352,8 +353,21 @@ pub struct MediaShackApp {
     pub(super) queue_ui: QueuePageState,
 }
 
-impl MediaShackApp {
-    pub fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+/// Lightweight initial workspace state gathered off the UI thread before
+/// hydrating `MediaShackApp`, keeping window creation non-blocking.
+pub struct StartupBootBundle {
+    pub backend: Arc<Backend>,
+    pub ui_settings: AppUiSettings,
+    pub initial_llm_api_key: String,
+    pub initial_meta: Option<UiMetaSnapshot>,
+    pub initial_similario: media_shack_core::duplicates::SimilarioSettings,
+    pub initial_custom_vocab: Vec<String>,
+    pub initial_ui_filters: Option<serde_json::Value>,
+    pub initial_selected_ids: HashSet<String>,
+}
+
+impl StartupBootBundle {
+    pub fn collect(backend: Arc<Backend>) -> Self {
         let mut ui_settings = backend.load_ui_settings();
         if let Ok(db_faces) = backend.faces_get_enabled() {
             ui_settings.faces_enabled = db_faces;
@@ -374,6 +388,53 @@ impl MediaShackApp {
                 initial_llm_api_key = k;
             }
         }
+        let initial_meta = backend.ui_meta_snapshot().ok();
+        let initial_qid = initial_meta
+            .as_ref()
+            .map(|m| m.active_queue_id.clone())
+            .unwrap_or_default();
+        let initial_selected_ids = if initial_qid.is_empty() {
+            HashSet::new()
+        } else {
+            backend.load_checked_jobs(&initial_qid)
+        };
+        let initial_similario = backend.get_similario_settings();
+        let initial_custom_vocab = backend.get_visual_tag_custom_vocab();
+        let initial_ui_filters = backend.get_ui_filters().ok();
+        Self {
+            backend,
+            ui_settings,
+            initial_llm_api_key,
+            initial_meta,
+            initial_similario,
+            initial_custom_vocab,
+            initial_ui_filters,
+            initial_selected_ids,
+        }
+    }
+}
+
+impl MediaShackApp {
+    pub fn new(backend: Arc<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::from_boot_bundle(StartupBootBundle::collect(backend), window, cx)
+    }
+
+    pub fn from_boot_bundle(
+        bundle: StartupBootBundle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let StartupBootBundle {
+            backend,
+            ui_settings,
+            initial_llm_api_key,
+            initial_meta,
+            initial_similario,
+            initial_custom_vocab,
+            initial_ui_filters,
+            initial_selected_ids,
+        } = bundle;
+
         Palette::set_theme_mode(&ui_settings.theme, Some(cx));
         Palette::set_accent_key(&ui_settings.accent, Some(cx));
         Palette::set_window_material(
@@ -383,16 +444,12 @@ impl MediaShackApp {
         );
         Palette::set_glass_style(&ui_settings.glass_style);
         Palette::apply_window_appearance(window, cx);
-        let optional_tools = backend.detect_optional_tools();
-        let ocr_engine = backend.get_ocr_engine_status().ok();
-        let ocr_pending_count = backend
-            .ocr_list_detections(Some("pending"))
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let vision_engine = backend.vision_get_engine_status().ok();
-        let face_engine = backend.faces_get_engine_status().ok();
-        let cache_overview = backend.get_cache_overview().ok();
-        let initial_meta = backend.ui_meta_snapshot().ok();
+        let optional_tools = OptionalToolsInfo::default();
+        let ocr_engine = None;
+        let ocr_pending_count = 0;
+        let vision_engine = None;
+        let face_engine = None;
+        let cache_overview = None;
         let initial_crf = initial_meta
             .as_ref()
             .and_then(|m| {
@@ -405,12 +462,8 @@ impl MediaShackApp {
             .unwrap_or((20, 51));
         let (initial_crf, initial_crf_max) = initial_crf;
 
-        let mpv_status = probe_libmpv_status();
-        let mpv_player = if mpv_status.available {
-            MpvPlayer::new().ok()
-        } else {
-            None
-        };
+        let mpv_status = MpvStatus::pending();
+        let mpv_player = None;
 
         let crf_slider =
             cx.new(|_| MediaSlider::new(0.0, initial_crf_max as f32, 1.0, initial_crf as f32));
@@ -507,20 +560,8 @@ impl MediaShackApp {
                     .collect()
             })
             .unwrap_or_default();
-        let initial_qid = initial_meta
-            .as_ref()
-            .map(|m| m.active_queue_id.clone())
-            .unwrap_or_default();
-
-        let mut tab_rows_cache = HashMap::new();
-        let mut last_load_ms = 0.0;
-        if !initial_qid.is_empty() {
-            let t0 = Instant::now();
-            if let Ok(rows) = backend.load_tab_rows(&initial_qid) {
-                last_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                tab_rows_cache.insert(initial_qid, Arc::new(rows));
-            }
-        }
+        let tab_rows_cache = HashMap::new();
+        let last_load_ms = 0.0;
 
         let backend_poll = backend.clone();
         cx.spawn(async move |this, cx| loop {
@@ -612,11 +653,6 @@ impl MediaShackApp {
         .detach();
 
         let initial_preview_muted = ui_settings.preview_muted;
-        if initial_preview_muted {
-            if let Some(ref mpv) = mpv_player {
-                mpv.set_muted(true);
-            }
-        }
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files, paths, regex…"));
         let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action…"));
@@ -689,8 +725,8 @@ impl MediaShackApp {
         });
 
         let organize_ui = OrganizeUiState::new(
-            backend.get_similario_settings(),
-            backend.get_visual_tag_custom_vocab(),
+            initial_similario,
+            initial_custom_vocab,
             window,
             cx,
         );
@@ -776,7 +812,7 @@ impl MediaShackApp {
             active_progresses: initial_progresses,
             selected_job_id: None,
             selected_job_index: None,
-            selected_ids: HashSet::new(),
+            selected_ids: initial_selected_ids,
             scroll_handle: UniformListScrollHandle::new(),
             tab_strip_scroll_handle: ScrollHandle::new(),
             cached_filtered_indices: Vec::new(),
@@ -899,6 +935,7 @@ impl MediaShackApp {
             cache_overview,
             cache_busy: false,
             reloading_ffprobe_tab: false,
+            mpv_initializing: true,
             mpv_status,
             mpv_player,
             preview_job_id: None,
@@ -962,20 +999,22 @@ impl MediaShackApp {
             tasks_ui: TasksUiState::default(),
             queue_ui: QueuePageState::default(),
         };
-        app.refresh_repair_ui_state();
-        app.load_persisted_ui_filters();
+        if let Some(val) = initial_ui_filters.as_ref() {
+            app.apply_persisted_ui_filters_value(val);
+        }
         app.load_persisted_queue_page_prefs();
         app.sync_live_speed_history_from_meta();
         let init_qid = app.active_queue_id();
         if !init_qid.is_empty() {
-            app.selected_ids = app.backend.load_checked_jobs(&init_qid);
             if app.active_tab().is_some_and(|t| t.tab_type == TabType::Organize) {
                 app.refresh_organize_overview(&init_qid);
             }
+            app.ensure_tab_rows_loaded(&init_qid, true, cx);
             app.refresh_tab_drive_status(&init_qid, cx);
+        } else {
+            app.rebuild_filtered_cache();
         }
-        app.rebuild_filtered_cache();
-        app.ensure_posters_warmed_for_active_tab(cx);
+        app.spawn_deferred_startup_tasks(cx);
         if app.ui_settings.auto_update_check {
             let backend_upd = app.backend.clone();
             cx.spawn(async move |this, cx| {
@@ -1000,6 +1039,95 @@ impl MediaShackApp {
         app
     }
 
+    fn spawn_deferred_startup_tasks(&mut self, cx: &mut Context<Self>) {
+        // 1. Initialize libmpv asynchronously (avoids blocking window open on 123 MB DLL load).
+        cx.spawn(async move |this, cx| {
+            let (status, player) = cx
+                .background_executor()
+                .spawn(async move { MpvPlayer::init_with_status() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.ui_settings.preview_muted {
+                    if let Some(ref mpv) = player {
+                        mpv.set_muted(true);
+                    }
+                }
+                app.mpv_initializing = false;
+                app.mpv_status = status;
+                app.mpv_player = player;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // 2. Probe OCR/Vision/Face engines (notably avoids blocking startup on Python ml_worker.py).
+        let backend_ai = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let (ocr_engine, ocr_pending_count, vision_engine, face_engine) = cx
+                .background_executor()
+                .spawn(async move {
+                    let ocr = backend_ai.get_ocr_engine_status().ok();
+                    let pending = backend_ai
+                        .ocr_list_detections(Some("pending"))
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    let vision = backend_ai.vision_get_engine_status().ok();
+                    let face = backend_ai.faces_get_engine_status().ok();
+                    (ocr, pending, vision, face)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.ocr_engine = ocr_engine;
+                app.ocr_pending_count = ocr_pending_count;
+                app.vision_engine = vision_engine;
+                app.face_engine = face_engine;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // 3. Probe optional helper tools and repair history off the UI thread.
+        let backend_tools = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let (optional_tools, repair_items, integrity_history) = cx
+                .background_executor()
+                .spawn(async move {
+                    let tools = backend_tools.detect_optional_tools();
+                    let items = backend_tools.get_tab_repair_items();
+                    let hist = backend_tools.list_integrity_history(50).ok();
+                    (tools, items, hist)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.optional_tools = optional_tools;
+                app.repair_ui.items = repair_items;
+                if let Some(hist) = integrity_history {
+                    app.repair_ui.integrity_history = hist;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // 4. Warm cache overview directory stats in the background.
+        let backend_cache = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let ov = cx
+                .background_executor()
+                .spawn(async move { backend_cache.get_cache_overview().ok() })
+                .await;
+            if let Some(ov) = ov {
+                let _ = this.update(cx, |app, cx| {
+                    if app.cache_overview.is_none() {
+                        app.cache_overview = Some(ov);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn handle_window_should_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.confirm_quit_open {
             return true;
@@ -1014,8 +1142,8 @@ impl MediaShackApp {
         }
     }
 
-    pub(super) fn load_persisted_ui_filters(&mut self) {
-        if let Ok(val) = self.backend.get_ui_filters() {
+    fn apply_persisted_ui_filters_value(&mut self, val: &serde_json::Value) {
+        {
             if let Some(obj) = val.get("gpui").and_then(|v| v.as_object()) {
                 if let Some(m) = obj.get("search_mode").and_then(|v| v.as_str()) {
                     self.search_mode = match m {
@@ -9076,11 +9204,44 @@ impl MediaShackApp {
                                                             )
                                                         })
                                                         .when(poster_path.is_none(), |box_el| {
-                                                            box_el.child(lucide_icon(
-                                                                IconName::Film,
-                                                                13.0,
-                                                                Palette::muted(),
-                                                            ))
+                                                            let failed_poster = !job.source_path.starts_with("mock://")
+                                                                && this.poster_retry_after.contains_key(&job.source_path);
+                                                            if failed_poster {
+                                                                let sp_retry = job.source_path.clone();
+                                                                let dur_retry = job.duration_secs;
+                                                                box_el.child(
+                                                                    div()
+                                                                        .id(SharedString::from(format!("row-poster-retry-{id}")))
+                                                                        .size_full()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                        })
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.retry_poster_for_source(
+                                                                                sp_retry.clone(),
+                                                                                dur_retry,
+                                                                                cx,
+                                                                            );
+                                                                        }))
+                                                                        .child(lucide_icon(
+                                                                            IconName::RotateCcw,
+                                                                            12.0,
+                                                                            Palette::warn(),
+                                                                        )),
+                                                                )
+                                                            } else {
+                                                                box_el.child(lucide_icon(
+                                                                    IconName::Film,
+                                                                    13.0,
+                                                                    Palette::muted(),
+                                                                ))
+                                                            }
                                                         }),
                                                 ),
                                         )
@@ -10329,6 +10490,44 @@ impl MediaShackApp {
             return container.child(self.render_organize_workspace(cx));
         }
 
+        if total_count == 0 && self.loading_tab_id.is_some() {
+            let tab_name = active_tab
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| "workspace".to_string());
+            return container.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(10.0))
+                            .px(px(28.0))
+                            .py(px(22.0))
+                            .rounded(px(14.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .child(lucide_icon(IconName::Clock, 20.0, Palette::accent_text()))
+                            .child(
+                                Label::new(format!("Loading \"{tab_name}\"…"))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text()),
+                            )
+                            .child(
+                                Label::new("Reading rows from SQLite in the background…")
+                                    .text_xs()
+                                    .text_color(Palette::muted()),
+                            ),
+                    ),
+            );
+        }
+
         if total_count == 0 && self.loading_tab_id.is_none() {
             if self.import_progress.is_some() {
                 return container;
@@ -10804,7 +11003,62 @@ impl MediaShackApp {
                                                             )
                                                         })
                                                         .when(poster_path.is_none(), |el| {
-                                                            el.child(lucide_icon(IconName::Film, 22.0, Palette::muted()))
+                                                            let failed_poster = !job.source_path.starts_with("mock://")
+                                                                && this.poster_retry_after.contains_key(&job.source_path);
+                                                            let in_flight = this.poster_inflight_keys.contains(&job.source_path);
+                                                            if failed_poster && !in_flight {
+                                                                let sp_retry = job.source_path.clone();
+                                                                let dur_retry = job.duration_secs;
+                                                                el.child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .items_center()
+                                                                        .gap(px(6.0))
+                                                                        .child(lucide_icon(
+                                                                            IconName::Film,
+                                                                            20.0,
+                                                                            Palette::muted(),
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!("gal-retry-{id}")))
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .gap(px(4.0))
+                                                                                .px(px(8.0))
+                                                                                .py(px(3.0))
+                                                                                .rounded(px(6.0))
+                                                                                .cursor_pointer()
+                                                                                .bg(Palette::surface())
+                                                                                .border_1()
+                                                                                .border_color(Palette::border_strong())
+                                                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                                                .text_size(px(10.5))
+                                                                                .font_weight(FontWeight::MEDIUM)
+                                                                                .text_color(Palette::text())
+                                                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                })
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.retry_poster_for_source(
+                                                                                        sp_retry.clone(),
+                                                                                        dur_retry,
+                                                                                        cx,
+                                                                                    );
+                                                                                }))
+                                                                                .child(lucide_icon(
+                                                                                    IconName::RotateCcw,
+                                                                                    11.0,
+                                                                                    Palette::accent_text(),
+                                                                                ))
+                                                                                .child("Retry"),
+                                                                        ),
+                                                                )
+                                                            } else {
+                                                                el.child(lucide_icon(IconName::Film, 22.0, Palette::muted()))
+                                                            }
                                                         })
                                                         .child(
                                                             div()
@@ -11209,6 +11463,74 @@ impl MediaShackApp {
         .detach();
     }
 
+    fn retry_inline_preview(
+        &mut self,
+        job_id: String,
+        source_path: String,
+        duration_secs: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_frame_error = None;
+        self.preview_render_image = None;
+        self.preview_frame_path = None;
+        self.poster_retry_after.remove(&source_path);
+        self.poster_cache_paths.remove(&source_path);
+        if self.preview_time_secs > 0.05 {
+            self.load_inline_preview_frame(job_id, source_path, self.preview_time_secs, cx);
+        } else {
+            self.load_inline_poster_preview(job_id, source_path, Some(duration_secs), cx);
+        }
+        cx.notify();
+    }
+
+    fn retry_poster_for_source(
+        &mut self,
+        source_path: String,
+        duration_secs: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        if source_path.is_empty()
+            || source_path.starts_with("mock://")
+            || self.poster_inflight_keys.contains(&source_path)
+        {
+            return;
+        }
+        self.poster_retry_after.remove(&source_path);
+        self.poster_cache_paths.remove(&source_path);
+        self.poster_inflight_keys.insert(source_path.clone());
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let sp_bg = source_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.warm_poster_for_source(&sp_bg, duration_secs) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.poster_inflight_keys.remove(&source_path);
+                if let Some(p) = res {
+                    app.poster_retry_after.remove(&source_path);
+                    app.poster_cache_paths.insert(source_path.clone(), p.clone());
+                    let matches_selected = app
+                        .selected_job_index
+                        .and_then(|ix| app.active_rows().and_then(|rows| rows.get(ix)))
+                        .is_some_and(|j| j.source_path == source_path);
+                    if matches_selected && app.preview_frame_path.is_none() {
+                        app.preview_frame_path = Some(p);
+                        app.preview_frame_error = None;
+                    }
+                } else {
+                    app.poster_retry_after.insert(
+                        source_path,
+                        Instant::now() + Duration::from_secs(60),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn sync_preview_seek_slider(&self, cx: &mut Context<Self>) {
         let dur = self.preview_duration_secs.max(1.0) as f32;
         let pos = self.preview_time_secs.clamp(0.0, dur as f64) as f32;
@@ -11555,6 +11877,8 @@ impl MediaShackApp {
         let sp_fwd = job.source_path.clone();
         let sp_ext = job.source_path.clone();
 
+        let jid_retry = job.id.clone();
+        let sp_retry = job.source_path.clone();
         let show_preview = self.ui_settings.show_inline_preview;
         if !show_preview {
             return div()
@@ -11705,6 +12029,7 @@ impl MediaShackApp {
                         )
                     })
                     .when(!has_visual, |el| {
+                        let has_err = frame_err.is_some();
                         let msg = if is_mock {
                             "Synthetic mock video (no disk media to play)."
                                 .to_string()
@@ -11719,10 +12044,61 @@ impl MediaShackApp {
                         };
                         el.child(
                             div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(8.0))
                                 .px(px(12.0))
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child(msg),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if has_err && !is_mock {
+                                            Palette::danger()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .child(msg),
+                                )
+                                .when(has_err && !is_mock, |box_el| {
+                                    let jid_r = jid_retry.clone();
+                                    let sp_r = sp_retry.clone();
+                                    box_el.child(
+                                        div()
+                                            .id("btn-inline-preview-retry")
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface())
+                                            .border_1()
+                                            .border_color(Palette::border_strong())
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::text())
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.retry_inline_preview(
+                                                    jid_r.clone(),
+                                                    sp_r.clone(),
+                                                    dur,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::RotateCcw,
+                                                12.0,
+                                                Palette::accent_text(),
+                                            ))
+                                            .child("Retry"),
+                                    )
+                                }),
                         )
                     }),
             )
@@ -11744,13 +12120,25 @@ impl MediaShackApp {
                                 .px(px(8.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
-                                .bg(Palette::warn_soft())
+                                .bg(if self.mpv_initializing {
+                                    Palette::accent_soft()
+                                } else {
+                                    Palette::warn_soft()
+                                })
                                 .text_size(px(11.0))
-                                .text_color(Palette::warn())
-                                .child(format!(
-                                    "libmpv not detected ({}) — using frame fallback.",
-                                    self.mpv_status.install_hint
-                                )),
+                                .text_color(if self.mpv_initializing {
+                                    Palette::accent_text()
+                                } else {
+                                    Palette::warn()
+                                })
+                                .child(if self.mpv_initializing {
+                                    "Initializing libmpv preview player…".to_string()
+                                } else {
+                                    format!(
+                                        "libmpv not detected ({}) — using frame fallback.",
+                                        self.mpv_status.install_hint
+                                    )
+                                }),
                         )
                     })
                     // Interactive seekable scrubber bar (hosted in popup when expanded)
@@ -12051,6 +12439,9 @@ impl MediaShackApp {
         let sp_fwd = job.source_path.clone();
         let sp_ext = job.source_path.clone();
 
+        let jid_retry = job.id.clone();
+        let sp_retry = job.source_path.clone();
+
         crate::ui::palette::modal_backdrop(
             "preview-popup-backdrop",
             cx.listener(|this, _, _, cx| {
@@ -12253,6 +12644,7 @@ impl MediaShackApp {
                             )
                         })
                         .when(!has_visual, |el| {
+                            let has_err = frame_err.is_some();
                             let msg = if is_mock {
                                 "Synthetic mock video (no disk media to play)."
                                     .to_string()
@@ -12265,10 +12657,61 @@ impl MediaShackApp {
                             };
                             el.child(
                                 div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .px(px(16.0))
-                                    .text_sm()
-                                    .text_color(Palette::muted())
-                                    .child(msg),
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(if has_err && !is_mock {
+                                                Palette::danger()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .child(msg),
+                                    )
+                                    .when(has_err && !is_mock, |box_el| {
+                                        let jid_r = jid_retry.clone();
+                                        let sp_r = sp_retry.clone();
+                                        box_el.child(
+                                            div()
+                                                .id("btn-popup-preview-retry")
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .px(px(12.0))
+                                                .py(px(5.0))
+                                                .rounded(px(7.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::surface())
+                                                .border_1()
+                                                .border_color(Palette::border_strong())
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::text())
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.retry_inline_preview(
+                                                        jid_r.clone(),
+                                                        sp_r.clone(),
+                                                        dur,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(lucide_icon(
+                                                    IconName::RotateCcw,
+                                                    13.0,
+                                                    Palette::accent_text(),
+                                                ))
+                                                .child("Retry"),
+                                        )
+                                    }),
                             )
                         }),
                 )
@@ -17764,17 +18207,23 @@ impl MediaShackApp {
                                                             .rounded_full()
                                                             .bg(if self.mpv_status.available {
                                                                 Palette::ok_soft()
+                                                            } else if self.mpv_initializing {
+                                                                Palette::accent_soft()
                                                             } else {
                                                                 Palette::warn_soft()
                                                             })
                                                             .text_xs()
                                                             .text_color(if self.mpv_status.available {
                                                                 Palette::ok()
+                                                            } else if self.mpv_initializing {
+                                                                Palette::accent_text()
                                                             } else {
                                                                 Palette::warn()
                                                             })
                                                             .child(if self.mpv_status.available {
                                                                 "libmpv ready"
+                                                            } else if self.mpv_initializing {
+                                                                "Initializing libmpv…"
                                                             } else {
                                                                 "libmpv not found"
                                                             }),
@@ -17869,11 +18318,30 @@ impl MediaShackApp {
                                                     .text_xs()
                                                     .text_color(Palette::text())
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.mpv_status = probe_libmpv_status();
-                                                        if this.mpv_status.available && this.mpv_player.is_none() {
-                                                            this.mpv_player = MpvPlayer::new().ok();
+                                                        if this.mpv_player.is_some() || this.mpv_initializing {
+                                                            cx.notify();
+                                                            return;
                                                         }
+                                                        this.mpv_initializing = true;
                                                         cx.notify();
+                                                        cx.spawn(async move |this, cx| {
+                                                            let (status, player) = cx
+                                                                .background_executor()
+                                                                .spawn(async move { MpvPlayer::init_with_status() })
+                                                                .await;
+                                                            let _ = this.update(cx, |app, cx| {
+                                                                if app.ui_settings.preview_muted {
+                                                                    if let Some(ref mpv) = player {
+                                                                        mpv.set_muted(true);
+                                                                    }
+                                                                }
+                                                                app.mpv_initializing = false;
+                                                                app.mpv_status = status;
+                                                                app.mpv_player = player;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
                                                     }))
                                                     .child("Recheck"),
                                             ),
@@ -18839,7 +19307,11 @@ impl MediaShackApp {
                                                             .text_size(px(11.0))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(Palette::text())
-                                                            .child(format_bytes(total_bytes)),
+                                                            .child(if self.cache_overview.is_none() {
+                                                                "Calculating…".to_string()
+                                                            } else {
+                                                                format_bytes(total_bytes)
+                                                            }),
                                                     ),
                                             )
                                             .child(

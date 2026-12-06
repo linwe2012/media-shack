@@ -111,7 +111,8 @@ pub fn analyze_single_reference(
 
     // 2. FFprobe stream + packet sample statistics
     if let Some(fp) = ffprobe_path {
-        if let Ok(out) = Command::new(fp)
+        let mut fp_cmd = Command::new(fp);
+        fp_cmd
             .args([
                 "-v",
                 "quiet",
@@ -120,8 +121,9 @@ pub fn analyze_single_reference(
                 "-show_format",
                 "-show_streams",
             ])
-            .arg(path)
-            .output()
+            .arg(path);
+        crate::analysis::apply_no_window(&mut fp_cmd);
+        if let Ok(out) = fp_cmd.output()
         {
             if out.status.success() {
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
@@ -131,7 +133,8 @@ pub fn analyze_single_reference(
         }
 
         // Probe first ~120 packets for GOP, packet sizes, and A/V interleaving pattern
-        if let Ok(pkt_out) = Command::new(fp)
+        let mut pkt_cmd = Command::new(fp);
+        pkt_cmd
             .args([
                 "-v",
                 "quiet",
@@ -141,8 +144,9 @@ pub fn analyze_single_reference(
                 "-read_intervals",
                 "%+#120",
             ])
-            .arg(path)
-            .output()
+            .arg(path);
+        crate::analysis::apply_no_window(&mut pkt_cmd);
+        if let Ok(pkt_out) = pkt_cmd.output()
         {
             if pkt_out.status.success() {
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&pkt_out.stdout) {
@@ -411,13 +415,13 @@ pub fn extract_annex_b_param_sets_via_ffmpeg(
         "hevc" => ("hevc_mp4toannexb", "hevc"),
         _ => return None,
     };
-    let out = Command::new(ffmpeg_path)
-        .args(["-v", "error", "-y", "-i"])
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-v", "error", "-y", "-i"])
         .arg(ref_path)
         .args(["-map", "0:v:0", "-c:v", "copy", "-frames:v", "1", "-bsf:v", bsf, "-f", fmt])
-        .arg(tmp.path())
-        .output()
-        .ok()?;
+        .arg(tmp.path());
+    crate::analysis::apply_no_window(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }

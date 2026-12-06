@@ -563,7 +563,7 @@ fn run_smoke_encode(ffmpeg: &Path, args: &[&str], out_file: &Path) -> SmokeOutco
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct OptionalToolsInfo {
     pub exiftool_path: Option<String>,
     pub par2_path: Option<String>,

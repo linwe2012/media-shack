@@ -1654,6 +1654,88 @@ impl Database {
         Self::collect_jobs(&mut stmt, [])
     }
 
+    /// Returns only job rows that launch reconciliation inspects (active states,
+    /// legacy `'Not selected'` canceled rows, and optionally `'interrupted'` rows
+    /// when auto-retry on launch is enabled), avoiding full-table JSON decoding.
+    pub fn list_jobs_for_launch_reconcile(
+        &self,
+        include_interrupted: bool,
+    ) -> Result<Vec<JobRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let where_clause = if include_interrupted {
+            "WHERE status IN ('probing', 'encoding', 'verifying', 'publishing', 'interrupted')
+                OR (status = 'canceled' AND status_reason = 'Not selected')"
+        } else {
+            "WHERE status IN ('probing', 'encoding', 'verifying', 'publishing')
+                OR (status = 'canceled' AND status_reason = 'Not selected')"
+        };
+        let sql = format!(
+            "SELECT id, queue_id, batch_id, position, source_path, source_rel_path,
+                    source_root, source_fingerprint_json, destination_path, dest_volume_id,
+                    recipe_json, compat_overrides_json, status, status_reason,
+                    probe_json, plan_json, input_bytes, output_bytes, error_stage,
+                    error_message, diagnostics, cleanup_policy, cleanup_outcome,
+                    cleanup_error, consent_id, full_decode_verified, min_savings_enabled,
+                    min_savings_pct, tool_versions, current_attempt_id, created_at,
+                    updated_at, completed_at, output_fingerprint_json,
+                    output_mode, replace_behavior,
+                    COALESCE(
+                        (SELECT pi.staged_path FROM publish_intents pi
+                         WHERE pi.job_id = jobs.id
+                           AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                         ORDER BY pi.updated_at DESC LIMIT 1),
+                        (SELECT ja.partial_path FROM job_attempts ja
+                         WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                         ORDER BY ja.started_at DESC LIMIT 1)
+                    ) AS active_staged_path,
+                    (SELECT pi.staged_size FROM publish_intents pi
+                     WHERE pi.job_id = jobs.id
+                       AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
+                     ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
+                    min_savings_mb,
+                    encode_elapsed_secs
+             FROM jobs
+             {where_clause}
+             ORDER BY queue_id ASC, position ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        Self::collect_jobs(&mut stmt, [])
+    }
+
+    /// Fast indexed check for `(has_waiting_ready, has_unconsented_waiting)` in an Encode tab,
+    /// avoiding full-queue row deserialization during startup reconciliation.
+    pub fn queue_launch_readiness_flags(&self, queue_id: &str) -> Result<(bool, bool), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let has_waiting_ready: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE queue_id = ?1 AND status IN ('ready', 'queued')
+                    LIMIT 1
+                 )",
+                params![queue_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .map_err(|e| e.to_string())?;
+        if !has_waiting_ready {
+            return Ok((false, false));
+        }
+        let has_unconsented_waiting: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM jobs
+                    WHERE queue_id = ?1 AND status IN ('ready', 'queued') AND consent_id IS NULL
+                    LIMIT 1
+                 )",
+                params![queue_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .map_err(|e| e.to_string())?;
+        Ok((has_waiting_ready, has_unconsented_waiting))
+    }
+
     pub fn list_tab_job_summaries(&self) -> Result<std::collections::HashMap<String, TabJobSummary>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn

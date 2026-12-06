@@ -398,7 +398,7 @@ impl Scheduler {
         let (auto_retry_interrupted, auto_resume_queue) = self.get_queue_recovery_settings();
         let mut auto_retried_queues: HashSet<String> = HashSet::new();
 
-        for mut job in self.db.list_all_jobs()? {
+        for mut job in self.db.list_jobs_for_launch_reconcile(auto_retry_interrupted)? {
             if matches!(
                 job.status,
                 JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
@@ -446,15 +446,13 @@ impl Scheduler {
             if q.tab_type != TabType::Encode {
                 continue;
             }
-            let queue_jobs = self.db.list_jobs_for_queue(&q.id).unwrap_or_default();
-            let has_waiting_ready = queue_jobs
-                .iter()
-                .any(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued));
+            let (has_waiting_ready, has_unconsented_waiting) = self
+                .db
+                .queue_launch_readiness_flags(&q.id)
+                .unwrap_or((false, false));
             let was_interrupted_retried = auto_retried_queues.contains(&q.id);
-            let has_unconsented_trash = q.cleanup_policy == CleanupPolicy::TrashAfterEachFile
-                && queue_jobs.iter().any(|j| {
-                    matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none()
-                });
+            let has_unconsented_trash =
+                q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && has_unconsented_waiting;
 
             if q.is_running || has_waiting_ready || was_interrupted_retried {
                 if auto_resume_queue
@@ -2600,6 +2598,91 @@ mod tests {
         assert_eq!(db.get_job("job-int-1").unwrap().unwrap().status, JobStatus::Ready);
         let q2 = db.get_queue(&q.id).unwrap().unwrap();
         assert!(q2.is_running && !q2.is_paused);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn targeted_launch_reconcile_queries_filter_unrelated_jobs() {
+        let dir = temp_sched_dir("targeted_launch_reconcile");
+        let db = Database::open(&dir).unwrap();
+        let q = db.list_queues().unwrap().remove(0);
+
+        let mk = |id: &str, status: JobStatus, reason: Option<&str>, consent_id: Option<&str>| JobRecord {
+            id: id.to_string(),
+            queue_id: q.id.clone(),
+            batch_id: "b1".to_string(),
+            position: 0,
+            source_path: format!("mock://{id}.mp4"),
+            source_rel_path: format!("{id}.mp4"),
+            source_root: None,
+            source_fingerprint: None,
+            destination_path: format!("mock://{id}_out.mkv"),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status,
+            status_reason: reason.map(str::to_string),
+            probe: None,
+            plan: None,
+            input_bytes: 100,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: consent_id.map(str::to_string),
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+        };
+
+        db.upsert_job(&mk("j-listed", JobStatus::Listed, None, None)).unwrap();
+        db.upsert_job(&mk("j-done", JobStatus::Completed, None, None)).unwrap();
+        db.upsert_job(&mk("j-enc", JobStatus::Encoding, None, None)).unwrap();
+        db.upsert_job(&mk("j-unsel", JobStatus::Canceled, Some("Not selected"), None)).unwrap();
+        db.upsert_job(&mk("j-can", JobStatus::Canceled, Some("User stopped"), None)).unwrap();
+        db.upsert_job(&mk("j-int", JobStatus::Interrupted, None, None)).unwrap();
+
+        let mut no_int: Vec<String> = db
+            .list_jobs_for_launch_reconcile(false)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        no_int.sort();
+        assert_eq!(no_int, vec!["j-enc", "j-unsel"]);
+
+        let mut with_int: Vec<String> = db
+            .list_jobs_for_launch_reconcile(true)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        with_int.sort();
+        assert_eq!(with_int, vec!["j-enc", "j-int", "j-unsel"]);
+
+        assert_eq!(db.queue_launch_readiness_flags(&q.id).unwrap(), (false, false));
+
+        db.upsert_job(&mk("j-ready-consented", JobStatus::Ready, None, Some("c-1"))).unwrap();
+        assert_eq!(db.queue_launch_readiness_flags(&q.id).unwrap(), (true, false));
+
+        db.upsert_job(&mk("j-ready-noconsent", JobStatus::Ready, None, None)).unwrap();
+        assert_eq!(db.queue_launch_readiness_flags(&q.id).unwrap(), (true, true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
