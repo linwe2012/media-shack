@@ -266,8 +266,9 @@ pub struct OcrEngineStatus {
     pub python_rapidocr_ready: bool,
 }
 
-static RUST_OCR_ENGINE: OnceLock<Mutex<Option<(PathBuf, Arc<pure_onnx_ocr::OcrEngine>)>>> =
-    OnceLock::new();
+type CachedOcrEngine = Mutex<Option<(PathBuf, Arc<pure_onnx_ocr::OcrEngine>)>>;
+
+static RUST_OCR_ENGINE: OnceLock<CachedOcrEngine> = OnceLock::new();
 static PYTHON_RAPIDOCR_READY: OnceLock<bool> = OnceLock::new();
 
 pub fn ppocrv6_models_dir(db: &Database) -> PathBuf {
@@ -445,6 +446,7 @@ fn clear_model_download_progress(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_url_with_progress(
     kind: &str,
     url: &str,
@@ -1308,8 +1310,9 @@ static RUST_VISION_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>
     OnceLock::new();
 static RUST_TEXT_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> =
     OnceLock::new();
-static RUST_TEXT_TOKENIZER: OnceLock<Mutex<Option<(PathBuf, Arc<tokenizers::Tokenizer>)>>> =
-    OnceLock::new();
+type CachedTextTokenizer = Mutex<Option<(PathBuf, Arc<tokenizers::Tokenizer>)>>;
+
+static RUST_TEXT_TOKENIZER: OnceLock<CachedTextTokenizer> = OnceLock::new();
 static SIGLIP2_PROMPT_CACHE: OnceLock<Mutex<HashMap<String, Vec<f32>>>> = OnceLock::new();
 
 pub fn vision_model_path(db: &Database) -> PathBuf {
@@ -2024,10 +2027,12 @@ fn encode_image_with_siglip2(
     Ok(l2_normalize(view.iter().copied().collect()))
 }
 
+type NeuralFrameEmbeddings = (String, usize, Vec<(f64, Vec<f32>)>);
+
 fn compute_rust_neural_frame_embeddings(
     model_path: &Path,
     frames: &[crate::analysis::SampledFrame],
-) -> Result<(String, usize, Vec<(f64, Vec<f32>)>), String> {
+) -> Result<NeuralFrameEmbeddings, String> {
     let plan = get_or_init_rust_vision_model(model_path)?;
     let mut out = Vec::new();
     let mut dims = 0usize;
@@ -2065,16 +2070,13 @@ pub fn index_semantic_embeddings(
 
     let mode = get_vision_engine_mode(db)?;
     let model_path = vision_model_path(db);
-    let mut neural_result: Option<(String, usize, Vec<(f64, Vec<f32>)>)> = None;
+    let mut neural_result: Option<NeuralFrameEmbeddings> = None;
 
     // 1. Native cross-platform Rust neural vision encoder (SigLIP 2 ONNX via tract-onnx)
     if mode == VISION_MODE_RUST_AI || mode == VISION_MODE_AUTO {
         let mut ready = is_vision_model_ready(&model_path);
         if !ready && mode == VISION_MODE_RUST_AI {
-            match download_vision_model(db) {
-                Ok(status) => ready = status.rust_model_ready,
-                Err(err) => return Err(err),
-            }
+            ready = download_vision_model(db)?.rust_model_ready;
         }
         if ready {
             match compute_rust_neural_frame_embeddings(&model_path, &frames) {
@@ -3212,6 +3214,7 @@ pub fn get_face_engine_status(db: &Database) -> Result<FaceEngineStatus, String>
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_hf_onnx_file(
     repo: &str,
     remote_path: &str,
@@ -3712,7 +3715,8 @@ pub fn run_face_grouping_for_files(
         )?;
         let frame_paths: Vec<String> = frames.iter().map(|f| f.path.clone()).collect();
 
-        let mut detections: Vec<(f64, serde_json::Value, Vec<f32>, f64, Option<String>)> = Vec::new();
+        type FaceDetectionRow = (f64, serde_json::Value, Vec<f32>, f64, Option<String>);
+        let mut detections: Vec<FaceDetectionRow> = Vec::new();
         if let (Some(ref det_p), Some(ref rec_p)) = (&yunet_plan, &rec_plan) {
             for f in &frames {
                 if let Ok(img) = image::open(&f.path) {
@@ -4410,8 +4414,10 @@ fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn bytes_to_f32_slice(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 

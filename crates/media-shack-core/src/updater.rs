@@ -199,10 +199,10 @@ pub enum UpdateTargetProduct {
     Gpui,
 }
 
-fn select_matching_asset_for_product<'a>(
-    assets: &'a [GhAsset],
+fn select_matching_asset_for_product(
+    assets: &[GhAsset],
     product: UpdateTargetProduct,
-) -> Option<&'a GhAsset> {
+) -> Option<&GhAsset> {
     match product {
         UpdateTargetProduct::Tauri => {
             let non_gpui: Vec<&GhAsset> = assets
@@ -481,24 +481,24 @@ where
 
     #[cfg(target_os = "macos")]
     {
-        return prepare_macos_self_update(
+        prepare_macos_self_update(
             &updates_dir,
             &dest_path,
             downloaded,
             total_bytes,
             &mut on_progress,
-        );
+        )
     }
 
     #[cfg(target_os = "windows")]
     {
-        return prepare_windows_self_update(
+        prepare_windows_self_update(
             &updates_dir,
             &dest_path,
             downloaded,
             total_bytes,
             &mut on_progress,
-        );
+        )
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1237,7 +1237,7 @@ fn launch_installer(path: &Path) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map_err(|e| format!("Failed to open installer image: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -1256,7 +1256,7 @@ fn launch_installer(path: &Path) -> Result<(), String> {
                 .spawn()
                 .map_err(|e| format!("Failed to launch installer: {e}"))?;
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1264,7 +1264,7 @@ fn launch_installer(path: &Path) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map_err(|e| format!("Failed to open installer: {e}"))?;
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -1279,7 +1279,7 @@ pub fn open_github_url(url: &str) -> Result<(), String> {
             .arg(url)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -1287,7 +1287,7 @@ pub fn open_github_url(url: &str) -> Result<(), String> {
             .arg(url)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1295,7 +1295,7 @@ pub fn open_github_url(url: &str) -> Result<(), String> {
             .arg(url)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
-        return Ok(());
+        Ok(())
     }
 }
 

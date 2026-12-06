@@ -153,6 +153,8 @@ fn update_org_progress(
     }
 }
 
+pub type BatchJobOutcomes = Vec<(String, Result<String, String>)>;
+
 #[derive(Debug, Clone)]
 pub struct DecodedComparisonFrames {
     pub info: Option<LivePreviewInfo>,
@@ -181,7 +183,7 @@ pub struct JobComparisonAvailability {
 pub fn decode_image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let img = image::load_from_memory(bytes).ok()?;
     let mut rgba: RgbaImage = img.to_rgba8();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
@@ -508,14 +510,14 @@ impl Backend {
         &self,
         job_ids: &[String],
         allow_permanent_delete: bool,
-    ) -> Result<Vec<(String, Result<String, String>)>, String> {
+    ) -> Result<BatchJobOutcomes, String> {
         trash_selected_originals_in_scheduler(&self.scheduler, job_ids, allow_permanent_delete)
     }
 
     pub fn revert_jobs_to_original(
         &self,
         job_ids: &[String],
-    ) -> Result<Vec<(String, Result<String, String>)>, String> {
+    ) -> Result<BatchJobOutcomes, String> {
         revert_jobs_to_original_in_scheduler(&self.scheduler, job_ids)
     }
 
@@ -761,6 +763,7 @@ impl Backend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get_sample_comparison_pair(
         &self,
         source_path: &str,
@@ -1379,7 +1382,7 @@ impl Backend {
             if members.len() < 2 {
                 continue;
             }
-            members.sort_by(|a, b| a.position.cmp(&b.position));
+            members.sort_by_key(|a| a.position);
             let items = members
                 .iter()
                 .enumerate()
@@ -1576,7 +1579,7 @@ impl Backend {
                     }
                     if cluster.len() >= 2 {
                         used[i] = true;
-                        cluster.sort_by(|a, b| b.input_bytes.cmp(&a.input_bytes));
+                        cluster.sort_by_key(|a| std::cmp::Reverse(a.input_bytes));
                         let items = cluster
                             .iter()
                             .map(|j| make_tab_dedupe_item(j, "review"))

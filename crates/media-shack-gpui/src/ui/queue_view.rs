@@ -607,13 +607,6 @@ impl MediaShackApp {
             })
             .cloned();
 
-        let has_paused_waiting = tab_is_paused
-            && all_queued.iter().any(|j| {
-                matches!(
-                    j.status,
-                    JobStatus::Ready | JobStatus::Queued | JobStatus::Interrupted
-                )
-            });
 
         let active_prog: Option<JobProgressEvent> = self
             .active_progress
@@ -661,9 +654,6 @@ impl MediaShackApp {
             ("failed", "Stopped", failed_cnt, failed_cnt > 0),
         ];
 
-        let qid_pause = qid.clone();
-        let qid_stop_all = qid.clone();
-        let qid_resume = qid.clone();
         let qid_restart_sel = qid.clone();
 
         let checked_removable_ids: Vec<String> =

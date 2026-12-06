@@ -523,7 +523,7 @@ pub fn enqueue_jobs_in_db(
         }
     }
 
-    let mut next_pos = db.next_job_position(queue_id)?;
+    let start_pos = db.next_job_position(queue_id)?;
     // Only preflight-validate the jobs being enqueued right now so an unrelated/unselected
     // job sitting in the tab never blocks adding the user's selected video(s).
     let preflight_targets: Vec<&JobRecord> = staged_candidates
@@ -534,7 +534,7 @@ pub fn enqueue_jobs_in_db(
     let _ = repair_aliased_template_destinations(db, &q, &mut jobs)?;
 
     let mut updated_ids = Vec::with_capacity(staged_candidates.len());
-    for (_, mut updated) in staged_candidates {
+    for (next_pos, (_, mut updated)) in (start_pos..).zip(staged_candidates) {
         updated.status = JobStatus::Ready;
         updated.status_reason = None;
         updated.error_stage = None;
@@ -544,7 +544,6 @@ pub fn enqueue_jobs_in_db(
         updated.encode_elapsed_secs = None;
         updated.consent_id = None;
         updated.position = next_pos;
-        next_pos += 1;
         updated.updated_at = now;
         db.upsert_job(&updated)?;
         updated_ids.push(updated.id.clone());
@@ -1759,6 +1758,7 @@ pub fn execute_single_job_resolution(
 }
 
 /// Resolves staged outputs in batch for multiple jobs.
+#[allow(clippy::too_many_arguments)]
 pub fn batch_resolve_staged_publish_in_scheduler(
     sched: &Scheduler,
     job_ids: &[String],
@@ -2023,12 +2023,14 @@ pub fn replace_original_with_completed_output_in_db(
     Ok(job)
 }
 
+pub type BatchJobOutcomes = Vec<(String, Result<String, String>)>;
+
 /// Moves original files to recoverable OS Trash for selected completed jobs after protection checks.
 pub fn trash_selected_originals_in_scheduler(
     sched: &Scheduler,
     job_ids: &[String],
     allow_permanent_delete: bool,
-) -> Result<Vec<(String, Result<String, String>)>, String> {
+) -> Result<BatchJobOutcomes, String> {
     let _guard = sched.cleanup_lock.lock();
     let ffmpeg_opt = ffmpeg_from_scheduler(sched);
     let mut results = Vec::with_capacity(job_ids.len());
@@ -2173,7 +2175,7 @@ pub fn revert_single_job_in_db(db: &Database, job_id: &str) -> Result<String, St
 pub fn revert_jobs_to_original_in_scheduler(
     sched: &Scheduler,
     job_ids: &[String],
-) -> Result<Vec<(String, Result<String, String>)>, String> {
+) -> Result<BatchJobOutcomes, String> {
     let _guard = sched.cleanup_lock.lock();
     let mut results = Vec::with_capacity(job_ids.len());
 

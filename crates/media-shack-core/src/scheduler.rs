@@ -32,6 +32,9 @@ pub struct PendingSampleRequest {
 pub const MIN_PARALLEL_ENCODE_JOBS: usize = 1;
 pub const MAX_PARALLEL_ENCODE_JOBS: usize = 8;
 
+pub type ActiveCancelFlagSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
+pub type SchedulerEventSink = Arc<Mutex<Option<Box<dyn Fn(&str, serde_json::Value) + Send + Sync>>>>;
+
 pub struct Scheduler {
     pub db: Database,
     pub previews: PreviewManager,
@@ -39,7 +42,7 @@ pub struct Scheduler {
     pub active_progress: Arc<Mutex<Option<JobProgressEvent>>>,
     pub active_progresses: Arc<Mutex<HashMap<String, JobProgressEvent>>>,
     pub active_speed_history: Arc<Mutex<Vec<SpeedSample>>>,
-    pub active_cancel_flag: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
+    pub active_cancel_flag: ActiveCancelFlagSlot,
     pub active_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub active_encode_pid: Arc<Mutex<Option<(String, u32)>>>,
     pub active_encode_pids: Arc<Mutex<HashMap<String, (String, u32)>>>,
@@ -54,7 +57,7 @@ pub struct Scheduler {
     pub power_assertion: Arc<Mutex<Option<PowerAssertion>>>,
     pub busy_reason: Arc<Mutex<Option<String>>>,
     pub notify_pair: Arc<(Mutex<bool>, Condvar)>,
-    pub event_sink: Arc<Mutex<Option<Box<dyn Fn(&str, serde_json::Value) + Send + Sync>>>>,
+    pub event_sink: SchedulerEventSink,
 }
 
 impl Scheduler {

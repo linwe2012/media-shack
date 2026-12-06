@@ -311,16 +311,28 @@ pub fn run_recovery_pipeline(
                 let mut seg_clip_paths = Vec::new();
                 for seg in &scan_out.segments {
                     let seg_mp4 = work_dir.join(format!("cand_f_seg_{:03}.mp4", seg.index));
-                    let ok = if !opts.video_only && seg.aac_adts_path.is_some() && seg.aac_frames_recovered > 5 {
-                        mux_annex_b_and_aac(
-                            ffmpeg_path,
-                            &seg.annex_b_path,
-                            seg.aac_adts_path.as_ref().unwrap(),
-                            seg.codec,
-                            &seg_mp4,
-                            fps_opt,
-                            best_ref,
-                        )
+                    let ok = if !opts.video_only && seg.aac_frames_recovered > 5 {
+                        if let Some(ref aac_path) = seg.aac_adts_path {
+                            mux_annex_b_and_aac(
+                                ffmpeg_path,
+                                &seg.annex_b_path,
+                                aac_path,
+                                seg.codec,
+                                &seg_mp4,
+                                fps_opt,
+                                best_ref,
+                            )
+                        } else {
+                            mux_annex_b_video(
+                                ffmpeg_path,
+                                &seg.annex_b_path,
+                                seg.codec,
+                                &seg_mp4,
+                                fps_opt,
+                                best_ref,
+                                true,
+                            )
+                        }
                     } else {
                         mux_annex_b_video(
                             ffmpeg_path,
