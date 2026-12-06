@@ -98,6 +98,8 @@ pub(super) struct QueuePageState {
     pub loading_queue_id: Option<String>,
     pub live_speed_job_id: Option<String>,
     pub live_speed_history: Vec<SpeedSample>,
+    pub telemetry_details_expanded: bool,
+    pub telemetry_selected_job_id: Option<String>,
     pub telemetry_expanded: bool,
     pub telemetry_metric: TelemetryChartMetric,
     pub open_menu_job_id: Option<String>,
@@ -122,6 +124,8 @@ impl Default for QueuePageState {
             loading_queue_id: None,
             live_speed_job_id: None,
             live_speed_history: Vec::new(),
+            telemetry_details_expanded: false,
+            telemetry_selected_job_id: None,
             telemetry_expanded: false,
             telemetry_metric: TelemetryChartMetric::Speed,
             open_menu_job_id: None,
@@ -780,15 +784,23 @@ impl MediaShackApp {
             .map(|j| j.id.clone())
             .collect();
 
-        let encoding_now_job = all_queued
+        let mut running_now_jobs: Vec<JobRecord> = all_queued
             .iter()
-            .find(|j| {
+            .filter(|j| {
                 matches!(
                     j.status,
                     JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
                 )
             })
-            .cloned();
+            .cloned()
+            .collect();
+        running_now_jobs.sort_by(|a, b| {
+            let oa = self.encode_run_order.get(&a.id).copied().unwrap_or(u64::MAX);
+            let ob = self.encode_run_order.get(&b.id).copied().unwrap_or(u64::MAX);
+            oa.cmp(&ob)
+                .then_with(|| a.position.cmp(&b.position))
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
 
         let active_prog: Option<JobProgressEvent> = self
@@ -1077,10 +1089,10 @@ impl MediaShackApp {
                             .gap(px(6.0))
                             .pb(px(10.0))
 
-            // 4. Live Telemetry Card + Charts (while encoding/verifying/publishing)
-            .when_some(encoding_now_job.as_ref(), |el, active_job| {
+            // 4. Compact One-Liner Live Telemetry + Expandable Details/Charts
+            .when(!running_now_jobs.is_empty(), |el| {
                 el.child(self.render_live_telemetry_card(
-                    active_job,
+                    &running_now_jobs,
                     active_prog.as_ref(),
                     &all_queued,
                     cx,
@@ -2399,14 +2411,21 @@ impl MediaShackApp {
 
     fn render_live_telemetry_card(
         &self,
-        job: &JobRecord,
+        running_jobs: &[JobRecord],
         prog: Option<&JobProgressEvent>,
         all_queued: &[JobRecord],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = prog.filter(|ev| ev.job_id == job.id).or_else(|| {
-            self.active_progresses.get(&job.id)
-        });
+        let job = self
+            .queue_ui
+            .telemetry_selected_job_id
+            .as_deref()
+            .and_then(|sel| running_jobs.iter().find(|j| j.id == sel))
+            .unwrap_or(&running_jobs[0]);
+        let p = self
+            .active_progresses
+            .get(&job.id)
+            .or_else(|| prog.filter(|ev| ev.job_id == job.id));
         let dur = p
             .and_then(|ev| ev.duration_secs)
             .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
@@ -2523,35 +2542,92 @@ impl MediaShackApp {
                 .unwrap_or_else(|| "—".to_string())
         );
 
+        let details_expanded = self.queue_ui.telemetry_details_expanded;
         let expanded = self.queue_ui.telemetry_expanded;
         let metric = self.queue_ui.telemetry_metric;
+        let extra_running = running_jobs.len().saturating_sub(1);
+        let selected_job_id = job.id.clone();
+
+        let mut one_line_parts: Vec<String> = vec![prog_main.clone()];
+        if speed_main != "—" {
+            one_line_parts.push(speed_main.clone());
+        }
+        if let Some(eta) = p.and_then(|ev| ev.eta_secs).filter(|&e| e > 0.0) {
+            one_line_parts.push(format!("ETA {}", fmt_dur(eta)));
+        }
+        if ratio_main != "Estimating…" {
+            one_line_parts.push(format!("Est. {ratio_main}"));
+        }
+        let one_line_stats = one_line_parts.join(" · ");
+
+        let running_rows_data: Vec<(String, String, f64, String)> = if details_expanded && running_jobs.len() > 1 {
+            running_jobs
+                .iter()
+                .map(|rj| {
+                    let rp = self.active_progresses.get(&rj.id);
+                    let r_dur = rp
+                        .and_then(|ev| ev.duration_secs)
+                        .or_else(|| rj.probe.as_ref().and_then(|pr| pr.format.duration_secs))
+                        .unwrap_or(0.0);
+                    let r_pct = if matches!(rj.status, JobStatus::Verifying | JobStatus::Publishing) {
+                        99.0
+                    } else if r_dur > 0.0 {
+                        rp.map(|ev| ((ev.out_time_secs / r_dur) * 100.0).clamp(0.0, 100.0))
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let mut mparts = vec![format!("{r_pct:.1}%")];
+                    if let Some(sp) = rp.and_then(|ev| ev.speed).filter(|&s| s > 0.0) {
+                        mparts.push(format!("{sp:.2}x"));
+                    }
+                    if let Some(eta) = rp.and_then(|ev| ev.eta_secs).filter(|&e| e > 0.0) {
+                        mparts.push(format!("ETA {}", fmt_dur(eta)));
+                    }
+                    (rj.id.clone(), job_file_name(rj).to_string(), r_pct, mparts.join(" · "))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
+            .gap(if details_expanded { px(8.0) } else { px(0.0) })
+            .px(px(10.0))
+            .py(if details_expanded { px(10.0) } else { px(6.0) })
+            .rounded(px(10.0))
             .bg(Palette::surface())
             .border_1()
             .border_color(Palette::accent_border())
-            // Header
+            // Compact One-Liner Header (always visible; click to expand/collapse details)
             .child(
                 div()
+                    .id("qp-tel-oneliner")
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_ui.telemetry_details_expanded =
+                            !this.queue_ui.telemetry_details_expanded;
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(7.0))
-                                    .py(px(2.0))
+                                    .py(px(1.5))
                                     .rounded_full()
                                     .bg(Palette::accent_soft())
                                     .text_xs()
@@ -2561,6 +2637,7 @@ impl MediaShackApp {
                             )
                             .child(
                                 div()
+                                    .max_w(px(220.0))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::text())
@@ -2569,43 +2646,134 @@ impl MediaShackApp {
                             )
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(Palette::muted())
-                                    .child(elapsed_text),
-                            ),
+                                    .truncate()
+                                    .child(one_line_stats),
+                            )
+                            .when(extra_running > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(Palette::accent())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .child(format!("+{extra_running}")),
+                                )
+                            }),
                     )
                     .child(
                         div()
-                            .id("qp-tel-toggle-chart")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(Palette::surface_elevated())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .hover(|s| s.bg(Palette::hover_bg()))
-                            .text_xs()
-                            .text_color(Palette::text())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.queue_ui.telemetry_expanded =
-                                    !this.queue_ui.telemetry_expanded;
-                                cx.notify();
-                            }))
-                            .child(if expanded {
-                                "Hide Chart ▴"
-                            } else {
-                                "Live Chart ▾"
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child(elapsed_text),
+                            )
+                            .child(
+                                div()
+                                    .id("qp-tel-toggle-details")
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .child(if details_expanded {
+                                        "Hide ▴"
+                                    } else {
+                                        "Details ▾"
+                                    }),
+                            ),
                     ),
             )
-            // 4 KPI Cards
-            .child(
+            // Expandable Multi-Job Switcher (when 2+ concurrent encodes are running)
+            .when(details_expanded && !running_rows_data.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .pt(px(8.0))
+                        .border_t_1()
+                        .border_color(Palette::border())
+                        .children(running_rows_data.into_iter().map(|(rj_id, rj_name, rj_pct, rj_meta)| {
+                            let is_sel = rj_id == selected_job_id;
+                            let pick_id = rj_id.clone();
+                            div()
+                                .id(SharedString::from(format!("qp-tel-pick-{rj_id}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .px(px(8.0))
+                                .py(px(4.5))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(if is_sel { Palette::accent_soft() } else { Palette::surface_elevated() })
+                                .border_1()
+                                .border_color(if is_sel { Palette::accent_border() } else { Palette::border() })
+                                .hover(|s| s.border_color(Palette::border_strong()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.queue_ui.telemetry_selected_job_id = Some(pick_id.clone());
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .child(rj_name),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(72.0))
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .bg(Palette::canvas())
+                                        .overflow_hidden()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative((rj_pct / 100.0).clamp(0.03, 1.0) as f32))
+                                                .rounded_full()
+                                                .bg(Palette::accent()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .text_color(Palette::muted())
+                                        .child(rj_meta),
+                                )
+                        })),
+                )
+            })
+            // 4 KPI Cards (shown only when Details expanded)
+            .when(details_expanded, |el| {
+                el.child(
                 div()
                     .flex()
                     .items_stretch()
                     .gap(px(8.0))
+                    .when(running_jobs.len() <= 1, |d| d.pt(px(8.0)).border_t_1().border_color(Palette::border()))
                     .child(
                         div()
                             .id("qp-tel-kpi-ratio")
@@ -2789,8 +2957,40 @@ impl MediaShackApp {
                             ),
                     ),
             )
-            // Expandable Chart Panel
-            .when(expanded, |el| {
+            })
+            .when(details_expanded, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("qp-tel-toggle-chart")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .hover(|s| s.bg(Palette::hover_bg()))
+                                .text_xs()
+                                .text_color(Palette::text())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.queue_ui.telemetry_expanded =
+                                        !this.queue_ui.telemetry_expanded;
+                                    cx.notify();
+                                }))
+                                .child(if expanded {
+                                    "Hide Chart ▴"
+                                } else {
+                                    "Live Chart ▾"
+                                }),
+                        ),
+                )
+            })
+            // Expandable Chart Panel (when Details + Live Chart expanded)
+            .when(details_expanded && expanded, |el| {
                 el.child(self.render_telemetry_chart_panel(
                     job,
                     metric,

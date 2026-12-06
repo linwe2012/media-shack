@@ -224,7 +224,7 @@ pub struct MediaShackApp {
     lineage_expanded_tabs: HashSet<String>,
     lineage_popover_open: bool,
     running_encodes_popover_open: bool,
-    encode_run_order: HashMap<String, u64>,
+    pub(super) encode_run_order: HashMap<String, u64>,
     next_encode_run_seq: u64,
     armed_remove_source: Option<(String, std::time::Instant)>,
     pub(super) sidebar_open: bool,
@@ -5181,7 +5181,15 @@ impl MediaShackApp {
                     }
                     JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
                         active_count += 1;
-                        if active_row.is_none() {
+                        let replace = match active_row.as_ref() {
+                            None => true,
+                            Some(cur) => {
+                                let oa = self.encode_run_order.get(&j.id).copied().unwrap_or(u64::MAX);
+                                let ob = self.encode_run_order.get(&cur.id).copied().unwrap_or(u64::MAX);
+                                (oa, j.position) < (ob, cur.position)
+                            }
+                        };
+                        if replace {
                             active_row = Some(j.clone());
                         }
                     }
@@ -5222,7 +5230,10 @@ impl MediaShackApp {
             if matches!(aj.status, JobStatus::Verifying | JobStatus::Publishing) {
                 (99.0f64, "99%".to_string(), Palette::accent())
             } else {
-                let lp = live_prog.filter(|p| p.job_id == aj.id);
+                let lp = self
+                    .active_progresses
+                    .get(&aj.id)
+                    .or_else(|| live_prog.filter(|p| p.job_id == aj.id));
                 let dur = lp
                     .and_then(|p| p.duration_secs)
                     .or(aj.duration_secs)

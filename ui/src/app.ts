@@ -137,6 +137,8 @@ export function startApp() {
   let liveSpeedHistory: SpeedSample[] = [];
   let telemetryChartMetric = "speed"; // "speed" | "ratio" | "compare"
   let telemetryChartExpanded = false;
+  let telemetryDetailsExpanded = false;
+  let telemetrySelectedJobId: string | null = null;
   let lastPreflightReport: PreflightReport | null = null;
   let lastPreflightKey = "";
   let preflightTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2457,10 +2459,9 @@ export function startApp() {
     const failedJobs = batchJobs.filter((j) => j.status === "failed");
     const warnJobs = batchJobs.filter((j) => ["interrupted", "needs_attention", "canceled"].includes(j.status));
     const issueCount = failedJobs.length + warnJobs.length;
-    const activeJob = (prog && batchJobs.find((j) => j.id === prog.job_id))
-      || batchJobs.find((j) => ["encoding", "verifying", "publishing"].includes(j.status))
-      || null;
-    const liveProg = activeJob && prog && prog.job_id === activeJob.id ? prog : null;
+    const runningJobs = getOrderedActiveQueueJobs(q?.id || "", batchJobs);
+    const activeJob = runningJobs[0] || null;
+    const liveProg = activeJob ? getJobLiveProgress(activeJob.id, prog) : null;
 
     let curPct = 0;
     let curTitle = "";
@@ -2504,7 +2505,13 @@ export function startApp() {
     const doneBytes = doneJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const errBytes = failedJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
     const warnBytes = warnJobs.reduce((s, j) => s + (j.input_bytes || 0), 0);
-    const activeFracBytes = activeJob ? (activeJob.input_bytes || 0) * (curPct / 100) : 0;
+    const activeFracBytes = runningJobs.reduce((sum, rj) => {
+      if (["verifying", "publishing"].includes(rj.status)) return sum + (rj.input_bytes || 0) * 0.99;
+      const rp = getJobLiveProgress(rj.id, prog);
+      const rDur = rp?.duration_secs || rj.probe?.format?.duration_secs || 0;
+      const rPct = rDur > 0 && rp ? Math.min(100, (rp.out_time_secs / rDur) * 100) : 0;
+      return sum + (rj.input_bytes || 0) * (rPct / 100);
+    }, 0);
     const totOkPct = totalBytes > 0
       ? Math.min(100, (doneBytes / totalBytes) * 100)
       : (batchJobs.length > 0 ? (doneJobs.length / batchJobs.length) * 100 : 0);
@@ -6258,67 +6265,153 @@ export function startApp() {
       chartLegend: "",
       chartBody: "",
     };
+    const runningJobs = getOrderedActiveQueueJobs(job.queue_id);
+    const extraCount = Math.max(0, runningJobs.length - 1);
+    const summaryParts = [s.progMain];
+    if (s.speedMain && s.speedMain !== "—") summaryParts.push(s.speedMain);
+    const etaMatch = s.progSub.match(/ETA\s+[^·]+/);
+    if (etaMatch) summaryParts.push(etaMatch[0].trim());
+    if (s.ratioMain && s.ratioMain !== "Estimating…") summaryParts.push(`Est. ${s.ratioMain}`);
+    const oneLineStats = summaryParts.join(" · ");
+    const runningRowsHtml = runningJobs.length > 1
+      ? buildTelemetryRunningListHtml(runningJobs, job.id)
+      : "";
     return `
-      <div class="qp-telemetry-card" data-tel-job-id="${escapeHtml(job.id)}">
-        <div class="qp-tel-head">
-          <div class="inline-row" style="gap:8px;min-width:0;flex-wrap:wrap;">
+      <div class="qp-telemetry-card ${telemetryDetailsExpanded ? "is-expanded" : "is-compact"}" data-tel-job-id="${escapeHtml(job.id)}" data-tel-running-count="${runningJobs.length}">
+        <div class="qp-tel-oneliner" data-tel-toggle-details role="button" tabindex="0" aria-expanded="${telemetryDetailsExpanded ? "true" : "false"}" title="${telemetryDetailsExpanded ? "Collapse encoding details" : "Expand encoding details and live chart"}">
+          <div class="qp-tel-oneliner-left">
             <span class="badge badge-active" data-tel-status>${escapeHtml(statusLabel(job.status))}</span>
-            <strong class="truncate" style="font-size:13px;" title="${escapeHtml(job.source_path)}">${escapeHtml(jobFileName(job))}</strong>
-            <span class="muted tabular-nums" style="font-size:11.5px;" data-tel-elapsed>${escapeHtml(s.elapsedText)}</span>
+            <strong class="truncate qp-tel-name" title="${escapeHtml(job.source_path)}">${escapeHtml(jobFileName(job))}</strong>
+            <span class="qp-tel-inline-stats tabular-nums truncate" data-tel-oneliner-stats>${escapeHtml(oneLineStats)}</span>
+            ${extraCount > 0 ? `<span class="qp-tel-more-badge tabular-nums" data-tel-more-badge title="${runningJobs.length} concurrent encodes running">+${extraCount}</span>` : `<span class="qp-tel-more-badge tabular-nums hidden" data-tel-more-badge></span>`}
           </div>
-          <button type="button" class="btn btn-sm btn-ghost qp-chart-toggle" data-tel-toggle-chart aria-expanded="${telemetryChartExpanded ? "true" : "false"}">${telemetryChartExpanded ? "Hide Chart ▴" : "Live Chart ▾"}</button>
-        </div>
-
-        <div class="qp-tel-grid">
-          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to inspect Est. Output Size (%) chart & file distribution (original = 100%)">
-            <div class="qp-tel-label">Est. Output Size</div>
-            <div class="qp-tel-value ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-main>${escapeHtml(s.ratioMain)}</div>
-            <div class="qp-tel-sub ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-sub title="${escapeHtml(s.ratioSub)}">${escapeHtml(s.ratioSub)}</div>
-          </button>
-          <div class="qp-tel-kpi">
-            <div class="qp-tel-label">Current Output Size</div>
-            <div class="qp-tel-value" data-tel-out-main>${escapeHtml(s.outMain)}</div>
-            <div class="qp-tel-sub" data-tel-out-sub title="${escapeHtml(s.outSub)}">${escapeHtml(s.outSub)}</div>
-          </div>
-          <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "speed" ? "is-active" : ""}" data-tel-metric="speed" title="Click to inspect Encode Speed chart">
-            <div class="qp-tel-label">Encode Speed</div>
-            <div class="qp-tel-value" data-tel-speed-main>${escapeHtml(s.speedMain)}</div>
-            <div class="qp-tel-sub" data-tel-speed-sub>${escapeHtml(s.speedSub)}</div>
-          </button>
-          <div class="qp-tel-kpi">
-            <div class="qp-tel-label">Progress &amp; ETA</div>
-            <div class="qp-tel-value" data-tel-prog-main>${escapeHtml(s.progMain)}</div>
-            <div class="qp-tel-sub" data-tel-prog-sub>${escapeHtml(s.progSub)}</div>
+          <div class="qp-tel-oneliner-right">
+            <span class="muted tabular-nums qp-tel-elapsed-inline" data-tel-elapsed>${escapeHtml(s.elapsedText)}</span>
+            <button type="button" class="btn btn-sm btn-ghost qp-chart-toggle" data-tel-toggle-details aria-expanded="${telemetryDetailsExpanded ? "true" : "false"}">${telemetryDetailsExpanded ? "Hide ▴" : "Details ▾"}</button>
           </div>
         </div>
 
-        <div class="qp-chart-box ${telemetryChartExpanded ? "" : "hidden"}" data-tel-chart-box>
-          <div class="qp-chart-head">
-            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-              <strong data-tel-chart-title>${escapeHtml(s.chartTitle)}</strong>
-              <div class="qp-metric-seg" role="group" aria-label="Telemetry chart metric">
-                <button type="button" class="qp-metric-btn ${telemetryChartMetric === "speed" ? "active" : ""}" data-tel-metric="speed">Speed</button>
-                <button type="button" class="qp-metric-btn ${telemetryChartMetric === "ratio" ? "active" : ""}" data-tel-metric="ratio">Est. Size % + Files</button>
-                <button type="button" class="qp-metric-btn ${telemetryChartMetric === "compare" ? "active" : ""}" data-tel-metric="compare">Speed vs Size %</button>
-              </div>
+        <div class="qp-tel-details-body ${telemetryDetailsExpanded ? "" : "hidden"}" data-tel-details-body>
+          <div class="qp-tel-running-list ${runningJobs.length > 1 ? "" : "hidden"}" data-tel-running-list>${runningRowsHtml}</div>
+
+          <div class="qp-tel-grid">
+            <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to inspect Est. Output Size (%) chart & file distribution (original = 100%)">
+              <div class="qp-tel-label">Est. Output Size</div>
+              <div class="qp-tel-value ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-main>${escapeHtml(s.ratioMain)}</div>
+              <div class="qp-tel-sub ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-sub title="${escapeHtml(s.ratioSub)}">${escapeHtml(s.ratioSub)}</div>
+            </button>
+            <div class="qp-tel-kpi">
+              <div class="qp-tel-label">Current Output Size</div>
+              <div class="qp-tel-value" data-tel-out-main>${escapeHtml(s.outMain)}</div>
+              <div class="qp-tel-sub" data-tel-out-sub title="${escapeHtml(s.outSub)}">${escapeHtml(s.outSub)}</div>
             </div>
-            <span class="muted tabular-nums" data-tel-chart-legend>${s.chartLegend}</span>
+            <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "speed" ? "is-active" : ""}" data-tel-metric="speed" title="Click to inspect Encode Speed chart">
+              <div class="qp-tel-label">Encode Speed</div>
+              <div class="qp-tel-value" data-tel-speed-main>${escapeHtml(s.speedMain)}</div>
+              <div class="qp-tel-sub" data-tel-speed-sub>${escapeHtml(s.speedSub)}</div>
+            </button>
+            <div class="qp-tel-kpi">
+              <div class="qp-tel-label">Progress &amp; ETA</div>
+              <div class="qp-tel-value" data-tel-prog-main>${escapeHtml(s.progMain)}</div>
+              <div class="qp-tel-sub" data-tel-prog-sub>${escapeHtml(s.progSub)}</div>
+            </div>
           </div>
-          <div data-tel-chart-body>${s.chartBody}</div>
+
+          <div class="qp-tel-chart-bar">
+            <button type="button" class="btn btn-sm btn-ghost qp-chart-toggle" data-tel-toggle-chart aria-expanded="${telemetryChartExpanded ? "true" : "false"}">${telemetryChartExpanded ? "Hide Chart ▴" : "Live Chart ▾"}</button>
+          </div>
+
+          <div class="qp-chart-box ${telemetryChartExpanded ? "" : "hidden"}" data-tel-chart-box>
+            <div class="qp-chart-head">
+              <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
+                <strong data-tel-chart-title>${escapeHtml(s.chartTitle)}</strong>
+                <div class="qp-metric-seg" role="group" aria-label="Telemetry chart metric">
+                  <button type="button" class="qp-metric-btn ${telemetryChartMetric === "speed" ? "active" : ""}" data-tel-metric="speed">Speed</button>
+                  <button type="button" class="qp-metric-btn ${telemetryChartMetric === "ratio" ? "active" : ""}" data-tel-metric="ratio">Est. Size % + Files</button>
+                  <button type="button" class="qp-metric-btn ${telemetryChartMetric === "compare" ? "active" : ""}" data-tel-metric="compare">Speed vs Size %</button>
+                </div>
+              </div>
+              <span class="muted tabular-nums" data-tel-chart-legend>${s.chartLegend}</span>
+            </div>
+            <div data-tel-chart-body>${s.chartBody}</div>
+          </div>
         </div>
       </div>
     `;
   }
 
+  function getJobLiveProgress(jobId: string, fallbackProg?: JobProgressEvent | null): JobProgressEvent | null {
+    if (fallbackProg && fallbackProg.job_id === jobId) return fallbackProg;
+    if (Array.isArray(snapshot?.active_progresses)) {
+      const found = snapshot.active_progresses.find((p) => p.job_id === jobId);
+      if (found) return found;
+    }
+    if (snapshot?.active_progress?.job_id === jobId) return snapshot.active_progress;
+    return null;
+  }
+
+  function getOrderedActiveQueueJobs(queueId: string, jobsOverride?: JobRecord[]): JobRecord[] {
+    const pool = jobsOverride || (snapshot?.jobs || []).filter((j) => j.queue_id === queueId);
+    const active = pool.filter((j) => ["encoding", "verifying", "publishing"].includes(j.status));
+    if (active.length <= 1) return active;
+    return [...active].sort((a, b) => {
+      const oa = encodeRunOrder.get(a.id);
+      const ob = encodeRunOrder.get(b.id);
+      if (oa !== undefined && ob !== undefined && oa !== ob) return oa - ob;
+      if (oa !== undefined) return -1;
+      if (ob !== undefined) return 1;
+      const ea = getJobLiveProgress(a.id)?.elapsed_secs ?? 0;
+      const eb = getJobLiveProgress(b.id)?.elapsed_secs ?? 0;
+      if (Math.abs(eb - ea) > 0.001) return eb - ea;
+      if (a.position !== b.position) return a.position - b.position;
+      return a.id.localeCompare(b.id);
+    });
+  }
+
+  function resolveTelemetryTargetJob(queueId: string, jobsOverride?: JobRecord[]): JobRecord | null {
+    const running = getOrderedActiveQueueJobs(queueId, jobsOverride);
+    if (running.length === 0) {
+      telemetrySelectedJobId = null;
+      return null;
+    }
+    if (telemetrySelectedJobId) {
+      const selected = running.find((j) => j.id === telemetrySelectedJobId);
+      if (selected) return selected;
+    }
+    telemetrySelectedJobId = running[0].id;
+    return running[0];
+  }
+
+  function buildTelemetryRunningListHtml(runningJobs: JobRecord[], selectedId: string): string {
+    return runningJobs.map((rj) => {
+      const rp = getJobLiveProgress(rj.id);
+      const dur = rp?.duration_secs || rj.probe?.format?.duration_secs || 0;
+      const pct = ["verifying", "publishing"].includes(rj.status)
+        ? 99
+        : (dur > 0 && rp ? Math.min(100, Math.max(0, (rp.out_time_secs / dur) * 100)) : 0);
+      const spd = rp?.speed && rp.speed > 0 ? `${rp.speed.toFixed(2)}x` : "";
+      const eta = rp?.eta_secs && rp.eta_secs > 0 ? `ETA ${fmtDuration(rp.eta_secs)}` : "";
+      const meta = [`${pct.toFixed(1)}%`, spd, eta].filter(Boolean).join(" · ");
+      const activeCls = rj.id === selectedId ? "is-active" : "";
+      return `<button type="button" class="qp-tel-running-item ${activeCls}" data-tel-pick-job="${escapeHtml(rj.id)}" title="Inspect ${escapeHtml(jobFileName(rj))}">
+        <span class="qp-tel-running-name truncate">${escapeHtml(jobFileName(rj))}</span>
+        <span class="qp-tel-running-bar"><span class="qp-tel-running-fill" style="width:${Math.max(3, Math.min(100, pct)).toFixed(1)}%"></span></span>
+        <span class="qp-tel-running-meta tabular-nums">${escapeHtml(meta)}</span>
+      </button>`;
+    }).join("");
+  }
+
   function buildQueueTelemetryHtml(job, prog, history) {
-    const s = computeQueueTelemetryState(job, prog, history);
+    const targetProg = getJobLiveProgress(job.id, prog);
+    const s = computeQueueTelemetryState(job, targetProg, history);
     return s ? buildQueueTelemetryShellHtml(job, s) : "";
   }
 
   // Keep interactive buttons/KPI cards mounted during live progress ticks so clicks never get dropped mid-flight.
   function patchQueueTelemetryCard(wrap, job, prog, history) {
     if (!wrap || !job) return;
-    const s = computeQueueTelemetryState(job, prog, history);
+    const targetProg = getJobLiveProgress(job.id, prog);
+    const s = computeQueueTelemetryState(job, targetProg, history);
     if (!s) return;
     wrap.classList.remove("hidden");
 
@@ -6328,12 +6421,52 @@ export function startApp() {
       return;
     }
 
+    const runningJobs = getOrderedActiveQueueJobs(job.queue_id);
+    const extraCount = Math.max(0, runningJobs.length - 1);
+    card.classList.toggle("is-expanded", telemetryDetailsExpanded);
+    card.classList.toggle("is-compact", !telemetryDetailsExpanded);
+    card.setAttribute("data-tel-running-count", String(runningJobs.length));
+
     const setText = (sel, text) => {
       const n = queryHtml(card, sel);
       if (n && n.textContent !== text) n.textContent = text;
     };
     setText("[data-tel-status]", statusLabel(job.status));
     setText("[data-tel-elapsed]", s.elapsedText);
+
+    const summaryParts = [s.progMain];
+    if (s.speedMain && s.speedMain !== "—") summaryParts.push(s.speedMain);
+    const etaMatch = s.progSub.match(/ETA\s+[^·]+/);
+    if (etaMatch) summaryParts.push(etaMatch[0].trim());
+    if (s.ratioMain && s.ratioMain !== "Estimating…") summaryParts.push(`Est. ${s.ratioMain}`);
+    setText("[data-tel-oneliner-stats]", summaryParts.join(" · "));
+
+    const moreBadge = queryHtml(card, "[data-tel-more-badge]");
+    if (moreBadge) {
+      moreBadge.classList.toggle("hidden", extraCount === 0);
+      if (extraCount > 0) {
+        const txt = `+${extraCount}`;
+        if (moreBadge.textContent !== txt) moreBadge.textContent = txt;
+      }
+    }
+
+    queryHtmlAll(card, "[data-tel-toggle-details]").forEach((btn) => {
+      btn.setAttribute("aria-expanded", telemetryDetailsExpanded ? "true" : "false");
+      if (btn.tagName === "BUTTON") {
+        const lbl = telemetryDetailsExpanded ? "Hide ▴" : "Details ▾";
+        if (btn.textContent !== lbl) btn.textContent = lbl;
+      }
+    });
+    queryHtml(card, "[data-tel-details-body]")?.classList.toggle("hidden", !telemetryDetailsExpanded);
+
+    const runningListEl = queryHtml(card, "[data-tel-running-list]");
+    if (runningListEl) {
+      runningListEl.classList.toggle("hidden", runningJobs.length <= 1);
+      if (telemetryDetailsExpanded && runningJobs.length > 1) {
+        const nextHtml = buildTelemetryRunningListHtml(runningJobs, job.id);
+        if (runningListEl.innerHTML !== nextHtml) runningListEl.innerHTML = nextHtml;
+      }
+    }
 
     const toggleBtn = queryHtml(card, "[data-tel-toggle-chart]");
     if (toggleBtn) {
@@ -6391,10 +6524,11 @@ export function startApp() {
 
   function updateQueueTelemetryDom(prog) {
     const wrap = $("qp-telemetry-wrap");
-    if (!wrap || !prog?.job_id) return;
-    const job = queueJobsById.get(prog.job_id) || (snapshot?.jobs || []).find((x) => x.id === prog.job_id);
-    if (!job || !["encoding", "verifying", "publishing"].includes(job.status)) return;
-    patchQueueTelemetryCard(wrap, job, prog, liveSpeedHistory);
+    const aq = activeQueue();
+    if (!wrap || !aq || !prog?.queue_id || prog.queue_id !== aq.id) return;
+    const targetJob = resolveTelemetryTargetJob(aq.id);
+    if (!targetJob) return;
+    patchQueueTelemetryCard(wrap, targetJob, getJobLiveProgress(targetJob.id, prog), liveSpeedHistory);
   }
 
   function updateEncodeProgressDom(progress) {
@@ -6794,7 +6928,7 @@ export function startApp() {
         </div>
       </div>
 
-      ${isEncodingNow ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(isEncodingNow, activeProg, liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`}
+      ${(() => { const telJob = resolveTelemetryTargetJob(q.id, allQueued); return telJob ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(telJob, getJobLiveProgress(telJob.id, activeProg), liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`; })()}
 
       ${checkedRemovable.length > 0 ? `
         <div class="qp-selection-bar">
@@ -6827,10 +6961,17 @@ export function startApp() {
     if (!el.dataset.telBound) {
       el.dataset.telBound = "1";
       el.addEventListener("click", (ev) => {
+        const detailsBtn = asElement(ev.target)?.closest("[data-tel-toggle-details]");
+        const pickBtn = asElement(ev.target)?.closest("[data-tel-pick-job]");
         const toggleBtn = asElement(ev.target)?.closest("[data-tel-toggle-chart]");
         const metricBtn = asElement(ev.target)?.closest("[data-tel-metric]");
-        if (!toggleBtn && !metricBtn) return;
-        if (toggleBtn) {
+        if (!detailsBtn && !pickBtn && !toggleBtn && !metricBtn) return;
+        if (pickBtn) {
+          const jid = pickBtn.getAttribute("data-tel-pick-job");
+          if (jid) telemetrySelectedJobId = jid;
+        } else if (detailsBtn) {
+          telemetryDetailsExpanded = !telemetryDetailsExpanded;
+        } else if (toggleBtn) {
           telemetryChartExpanded = !telemetryChartExpanded;
         } else if (metricBtn) {
           const nextMetric = metricBtn.getAttribute("data-tel-metric");
@@ -6843,15 +6984,10 @@ export function startApp() {
           }
         }
         const aq = activeQueue();
-        const aProg = snapshot?.active_progress && aq && snapshot.active_progress.queue_id === aq.id
-          ? snapshot.active_progress
-          : null;
-        const aJob = aProg
-          ? (queueJobsById.get(aProg.job_id) || (snapshot?.jobs || []).find((x) => x.id === aProg.job_id))
-          : (snapshot?.jobs || []).find((x) => aq && x.queue_id === aq.id && ["encoding", "verifying", "publishing"].includes(x.status));
+        const aJob = aq ? resolveTelemetryTargetJob(aq.id) : null;
         if (aJob) {
           const wrap = $("qp-telemetry-wrap");
-          if (wrap) patchQueueTelemetryCard(wrap, aJob, aProg, liveSpeedHistory);
+          if (wrap) patchQueueTelemetryCard(wrap, aJob, getJobLiveProgress(aJob.id), liveSpeedHistory);
         }
       });
     }
