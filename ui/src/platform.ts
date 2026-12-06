@@ -28,6 +28,8 @@ import {
   updateSettingsView,
   type FaceEngineMode,
   type OcrEngineMode,
+  type ResourceCatalogStatus,
+  type ResourceDownloadOutcome,
   type SettingsCacheOverview,
   type SettingsCachePreferences,
   type SettingsFaceEngineStatus,
@@ -1976,7 +1978,7 @@ export function startPlatform() {
 
   async function refreshSettingsView() {
     updateSettingsView({ cacheLoading: true });
-    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview, recovery] = await Promise.all([
+    const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview, recovery, resourceCatalog] = await Promise.all([
       invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
@@ -1987,6 +1989,7 @@ export function startPlatform() {
       invoke<Record<string, string>>("ocr_list_creator_aliases"),
       invoke<SettingsCacheOverview>("cache_get_overview").catch(() => null),
       invoke<[boolean, boolean]>("get_queue_recovery_settings").catch((): [boolean, boolean] => [false, false]),
+      invoke<ResourceCatalogStatus>("get_resource_catalog").catch(() => null),
     ]);
     updateSettingsView({
       tools,
@@ -2001,6 +2004,7 @@ export function startPlatform() {
       cacheLoading: false,
       autoRetryInterrupted: Boolean(recovery?.[0]),
       autoResumeQueue: Boolean(recovery?.[1]),
+      resourceCatalog,
     });
     refreshSettingsCardUpdatesOnly();
   }
@@ -2088,6 +2092,45 @@ export function startPlatform() {
     if (state.updateDownloadedPath) void invoke("reveal_output", { path: state.updateDownloadedPath }).catch((error) => alert(String(error)));
   });
   window.addEventListener("ms-settings-open-tools", () => window.dispatchEvent(new CustomEvent("ms-open-tools-modal")));
+  window.addEventListener("ms-settings-resource-download", async (event) => {
+    const detail = (event as CustomEvent<{ id: string; force?: boolean }>).detail;
+    const id = detail?.id;
+    if (!id || settingsRune.resourceDownloadingId !== null) return;
+    updateSettingsView({
+      resourceDownloadingId: id,
+      resourceDownloadError: null,
+      resourceDownloadMessage: null,
+      resourceDownloadProgress: null,
+    });
+    try {
+      const outcome = await invoke<ResourceDownloadOutcome>("download_resource", {
+        resourceId: id,
+        force: Boolean(detail?.force),
+      });
+      const parts: string[] = [];
+      if (outcome.downloaded.length) parts.push(`Downloaded ${outcome.downloaded.join(", ")}`);
+      if (outcome.failed.length) {
+        parts.push(`Failed: ${outcome.failed.map((f) => `${f.id} (${f.error})`).join("; ")}`);
+      }
+      updateSettingsView({
+        resourceCatalog: outcome.catalog,
+        resourceDownloadingId: null,
+        resourceDownloadProgress: null,
+        resourceDownloadError: outcome.failed.length
+          ? outcome.failed.map((f) => `${f.id}: ${f.error}`).join("\n")
+          : null,
+        resourceDownloadMessage: parts.length ? parts.join(" · ") : "Selected resources are already installed.",
+      });
+      await refreshSettingsView();
+      window.dispatchEvent(new CustomEvent("ms-tools-refreshed"));
+    } catch (err) {
+      updateSettingsView({
+        resourceDownloadingId: null,
+        resourceDownloadProgress: null,
+        resourceDownloadError: String(err),
+      });
+    }
+  });
   window.addEventListener("ms-settings-backup-catalog", async () => {
     const destination = await dialog.save({ defaultPath: "media_shack_backup.db" });
     if (!destination) return;
@@ -2306,6 +2349,9 @@ export function startPlatform() {
     .then(([autoRetryInterrupted, autoResumeQueue]) => {
       updateSettingsView({ autoRetryInterrupted, autoResumeQueue });
     })
+    .catch(() => {});
+  invoke<ResourceCatalogStatus>("get_resource_catalog")
+    .then((resourceCatalog) => updateSettingsView({ resourceCatalog }))
     .catch(() => {});
   if (state.autoUpdateCheck) {
     setTimeout(() => runUpdateCheck({ silent: true }), 2500);

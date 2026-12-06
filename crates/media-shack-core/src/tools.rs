@@ -15,6 +15,14 @@ const FFPROBE_BIN: &str = "ffprobe.exe";
 #[cfg(not(target_os = "windows"))]
 const FFPROBE_BIN: &str = "ffprobe";
 
+pub fn managed_tools_bin_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("tools").join("bin")
+}
+
+pub fn managed_exiftool_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("tools").join("exiftool")
+}
+
 pub fn discover_and_probe(
     db: &Database,
     configured_dir: Option<&str>,
@@ -22,7 +30,12 @@ pub fn discover_and_probe(
     explicit_ffprobe: Option<&str>,
     force_recheck: bool,
 ) -> ToolStatus {
-    let pair = find_tool_pair(configured_dir, explicit_ffmpeg, explicit_ffprobe);
+    let pair = find_tool_pair_with_data_dir(
+        Some(&db.app_data_dir),
+        configured_dir,
+        explicit_ffmpeg,
+        explicit_ffprobe,
+    );
     let (ffmpeg_path, ffprobe_path) = match pair {
         Ok(p) => p,
         Err(err) => {
@@ -83,11 +96,11 @@ pub fn discover_and_probe(
 
 fn repair_hint_text() -> String {
     if cfg!(target_os = "macos") {
-        "Install FFmpeg via Homebrew (`brew install ffmpeg`) or click Locate FFmpeg tools to select ffmpeg and ffprobe.".to_string()
+        "Click \"Download FFmpeg & ffprobe\" to fetch static builds automatically, install via Homebrew (`brew install ffmpeg`), or select your tools folder.".to_string()
     } else if cfg!(target_os = "windows") {
-        "Install FFmpeg (e.g. `winget install Gyan.FFmpeg` or BtbN release) and click Locate FFmpeg tools to select ffmpeg.exe and ffprobe.exe.".to_string()
+        "Click \"Download FFmpeg & ffprobe\" to fetch static builds automatically, install FFmpeg (`winget install Gyan.FFmpeg`), or select your tools folder.".to_string()
     } else {
-        "Install ffmpeg and ffprobe or click Locate FFmpeg tools.".to_string()
+        "Click \"Download FFmpeg & ffprobe\" to fetch static builds automatically, install ffmpeg and ffprobe, or select your tools folder.".to_string()
     }
 }
 
@@ -122,6 +135,15 @@ fn pair_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 pub fn find_tool_pair(
+    configured_dir: Option<&str>,
+    explicit_ffmpeg: Option<&str>,
+    explicit_ffprobe: Option<&str>,
+) -> Result<(PathBuf, PathBuf), String> {
+    find_tool_pair_with_data_dir(None, configured_dir, explicit_ffmpeg, explicit_ffprobe)
+}
+
+pub fn find_tool_pair_with_data_dir(
+    app_data_dir: Option<&Path>,
     configured_dir: Option<&str>,
     explicit_ffmpeg: Option<&str>,
     explicit_ffprobe: Option<&str>,
@@ -193,7 +215,17 @@ pub fn find_tool_pair(
         }
     };
 
-    // 1b. Bundled app sidecars (beside executable or inside macOS Contents/Resources)
+    // 1b. Managed Resource Downloader directory under app_data_dir/tools/bin
+    if let Some(data_dir) = app_data_dir {
+        let managed = managed_tools_bin_dir(data_dir);
+        if managed.is_absolute() {
+            if let Some(pair) = pair_in_dir(&managed) {
+                return Ok(pair);
+            }
+        }
+    }
+
+    // 1c. Bundled app sidecars (beside executable or inside macOS Contents/Resources)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             push_trusted(dir.to_path_buf());
@@ -541,10 +573,18 @@ pub struct OptionalToolsInfo {
 /// Cross-platform discovery for optional helper binaries (`exiftool`, `par2`, `ml_worker`).
 pub fn discover_optional_tools(db: &Database) -> OptionalToolsInfo {
     let et_setting: Option<String> = db.get_setting("exiftool_path").ok().flatten();
+    let et_dirs = [
+        managed_exiftool_dir(&db.app_data_dir),
+        managed_tools_bin_dir(&db.app_data_dir),
+    ];
     OptionalToolsInfo {
-        exiftool_path: crate::metadata_interop::discover_exiftool(et_setting.as_deref())
+        exiftool_path: crate::metadata_interop::discover_exiftool_in(
+            et_setting.as_deref(),
+            &et_dirs,
+        )
+        .map(|p| p.to_string_lossy().to_string()),
+        par2_path: crate::integrity::discover_par2_with_db(db)
             .map(|p| p.to_string_lossy().to_string()),
-        par2_path: crate::integrity::discover_par2().map(|p| p.to_string_lossy().to_string()),
         ml_worker_path: crate::intelligence::discover_ml_worker()
             .map(|p| p.to_string_lossy().to_string()),
     }

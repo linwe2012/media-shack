@@ -243,6 +243,8 @@ pub fn run() {
             commands::save_ui_filters,
             commands::locate_ffmpeg_tools,
             commands::recheck_tools,
+            commands::get_resource_catalog,
+            commands::download_resource,
             commands::create_queue_tab,
             commands::rename_queue_tab,
             commands::delete_queue_tab,

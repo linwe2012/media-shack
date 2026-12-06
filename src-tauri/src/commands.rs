@@ -407,6 +407,53 @@ pub fn recheck_tools(state: State<'_, AppState>) -> Result<ToolStatus, String> {
 }
 
 #[tauri::command]
+pub async fn get_resource_catalog(
+    state: State<'_, AppState>,
+) -> Result<media_shack_core::resources::ResourceCatalogStatus, String> {
+    let db = state.scheduler.db.clone();
+    let cached_tools = state
+        .scheduler
+        .tool_status
+        .lock()
+        .ok()
+        .map(|g| g.clone());
+    tokio::task::spawn_blocking(move || {
+        media_shack_core::resources::get_resource_catalog_status(&db, cached_tools.as_ref())
+    })
+    .await
+    .map_err(|e| format!("get_resource_catalog task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn download_resource(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    resource_id: String,
+    force: Option<bool>,
+) -> Result<media_shack_core::resources::ResourceDownloadOutcome, String> {
+    let sched = state.scheduler.clone();
+    let db = state.scheduler.db.clone();
+    let force_dl = force.unwrap_or(false);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let cb = |p: &media_shack_core::intelligence::ModelDownloadProgress| {
+            let _ = app.emit("model-download-progress", p);
+        };
+        media_shack_core::resources::download_resource_with_progress(
+            &db,
+            &resource_id,
+            force_dl,
+            Some(&cb),
+        )
+    })
+    .await
+    .map_err(|e| format!("download_resource task failed: {e}"))??;
+
+    let _ = sched.refresh_tools(true);
+    sched.emit_snapshot_changed();
+    Ok(outcome)
+}
+
+#[tauri::command]
 pub fn create_queue_tab(
     state: State<'_, AppState>,
     name: Option<String>,

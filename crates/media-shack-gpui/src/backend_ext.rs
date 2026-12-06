@@ -2693,6 +2693,35 @@ impl Backend {
         }
         Ok(res.message)
     }
+
+    pub fn get_resource_catalog(&self) -> media_shack_core::resources::ResourceCatalogStatus {
+        let cached = self
+            .scheduler
+            .tool_status
+            .lock()
+            .ok()
+            .map(|g| g.clone());
+        media_shack_core::resources::get_resource_catalog_status(
+            &self.scheduler.db,
+            cached.as_ref(),
+        )
+    }
+
+    pub fn download_resource(
+        &self,
+        resource_id: &str,
+        force: bool,
+    ) -> Result<media_shack_core::resources::ResourceDownloadOutcome, String> {
+        let out = media_shack_core::resources::download_resource_with_progress(
+            &self.scheduler.db,
+            resource_id,
+            force,
+            None,
+        )?;
+        let _ = self.scheduler.refresh_tools(true);
+        self.scheduler.emit_snapshot_changed();
+        Ok(out)
+    }
 }
 
 fn make_tab_dedupe_item(j: &JobRecord, role: &str) -> TabDedupeItem {

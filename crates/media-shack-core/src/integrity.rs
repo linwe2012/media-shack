@@ -46,11 +46,46 @@ pub struct ChecksumManifest {
 }
 
 pub fn discover_par2() -> Option<PathBuf> {
+    discover_par2_in(None, &[])
+}
+
+pub fn discover_par2_with_db(db: &Database) -> Option<PathBuf> {
+    let explicit: Option<String> = db.get_setting("par2_path").ok().flatten();
+    let managed = [crate::tools::managed_tools_bin_dir(&db.app_data_dir)];
+    discover_par2_in(explicit.as_deref(), &managed)
+}
+
+pub fn discover_par2_in(explicit_path: Option<&str>, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(p) = explicit_path {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
     let names: &[&str] = if cfg!(target_os = "windows") {
         &["par2.exe", "par2j64.exe", "par2j.exe"]
     } else {
         &["par2", "par2create"]
     };
+    for dir in extra_dirs {
+        for n in names {
+            let p = dir.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            for n in names {
+                let p = Path::new(dir).join(n);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for n in names {

@@ -15,6 +15,7 @@ pub mod preview;
 pub mod queue_ops;
 pub mod recovery;
 pub mod repair;
+pub mod resources;
 pub mod runner;
 pub mod scanner;
 pub mod scheduler;

@@ -6493,7 +6493,8 @@ impl MediaShackApp {
                 .update(cx, |app, cx| {
                     let active = app.ocr_downloading
                         || app.organize_ui.vision_downloading
-                        || app.organize_ui.face_downloading;
+                        || app.organize_ui.face_downloading
+                        || app.resource_downloading.is_some();
                     cx.notify();
                     active
                 })

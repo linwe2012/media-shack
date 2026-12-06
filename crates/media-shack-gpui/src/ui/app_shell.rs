@@ -282,6 +282,8 @@ pub struct MediaShackApp {
     pub(super) face_engine: Option<crate::intelligence::FaceEngineStatus>,
     pub(super) ocr_downloading: bool,
     pub(super) ocr_download_error: Option<String>,
+    pub(super) resource_downloading: Option<String>,
+    pub(super) resource_download_error: Option<String>,
     cache_overview: Option<crate::cache::CacheOverview>,
     cache_busy: bool,
     reloading_ffprobe_tab: bool,
@@ -892,6 +894,8 @@ impl MediaShackApp {
             face_engine,
             ocr_downloading: false,
             ocr_download_error: None,
+            resource_downloading: None,
+            resource_download_error: None,
             cache_overview,
             cache_busy: false,
             reloading_ffprobe_tab: false,
@@ -18390,76 +18394,149 @@ impl MediaShackApp {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(6.0))
-                                    .child(crate::ui::palette::modal_btn(
-                                        "st-loc-ffmpeg",
-                                        "Locate FFmpeg…",
-                                        false,
-                                        cx.listener(|_this, _, _, cx| {
-                                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                files: true,
-                                                directories: false,
-                                                multiple: false,
-                                                prompt: Some("Select ffmpeg Executable".into()),
-                                            });
-                                            cx.spawn(async move |this, cx| {
-                                                let Ok(Ok(Some(paths))) = rx.await else { return };
-                                                let Some(p) = paths.first() else { return };
-                                                let s = p.to_string_lossy().to_string();
-                                                let _ = this.update(cx, |app, cx| {
-                                                    match app.backend.locate_ffmpeg_tools(Some(&s), None, None) {
-                                                        Ok(ts) => {
-                                                            app.settings_banner = Some(if ts.discovered {
-                                                                format!("Configured FFmpeg: {s}")
-                                                            } else {
-                                                                ts.error.unwrap_or_else(|| "FFmpeg check failed".to_string())
-                                                            });
-                                                            app.reload_meta_only(cx);
-                                                        }
-                                                        Err(e) => app.settings_banner = Some(e),
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        }),
-                                    ))
-                                    .child(crate::ui::palette::modal_btn(
-                                        "st-loc-ffprobe",
-                                        "Locate ffprobe…",
-                                        false,
-                                        cx.listener(|_this, _, _, cx| {
-                                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                files: true,
-                                                directories: false,
-                                                multiple: false,
-                                                prompt: Some("Select ffprobe Executable".into()),
-                                            });
-                                            cx.spawn(async move |this, cx| {
-                                                let Ok(Ok(Some(paths))) = rx.await else { return };
-                                                let Some(p) = paths.first() else { return };
-                                                let s = p.to_string_lossy().to_string();
-                                                let _ = this.update(cx, |app, cx| {
-                                                    let _ = app.backend.locate_ffmpeg_tools(None, Some(&s), None);
-                                                    app.settings_banner = Some(format!("Configured ffprobe: {s}"));
-                                                    app.reload_meta_only(cx);
-                                                });
-                                            })
-                                            .detach();
-                                        }),
-                                    )),
-                            )
-                            .child(settings_tool_status_row(
-                                "ExifTool",
-                                &exiftool_sub,
-                                if exiftool_ok { "Available" } else { "Optional · Not installed" },
-                                exiftool_ok,
-                            ))
-                            .child(settings_tool_status_row(
-                                "PAR2",
-                                &par2_sub,
-                                if par2_ok { "Available" } else { "Optional · Not installed" },
-                                par2_ok,
-                            ))
+                                     .child(crate::ui::palette::modal_btn(
+                                         "st-loc-ffmpeg",
+                                         "Locate FFmpeg…",
+                                         false,
+                                         cx.listener(|_this, _, _, cx| {
+                                             let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                 files: true,
+                                                 directories: false,
+                                                 multiple: false,
+                                                 prompt: Some("Select ffmpeg Executable".into()),
+                                             });
+                                             cx.spawn(async move |this, cx| {
+                                                 let Ok(Ok(Some(paths))) = rx.await else { return };
+                                                 let Some(p) = paths.first() else { return };
+                                                 let s = p.to_string_lossy().to_string();
+                                                 let _ = this.update(cx, |app, cx| {
+                                                     match app.backend.locate_ffmpeg_tools(Some(&s), None, None) {
+                                                         Ok(ts) => {
+                                                             app.settings_banner = Some(if ts.discovered {
+                                                                 format!("Configured FFmpeg: {s}")
+                                                             } else {
+                                                                 ts.error.unwrap_or_else(|| "FFmpeg check failed".to_string())
+                                                             });
+                                                             app.reload_meta_only(cx);
+                                                         }
+                                                         Err(e) => app.settings_banner = Some(e),
+                                                     }
+                                                     cx.notify();
+                                                 });
+                                             })
+                                             .detach();
+                                         }),
+                                     ))
+                                     .child(crate::ui::palette::modal_btn(
+                                         "st-loc-ffprobe",
+                                         "Locate ffprobe…",
+                                         false,
+                                         cx.listener(|_this, _, _, cx| {
+                                             let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                 files: true,
+                                                 directories: false,
+                                                 multiple: false,
+                                                 prompt: Some("Select ffprobe Executable".into()),
+                                             });
+                                             cx.spawn(async move |this, cx| {
+                                                 let Ok(Ok(Some(paths))) = rx.await else { return };
+                                                 let Some(p) = paths.first() else { return };
+                                                 let s = p.to_string_lossy().to_string();
+                                                 let _ = this.update(cx, |app, cx| {
+                                                     let _ = app.backend.locate_ffmpeg_tools(None, Some(&s), None);
+                                                     app.settings_banner = Some(format!("Configured ffprobe: {s}"));
+                                                     app.reload_meta_only(cx);
+                                                 });
+                                             })
+                                             .detach();
+                                         }),
+                                     ))
+                                     .child({
+                                         let busy = self.resource_downloading.as_deref() == Some("ffmpeg")
+                                             || self.resource_downloading.as_deref() == Some("all_missing");
+                                         let idle = if tools_ok { "Reinstall FFmpeg" } else { "Download FFmpeg & ffprobe" };
+                                         Self::render_model_download_btn(
+                                             "st-dl-ffmpeg",
+                                             "ffmpeg",
+                                             busy,
+                                             idle,
+                                             "Downloading FFmpeg…",
+                                             cx.listener(move |this, _, _, cx| {
+                                                 this.start_resource_download("ffmpeg", tools_ok, cx);
+                                             }),
+                                         )
+                                     }),
+                             )
+                             .child(settings_tool_status_row(
+                                 "ExifTool",
+                                 &exiftool_sub,
+                                 if exiftool_ok { "Available" } else { "Optional · Not installed" },
+                                 exiftool_ok,
+                             ))
+                             .child(
+                                 div()
+                                     .flex()
+                                     .flex_wrap()
+                                     .gap(px(6.0))
+                                     .child({
+                                         let busy = self.resource_downloading.as_deref() == Some("exiftool")
+                                             || self.resource_downloading.as_deref() == Some("all_missing");
+                                         let idle = if exiftool_ok { "Reinstall ExifTool" } else { "Download ExifTool" };
+                                         Self::render_model_download_btn(
+                                             "st-dl-exiftool",
+                                             "exiftool",
+                                             busy,
+                                             idle,
+                                             "Downloading ExifTool…",
+                                             cx.listener(move |this, _, _, cx| {
+                                                 this.start_resource_download("exiftool", exiftool_ok, cx);
+                                             }),
+                                         )
+                                     }),
+                             )
+                             .child(settings_tool_status_row(
+                                 "PAR2",
+                                 &par2_sub,
+                                 if par2_ok { "Available" } else { "Optional · Not installed" },
+                                 par2_ok,
+                             ))
+                             .child(
+                                 div()
+                                     .flex()
+                                     .flex_wrap()
+                                     .gap(px(6.0))
+                                     .child({
+                                         let busy = self.resource_downloading.as_deref() == Some("par2")
+                                             || self.resource_downloading.as_deref() == Some("all_missing");
+                                         let idle = if par2_ok { "Reinstall PAR2" } else { "Download PAR2" };
+                                         Self::render_model_download_btn(
+                                             "st-dl-par2",
+                                             "par2",
+                                             busy,
+                                             idle,
+                                             "Downloading PAR2…",
+                                             cx.listener(move |this, _, _, cx| {
+                                                 this.start_resource_download("par2", par2_ok, cx);
+                                             }),
+                                         )
+                                     })
+                                     .when(!tools_ok || !exiftool_ok || !par2_ok, |row| {
+                                         let busy = self.resource_downloading.as_deref() == Some("all_missing");
+                                         row.child(Self::render_model_download_btn(
+                                             "st-dl-all-missing",
+                                             "all_missing",
+                                             busy,
+                                             "Download All Missing Resources",
+                                             "Downloading Missing Resources…",
+                                             cx.listener(|this, _, _, cx| {
+                                                 this.start_resource_download("all_missing", false, cx);
+                                             }),
+                                         ))
+                                     }),
+                             )
+                             .when_some(self.resource_download_error.clone(), |col, err| {
+                                 col.child(div().text_xs().text_color(Palette::danger()).child(err))
+                             })
                             .child({
                                 let ocr_eng = self.ocr_engine.clone();
                                 let ocr_mode = ocr_eng.as_ref().map(|e| e.mode.as_str()).unwrap_or("auto");
@@ -19818,6 +19895,68 @@ impl Render for MediaShackApp {
 }
 
 impl MediaShackApp {
+    pub(super) fn start_resource_download(
+        &mut self,
+        resource_id: &'static str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resource_downloading.is_some() {
+            return;
+        }
+        self.resource_downloading = Some(resource_id.to_string());
+        self.resource_download_error = None;
+        self.start_model_download_poll_timer(cx);
+        cx.notify();
+
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.download_resource(resource_id, force) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.resource_downloading = None;
+                match res {
+                    Ok(out) => {
+                        app.optional_tools = out.optional_tools;
+                        if !out.failed.is_empty() {
+                            let errs = out
+                                .failed
+                                .iter()
+                                .map(|f| format!("{}: {}", f.id, f.error))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            app.resource_download_error = Some(errs);
+                        } else if !out.downloaded.is_empty() {
+                            app.settings_banner = Some(format!(
+                                "Downloaded and verified: {}",
+                                out.downloaded.join(", ")
+                            ));
+                        } else {
+                            app.settings_banner = Some("Requested resources are already installed.".to_string());
+                        }
+                        if let Ok(st) = app.backend.get_ocr_engine_status() {
+                            app.ocr_engine = Some(st);
+                        }
+                        if let Ok(st) = app.backend.vision_get_engine_status() {
+                            app.vision_engine = Some(st);
+                        }
+                        if let Ok(st) = app.backend.faces_get_engine_status() {
+                            app.face_engine = Some(st);
+                        }
+                        app.reload_meta_only(cx);
+                    }
+                    Err(e) => {
+                        app.resource_download_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_tools_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tools = self.meta.as_ref().map(|s| s.tools.clone());
         let tools_ok = tools.as_ref().map(|t| t.discovered).unwrap_or(false);
@@ -20139,6 +20278,14 @@ impl MediaShackApp {
                                     }),
                             )
                         })
+                        .when_some(self.resource_download_error.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::danger())
+                                    .child(err),
+                            )
+                        })
                         .overflow_y_scrollbar(),
                 )
                 .child(
@@ -20146,11 +20293,31 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .justify_end()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .px(px(16.0))
                         .py(px(12.0))
                         .border_t_1()
                         .border_color(Palette::border())
+                        .child({
+                            let busy = self.resource_downloading.as_deref() == Some("ffmpeg")
+                                || self.resource_downloading.as_deref() == Some("all_missing");
+                            let idle = if tools_ok {
+                                "Reinstall FFmpeg"
+                            } else {
+                                "Download FFmpeg & ffprobe"
+                            };
+                            Self::render_model_download_btn(
+                                "btn-tools-download-ffmpeg",
+                                "ffmpeg",
+                                busy,
+                                idle,
+                                "Downloading FFmpeg…",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.start_resource_download("ffmpeg", tools_ok, cx);
+                                }),
+                            )
+                        })
                         .child(crate::ui::palette::modal_btn(
                             "btn-tools-select-dir",
                             "Select tools folder…",

@@ -49,10 +49,27 @@ pub struct MetadataSyncReport {
 }
 
 pub fn discover_exiftool(explicit_path: Option<&str>) -> Option<PathBuf> {
+    discover_exiftool_in(explicit_path, &[])
+}
+
+pub fn discover_exiftool_in(explicit_path: Option<&str>, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
     if let Some(p) = explicit_path {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
+        }
+    }
+    for dir in extra_dirs {
+        let names: &[&str] = if cfg!(target_os = "windows") {
+            &["ExifTool.exe", "exiftool.exe", "exiftool(-k).exe"]
+        } else {
+            &["exiftool"]
+        };
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
     #[cfg(target_os = "windows")]

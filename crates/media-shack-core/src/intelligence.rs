@@ -416,7 +416,7 @@ pub fn get_model_download_progress(kind: &str) -> Option<ModelDownloadProgress> 
     map.lock().ok()?.get(kind).cloned()
 }
 
-fn update_model_download_progress(
+pub(crate) fn update_model_download_progress(
     prog: ModelDownloadProgress,
     on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
 ) {
@@ -429,7 +429,7 @@ fn update_model_download_progress(
     }
 }
 
-fn clear_model_download_progress(
+pub(crate) fn clear_model_download_progress(
     kind: &str,
     on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
 ) {
@@ -447,7 +447,7 @@ fn clear_model_download_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn download_url_with_progress(
+pub(crate) fn download_url_with_progress(
     kind: &str,
     url: &str,
     dest: &Path,
@@ -458,6 +458,9 @@ fn download_url_with_progress(
     timeout_secs: u64,
     on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
 ) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     use std::io::{Read, Write};
     let part = dest.with_extension("part");
     let resp = ureq::get(url)

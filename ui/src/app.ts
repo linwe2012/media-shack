@@ -9885,15 +9885,65 @@ export function startApp() {
   function openToolsModal() {
     const ts = snapshot.tools;
     const caps = ts.capabilities;
+    const dlProg = settingsView.resourceDownloadProgress;
+    const isDownloadingFfmpeg = settingsView.resourceDownloadingId === "ffmpeg" || settingsView.resourceDownloadingId === "required";
     let html = caps
       ? `<p><strong>ffmpeg:</strong> <span class="mono">${escapeHtml(caps.ffmpeg_path)}</span><br><span class="muted">${escapeHtml(caps.ffmpeg_version)}</span></p>
          <p><strong>ffprobe:</strong> <span class="mono">${escapeHtml(caps.ffprobe_path)}</span><br><span class="muted">${escapeHtml(caps.ffprobe_version)}</span></p>
          <p><strong>Available encoders:</strong> ${caps.available_codecs.map((c) => c.toUpperCase()).join(", ") || "None (Remux only)"}</p>`
       : `<p><strong>Status:</strong> ${escapeHtml(ts.error || "Not found")}</p><p>${escapeHtml(ts.repair_hint || "")}</p>`;
+    if (isDownloadingFfmpeg) {
+      const pctText = dlProg?.percent != null ? `${dlProg.percent.toFixed(0)}%` : "…";
+      const fileText = dlProg?.file_label || "Preparing download…";
+      html += `<p id="tools-modal-dl-status" style="margin-top:8px;color:var(--accent-text);"><strong>Downloading:</strong> ${escapeHtml(fileText)} (${escapeHtml(pctText)})</p>`;
+    } else if (settingsView.resourceDownloadError) {
+      html += `<p style="margin-top:8px;color:var(--err);"><strong>Download error:</strong> ${escapeHtml(settingsView.resourceDownloadError)}</p>`;
+    }
+    const startFfmpegDownload = async (force: boolean) => {
+      if (settingsView.resourceDownloadingId !== null) return;
+      updateSettingsView({
+        resourceDownloadingId: "ffmpeg",
+        resourceDownloadError: null,
+        resourceDownloadMessage: null,
+        resourceDownloadProgress: null,
+      });
+      openToolsModal();
+      try {
+        const outcome = await invoke<{ catalog: import("./settings-view.svelte").ResourceCatalogStatus }>("download_resource", {
+          resourceId: "ffmpeg",
+          force,
+        });
+        updateSettingsView({
+          resourceCatalog: outcome.catalog,
+          resourceDownloadingId: null,
+          resourceDownloadProgress: null,
+          resourceDownloadError: null,
+          resourceDownloadMessage: "Downloaded and verified FFmpeg & ffprobe.",
+        });
+        await refreshSnapshot();
+        openToolsModal();
+      } catch (err) {
+        updateSettingsView({
+          resourceDownloadingId: null,
+          resourceDownloadProgress: null,
+          resourceDownloadError: String(err),
+        });
+        openToolsModal();
+      }
+    };
     openModal("FFmpeg & ffprobe Tools", html, [
+      {
+        label: isDownloadingFfmpeg
+          ? "Downloading…"
+          : caps
+            ? "Reinstall FFmpeg…"
+            : "Download FFmpeg & ffprobe",
+        cls: caps ? "btn" : "btn btn-primary",
+        onClick: () => { void startFfmpegDownload(Boolean(caps)); },
+      },
       { label: "Select tools folder…", cls: "btn", onClick: async () => { const dir = await dialog.open({ directory: true }); if (dir) { await invoke("locate_ffmpeg_tools", { toolsDir: dir }); openToolsModal(); } } },
-      { label: "Recheck", cls: "btn", onClick: async () => { await invoke("recheck_tools"); openToolsModal(); } },
-      { label: "Done", cls: "btn btn-primary", onClick: closeModal },
+      { label: "Recheck", cls: "btn", onClick: async () => { await invoke("recheck_tools"); await refreshSnapshot(); openToolsModal(); } },
+      { label: "Done", cls: caps ? "btn btn-primary" : "btn", onClick: closeModal },
     ]);
   }
 
@@ -11021,6 +11071,7 @@ export function startApp() {
     }
   });
   window.addEventListener("ms-open-tools-modal", openToolsModal);
+  window.addEventListener("ms-tools-refreshed", () => { void refreshSnapshot(); });
 
   $<HTMLButtonElement>("btn-toggle-inspector").onclick = () => {
     sidebarOpen = !sidebarOpen;
@@ -11576,6 +11627,20 @@ export function startApp() {
       updateSettingsView({ visionDownloadProgress: val });
     } else if (p.kind === "face") {
       updateSettingsView({ faceDownloadProgress: val });
+    }
+    if (
+      p.kind === "ffmpeg"
+      || p.kind === "exiftool"
+      || p.kind === "par2"
+      || p.kind === "required"
+      || p.kind === "all_missing"
+    ) {
+      updateSettingsView({ resourceDownloadProgress: val });
+      const dlEl = document.getElementById("tools-modal-dl-status");
+      if (dlEl && p.active) {
+        const pct = p.percent != null ? `${p.percent.toFixed(0)}%` : "…";
+        dlEl.textContent = `Downloading: ${p.file_label} (${pct})`;
+      }
     }
     patchSideModelDownloadProgressDom(p.kind, val);
     syncFooterTasks();

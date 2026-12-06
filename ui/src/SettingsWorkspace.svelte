@@ -393,10 +393,30 @@
 <div class="card-panel settings-card">
   <div class="settings-card-head">
     <div class="min-w-0">
-      <h2 class="settings-card-title">Media Tools &amp; Local Intelligence</h2>
-      <div class="muted settings-card-sub">Configure FFmpeg binaries, back up your SQLite catalog, and choose local AI or classical engines.</div>
+      <h2 class="settings-card-title">Resource Downloader &amp; Local Intelligence</h2>
+      <div class="muted settings-card-sub">Download required FFmpeg/ffprobe binaries, optional CLI helpers (ExifTool, PAR2), and local AI ONNX models.</div>
     </div>
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+      {#if settingsView.resourceCatalog}
+        {@const missingTotal = settingsView.resourceCatalog.missing_required_count + settingsView.resourceCatalog.missing_optional_count}
+        {#if missingTotal > 0}
+          {#if settingsView.resourceDownloadingId === 'all_missing'}
+            {@const dl = settingsView.resourceDownloadProgress}
+            <button class="btn btn-sm btn-dl-progress" type="button" disabled>
+              <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, dl?.percent ?? 12)).toFixed(1)}%;`}></span>
+              <span class="btn-dl-progress-label">Downloading Missing…</span>
+              <span class="btn-dl-progress-pct mono">{dl?.percent != null ? `${dl.percent.toFixed(0)}%` : '…'}</span>
+            </button>
+          {:else}
+            <button
+              class="btn btn-primary btn-sm"
+              type="button"
+              disabled={settingsView.resourceDownloadingId !== null}
+              onclick={() => emit('ms-settings-resource-download', { id: 'all_missing' })}
+            >Download Missing ({missingTotal})</button>
+          {/if}
+        {/if}
+      {/if}
       <button class="btn btn-secondary btn-sm" type="button" onclick={() => emit('ms-settings-open-tools')}>
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
@@ -416,35 +436,119 @@
 
   <div class="hairline-h settings-divider"></div>
 
-  <div class="settings-tools-grid">
-    <div class="settings-tool-tile">
-      <div class="min-w-0">
-        <div class="check-title">ExifTool</div>
-        <div class="check-sub">Extended EXIF &amp; container metadata</div>
-      </div>
-      <div class="settings-status-right">
-        {#if settingsView.tools.exiftool_path}
-          <span class="badge badge-ok" title={settingsView.tools.exiftool_path}>Available</span>
-        {:else}
-          <span class="badge">Optional</span>
-        {/if}
-      </div>
+  {#if settingsView.resourceDownloadProgress && (settingsView.resourceDownloadingId === 'all_missing' || settingsView.resourceDownloadingId === 'required')}
+    {@const dl = settingsView.resourceDownloadProgress}
+    <div class="btn-dl-progress-meta" style="margin-bottom:8px;">
+      {dl.file_label}{#if dl.file_count > 1} ({dl.file_index}/{dl.file_count}){/if} · {formatBytes(dl.downloaded_bytes)}{#if dl.total_bytes} / {formatBytes(dl.total_bytes)}{/if}
     </div>
+  {/if}
+  {#if settingsView.resourceDownloadMessage}
+    <div class="muted" style="font-size:12px;margin-bottom:8px;color:var(--ok);">{settingsView.resourceDownloadMessage}</div>
+  {/if}
+  {#if settingsView.resourceDownloadError}
+    <div style="color:var(--err);font-size:12px;margin-bottom:8px;">{settingsView.resourceDownloadError}</div>
+  {/if}
 
-    <div class="settings-tool-tile">
-      <div class="min-w-0">
-        <div class="check-title">PAR2</div>
-        <div class="check-sub">Archival parity recovery volumes</div>
+  {#if settingsView.resourceCatalog}
+    <div class="settings-section-kicker" style="margin-top:0;">
+      Managed Resources
+      <span class="muted mono" style="font-weight:400;margin-left:6px;">{settingsView.resourceCatalog.platform_label} → {settingsView.resourceCatalog.tools_bin_dir}</span>
+    </div>
+    <div class="settings-status-list" style="margin-bottom:14px;">
+      {#each settingsView.resourceCatalog.items as item (item.id)}
+        {@const itemBusy = settingsView.resourceDownloadingId === item.id || (settingsView.resourceDownloadingId === 'all_missing' && !item.installed)}
+        {@const itemProg = itemBusy && settingsView.resourceDownloadProgress?.kind === item.id ? settingsView.resourceDownloadProgress : (itemBusy && settingsView.resourceDownloadingId === 'all_missing' && settingsView.resourceDownloadProgress?.active ? settingsView.resourceDownloadProgress : null)}
+        <div class="settings-status-row" style="align-items:flex-start;">
+          <div class="min-w-0">
+            <div class="inline-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+              <span class="check-title">{item.name}</span>
+              {#if item.required}
+                <span class="badge" class:badge-ok={item.installed} style={!item.installed ? 'color:var(--err);border-color:var(--err);' : ''}>
+                  {item.installed ? 'Required · Ready' : 'Required · Missing'}
+                </span>
+              {:else}
+                <span class="badge" class:badge-ok={item.installed}>
+                  {item.installed ? 'Available' : 'Optional'}
+                </span>
+              {/if}
+              <span class="muted mono" style="font-size:11px;">{item.size_hint} · {item.source_label}</span>
+            </div>
+            <div class="check-sub">{item.description}</div>
+            {#if item.version_or_detail || item.install_path}
+              <div class="muted mono" style="font-size:11px;margin-top:3px;word-break:break-all;">
+                {#if item.version_or_detail}{item.version_or_detail}{/if}
+                {#if item.version_or_detail && item.install_path} · {/if}
+                {#if item.install_path}{item.install_path}{/if}
+              </div>
+            {/if}
+            {#if itemProg}
+              <div class="btn-dl-progress-meta" style="margin-top:4px;">
+                {itemProg.file_label}{#if itemProg.file_count > 1} ({itemProg.file_index}/{itemProg.file_count}){/if} · {formatBytes(itemProg.downloaded_bytes)}{#if itemProg.total_bytes} / {formatBytes(itemProg.total_bytes)}{/if}
+              </div>
+            {/if}
+          </div>
+          <div class="settings-status-right">
+            {#if !item.supported_on_platform}
+              <span class="badge">Manual</span>
+            {:else if itemBusy}
+              <button class="btn btn-sm btn-dl-progress" type="button" disabled>
+                <span class="btn-dl-progress-fill" style={`width:${Math.max(3, Math.min(100, itemProg?.percent ?? 12)).toFixed(1)}%;`}></span>
+                <span class="btn-dl-progress-label">Downloading…</span>
+                <span class="btn-dl-progress-pct mono">{itemProg?.percent != null ? `${itemProg.percent.toFixed(0)}%` : '…'}</span>
+              </button>
+            {:else if !item.installed}
+              <button
+                class="btn btn-sm"
+                class:btn-primary={item.required}
+                class:btn-secondary={!item.required}
+                type="button"
+                disabled={settingsView.resourceDownloadingId !== null}
+                onclick={() => emit('ms-settings-resource-download', { id: item.id, force: false })}
+              >Download</button>
+            {:else}
+              <button
+                class="btn btn-secondary btn-sm"
+                type="button"
+                disabled={settingsView.resourceDownloadingId !== null}
+                title="Re-download and verify latest version"
+                onclick={() => emit('ms-settings-resource-download', { id: item.id, force: true })}
+              >Reinstall</button>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <div class="settings-tools-grid">
+      <div class="settings-tool-tile">
+        <div class="min-w-0">
+          <div class="check-title">ExifTool</div>
+          <div class="check-sub">Extended EXIF &amp; container metadata</div>
+        </div>
+        <div class="settings-status-right">
+          {#if settingsView.tools.exiftool_path}
+            <span class="badge badge-ok" title={settingsView.tools.exiftool_path}>Available</span>
+          {:else}
+            <span class="badge">Optional</span>
+          {/if}
+        </div>
       </div>
-      <div class="settings-status-right">
-        {#if settingsView.tools.par2_path}
-          <span class="badge badge-ok" title={settingsView.tools.par2_path}>Available</span>
-        {:else}
-          <span class="badge">Optional</span>
-        {/if}
+
+      <div class="settings-tool-tile">
+        <div class="min-w-0">
+          <div class="check-title">PAR2</div>
+          <div class="check-sub">Archival parity recovery volumes</div>
+        </div>
+        <div class="settings-status-right">
+          {#if settingsView.tools.par2_path}
+            <span class="badge badge-ok" title={settingsView.tools.par2_path}>Available</span>
+          {:else}
+            <span class="badge">Optional</span>
+          {/if}
+        </div>
       </div>
     </div>
-  </div>
+  {/if}
 
   <div class="settings-section-kicker">Local Intelligence Engines</div>
 

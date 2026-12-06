@@ -131,6 +131,35 @@ export interface SettingsModelDownloadProgress {
   active: boolean;
 }
 
+export interface ResourceStatusItem {
+  id: string;
+  name: string;
+  description: string;
+  category: 'required' | 'optional' | 'ai_model' | string;
+  required: boolean;
+  installed: boolean;
+  version_or_detail: string | null;
+  install_path: string | null;
+  size_hint: string;
+  source_label: string;
+  supported_on_platform: boolean;
+}
+
+export interface ResourceCatalogStatus {
+  platform_label: string;
+  tools_bin_dir: string;
+  missing_required_count: number;
+  missing_optional_count: number;
+  items: ResourceStatusItem[];
+}
+
+export interface ResourceDownloadOutcome {
+  downloaded: string[];
+  skipped_already_installed: string[];
+  failed: Array<{ id: string; error: string }>;
+  catalog: ResourceCatalogStatus;
+}
+
 export interface SettingsViewState {
   theme: ThemeMode;
   accent: 'neutral' | 'amber' | 'sage' | 'custom';
@@ -161,6 +190,11 @@ export interface SettingsViewState {
   devSandboxEnabled: boolean;
   tableFontSize: number;
   tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
+  resourceCatalog: ResourceCatalogStatus | null;
+  resourceDownloadingId: string | null;
+  resourceDownloadError: string | null;
+  resourceDownloadMessage: string | null;
+  resourceDownloadProgress: SettingsModelDownloadProgress | null;
   ocrEngine: SettingsOcrEngineStatus | null;
   ocrDownloading: boolean;
   ocrDownloadError: string | null;
@@ -213,6 +247,11 @@ export const settingsView = $state<SettingsViewState>({
   devSandboxEnabled: false,
   tableFontSize: 11,
   tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
+  resourceCatalog: null,
+  resourceDownloadingId: null,
+  resourceDownloadError: null,
+  resourceDownloadMessage: null,
+  resourceDownloadProgress: null,
   ocrEngine: null,
   ocrDownloading: false,
   ocrDownloadError: null,
