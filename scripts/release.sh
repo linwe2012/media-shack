@@ -20,6 +20,7 @@ NEW_VERSION=""
 RELEASE_NOTES=""
 LOCAL_ONLY=false
 RELAUNCH=false
+INSTALL_DEV_APPS=true
 SCOPED_FILES=()
 
 while [[ $# -gt 0 ]]; do
@@ -34,6 +35,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --relaunch)
       RELAUNCH=true
+      shift
+      ;;
+    --skip-dev-apps)
+      INSTALL_DEV_APPS=false
       shift
       ;;
     --file)
@@ -57,6 +62,18 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Trim leading/trailing whitespace from release notes
+RELEASE_NOTES="$(printf '%s' "$RELEASE_NOTES" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+# Release notes are mandatory for every tagged release (used for commit message, annotated tag, and GitHub Release notes)
+if [[ "$LOCAL_ONLY" == false ]]; then
+  if [[ -z "$RELEASE_NOTES" || "$RELEASE_NOTES" =~ ^release[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "ERROR: Release notes are mandatory. Pass -m \"Summary of changes\" (or --notes \"...\")." >&2
+    echo "Example: ./scripts/release.sh -m \"Fix queue table sizing and unify status bar\"" >&2
+    exit 1
+  fi
+fi
 
 # Acquire an atomic lock so concurrent callers (direct or queued) serialize cleanly
 LOCK_WAIT=0
@@ -145,6 +162,16 @@ install_app_bundle() {
   elif pgrep -x "media-shack" >/dev/null 2>&1; then
     echo "Note: Media Shack is currently running — quit and reopen it to use the newly installed build."
   fi
+}
+
+install_dev_app_bundles() {
+  local build_dir="$1"
+  if [[ "$INSTALL_DEV_APPS" != true || "$(uname -s)" != "Darwin" ]]; then
+    return 0
+  fi
+  echo "Updating macOS Dev app bundles (~/Applications/Media Shack Dev.app & Media Shack GPUI Dev.app)..."
+  bash "$build_dir/scripts/dev-app.sh" --tauri --release --no-launch
+  bash "$build_dir/scripts/dev-app.sh" --gpui --release --build --no-launch
 }
 
 cancel_ci_runs_for_commit() {
@@ -328,6 +355,7 @@ if [[ "$LOCAL_ONLY" == true ]]; then
   npm run build
   cargo tauri build --bundles app
   install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"
+  install_dev_app_bundles "$ROOT_DIR"
   echo "Done! Installed v${CURRENT_VERSION} locally."
   exit 0
 fi
@@ -378,7 +406,7 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
 
   bump_version_files "$WT_DIR" "$NEW_VERSION"
 
-  COMMIT_MSG="${TAG}: ${RELEASE_NOTES:-release ${NEW_VERSION}}"
+  COMMIT_MSG="${TAG}: ${RELEASE_NOTES}"
   git -C "$WT_DIR" add -A
   if ! git -C "$WT_DIR" diff --cached --quiet; then
     git -C "$WT_DIR" commit --no-verify -m "$COMMIT_MSG" >/dev/null
@@ -386,11 +414,7 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
   NEW_COMMIT="$(git -C "$WT_DIR" rev-parse HEAD)"
   verify_commit_version "$WT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
 
-  if [[ -n "$RELEASE_NOTES" ]]; then
-    git -C "$WT_DIR" tag -af "$TAG" -m "$RELEASE_NOTES"
-  else
-    git -C "$WT_DIR" tag -f "$TAG"
-  fi
+  git -C "$WT_DIR" tag -af "$TAG" -m "$RELEASE_NOTES"
 
   git -C "$WT_DIR" push origin "${NEW_COMMIT}:refs/heads/main"
   git -C "$WT_DIR" push origin "$TAG"
@@ -427,6 +451,11 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
     exit 1
   fi
 
+  if ! install_dev_app_bundles "$WT_DIR"; then
+    cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+    exit 1
+  fi
+
   echo "Done! Released ${TAG} (scoped commit ${NEW_COMMIT:0:7})."
   exit 0
 fi
@@ -440,20 +469,12 @@ bump_version_files "$ROOT_DIR" "$NEW_VERSION"
 
 git add -A
 if ! git diff --cached --quiet; then
-  if [[ -n "$RELEASE_NOTES" ]]; then
-    git commit --no-verify -m "${TAG}: ${RELEASE_NOTES}"
-  else
-    git commit --no-verify -m "${TAG}: release ${NEW_VERSION}"
-  fi
+  git commit --no-verify -m "${TAG}: ${RELEASE_NOTES}"
 fi
 NEW_COMMIT="$(git rev-parse HEAD)"
 verify_commit_version "$ROOT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
 
-if [[ -n "$RELEASE_NOTES" ]]; then
-  git tag -af "$TAG" -m "$RELEASE_NOTES"
-else
-  git tag -f "$TAG"
-fi
+git tag -af "$TAG" -m "$RELEASE_NOTES"
 git push origin main
 git push origin "$TAG"
 
@@ -470,6 +491,11 @@ if ! (
 fi
 
 if ! install_app_bundle "$CARGO_TARGET_DIR/release/bundle/macos/$APP_NAME"; then
+  cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
+  exit 1
+fi
+
+if ! install_dev_app_bundles "$ROOT_DIR"; then
   cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
   exit 1
 fi
