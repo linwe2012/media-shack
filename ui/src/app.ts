@@ -13,7 +13,7 @@ import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, P
 import EncodeQueueRows from './EncodeQueueRows.svelte';
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
 import QueuePageRows from './QueuePageRows.svelte';
-import type { QueuePageRow, QueuePageViewState } from './queue-page-types';
+import type { QueuePageRow, QueuePageViewState, QueuePageVisibleCols } from './queue-page-types';
 
 export function startApp() {
   const { core, event, dialog, window: tauriWindow } = window.__TAURI__;
@@ -1101,11 +1101,34 @@ export function startApp() {
   let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null } | null = null;
   let queuePageRowsMountTarget: HTMLDivElement | null = null;
   let queuePageRowsQueueId: string | null = null;
+  let queuePageRowsColsSig: string | null = null;
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
+  let queueTableCols: QueuePageVisibleCols = (() => {
+    const defaults: QueuePageVisibleCols = { rank: true, recipe: true, source: true, compression: true, status: true };
+    try {
+      const raw = localStorage.getItem("ms_queue_table_cols");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return { ...defaults, ...parsed };
+      }
+    } catch {}
+    return defaults;
+  })();
+  function getVisibleQueueColKeys(): string[] {
+    const cols: string[] = ["chk"];
+    if (queueTableCols.rank) cols.push("rank");
+    cols.push("video");
+    if (queueTableCols.recipe) cols.push("recipe");
+    if (queueTableCols.source) cols.push("source");
+    if (queueTableCols.compression) cols.push("compression");
+    if (queueTableCols.status) cols.push("status");
+    cols.push("actions");
+    return cols;
+  }
 
   const ENCODE_COL_DEFAULTS = { chk: 36, rowNum: 42, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 216 };
-  const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 280, recipe: 195, source: 84, compression: 215, status: 120, actions: 248 };
+  const QUEUE_COL_DEFAULTS = { chk: 34, rank: 44, video: 240, recipe: 165, source: 68, compression: 195, status: 112, actions: 228 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -1127,7 +1150,7 @@ export function startApp() {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
   let encodeColWidths = loadColWidths("ms_encode_col_widths_v6", ENCODE_COL_DEFAULTS);
-  let queueColWidths = loadColWidths("ms_queue_col_widths_v5", QUEUE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v6", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -1145,6 +1168,7 @@ export function startApp() {
   }
 
   let qpPerfMenuOpen = false;
+  let qpColsMenuOpen = false;
   let qpMoreMenuOpen = false;
 
   function setActiveEncodeSubView(q: QueueTab | null, subView: "list" | "stats" | "queue") {
@@ -4229,7 +4253,7 @@ export function startApp() {
     }, 650);
   }
 
-  function initResizableTable(tbl, colKeys, widthsMap, defaultsMap, storageKey, onUpdate) {
+  function initResizableTable(tbl, colKeys, widthsMap, defaultsMap, storageKey, onUpdate, freeScroll = false) {
     if (!tbl) return;
     tbl.querySelectorAll(":scope > colgroup").forEach((existing) => existing.remove());
     const colgroup = document.createElement("colgroup");
@@ -4241,21 +4265,21 @@ export function startApp() {
     tbl.insertBefore(colgroup, tbl.firstChild);
 
     const MIN_COL_WIDTHS: Record<string, number> = {
-      chk: 36,
+      chk: 34,
       rowNum: 42,
       preview: 84,
-      rank: 54,
+      rank: 32,
       file: 160,
-      video: 160,
-      recipe: 130,
+      video: 140,
+      recipe: 110,
       codec: 88,
       res: 102,
       duration: 84,
       size: 90,
-      source: 84,
+      source: 56,
       bitrate: 96,
-      compression: 140,
-      status: 116,
+      compression: 130,
+      status: 96,
       actions: 124,
     };
 
@@ -4265,8 +4289,27 @@ export function startApp() {
       const raw: Record<string, number> = {};
       let totalRaw = 0;
       for (const k of colKeys) {
-        raw[k] = k === "chk" ? 36 : k === "rowNum" ? 42 : k === "preview" ? 84 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
+        raw[k] = k === "chk" ? (defaultsMap[k] || 36) : k === "rowNum" ? 42 : k === "preview" ? 84 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
         totalRaw += raw[k];
+      }
+      if (freeScroll) {
+        const expandKey = colKeys.includes("video") ? "video" : colKeys.includes("file") ? "file" : null;
+        if (avail > totalRaw && expandKey && lockedKey !== expandKey) {
+          tbl.style.width = "100%";
+          colKeys.forEach((k) => {
+            const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
+            if (!col) return;
+            const w = k === expandKey ? raw[k] + (avail - totalRaw) : raw[k];
+            col.style.width = `${w}px`;
+          });
+        } else {
+          tbl.style.width = `${totalRaw}px`;
+          colKeys.forEach((k) => {
+            const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
+            if (col) col.style.width = `${raw[k]}px`;
+          });
+        }
+        return;
       }
       if (avail <= 240) {
         tbl.style.width = `${totalRaw}px`;
@@ -4277,9 +4320,9 @@ export function startApp() {
         return;
       }
 
-      // Keep compact metadata columns at their full default widths so Codec, Resolution,
-      // Duration, Size, and Bitrate never truncate with ellipses; let File and Status flex.
-      const fixedKeys = new Set<string>(["chk", "rowNum", "preview", "codec", "res", "duration", "size", "bitrate", "actions"]);
+      // Keep compact metadata columns at their full default widths so #, Source, Codec,
+      // Resolution, Duration, Size, and Bitrate never bloat or truncate; let File/Video and Status flex.
+      const fixedKeys = new Set<string>(["chk", "rowNum", "rank", "preview", "codec", "res", "duration", "size", "source", "bitrate", "actions"]);
       if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
       let fixedSum = 0;
       for (const k of fixedKeys) {
@@ -4362,16 +4405,20 @@ export function startApp() {
     }
 
     applyFittedWidths();
+    const prevRo = (tbl as HTMLTableElement & { __msResizeObserver?: ResizeObserver }).__msResizeObserver;
+    if (prevRo) prevRo.disconnect();
     if (typeof ResizeObserver !== "undefined" && tbl.parentElement) {
       const ro = new ResizeObserver(() => {
         if (!tbl.isConnected) { ro.disconnect(); return; }
         if (!isColResizing) applyFittedWidths();
       });
       ro.observe(tbl.parentElement);
+      (tbl as HTMLTableElement & { __msResizeObserver?: ResizeObserver }).__msResizeObserver = ro;
     }
 
     const thead = tbl.tHead;
-    if (thead) {
+    if (thead && !thead.dataset.resizeHoverBound) {
+      thead.dataset.resizeHoverBound = "1";
       thead.addEventListener("mouseenter", () => { isTableHeaderInteracting = true; });
       thead.addEventListener("mouseleave", () => {
         if (!isColResizing) {
@@ -4382,32 +4429,34 @@ export function startApp() {
     }
 
     queryHtmlAll(tbl, ".col-resize-handle[data-resize-col]").forEach((handle) => {
-      handle.addEventListener("dblclick", (ev) => {
+      handle.ondblclick = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         const next = { ...defaultsMap };
+        Object.assign(widthsMap, next);
         onUpdate(next);
         saveColWidths(storageKey, next);
         applyFittedWidths();
-      });
+      };
 
-      handle.addEventListener("mousedown", (ev) => {
+      handle.onmousedown = (ev) => {
         if (ev.button !== 0) return;
         ev.preventDefault();
         ev.stopPropagation();
         const key = handle.getAttribute("data-resize-col");
         const col = queryHtml(colgroup, `col[data-col-key="${key}"]`);
         const th = handle.closest("th");
-        if (!col || !th) return;
+        if (!col || !th || !key) return;
         const startX = ev.clientX;
         const startWidth = th.getBoundingClientRect().width || Number(widthsMap[key] || defaultsMap[key] || 120);
+        const minColW = MIN_COL_WIDTHS[key] ?? 48;
         isColResizing = true;
         isTableHeaderInteracting = true;
         handle.classList.add("active");
         document.body.style.cursor = "col-resize";
 
-        const onMove = (mv) => {
-          const nextW = Math.max(56, Math.min(820, Math.round(startWidth + (mv.clientX - startX))));
+        const onMove = (mv: MouseEvent) => {
+          const nextW = Math.max(minColW, Math.min(820, Math.round(startWidth + (mv.clientX - startX))));
           widthsMap[key] = nextW;
           applyFittedWidths(key);
         };
@@ -4428,7 +4477,7 @@ export function startApp() {
         };
         window.addEventListener("mousemove", onMove);
         window.addEventListener("mouseup", onUp);
-      });
+      };
     });
   }
 
@@ -6664,6 +6713,18 @@ export function startApp() {
               <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "normal" ? "active" : ""}" data-qp-prio="normal" role="menuitemradio" aria-checked="${q.priority === "normal"}"><span>Normal CPU (Full Speed)</span><span class="qp-prio-chk">${q.priority === "normal" ? "✓" : ""}</span></button>
             </div>
           </div>
+          <div class="qp-row-menu-wrap">
+            <button type="button" id="qp-cols-btn" class="btn btn-sm btn-secondary ${qpColsMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpColsMenuOpen}" title="Configure visible queue table columns">Columns ▾</button>
+            <div id="qp-cols-menu" class="qp-row-menu ${qpColsMenuOpen ? "" : "hidden"}" role="menu">
+              <button type="button" class="qp-row-menu-item ${queueTableCols.rank ? "active" : ""}" data-qp-col="rank" role="menuitemcheckbox" aria-checked="${queueTableCols.rank}">${queueTableCols.rank ? "✓ " : "   "}Row #</button>
+              <button type="button" class="qp-row-menu-item ${queueTableCols.recipe ? "active" : ""}" data-qp-col="recipe" role="menuitemcheckbox" aria-checked="${queueTableCols.recipe}">${queueTableCols.recipe ? "✓ " : "   "}Target Recipe</button>
+              <button type="button" class="qp-row-menu-item ${queueTableCols.source ? "active" : ""}" data-qp-col="source" role="menuitemcheckbox" aria-checked="${queueTableCols.source}">${queueTableCols.source ? "✓ " : "   "}Source</button>
+              <button type="button" class="qp-row-menu-item ${queueTableCols.compression ? "active" : ""}" data-qp-col="compression" role="menuitemcheckbox" aria-checked="${queueTableCols.compression}">${queueTableCols.compression ? "✓ " : "   "}Compression &amp; Output</button>
+              <button type="button" class="qp-row-menu-item ${queueTableCols.status ? "active" : ""}" data-qp-col="status" role="menuitemcheckbox" aria-checked="${queueTableCols.status}">${queueTableCols.status ? "✓ " : "   "}Status</button>
+              <div class="enc-actions-menu-sep" role="separator"></div>
+              <button type="button" id="qp-reset-col-widths" class="qp-row-menu-item" role="menuitem">Reset Column Widths</button>
+            </div>
+          </div>
           ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
           ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Retry Failed (${retryableIds.length})</span></button>` : ""}
           <div class="qp-row-menu-wrap">
@@ -6759,54 +6820,77 @@ export function startApp() {
         renderTabQueueView(q, tabJobs);
       };
     });
+    const closeAllQpMenus = () => {
+      qpPerfMenuOpen = false;
+      qpColsMenuOpen = false;
+      qpMoreMenuOpen = false;
+      queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
+      queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
+      queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
+      queryHtml(el, "#qp-cols-menu")?.classList.add("hidden");
+      queryHtml(el, "#qp-cols-btn")?.classList.remove("active");
+      queryHtml(el, "#qp-cols-btn")?.setAttribute("aria-expanded", "false");
+      queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
+      queryHtml(el, "#qp-more-btn")?.classList.remove("active");
+      queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
+    };
     if (!el.dataset.qpMenuBound) {
       el.dataset.qpMenuBound = "1";
       document.addEventListener("click", (ev) => {
-        if (!qpPerfMenuOpen && !qpMoreMenuOpen) return;
+        if (!qpPerfMenuOpen && !qpColsMenuOpen && !qpMoreMenuOpen) return;
         const t = asElement(ev.target);
-        if (t?.closest("#qp-perf-btn, #qp-perf-menu, #qp-more-btn, #qp-more-menu")) return;
-        qpPerfMenuOpen = false;
-        qpMoreMenuOpen = false;
-        queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
-        queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
-        queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
-        queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
-        queryHtml(el, "#qp-more-btn")?.classList.remove("active");
-        queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
+        if (t?.closest("#qp-perf-btn, #qp-perf-menu, #qp-cols-btn, #qp-cols-menu, #qp-more-btn, #qp-more-menu")) return;
+        closeAllQpMenus();
       });
       document.addEventListener("keydown", (ev) => {
-        if (ev.key !== "Escape" || (!qpPerfMenuOpen && !qpMoreMenuOpen)) return;
-        qpPerfMenuOpen = false;
-        qpMoreMenuOpen = false;
-        queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
-        queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
-        queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
-        queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
-        queryHtml(el, "#qp-more-btn")?.classList.remove("active");
-        queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
+        if (ev.key !== "Escape" || (!qpPerfMenuOpen && !qpColsMenuOpen && !qpMoreMenuOpen)) return;
+        closeAllQpMenus();
       });
     }
     queryHtml(el, "#qp-perf-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      qpPerfMenuOpen = !qpPerfMenuOpen;
-      qpMoreMenuOpen = false;
+      const next = !qpPerfMenuOpen;
+      closeAllQpMenus();
+      qpPerfMenuOpen = next;
       queryHtml(el, "#qp-perf-menu")?.classList.toggle("hidden", !qpPerfMenuOpen);
       queryHtml(el, "#qp-perf-btn")?.classList.toggle("active", qpPerfMenuOpen);
       queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", String(qpPerfMenuOpen));
-      queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
-      queryHtml(el, "#qp-more-btn")?.classList.remove("active");
-      queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
+    });
+    queryHtml(el, "#qp-cols-btn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const next = !qpColsMenuOpen;
+      closeAllQpMenus();
+      qpColsMenuOpen = next;
+      queryHtml(el, "#qp-cols-menu")?.classList.toggle("hidden", !qpColsMenuOpen);
+      queryHtml(el, "#qp-cols-btn")?.classList.toggle("active", qpColsMenuOpen);
+      queryHtml(el, "#qp-cols-btn")?.setAttribute("aria-expanded", String(qpColsMenuOpen));
+    });
+    queryHtmlAll(el, "[data-qp-col]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const key = btn.getAttribute("data-qp-col") as keyof QueuePageVisibleCols | null;
+        if (!key) return;
+        queueTableCols = { ...queueTableCols, [key]: !queueTableCols[key] };
+        try { localStorage.setItem("ms_queue_table_cols", JSON.stringify(queueTableCols)); } catch {}
+        renderTabQueueView(q, tabJobs);
+      });
+    });
+    queryHtml(el, "#qp-reset-col-widths")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      queueColWidths = { ...QUEUE_COL_DEFAULTS };
+      saveColWidths("ms_queue_col_widths_v6", queueColWidths);
+      queuePageRowsColsSig = null;
+      closeAllQpMenus();
+      renderTabQueueView(q, tabJobs);
     });
     queryHtml(el, "#qp-more-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      qpMoreMenuOpen = !qpMoreMenuOpen;
-      qpPerfMenuOpen = false;
+      const next = !qpMoreMenuOpen;
+      closeAllQpMenus();
+      qpMoreMenuOpen = next;
       queryHtml(el, "#qp-more-menu")?.classList.toggle("hidden", !qpMoreMenuOpen);
       queryHtml(el, "#qp-more-btn")?.classList.toggle("active", qpMoreMenuOpen);
       queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", String(qpMoreMenuOpen));
-      queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
-      queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
-      queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
     });
     queryHtmlAll(el, "[data-qp-par]").forEach((btn) => {
       btn.addEventListener("click", async (ev) => {
@@ -6915,6 +6999,7 @@ export function startApp() {
       rows: buildQueuePageRows(q, allQueued, queuePageVisibleIds, activeProg),
       allChecked,
       someChecked,
+      visibleCols: { ...queueTableCols },
     };
     const props = {
       ...tableState,
@@ -7034,14 +7119,22 @@ export function startApp() {
       },
     };
 
+    const qpCols = getVisibleQueueColKeys();
+    const qpColsSig = qpCols.join(",");
     if (!queuePageRowsController) {
       queuePageRowsController = mount(QueuePageRows, { renderer: undefined, target: wrap, props });
       queuePageRowsMountTarget = wrap;
       queuePageRowsQueueId = q.id;
+      queuePageRowsColsSig = qpColsSig;
       const table = queuePageRowsController.getTable();
-      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v5", (next) => { queueColWidths = next; });
+      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v6", (next) => { queueColWidths = next; }, true);
     } else {
       queuePageRowsController.update(tableState);
+      if (queuePageRowsColsSig !== qpColsSig) {
+        queuePageRowsColsSig = qpColsSig;
+        const table = queuePageRowsController.getTable();
+        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v6", (next) => { queueColWidths = next; }, true);
+      }
     }
   }
 

@@ -18,9 +18,15 @@ pub(super) enum TelemetryChartMetric {
     Compare,
 }
 
+fn default_video_col_w() -> f32 {
+    220.0
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct QueuePageColWidths {
     pub rank: f32,
+    #[serde(default = "default_video_col_w")]
+    pub video: f32,
     pub recipe: f32,
     pub source: f32,
     pub compression: f32,
@@ -32,6 +38,7 @@ impl Default for QueuePageColWidths {
     fn default() -> Self {
         Self {
             rank: 34.0,
+            video: default_video_col_w(),
             recipe: 132.0,
             source: 68.0,
             compression: 148.0,
@@ -41,10 +48,46 @@ impl Default for QueuePageColWidths {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct QueuePageVisibleCols {
+    pub rank: bool,
+    pub recipe: bool,
+    pub source: bool,
+    pub compression: bool,
+    pub status: bool,
+}
+
+impl Default for QueuePageVisibleCols {
+    fn default() -> Self {
+        Self {
+            rank: true,
+            recipe: true,
+            source: true,
+            compression: true,
+            status: true,
+        }
+    }
+}
+
 impl QueuePageColWidths {
-    pub fn min_table_width(&self) -> f32 {
-        // checkbox (26) + rank + video min (120) + recipe + source + compression + status + actions + gaps/padding (68)
-        26.0 + self.rank + 120.0 + self.recipe + self.source + self.compression + self.status + self.actions + 68.0
+    pub fn min_table_width(&self, vis: QueuePageVisibleCols) -> f32 {
+        let mut w = 26.0 + self.video + self.actions + 40.0;
+        if vis.rank {
+            w += self.rank + 6.0;
+        }
+        if vis.recipe {
+            w += self.recipe + 6.0;
+        }
+        if vis.source {
+            w += self.source + 6.0;
+        }
+        if vis.compression {
+            w += self.compression + 6.0;
+        }
+        if vis.status {
+            w += self.status + 6.0;
+        }
+        w
     }
 }
 
@@ -60,8 +103,10 @@ pub(super) struct QueuePageState {
     pub preset_menu_job_id: Option<String>,
     pub open_log_job_ids: HashSet<String>,
     pub priority_menu_open: bool,
+    pub cols_menu_open: bool,
     pub more_menu_open: bool,
     pub col_widths: QueuePageColWidths,
+    pub visible_cols: QueuePageVisibleCols,
     pub resizing_col: Option<(&'static str, f32, f32)>,
     pub scroll_handle: ScrollHandle,
     pub h_scroll_handle: ScrollHandle,
@@ -81,8 +126,10 @@ impl Default for QueuePageState {
             preset_menu_job_id: None,
             open_log_job_ids: HashSet::new(),
             priority_menu_open: false,
+            cols_menu_open: false,
             more_menu_open: false,
             col_widths: QueuePageColWidths::default(),
+            visible_cols: QueuePageVisibleCols::default(),
             resizing_col: None,
             scroll_handle: ScrollHandle::new(),
             h_scroll_handle: ScrollHandle::new(),
@@ -379,6 +426,7 @@ impl MediaShackApp {
                     let is_legacy_v3 = val.get("gpui_queue_cols_v4").is_none();
                     self.queue_ui.col_widths = QueuePageColWidths {
                         rank: parsed.rank.clamp(28.0, 100.0),
+                        video: parsed.video.clamp(120.0, 700.0),
                         recipe: parsed.recipe.clamp(96.0, 420.0),
                         source: parsed.source.clamp(56.0, 180.0),
                         compression: parsed.compression.clamp(112.0, 380.0),
@@ -393,8 +441,13 @@ impl MediaShackApp {
                         } else {
                             parsed.actions
                         }
-                        .clamp(190.0, 440.0),
+                        .clamp(150.0, 440.0),
                     };
+                }
+            }
+            if let Some(vis_val) = val.get("gpui_queue_visible_cols_v1") {
+                if let Ok(parsed) = serde_json::from_value::<QueuePageVisibleCols>(vis_val.clone()) {
+                    self.queue_ui.visible_cols = parsed;
                 }
             }
         }
@@ -412,6 +465,11 @@ impl MediaShackApp {
             .save_ui_filters("gpui_queue_filters", serde_json::Value::Object(map));
         if let Ok(cols_json) = serde_json::to_value(self.queue_ui.col_widths) {
             let _ = self.backend.save_ui_filters("gpui_queue_cols_v4", cols_json);
+        }
+        if let Ok(vis_json) = serde_json::to_value(self.queue_ui.visible_cols) {
+            let _ = self
+                .backend
+                .save_ui_filters("gpui_queue_visible_cols_v1", vis_json);
         }
     }
 
@@ -739,6 +797,7 @@ impl MediaShackApp {
             checked_removable.iter().map(|j| j.id.clone()).collect();
 
         let cols = self.queue_ui.col_widths;
+        let vis = self.queue_ui.visible_cols;
         let is_resizing = self.queue_ui.resizing_col.is_some();
 
         div()
@@ -755,6 +814,7 @@ impl MediaShackApp {
                         let next = (start_w + dx).round();
                         match col_key {
                             "rank" => this.queue_ui.col_widths.rank = next.clamp(28.0, 100.0),
+                            "video" => this.queue_ui.col_widths.video = next.clamp(120.0, 700.0),
                             "recipe" => this.queue_ui.col_widths.recipe = next.clamp(96.0, 420.0),
                             "source" => this.queue_ui.col_widths.source = next.clamp(56.0, 180.0),
                             "compression" => {
@@ -762,7 +822,7 @@ impl MediaShackApp {
                             }
                             "status" => this.queue_ui.col_widths.status = next.clamp(96.0, 280.0),
                             "actions" => {
-                                this.queue_ui.col_widths.actions = next.clamp(190.0, 440.0)
+                                this.queue_ui.col_widths.actions = next.clamp(150.0, 440.0)
                             }
                             _ => {}
                         }
@@ -844,6 +904,7 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(self.render_queue_columns_picker(cx))
                             .child(self.render_queue_perf_dropdown(cur_parallel, tab_priority, cx))
                             .when(
                                 checked_recoverable_ids.is_empty() && all_recoverable_ids.len() > 1,
@@ -1197,7 +1258,7 @@ impl MediaShackApp {
                 let sel_vis_arc = Arc::new(selectable_visible_ids.clone());
                 let all_queued_arc = Arc::new(all_queued.clone());
                 let waiting_ids_arc = Arc::new(waiting_ids);
-                let table_min_w = cols.min_table_width();
+                let table_min_w = cols.min_table_width(vis);
                 div()
                     .relative()
                     .flex()
@@ -1230,6 +1291,7 @@ impl MediaShackApp {
                                     // Resizable Table Header
                                     .child(self.render_queue_table_header(
                                         cols,
+                                        vis,
                                         selectable_visible_ids,
                                         all_vis_checked,
                                         some_vis_checked,
@@ -1248,6 +1310,7 @@ impl MediaShackApp {
                                                     job,
                                                     tab_is_paused,
                                                     cols,
+                                                    vis,
                                                     &sel_vis_arc,
                                                     &all_queued_arc,
                                                     &waiting_ids_arc,
@@ -1271,6 +1334,199 @@ impl MediaShackApp {
                             .axis(ScrollbarAxis::Vertical),
                     ),
             )
+    }
+
+    fn render_queue_columns_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.queue_ui.cols_menu_open;
+        let vis = self.queue_ui.visible_cols;
+        let col_items: [(&'static str, &'static str, bool); 5] = [
+            ("rank", "Row #", vis.rank),
+            ("recipe", "Target Recipe", vis.recipe),
+            ("source", "Source", vis.source),
+            ("compression", "Compression & Output", vis.compression),
+            ("status", "Status", vis.status),
+        ];
+        div()
+            .relative()
+            .child(
+                div()
+                    .id("qp-cols-btn")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .bg(if open {
+                        Palette::accent_soft()
+                    } else {
+                        Palette::surface_elevated()
+                    })
+                    .border_1()
+                    .border_color(if open {
+                        Palette::accent_border()
+                    } else {
+                        Palette::border()
+                    })
+                    .hover(|s| s.bg(Palette::hover_bg()))
+                    .text_xs()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_ui.cols_menu_open = !this.queue_ui.cols_menu_open;
+                        this.queue_ui.priority_menu_open = false;
+                        this.queue_ui.more_menu_open = false;
+                        this.queue_ui.open_menu_job_id = None;
+                        this.queue_ui.preset_menu_job_id = None;
+                        cx.notify();
+                    }))
+                    .child(lucide_icon(
+                        IconName::Columns2,
+                        12.5,
+                        if open {
+                            Palette::accent_text()
+                        } else {
+                            Palette::muted()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if open {
+                                Palette::accent_text()
+                            } else {
+                                Palette::text()
+                            })
+                            .child("Columns"),
+                    )
+                    .child(lucide_icon(
+                        if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        },
+                        11.0,
+                        Palette::muted(),
+                    )),
+            )
+            .when(open, |el| {
+                el.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top(px(34.0))
+                            .right_0()
+                            .w(px(210.0))
+                            .p(px(6.0))
+                            .rounded(px(9.0))
+                            .bg(Palette::surface())
+                            .border_1()
+                            .border_color(Palette::border_strong())
+                            .shadow_md()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .pt(px(2.0))
+                                    .pb(px(3.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::muted())
+                                    .child("QUEUE COLUMNS"),
+                            )
+                            .children(col_items.into_iter().map(|(key, lbl, checked)| {
+                                div()
+                                    .id(SharedString::from(format!("qp-col-vis-{key}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Palette::text())
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match key {
+                                            "rank" => {
+                                                this.queue_ui.visible_cols.rank =
+                                                    !this.queue_ui.visible_cols.rank
+                                            }
+                                            "recipe" => {
+                                                this.queue_ui.visible_cols.recipe =
+                                                    !this.queue_ui.visible_cols.recipe
+                                            }
+                                            "source" => {
+                                                this.queue_ui.visible_cols.source =
+                                                    !this.queue_ui.visible_cols.source
+                                            }
+                                            "compression" => {
+                                                this.queue_ui.visible_cols.compression =
+                                                    !this.queue_ui.visible_cols.compression
+                                            }
+                                            "status" => {
+                                                this.queue_ui.visible_cols.status =
+                                                    !this.queue_ui.visible_cols.status
+                                            }
+                                            _ => {}
+                                        }
+                                        this.persist_queue_page_prefs();
+                                        cx.notify();
+                                    }))
+                                    .child(lbl)
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(if checked {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::border_strong()
+                                            })
+                                            .bg(if checked {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::surface()
+                                            })
+                                            .when(checked, |d| {
+                                                d.child(lucide_icon(
+                                                    IconName::Check,
+                                                    10.0,
+                                                    Palette::accent_fg(),
+                                                ))
+                                            }),
+                                    )
+                            }))
+                            .child(div().my(px(3.0)).h(px(1.0)).w_full().bg(Palette::border()))
+                            .child(
+                                div()
+                                    .id("qp-reset-col-widths-btn")
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.queue_ui.col_widths = QueuePageColWidths::default();
+                                        this.queue_ui.cols_menu_open = false;
+                                        this.persist_queue_page_prefs();
+                                        cx.notify();
+                                    }))
+                                    .child("Reset Column Widths"),
+                            ),
+                    )
+                    .with_priority(2),
+                )
+            })
     }
 
     fn render_queue_perf_dropdown(
@@ -1318,6 +1574,7 @@ impl MediaShackApp {
                     .text_xs()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.queue_ui.priority_menu_open = !this.queue_ui.priority_menu_open;
+                        this.queue_ui.cols_menu_open = false;
                         this.queue_ui.more_menu_open = false;
                         this.queue_ui.open_menu_job_id = None;
                         cx.notify();
@@ -1552,6 +1809,7 @@ impl MediaShackApp {
                     .hover(|s| s.bg(Palette::hover_bg()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.queue_ui.more_menu_open = !this.queue_ui.more_menu_open;
+                        this.queue_ui.cols_menu_open = false;
                         this.queue_ui.priority_menu_open = false;
                         this.queue_ui.open_menu_job_id = None;
                         cx.notify();
@@ -2877,6 +3135,7 @@ impl MediaShackApp {
     fn render_queue_table_header(
         &self,
         cols: QueuePageColWidths,
+        vis: QueuePageVisibleCols,
         selectable_visible_ids: Vec<String>,
         all_vis_checked: bool,
         some_vis_checked: bool,
@@ -2949,58 +3208,81 @@ impl MediaShackApp {
                             }),
                     ),
             )
+            .when(vis.rank, |el| {
+                el.child(
+                    div()
+                        .w(px(cols.rank))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("#")
+                        .child(self.render_col_resize_handle("rank", cols.rank, cx)),
+                )
+            })
             .child(
                 div()
-                    .w(px(cols.rank))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w(px(cols.video))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("#")
-                    .child(self.render_col_resize_handle("rank", cols.rank, cx)),
+                    .child("Video")
+                    .child(self.render_col_resize_handle("video", cols.video, cx)),
             )
-            .child(div().flex_1().min_w(px(120.0)).child("Video"))
-            .child(
-                div()
-                    .w(px(cols.recipe))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Target Recipe")
-                    .child(self.render_col_resize_handle("recipe", cols.recipe, cx)),
-            )
-            .child(
-                div()
-                    .w(px(cols.source))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(4.0))
-                    .child("Source")
-                    .child(self.render_col_resize_handle("source", cols.source, cx)),
-            )
-            .child(
-                div()
-                    .w(px(cols.compression))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Compression & Output")
-                    .child(self.render_col_resize_handle("compression", cols.compression, cx)),
-            )
-            .child(
-                div()
-                    .w(px(cols.status))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Status")
-                    .child(self.render_col_resize_handle("status", cols.status, cx)),
-            )
+            .when(vis.recipe, |el| {
+                el.child(
+                    div()
+                        .w(px(cols.recipe))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("Target Recipe")
+                        .child(self.render_col_resize_handle("recipe", cols.recipe, cx)),
+                )
+            })
+            .when(vis.source, |el| {
+                el.child(
+                    div()
+                        .w(px(cols.source))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(4.0))
+                        .child("Source")
+                        .child(self.render_col_resize_handle("source", cols.source, cx)),
+                )
+            })
+            .when(vis.compression, |el| {
+                el.child(
+                    div()
+                        .w(px(cols.compression))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("Compression & Output")
+                        .child(self.render_col_resize_handle(
+                            "compression",
+                            cols.compression,
+                            cx,
+                        )),
+                )
+            })
+            .when(vis.status, |el| {
+                el.child(
+                    div()
+                        .w(px(cols.status))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("Status")
+                        .child(self.render_col_resize_handle("status", cols.status, cx)),
+                )
+            })
             .child(
                 div()
                     .w(px(cols.actions))
@@ -3008,7 +3290,9 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .child("Actions"),
+                    .gap(px(4.0))
+                    .child("Actions")
+                    .child(self.render_col_resize_handle("actions", cols.actions, cx)),
             )
     }
 
@@ -3019,6 +3303,7 @@ impl MediaShackApp {
         job: JobRecord,
         tab_is_paused: bool,
         cols: QueuePageColWidths,
+        vis: QueuePageVisibleCols,
         sel_vis_arc: &Arc<Vec<String>>,
         all_queued_arc: &Arc<Vec<JobRecord>>,
         waiting_ids_arc: &Arc<Vec<String>>,
@@ -3366,6 +3651,7 @@ impl MediaShackApp {
                         this.queue_ui.open_menu_job_id = None;
                         this.queue_ui.preset_menu_job_id = None;
                         this.queue_ui.priority_menu_open = false;
+                        this.queue_ui.cols_menu_open = false;
                         this.queue_ui.more_menu_open = false;
                         if !is_busy && ev.modifiers().shift {
                             this.toggle_queue_selection_with_shift(
@@ -3439,69 +3725,71 @@ impl MediaShackApp {
                             ),
                     )
                     // # Rank + Move Up/Down arrows
-                    .child(
-                        div()
-                            .w(px(cols.rank))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .w(px(22.0))
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child(format!("{}", row_i + 1)),
-                            )
-                            .when(can_move_up, |d| {
-                                d.child(
+                    .when(vis.rank, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.rank))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("qp-up-{row_i}")))
-                                        .p(px(2.5))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.reorder_waiting_queue_job(
-                                                &jid_up,
-                                                &wait_ids_up,
-                                                true,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(lucide_icon(
-                                            IconName::ArrowUp,
-                                            11.0,
-                                            Palette::muted(),
-                                        )),
+                                        .w(px(22.0))
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child(format!("{}", row_i + 1)),
                                 )
-                            })
-                            .when(can_move_down, |d| {
-                                d.child(
-                                    div()
-                                        .id(SharedString::from(format!("qp-dn-{row_i}")))
-                                        .p(px(2.5))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.reorder_waiting_queue_job(
-                                                &jid_dn,
-                                                &wait_ids_dn,
-                                                false,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(lucide_icon(
-                                            IconName::ArrowDown,
-                                            11.0,
-                                            Palette::muted(),
-                                        )),
-                                )
-                            }),
-                    )
+                                .when(can_move_up, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("qp-up-{row_i}")))
+                                            .p(px(2.5))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.reorder_waiting_queue_job(
+                                                    &jid_up,
+                                                    &wait_ids_up,
+                                                    true,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::ArrowUp,
+                                                11.0,
+                                                Palette::muted(),
+                                            )),
+                                    )
+                                })
+                                .when(can_move_down, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("qp-dn-{row_i}")))
+                                            .p(px(2.5))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.reorder_waiting_queue_job(
+                                                    &jid_dn,
+                                                    &wait_ids_dn,
+                                                    false,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::ArrowDown,
+                                                11.0,
+                                                Palette::muted(),
+                                            )),
+                                    )
+                                }),
+                        )
+                    })
                     // Video (status icon + filename + media summary)
                     .child(
                         div()
@@ -3509,7 +3797,7 @@ impl MediaShackApp {
                             .items_center()
                             .gap(px(7.0))
                             .flex_1()
-                            .min_w(px(120.0))
+                            .min_w(px(cols.video))
                             .child(lucide_icon(st_icon, 13.0, st_icon_col))
                             .child(
                                 div()
@@ -3535,120 +3823,128 @@ impl MediaShackApp {
                             ),
                     )
                     // Target Recipe + Destination
-                    .child(
-                        div()
-                            .w(px(cols.recipe))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::text())
-                                    .truncate()
-                                    .child(recipe_summary(&job)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(Palette::muted())
-                                    .truncate()
-                                    .child(format!("→ {}", dest_file_name(&job))),
-                            ),
-                    )
-                    // Source size
-                    .child(
-                        div()
-                            .w(px(cols.source))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .flex()
-                            .justify_end()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Palette::text())
-                            .child(format_bytes_pub(job.input_bytes)),
-                    )
-                    // Compression & Output
-                    .child(
-                        div()
-                            .w(px(cols.compression))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(comp_col)
-                                    .truncate()
-                                    .child(comp_main),
-                            )
-                            .when(!comp_sub.is_empty(), |d| {
-                                d.child(
+                    .when(vis.recipe, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.recipe))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(Palette::text())
+                                        .truncate()
+                                        .child(recipe_summary(&job)),
+                                )
+                                .child(
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(Palette::muted())
                                         .truncate()
-                                        .child(comp_sub),
+                                        .child(format!("→ {}", dest_file_name(&job))),
+                                ),
+                        )
+                    })
+                    // Source size
+                    .when(vis.source, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.source))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .justify_end()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(format_bytes_pub(job.input_bytes)),
+                        )
+                    })
+                    // Compression & Output
+                    .when(vis.compression, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.compression))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(comp_col)
+                                        .truncate()
+                                        .child(comp_main),
                                 )
-                            }),
-                    )
-                    // Status (inline progress bar while encoding, or badge)
-                    .child(
-                        div()
-                            .w(px(cols.status))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .child(if let Some((frac, summary)) = live_bar {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .w_full()
-                                    .min_w_0()
-                                    .child(
+                                .when(!comp_sub.is_empty(), |d| {
+                                    d.child(
                                         div()
                                             .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::accent_text())
+                                            .text_color(Palette::muted())
                                             .truncate()
-                                            .child(summary),
+                                            .child(comp_sub),
                                     )
-                                    .child(
-                                        div()
-                                            .h(px(5.0))
-                                            .w_full()
-                                            .rounded_full()
-                                            .bg(Palette::canvas())
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(frac))
-                                                    .rounded_full()
-                                                    .bg(Palette::accent()),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(st_bg)
-                                    .text_xs()
-                                    .text_color(st_fg)
-                                    .child(st_lbl)
-                                    .into_any_element()
-                            }),
-                    )
+                                }),
+                        )
+                    })
+                    // Status (inline progress bar while encoding, or badge)
+                    .when(vis.status, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.status))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .child(if let Some((frac, summary)) = live_bar {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::accent_text())
+                                                .truncate()
+                                                .child(summary),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(5.0))
+                                                .w_full()
+                                                .rounded_full()
+                                                .bg(Palette::canvas())
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(frac))
+                                                        .rounded_full()
+                                                        .bg(Palette::accent()),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(st_bg)
+                                        .text_xs()
+                                        .text_color(st_fg)
+                                        .child(st_lbl)
+                                        .into_any_element()
+                                }),
+                        )
+                    })
                     // Actions + Overflow menu
                     .child(
                         div()
@@ -3951,6 +4247,7 @@ impl MediaShackApp {
                                                     cx.stop_propagation();
                                                     this.queue_ui.open_menu_job_id = None;
                                                     this.queue_ui.priority_menu_open = false;
+                                                    this.queue_ui.cols_menu_open = false;
                                                     this.queue_ui.more_menu_open = false;
                                                     if this.queue_ui.preset_menu_job_id.as_deref()
                                                         == Some(jid_preset_btn.as_str())
@@ -4079,6 +4376,7 @@ impl MediaShackApp {
                                                     cx.stop_propagation();
                                                     this.queue_ui.preset_menu_job_id = None;
                                                     this.queue_ui.priority_menu_open = false;
+                                                    this.queue_ui.cols_menu_open = false;
                                                     this.queue_ui.more_menu_open = false;
                                                     if this.queue_ui.open_menu_job_id.as_deref()
                                                         == Some(jid_menu_toggle.as_str())
@@ -4543,7 +4841,10 @@ impl MediaShackApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_ratio, is_noticeably_larger_job, parse_filter_key, QueuePageColWidths};
+    use super::{
+        fmt_ratio, is_noticeably_larger_job, parse_filter_key, QueuePageColWidths,
+        QueuePageVisibleCols,
+    };
     use crate::models::{JobProgressEvent, JobRecord, JobStatus};
 
     #[test]
@@ -4558,6 +4859,13 @@ mod tests {
         let defs = QueuePageColWidths::default();
         assert!(defs.actions >= 220.0);
         assert!(defs.status >= 110.0);
+        let full_w = defs.min_table_width(QueuePageVisibleCols::default());
+        let compact_w = defs.min_table_width(QueuePageVisibleCols {
+            rank: false,
+            source: false,
+            ..QueuePageVisibleCols::default()
+        });
+        assert!(compact_w < full_w);
     }
 
     #[test]

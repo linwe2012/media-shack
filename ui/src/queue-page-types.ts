@@ -34,8 +34,17 @@ export type QueuePageRow = {
   } | null;
 };
 
+export type QueuePageVisibleCols = {
+  rank: boolean;
+  recipe: boolean;
+  source: boolean;
+  compression: boolean;
+  status: boolean;
+};
+
 export type QueuePageViewState = {
   rows: QueuePageRow[];
   allChecked: boolean;
   someChecked: boolean;
+  visibleCols: QueuePageVisibleCols;
 };

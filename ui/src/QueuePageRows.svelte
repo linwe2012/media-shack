@@ -15,6 +15,8 @@
   let rows: QueuePageRow[] = $state.raw(untrack(() => props.rows));
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
+  let visibleCols = $state(untrack(() => props.visibleCols));
+  let visibleColCount = $derived(3 + (visibleCols.rank ? 1 : 0) + (visibleCols.recipe ? 1 : 0) + (visibleCols.source ? 1 : 0) + (visibleCols.compression ? 1 : 0) + (visibleCols.status ? 1 : 0));
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
   const openLogRowIds = new SvelteSet<string>();
@@ -42,7 +44,7 @@
 
   export function update(next: QueuePageViewState): void {
     flushSync(() => {
-      rows = next.rows; allChecked = next.allChecked; someChecked = next.someChecked;
+      rows = next.rows; allChecked = next.allChecked; someChecked = next.someChecked; visibleCols = next.visibleCols;
       const ids = new Set<string>();
       for (const row of next.rows) {
         ids.add(row.id);
@@ -124,18 +126,18 @@
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
-<table bind:this={table} class="transcode-table tc-fixed">
+<table bind:this={table} class="transcode-table tc-fixed qp-table">
   <thead><tr>
     <th class="col-chk" onclick={(event) => {
       if (event.target instanceof Element && event.target.closest('input')) return;
       if (master && !master.disabled) props.onToggleAll(!master.checked);
     }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
-    <th class="col-th">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>
+    {#if visibleCols.rank}<th class="col-th col-rank">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>{/if}
     <th class="col-th">Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
-    <th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>
-    <th class="col-th" style="text-align:right;">Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>
-    <th class="col-th">Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>
-    <th class="col-th">Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>
+    {#if visibleCols.recipe}<th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.source}<th class="col-th" style="text-align:right;">Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.compression}<th class="col-th">Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.status}<th class="col-th">Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
     <th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
   </tr></thead>
   {#each rows as row (row.id)}
@@ -150,10 +152,10 @@
           if (event.target instanceof Element && event.target.closest('input')) return;
           if (!row.busy) props.onToggle(row.id, !row.checked);
         }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
-        <td class="tabular-nums"><div class="inline-row" style="gap:3px;"><span class="muted" style="min-width:18px;">{row.rank}</span>
-          {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 4px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
-          {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 4px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
-        </div></td>
+        {#if visibleCols.rank}<td class="tabular-nums col-rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
+          {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
+          {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
+        </div></td>{/if}
         <td class="min-w-0"><div class="inline-row" style="gap:6px;">
           <span class="job-status-icon" class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)} class:done={row.jobStatus === 'completed'} class:failed={['failed','needs_attention'].includes(row.jobStatus)} class:paused={['interrupted','canceled'].includes(row.jobStatus)} aria-hidden="true">
             {#if row.jobStatus === 'completed'}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
@@ -166,16 +168,16 @@
             <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
           </div>
         </div></td>
-        <td class="min-w-0"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>
-        <td class="tabular-nums" style="text-align:right;font-weight:600;">{row.sourceSize}</td>
-        <td data-q-ratio-cell><div class="tabular-nums">
+        {#if visibleCols.recipe}<td class="min-w-0"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>{/if}
+        {#if visibleCols.source}<td class="tabular-nums" style="text-align:right;font-weight:600;">{row.sourceSize}</td>{/if}
+        {#if visibleCols.compression}<td data-q-ratio-cell><div class="tabular-nums">
           <div class="truncate" style:font-weight="600" style:color={compression.warn ? 'var(--warn, #f59e0b)' : compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={compression.label}>{compression.label}</div>
           {#if compression.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={compression.detail}>{compression.detail}</div>{/if}
-        </div></td>
-        <td data-q-status-cell>
+        </div></td>{/if}
+        {#if visibleCols.status}<td data-q-status-cell>
           {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
           {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
-        </td>
+        </td>{/if}
         <td class="col-actions" style="text-align:right;"><div class="inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;min-width:0;">
           <div class="inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;flex:1;min-width:0;overflow:hidden;">
           {#each row.actions as action (action.id)}<button type="button" class={action.className} style="flex-shrink:0;" title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={(event) => { event.stopPropagation(); if (!action.disabled) props.onAction(row.id, action.id); }}>
@@ -198,7 +200,7 @@
           {/if}
         </div></td>
       </tr>
-      {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan="8"><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
+      {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
         {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
         {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" onclick={() => props.onAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
       </div></div>

@@ -4180,6 +4180,18 @@ input[type="radio"] {
   overflow: visible;
 }
 
+.transcode-table.tc-fixed thead th.col-rank,
+.transcode-table.tc-fixed tbody tr.tc-row > td.col-rank {
+  padding-inline: 6px;
+}
+
+#qp-table-wrap.transcode-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: visible;
+}
+
 .transcode-table.tc-fixed tbody tr.tc-row > td.col-actions {
   overflow: visible;
 }
