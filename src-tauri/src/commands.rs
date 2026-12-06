@@ -1807,6 +1807,21 @@ pub fn retry_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<us
 }
 
 #[tauri::command]
+pub fn retry_job_with_preset(
+    state: State<'_, AppState>,
+    job_id: String,
+    preset_id: String,
+    preset_kind: Option<String>,
+) -> Result<JobRecord, String> {
+    crate::queue_ops::retry_job_with_preset_in_scheduler(
+        &state.scheduler,
+        &job_id,
+        &preset_id,
+        preset_kind.as_deref(),
+    )
+}
+
+#[tauri::command]
 pub fn reveal_output(path: String) -> Result<(), String> {
     reveal_in_file_manager(Path::new(&path))
 }

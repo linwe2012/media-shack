@@ -57,8 +57,8 @@ use media_shack_core::preview::compute_frame_delta_jpeg;
 use media_shack_core::queue_ops::{
     batch_resolve_staged_publish_in_scheduler, build_staged_output_info, check_queue_preflight_in_db,
     dequeue_jobs_in_db, enqueue_jobs_in_db, execute_single_job_resolution,
-    replace_original_with_completed_output_in_db, retry_jobs_in_scheduler,
-    revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
+    replace_original_with_completed_output_in_db, retry_job_with_preset_in_scheduler,
+    retry_jobs_in_scheduler, revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
     trash_selected_originals_in_scheduler, update_pending_job_in_scheduler, BatchResolveResult,
     PendingJobPatch, StartQueueResponse,
 };
@@ -353,6 +353,15 @@ impl Backend {
 
     pub fn retry_jobs(&self, job_ids: &[String]) -> Result<usize, String> {
         retry_jobs_in_scheduler(&self.scheduler, job_ids)
+    }
+
+    pub fn retry_job_with_preset(
+        &self,
+        job_id: &str,
+        preset_id: &str,
+        preset_kind: Option<&str>,
+    ) -> Result<JobRecord, String> {
+        retry_job_with_preset_in_scheduler(&self.scheduler, job_id, preset_id, preset_kind)
     }
 
     pub fn update_pending_job(

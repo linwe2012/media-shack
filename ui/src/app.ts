@@ -1105,7 +1105,7 @@ export function startApp() {
   let queuePageAllJobs: JobRecord[] = [];
 
   const ENCODE_COL_DEFAULTS = { chk: 36, rowNum: 42, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 216 };
-  const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 295, recipe: 205, source: 88, compression: 215, status: 112, actions: 224 };
+  const QUEUE_COL_DEFAULTS = { chk: 38, rank: 68, video: 280, recipe: 195, source: 84, compression: 215, status: 120, actions: 248 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -1127,7 +1127,7 @@ export function startApp() {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
   let encodeColWidths = loadColWidths("ms_encode_col_widths_v6", ENCODE_COL_DEFAULTS);
-  let queueColWidths = loadColWidths("ms_queue_col_widths_v4", QUEUE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v5", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -6451,6 +6451,25 @@ export function startApp() {
         (job.status === "completed" && job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path) ||
         Boolean(job.staged_path)
       );
+      const knownOutBytes = Number(job.output_bytes ?? job.staged_bytes ?? 0);
+      const isNoticeablyLarger = job.status === "below_savings_target"
+        || (knownOutBytes > 0 && job.input_bytes > 0 && knownOutBytes > job.input_bytes * 1.05)
+        || Boolean(active?.est_final_ratio && active.est_final_ratio > 0 && active.est_final_ratio < 0.95);
+      const canRetryWithPreset = job.cleanup_outcome !== "trashed"
+        && !(job.status === "completed" && job.output_mode === "replace_original" && job.destination_path === job.source_path)
+        && !String(job.source_path || "").startsWith("mock://");
+      const savedPresetOptions = canRetryWithPreset
+        ? [
+            ...(snapshot?.named_presets || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+              id: p.id, kind: "preset", name: p.name,
+              summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
+            })),
+            ...(snapshot?.profiles || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+              id: p.id, kind: "profile", name: p.name,
+              summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
+            })),
+          ]
+        : [];
       if (job.status === "encoding") actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
       if (isStoppable) actions.push({ id: "stop", label: "Stop", title: isBusy ? "Stop this active job" : "Stop and cancel this queued job", className: "btn btn-sm btn-danger-outline" });
       if (job.status !== "completed" && job.status !== "below_savings_target" && job.status !== "listed") {
@@ -6495,6 +6514,17 @@ export function startApp() {
         }
       }
 
+      if (isNoticeablyLarger && canRetryWithPreset) {
+        actions.push({ id: "retry-preset-pick", label: "Preset…", title: "Retry this larger file using one of your saved presets", className: "btn btn-sm btn-secondary" });
+      }
+      for (const opt of savedPresetOptions) {
+        overflowActions.push({
+          id: `retry-preset:${opt.kind}:${opt.id}`,
+          label: `Retry preset: ${opt.name} (${opt.summary})`,
+          title: `Retry with saved ${opt.kind} "${opt.name}"`,
+          className: "btn btn-sm btn-secondary",
+        });
+      }
       const waiting = waitIndex.get(job.id);
       const recoverable = isPublishRecoverableJob(job);
       const sameCount = recoverable ? allQueued.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
@@ -6926,6 +6956,53 @@ export function startApp() {
           await invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
           return;
         }
+        if (action.startsWith("retry-preset:")) {
+          const [, presetKind, presetId] = action.split(":");
+          if (presetId) {
+            queueCheckedIds.delete(id);
+            await invoke("retry_job_with_preset", { jobId: id, presetId, presetKind: presetKind || null })
+              .then(() => showToast("Retrying with saved preset", "ok"))
+              .catch((error) => showToast(String(error), "warn"));
+          }
+          return;
+        }
+        if (action === "retry-preset-pick") {
+          const allSaved = [
+            ...(snapshot?.named_presets || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+              id: p.id, kind: "preset", name: p.name,
+              summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
+            })),
+            ...(snapshot?.profiles || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+              id: p.id, kind: "profile", name: p.name,
+              summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
+            })),
+          ];
+          if (!allSaved.length) {
+            openModal(
+              "Retry with Saved Preset",
+              `<p>You don't have another saved preset yet.</p><p class="muted">Save your encode settings using <strong>+ Save Preset</strong> in Queue Setup first, then retry this job with it.</p>`,
+              [{ label: "OK", cls: "btn btn-primary", onClick: closeModal }],
+            );
+            return;
+          }
+          const html = `<p class="muted" style="margin-bottom:10px;">Choose a saved preset to retry <strong>${escapeHtml(jobFileName(job))}</strong>:</p><div class="col-list" style="display:flex;flex-direction:column;gap:6px;">${allSaved.map((p) => `<button type="button" class="btn btn-secondary" data-pick-preset="${escapeHtml(p.kind)}:${escapeHtml(p.id)}" style="justify-content:space-between;"><strong>${escapeHtml(p.name)}</strong><span class="muted mono">${escapeHtml(p.summary)}</span></button>`).join("")}</div>`;
+          openModal("Retry with Saved Preset", html, [{ label: "Cancel", cls: "btn", onClick: closeModal }]);
+          setTimeout(() => {
+            document.querySelectorAll<HTMLButtonElement>("[data-pick-preset]").forEach((btn) => {
+              btn.onclick = async () => {
+                const raw = btn.dataset.pickPreset || "";
+                const [kind, pid] = raw.split(":");
+                closeModal();
+                if (!pid) return;
+                queueCheckedIds.delete(id);
+                await invoke("retry_job_with_preset", { jobId: id, presetId: pid, presetKind: kind || null })
+                  .then(() => showToast("Retrying with saved preset", "ok"))
+                  .catch((error) => showToast(String(error), "warn"));
+              };
+            });
+          }, 0);
+          return;
+        }
         if (action === "remove") {
           queueCheckedIds.delete(id);
           await invoke("dequeue_jobs", { jobIds: [id] });
@@ -6962,7 +7039,7 @@ export function startApp() {
       queuePageRowsMountTarget = wrap;
       queuePageRowsQueueId = q.id;
       const table = queuePageRowsController.getTable();
-      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v4", (next) => { queueColWidths = next; });
+      if (table) initResizableTable(table, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v5", (next) => { queueColWidths = next; });
     } else {
       queuePageRowsController.update(tableState);
     }

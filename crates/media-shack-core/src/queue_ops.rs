@@ -76,10 +76,50 @@ fn apply_queue_config_to_job(
     force_ready_on_ok: bool,
     preserve_existing_dest_reservation: bool,
 ) -> Result<(), String> {
+    apply_config_and_recipe_to_job(
+        q,
+        &q.recipe,
+        job,
+        reserved,
+        ffprobe_opt,
+        force_ready_on_ok,
+        preserve_existing_dest_reservation,
+    )
+}
+
+fn clear_stale_job_attempt_state(job: &mut JobRecord, clear_compat: bool) {
+    if clear_compat {
+        job.compat_overrides = CompatOverrides::default();
+    }
+    job.status_reason = None;
+    job.error_stage = None;
+    job.error_message = None;
+    job.diagnostics = None;
+    job.staged_path = None;
+    job.staged_bytes = None;
+    job.output_bytes = None;
+    job.output_fingerprint = None;
+    job.encode_elapsed_secs = None;
+    job.cleanup_outcome = CleanupOutcome::None;
+    job.cleanup_error = None;
+    job.consent_id = None;
+    job.full_decode_verified = false;
+    job.current_attempt_id = None;
+}
+
+fn apply_config_and_recipe_to_job(
+    q: &QueueTab,
+    recipe: &EncodeRecipe,
+    job: &mut JobRecord,
+    reserved: &mut HashSet<String>,
+    ffprobe_opt: Option<&PathBuf>,
+    force_ready_on_ok: bool,
+    preserve_existing_dest_reservation: bool,
+) -> Result<(), String> {
     if !preserve_existing_dest_reservation {
         reserved.remove(&job.destination_path.to_ascii_lowercase());
     }
-    job.recipe = q.recipe.clone();
+    job.recipe = recipe.clone();
     job.output_mode = q.output_config.mode;
     job.replace_behavior = q.output_config.replace_behavior;
     job.min_savings_enabled = q.min_savings_enabled;
@@ -423,23 +463,8 @@ pub fn enqueue_jobs_in_db(
                     | JobStatus::NeedsAttention
             )
         {
-            if should_clone || existing.recipe != q.recipe {
-                updated.compat_overrides = CompatOverrides::default();
-            }
-            updated.status_reason = None;
-            updated.error_stage = None;
-            updated.error_message = None;
-            updated.diagnostics = None;
-            updated.staged_path = None;
-            updated.staged_bytes = None;
-            updated.output_bytes = None;
-            updated.output_fingerprint = None;
-            updated.encode_elapsed_secs = None;
-            updated.cleanup_outcome = CleanupOutcome::None;
-            updated.cleanup_error = None;
-            updated.consent_id = None;
-            updated.full_decode_verified = false;
-            updated.current_attempt_id = None;
+            let clear_compat = should_clone || existing.recipe != q.recipe;
+            clear_stale_job_attempt_state(&mut updated, clear_compat);
         }
         if should_clone {
             if !Path::new(&existing.source_path).is_file() {
@@ -1070,6 +1095,31 @@ pub fn start_all_ready_queues_in_scheduler(
     })
 }
 
+fn resume_queues_if_no_consent(sched: &Scheduler, touched_queues: &HashSet<String>) {
+    for qid in touched_queues {
+        if let Ok(Some(mut q)) = sched.db.get_queue(qid) {
+            let needs_consent = q.cleanup_policy == CleanupPolicy::TrashAfterEachFile
+                && sched
+                    .db
+                    .list_jobs_for_queue(qid)
+                    .map(|js| {
+                        js.iter().any(|j| {
+                            matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+                                && j.consent_id.is_none()
+                        })
+                    })
+                    .unwrap_or(false);
+            if !needs_consent {
+                q.is_running = true;
+                q.is_paused = false;
+                q.pause_after_current = false;
+                q.waiting_reason = None;
+                let _ = sched.db.upsert_queue(&q);
+            }
+        }
+    }
+}
+
 /// Retries failed/canceled/interrupted/needs-attention jobs with fresh preflight checks.
 pub fn retry_jobs_in_scheduler(sched: &Scheduler, job_ids: &[String]) -> Result<usize, String> {
     let _guard = sched.cleanup_lock.lock();
@@ -1087,34 +1137,146 @@ pub fn retry_jobs_in_scheduler(sched: &Scheduler, job_ids: &[String]) -> Result<
             Err(e) => errors.push(e),
         }
     }
-    for qid in touched_queues {
-        if let Ok(Some(mut q)) = sched.db.get_queue(&qid) {
-            let needs_consent = q.cleanup_policy == CleanupPolicy::TrashAfterEachFile
-                && sched
-                    .db
-                    .list_jobs_for_queue(&qid)
-                    .map(|js| {
-                        js.iter().any(|j| {
-                            matches!(j.status, JobStatus::Ready | JobStatus::Queued)
-                                && j.consent_id.is_none()
-                        })
-                    })
-                    .unwrap_or(false);
-            if !needs_consent {
-                q.is_running = true;
-                q.is_paused = false;
-                q.pause_after_current = false;
-                q.waiting_reason = None;
-                let _ = sched.db.upsert_queue(&q);
-            }
-        }
-    }
+    resume_queues_if_no_consent(sched, &touched_queues);
     sched.wake_scheduler();
     sched.emit_snapshot_changed();
     if count == 0 && !errors.is_empty() {
         return Err(errors.join("\n"));
     }
     Ok(count)
+}
+
+fn resolve_saved_preset_recipe(
+    db: &Database,
+    preset_id: &str,
+    preset_kind: Option<&str>,
+) -> Result<(String, EncodeRecipe), String> {
+    let want_preset = matches!(preset_kind, None | Some("preset"));
+    let want_profile = matches!(preset_kind, None | Some("profile"));
+
+    if want_preset {
+        if let Some(p) = db
+            .list_named_presets()?
+            .into_iter()
+            .find(|p| p.id == preset_id)
+        {
+            let mut r = p.recipe;
+            r.preset_name = Some(p.name.clone());
+            r.is_custom = !r.matches_builtin_defaults();
+            return Ok((p.name, r));
+        }
+    }
+
+    if want_profile {
+        if let Some(prof) = db
+            .list_profiles()?
+            .into_iter()
+            .find(|p| p.id == preset_id)
+        {
+            let mut r = prof.recipe;
+            r.preset_name = Some(prof.name.clone());
+            r.is_custom = !r.matches_builtin_defaults();
+            return Ok((prof.name, r));
+        }
+    }
+
+    Err("Saved preset was not found.".to_string())
+}
+
+/// Retries a job (including larger completed/below-savings or active jobs) using a saved
+/// `NamedPreset` or workflow `Profile`. If the job is currently active (`Encoding`, etc.), stops the
+/// active attempt cleanly and queues a fresh job row with the chosen preset so there is no worker race.
+pub fn retry_job_with_preset_in_scheduler(
+    sched: &Scheduler,
+    job_id: &str,
+    preset_id: &str,
+    preset_kind: Option<&str>,
+) -> Result<JobRecord, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let job = sched
+        .db
+        .get_job(job_id)?
+        .ok_or_else(|| "Job not found".to_string())?;
+    let q = sched
+        .db
+        .get_queue(&job.queue_id)?
+        .ok_or_else(|| "Queue not found".to_string())?;
+    let (preset_name, preset_recipe) =
+        resolve_saved_preset_recipe(&sched.db, preset_id, preset_kind)?;
+
+    if job.cleanup_outcome == CleanupOutcome::Trashed
+        || (job.status == JobStatus::Completed
+            && job.output_mode == OutputMode::ReplaceOriginal
+            && job.destination_path == job.source_path)
+    {
+        return Err(
+            "Original source was already replaced/trashed; cannot retry with another preset."
+                .to_string(),
+        );
+    }
+
+    let src_path = Path::new(&job.source_path);
+    if !src_path.is_file() {
+        return Err(format!(
+            "Source file is missing ({}); cannot retry with another preset.",
+            job.source_path
+        ));
+    }
+
+    let is_active = matches!(
+        job.status,
+        JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+    );
+
+    let ffprobe_opt: Option<PathBuf> = sched
+        .tool_status
+        .lock()
+        .ok()
+        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let mut reserved = sched.db.list_all_destination_paths()?;
+    let now = Utc::now().timestamp();
+
+    let mut updated = job.clone();
+    clear_stale_job_attempt_state(&mut updated, true);
+    updated.updated_at = now;
+    if is_active {
+        sched.cancel_active_job(Some(&job.id));
+        updated.id = Uuid::new_v4().to_string();
+        updated.status = JobStatus::Listed;
+        updated.position = sched.db.next_job_position(&job.queue_id)?;
+        updated.created_at = now;
+        updated.completed_at = None;
+    } else if job.status == JobStatus::Completed {
+        updated.completed_at = None;
+    }
+
+    let preserve_old_dest = is_active || job.status == JobStatus::Completed;
+    apply_config_and_recipe_to_job(
+        &q,
+        &preset_recipe,
+        &mut updated,
+        &mut reserved,
+        ffprobe_opt.as_ref(),
+        true,
+        preserve_old_dest,
+    )?;
+    if let Ok(fp) = capture_file_identity(src_path) {
+        updated.source_fingerprint = Some(fp);
+    }
+    if updated.status == JobStatus::Ready {
+        updated.status_reason = Some(format!("Retrying with preset \"{preset_name}\""));
+    }
+
+    sched.db.upsert_job(&updated)?;
+
+    if updated.status == JobStatus::Ready {
+        let mut touched = HashSet::new();
+        touched.insert(updated.queue_id.clone());
+        resume_queues_if_no_consent(sched, &touched);
+    }
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+    Ok(updated)
 }
 
 /// Updates a single pending or needs-attention job's recipe, overrides, or destination path.
@@ -2701,6 +2863,82 @@ mod tests {
         assert_eq!(synced.source_path, expected_dest.to_string_lossy().as_ref());
         assert_eq!(synced.source_rel_path, "sub/sample.mkv");
         assert_eq!(synced.input_bytes, 27);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_job_with_preset_switches_recipe_from_saved_preset_and_profile() {
+        let dir = temp_test_dir("retry_with_preset");
+        let db = Database::open(&dir).unwrap();
+        let sched = Scheduler::new(db.clone());
+        let q = seed_queue(&db, &dir);
+
+        let mut alt_recipe = EncodeRecipe::archive_balanced_default();
+        alt_recipe.codec = VideoCodec::Hevc;
+        alt_recipe.crf = 28;
+        alt_recipe.container = ContainerFormat::Mp4;
+        let saved_preset = db.save_named_preset("Compact HEVC", &alt_recipe).unwrap();
+
+        let mut alt_profile_recipe = EncodeRecipe::archive_balanced_default();
+        alt_profile_recipe.codec = VideoCodec::Av1;
+        alt_profile_recipe.crf = 34;
+        alt_profile_recipe.container = ContainerFormat::Mkv;
+        let saved_profile = Profile {
+            id: "prof-compact-av1".to_string(),
+            name: "Ultra AV1".to_string(),
+            recipe: alt_profile_recipe,
+            priority: q.priority,
+            recursive_import: true,
+            destination_root: q.destination_root.clone(),
+            output_config: q.output_config.clone(),
+            keep_awake: q.keep_awake,
+            error_policy: q.error_policy,
+            min_savings_enabled: false,
+            min_savings_pct: 10.0,
+            min_savings_mb: 0.0,
+            cleanup_policy: q.cleanup_policy,
+            full_decode_verify: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        db.save_profile(&saved_profile).unwrap();
+
+        // 1) BelowSavingsTarget retries in-place with Saved NamedPreset
+        let mut larger_job = seed_job(&db, &dir, &q.id, "clip1.mp4", JobStatus::BelowSavingsTarget);
+        larger_job.output_bytes = Some(99_999);
+        db.upsert_job(&larger_job).unwrap();
+
+        let retried1 = retry_job_with_preset_in_scheduler(
+            &sched,
+            &larger_job.id,
+            &saved_preset.id,
+            Some("preset"),
+        )
+        .expect("retry below-savings with named preset");
+        assert_eq!(retried1.id, larger_job.id);
+        assert_eq!(retried1.status, JobStatus::Ready);
+        assert_eq!(retried1.recipe.codec, VideoCodec::Hevc);
+        assert_eq!(retried1.recipe.crf, 28);
+        assert_eq!(retried1.recipe.container, ContainerFormat::Mp4);
+        assert!(retried1.destination_path.ends_with(".mp4"));
+        assert!(retried1.output_bytes.is_none());
+
+        // 2) Active Encoding job cancels safely & clones a fresh attempt with saved Profile
+        let active_job = seed_job(&db, &dir, &q.id, "clip2.mp4", JobStatus::Encoding);
+        db.upsert_job(&active_job).unwrap();
+
+        let retried2 = retry_job_with_preset_in_scheduler(
+            &sched,
+            &active_job.id,
+            &saved_profile.id,
+            Some("profile"),
+        )
+        .expect("retry active job with workflow profile");
+        assert_ne!(retried2.id, active_job.id);
+        assert_eq!(retried2.status, JobStatus::Ready);
+        assert_eq!(retried2.recipe.codec, VideoCodec::Av1);
+        assert_eq!(retried2.recipe.crf, 34);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
