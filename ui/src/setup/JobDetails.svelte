@@ -211,14 +211,9 @@
       ? (userPinnedMode.slice(reqJobId.length + 1) as 'delta' | 'video')
       : null;
 
-    // Default to Original / Encoded / Delta when in Queue view or when finished/encoding
-    if (pinned) {
-      previewTabMode = pinned;
-    } else if (inQ || jStatus === 'encoding' || jStatus === 'completed' || Boolean(job.staged_path)) {
-      previewTabMode = 'delta';
-    } else {
-      previewTabMode = 'video';
-    }
+    // Never auto-open live .ffq-part or comparison frame extraction on row selection;
+    // keep the lightweight video/poster view until the user explicitly opens Original · Encoded · Delta.
+    previewTabMode = pinned ?? 'video';
 
     posterLoading = true;
     detail
@@ -247,7 +242,7 @@
           cmpMaxDur = dur;
           const initialTs = dur > 4 ? Math.min(2, dur * 0.25) : 0;
           cmpTs = initialTs;
-          if (!avail.is_encoding && avail.can_compare && avail.encoded_path) {
+          if (previewTabMode === 'delta' && !avail.is_encoding && avail.can_compare && avail.encoded_path) {
             void fetchFinishedInlineDelta(avail, initialTs, reqVer);
           } else if (!avail.can_compare && !inQ && !pinned) {
             // Outside Queue view, if original is gone, fall back cleanly to video player

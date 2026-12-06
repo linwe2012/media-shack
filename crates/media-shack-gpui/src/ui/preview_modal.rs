@@ -87,7 +87,7 @@ impl Default for InlinePreviewCompareState {
 }
 
 impl MediaShackApp {
-    pub(super) fn sync_inline_delta_for_selected(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_inline_delta_for_selected(&mut self, _cx: &mut Context<Self>) {
         let selected = self.selected_job_summary().cloned();
         let Some(job) = selected else {
             let sid = self.inline_compare.live_session_id;
@@ -147,7 +147,9 @@ impl MediaShackApp {
             0.0
         };
         let keep_gain = self.inline_compare.delta_gain.clamp(4.0, 16.0);
-        let default_video_player = !self.queue_view_active && !can_compare && !is_encoding;
+        // Never auto-open or start extracting live/delta frames just by selecting a row;
+        // wait until the user explicitly opens "Original · Encoded · Delta" or "Live Delta Window".
+        let default_video_player = true;
 
         self.inline_compare = InlinePreviewCompareState {
             job_id: Some(job.id.clone()),
@@ -168,14 +170,6 @@ impl MediaShackApp {
             gen: next_gen,
             live_session_id: 0,
         };
-
-        if can_compare {
-            if is_encoding {
-                self.start_inline_live_delta_loop(&job.id, cx);
-            } else {
-                self.fetch_inline_delta_frames(cx);
-            }
-        }
     }
 
     pub(super) fn fetch_inline_delta_frames(&mut self, cx: &mut Context<Self>) {
@@ -245,6 +239,9 @@ impl MediaShackApp {
                     (
                         !app.inline_compare.is_encoding
                             || app.inline_compare.show_video_player
+                            || !app.sidebar_open
+                            || !app.ui_settings.show_inline_preview
+                            || app.sidebar_tab != super::app_shell::SidebarTab::JobDetails
                             || app.inline_compare.gen != gen
                             || app.inline_compare.live_session_id != session_id,
                         app.preview_compare_open,
@@ -267,6 +264,10 @@ impl MediaShackApp {
             let keep = this
                 .update(cx, |app, cx| {
                     if !app.inline_compare.is_encoding
+                        || app.inline_compare.show_video_player
+                        || !app.sidebar_open
+                        || !app.ui_settings.show_inline_preview
+                        || app.sidebar_tab != super::app_shell::SidebarTab::JobDetails
                         || app.inline_compare.gen != gen
                         || app.inline_compare.live_session_id != session_id
                     {
@@ -732,19 +733,16 @@ impl MediaShackApp {
                             .text_xs()
                             .text_color(Palette::danger())
                             .child(div().flex_1().min_w_0().child(err.clone()))
-                            .when_some(jid_retry, |row, _jid| {
+                            .when_some(jid_retry, |row, jid_retry| {
                                 row.child(modal_btn(
                                     "inline-cmp-retry-err",
                                     "Retry",
                                     false,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.inline_compare.show_video_player = false;
                                         if this.inline_compare.is_encoding {
                                             this.inline_compare.error = None;
-                                            let job_id_opt = this.inline_compare.job_id.clone();
-                                            this.inline_compare.job_id = None;
-                                            if job_id_opt.is_some() {
-                                                this.sync_inline_delta_for_selected(cx);
-                                            }
+                                            this.start_inline_live_delta_loop(&jid_retry, cx);
                                         } else {
                                             this.fetch_inline_delta_frames(cx);
                                         }

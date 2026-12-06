@@ -6,7 +6,7 @@ use crate::tasks::TaskManager;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -146,12 +146,23 @@ pub struct UiMetaSnapshot {
     pub auto_resume_queue_on_launch: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct GpuiLiveMpvState {
+    pub session_id: u64,
+    pub job_id: String,
+    pub seek_target_secs: Option<f64>,
+    pub frame_seq: u64,
+}
+
 pub struct Backend {
     pub scheduler: Arc<Scheduler>,
     pub task_manager: Arc<TaskManager>,
     pub app_data_dir: PathBuf,
     events_rx: Mutex<Receiver<BackendEvent>>,
     _instance_lock: Mutex<Option<InstanceLock>>,
+    pub(crate) frame_grabber: crate::mpv_player::MpvFrameGrabber,
+    pub(crate) gpui_live_state: Arc<Mutex<Option<GpuiLiveMpvState>>>,
+    pub(crate) gpui_live_session_seq: Arc<AtomicU64>,
 }
 
 impl Backend {
@@ -169,6 +180,9 @@ impl Backend {
             app_data_dir,
             events_rx: Mutex::new(rx),
             _instance_lock: Mutex::new(None),
+            frame_grabber: crate::mpv_player::MpvFrameGrabber::new(),
+            gpui_live_state: Arc::new(Mutex::new(None)),
+            gpui_live_session_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -235,6 +249,9 @@ impl Backend {
             app_data_dir,
             events_rx: Mutex::new(rx),
             _instance_lock: Mutex::new(Some(instance_lock)),
+            frame_grabber: crate::mpv_player::MpvFrameGrabber::new(),
+            gpui_live_state: Arc::new(Mutex::new(None)),
+            gpui_live_session_seq: Arc::new(AtomicU64::new(0)),
         });
 
         // Ensure at least one clean empty queue tab exists without seeding mock/100k data
@@ -249,6 +266,13 @@ impl Backend {
         }
 
         Ok(backend)
+    }
+
+    /// Explicitly drop the OS single-instance lock before self-update exit or teardown.
+    pub fn release_instance_lock(&self) {
+        if let Ok(mut guard) = self._instance_lock.lock() {
+            *guard = None;
+        }
     }
 
     pub fn drain_events(&self) -> Vec<BackendEvent> {

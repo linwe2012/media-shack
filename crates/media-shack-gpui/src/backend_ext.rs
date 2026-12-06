@@ -67,7 +67,8 @@ use media_shack_core::recovery::{self, RecoveryOptions};
 use media_shack_core::scheduler::PendingSampleRequest;
 use media_shack_core::tasks::{ResourceBudgets, TaskRecord};
 use media_shack_core::updater::{
-    open_github_url, prepare_and_launch_self_update, UpdateCheckResult,
+    open_github_url, prepare_and_launch_self_update, UpdateCheckResult, UpdateDownloadProgress,
+    UpdateDownloadResult,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -685,11 +686,8 @@ impl Backend {
             .and_then(|s| s.clone())
     }
 
-    pub fn start_live_preview(&self, job_id: &str) -> Result<LivePreviewInfo, String> {
-        let (ffmpeg_opt, _) = self.tool_paths();
-        let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
-        let cur_time = self
-            .scheduler
+    fn live_encode_elapsed_secs(&self, job_id: &str) -> f64 {
+        self.scheduler
             .active_progresses
             .lock()
             .ok()
@@ -699,9 +697,43 @@ impl Backend {
                     .active_progress
                     .lock()
                     .ok()
-                    .and_then(|ap| ap.as_ref().map(|p| p.out_time_secs))
+                    .and_then(|ap| ap.as_ref().filter(|p| p.job_id == job_id).map(|p| p.out_time_secs))
             })
-            .unwrap_or(0.0);
+            .unwrap_or(0.0)
+    }
+
+    pub fn start_live_preview(&self, job_id: &str) -> Result<LivePreviewInfo, String> {
+        let cur_time = self.live_encode_elapsed_secs(job_id);
+        if self.frame_grabber.ensure_ready().is_ok() {
+            // Stop any legacy ffmpeg live session if one existed before.
+            self.scheduler.previews.stop_live_preview();
+            let sid = self
+                .gpui_live_session_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if let Ok(mut g) = self.gpui_live_state.lock() {
+                *g = Some(crate::backend::GpuiLiveMpvState {
+                    session_id: sid,
+                    job_id: job_id.to_string(),
+                    seek_target_secs: None,
+                    frame_seq: 0,
+                });
+            }
+            return Ok(LivePreviewInfo {
+                job_id: job_id.to_string(),
+                active: true,
+                mode: "libmpv_direct".to_string(),
+                media_time_secs: cur_time,
+                encoded_secs: cur_time,
+                seek_target_secs: None,
+                waiting_first_frame: true,
+                frame_seq: 0,
+                worker_pid: None,
+                limitation: None,
+            });
+        }
+        let (ffmpeg_opt, _) = self.tool_paths();
+        let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
         self.scheduler
             .previews
             .start_live_preview(ffmpeg_path, job_id.to_string(), cur_time);
@@ -715,15 +747,188 @@ impl Backend {
     }
 
     pub fn current_live_session_id(&self) -> u64 {
+        if let Ok(g) = self.gpui_live_state.lock() {
+            if let Some(ref st) = *g {
+                return st.session_id;
+            }
+        }
         self.scheduler.previews.current_live_session_id()
     }
 
     pub fn stop_live_preview_if_session(&self, session_id: u64) -> bool {
-        self.scheduler.previews.stop_live_preview_if_session(session_id)
+        let mut stopped_gpui = false;
+        if session_id != 0 {
+            if let Ok(mut g) = self.gpui_live_state.lock() {
+                if g.as_ref().is_some_and(|s| s.session_id == session_id) {
+                    *g = None;
+                    stopped_gpui = true;
+                }
+            }
+        }
+        if stopped_gpui {
+            self.frame_grabber.release();
+        }
+        self.scheduler.previews.stop_live_preview_if_session(session_id) || stopped_gpui
     }
 
     pub fn stop_live_preview(&self) {
+        if let Ok(mut g) = self.gpui_live_state.lock() {
+            *g = None;
+        }
+        self.frame_grabber.release();
         self.scheduler.previews.stop_live_preview();
+    }
+
+    fn capture_live_frame_via_libmpv(
+        &self,
+        state: crate::backend::GpuiLiveMpvState,
+        target_override: Option<Option<f64>>,
+        include_delta: bool,
+        delta_gain: f64,
+    ) -> DecodedComparisonFrames {
+        let (partial_opt, orig_src_opt, buf_enc_ts) = self
+            .scheduler
+            .previews
+            .active_encode_preview_sources(&state.job_id);
+        let cur_enc_ts = self.live_encode_elapsed_secs(&state.job_id).max(buf_enc_ts);
+
+        let Some((partial_path, container)) = partial_opt else {
+            return DecodedComparisonFrames {
+                info: Some(LivePreviewInfo {
+                    job_id: state.job_id,
+                    active: false,
+                    mode: "libmpv_direct".to_string(),
+                    media_time_secs: cur_enc_ts,
+                    encoded_secs: cur_enc_ts,
+                    seek_target_secs: state.seek_target_secs,
+                    waiting_first_frame: false,
+                    frame_seq: state.frame_seq,
+                    worker_pid: None,
+                    limitation: None,
+                }),
+                matched_ts_secs: None,
+                orig_image: None,
+                enc_image: None,
+                delta_image: None,
+                mae_pct: None,
+                psnr_db: None,
+            };
+        };
+
+        let effective_seek = target_override.unwrap_or(state.seek_target_secs);
+        if container != ContainerFormat::Mkv {
+            return DecodedComparisonFrames {
+                info: Some(LivePreviewInfo {
+                    job_id: state.job_id,
+                    active: true,
+                    mode: "libmpv_mp4_wait".to_string(),
+                    media_time_secs: cur_enc_ts,
+                    encoded_secs: cur_enc_ts,
+                    seek_target_secs: effective_seek,
+                    waiting_first_frame: true,
+                    frame_seq: state.frame_seq,
+                    worker_pid: None,
+                    limitation: Some(
+                        "Live frame preview during encoding on Windows supports MKV staging files; finalized MP4 becomes viewable at completion."
+                            .to_string(),
+                    ),
+                }),
+                matched_ts_secs: None,
+                orig_image: None,
+                enc_image: None,
+                delta_image: None,
+                mae_pct: None,
+                psnr_db: None,
+            };
+        }
+
+        let seek_ts = effective_seek
+            .map(|t| t.clamp(0.0, cur_enc_ts.max(0.0)))
+            .unwrap_or_else(|| (cur_enc_ts - 1.5).max(0.0));
+
+        let enc_decoded = if partial_path.is_file() {
+            self.frame_grabber
+                .decode_frame_at(&partial_path, seek_ts, 640)
+                .or_else(|_| {
+                    if effective_seek.is_none() && state.frame_seq == 0 && seek_ts > 0.5 {
+                        self.frame_grabber.decode_frame_at(&partial_path, 0.0, 640)
+                    } else {
+                        Err("Waiting for first decodable frame".to_string())
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+
+        if let Some((enc_bgra, matched_ts)) = enc_decoded {
+            let orig_bgra_opt = orig_src_opt
+                .as_ref()
+                .filter(|p| p.is_file())
+                .and_then(|sp| self.frame_grabber.decode_frame_at(sp, matched_ts, 640).ok())
+                .map(|(img, _)| img);
+
+            let (delta_image, mae_pct, psnr_db) = match (include_delta, orig_bgra_opt.as_ref()) {
+                (true, Some(orig_bgra)) => {
+                    let (d_img, mae, psnr) =
+                        crate::mpv_player::compute_frame_delta_bgra(orig_bgra, &enc_bgra, delta_gain);
+                    (Some(d_img), Some(mae), Some(psnr))
+                }
+                _ => (None, None, None),
+            };
+
+            let mut next_seq = state.frame_seq + 1;
+            if let Ok(mut g) = self.gpui_live_state.lock() {
+                if let Some(ref mut cur) = *g {
+                    if cur.session_id == state.session_id {
+                        cur.frame_seq += 1;
+                        next_seq = cur.frame_seq;
+                    }
+                }
+            }
+
+            DecodedComparisonFrames {
+                info: Some(LivePreviewInfo {
+                    job_id: state.job_id,
+                    active: true,
+                    mode: "libmpv_direct".to_string(),
+                    media_time_secs: matched_ts,
+                    encoded_secs: cur_enc_ts.max(matched_ts),
+                    seek_target_secs: effective_seek,
+                    waiting_first_frame: false,
+                    frame_seq: next_seq,
+                    worker_pid: None,
+                    limitation: None,
+                }),
+                matched_ts_secs: Some(matched_ts),
+                orig_image: orig_bgra_opt.map(crate::mpv_player::render_image_from_bgra),
+                enc_image: Some(crate::mpv_player::render_image_from_bgra(enc_bgra)),
+                delta_image,
+                mae_pct,
+                psnr_db,
+            }
+        } else {
+            DecodedComparisonFrames {
+                info: Some(LivePreviewInfo {
+                    job_id: state.job_id,
+                    active: true,
+                    mode: "libmpv_direct".to_string(),
+                    media_time_secs: cur_enc_ts,
+                    encoded_secs: cur_enc_ts,
+                    seek_target_secs: effective_seek,
+                    waiting_first_frame: true,
+                    frame_seq: state.frame_seq,
+                    worker_pid: None,
+                    limitation: None,
+                }),
+                matched_ts_secs: None,
+                orig_image: None,
+                enc_image: None,
+                delta_image: None,
+                mae_pct: None,
+                psnr_db: None,
+            }
+        }
     }
 
     pub fn seek_live_preview_for_session(
@@ -735,6 +940,24 @@ impl Backend {
         include_delta: bool,
         delta_gain: f64,
     ) -> Result<DecodedComparisonFrames, String> {
+        let gpui_state = self.gpui_live_state.lock().ok().and_then(|mut g| {
+            if let Some(ref mut st) = *g {
+                if session_id == 0 || st.session_id == session_id {
+                    st.seek_target_secs = ts_secs.map(|t| t.max(0.0));
+                    return Some(st.clone());
+                }
+            }
+            None
+        });
+        if let Some(st) = gpui_state {
+            return Ok(self.capture_live_frame_via_libmpv(
+                st,
+                Some(ts_secs.map(|t| t.max(0.0))),
+                include_delta,
+                delta_gain,
+            ));
+        }
+
         let (ffmpeg_opt, _) = self.tool_paths();
         let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
         let b = self.scheduler.previews.seek_live_preview_for_session(
@@ -762,6 +985,11 @@ impl Backend {
         include_delta: bool,
         delta_gain: f64,
     ) -> DecodedComparisonFrames {
+        let gpui_state = self.gpui_live_state.lock().ok().and_then(|g| g.clone());
+        if let Some(st) = gpui_state {
+            return self.capture_live_frame_via_libmpv(st, None, include_delta, delta_gain);
+        }
+
         let b = self
             .scheduler
             .previews
@@ -788,6 +1016,31 @@ impl Backend {
         include_delta: bool,
         delta_gain: f64,
     ) -> Result<DecodedComparisonFrames, String> {
+        let max_w = if full_resolution { 1280 } else { 640 };
+        if let (Ok((orig_bgra, matched_orig)), Ok((enc_bgra, _))) = (
+            self.frame_grabber
+                .decode_frame_at(Path::new(source_path), orig_ts, max_w),
+            self.frame_grabber
+                .decode_frame_at(Path::new(encoded_path), enc_ts, max_w),
+        ) {
+            let (delta_image, mae_pct, psnr_db) = if include_delta {
+                let (d_img, mae, psnr) =
+                    crate::mpv_player::compute_frame_delta_bgra(&orig_bgra, &enc_bgra, delta_gain);
+                (Some(d_img), Some(mae), Some(psnr))
+            } else {
+                (None, None, None)
+            };
+            return Ok(DecodedComparisonFrames {
+                info: None,
+                matched_ts_secs: Some(matched_orig),
+                orig_image: Some(crate::mpv_player::render_image_from_bgra(orig_bgra)),
+                enc_image: Some(crate::mpv_player::render_image_from_bgra(enc_bgra)),
+                delta_image,
+                mae_pct,
+                psnr_db,
+            });
+        }
+
         let (ffmpeg_opt, _) = self.tool_paths();
         let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg is not configured".to_string())?;
         let orig_bytes = self.scheduler.previews.decode_comparison_frame(
@@ -2697,15 +2950,70 @@ impl Backend {
         &self,
         download_url: &str,
         asset_name: &str,
-    ) -> Result<String, String> {
-        let res = prepare_and_launch_self_update(&self.app_data_dir, download_url, asset_name, |_| {})?;
+        force_quit_active: bool,
+        progress_slot: Arc<Mutex<Option<UpdateDownloadProgress>>>,
+    ) -> Result<UpdateDownloadResult, String> {
+        let has_active = self.scheduler.has_active_encode();
+        let any_running = self
+            .scheduler
+            .db
+            .list_queues()?
+            .iter()
+            .filter(|q| q.is_running && !q.is_paused)
+            .any(|q| {
+                self.scheduler
+                    .db
+                    .list_jobs_for_queue(&q.id)
+                    .map(|jobs| {
+                        jobs.iter().any(|j| {
+                            matches!(
+                                j.status,
+                                JobStatus::Queued
+                                    | JobStatus::Probing
+                                    | JobStatus::Ready
+                                    | JobStatus::Encoding
+                                    | JobStatus::Verifying
+                                    | JobStatus::Publishing
+                            )
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+        if (has_active || any_running) && !force_quit_active {
+            return Err(
+                "An encode or active queue is currently running. Pause or finish it before installing the update."
+                    .to_string(),
+            );
+        }
+        if force_quit_active {
+            self.scheduler.cancel_active_job(None);
+            for mut q in self.scheduler.db.list_queues()? {
+                if q.is_running {
+                    q.is_running = false;
+                    q.is_paused = true;
+                    q.waiting_reason = Some("Paused for update".to_string());
+                    let _ = self.scheduler.db.upsert_queue(&q);
+                }
+            }
+        }
+
+        let res = prepare_and_launch_self_update(
+            &self.app_data_dir,
+            download_url,
+            asset_name,
+            move |prog| {
+                if let Ok(mut guard) = progress_slot.lock() {
+                    *guard = Some(prog);
+                }
+            },
+        )?;
         if !res.downloaded_path.trim().is_empty() {
             let _ = self
                 .scheduler
                 .db
                 .set_setting("pending_update_installer_path", &res.downloaded_path);
         }
-        Ok(res.message)
+        Ok(res)
     }
 
     pub fn get_resource_catalog(&self) -> media_shack_core::resources::ResourceCatalogStatus {
@@ -3191,6 +3499,61 @@ mod tests {
             "Genuinely queued video with valid destination_path must remain Ready"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn download_and_install_update_guards_active_queues_and_pauses_when_forced() {
+        let base = std::env::temp_dir().join(format!("ms-gpui-upd-test-{}", Uuid::new_v4()));
+        let app_dir = base.join("app_data");
+        let backend = Backend::new_for_test(app_dir.clone()).unwrap();
+
+        let mut q = backend
+            .create_queue_tab(Some("Active".to_string()), Some(TabType::Encode))
+            .unwrap();
+        q.is_running = true;
+        q.is_paused = false;
+        backend.scheduler.db.upsert_queue(&q).unwrap();
+
+        let job = make_test_job(
+            "job-upd-1",
+            &q.id,
+            1,
+            &base.join("src.mp4"),
+            &base.join("dst.mp4"),
+            JobStatus::Encoding,
+        );
+        backend.scheduler.db.upsert_job(&job).unwrap();
+
+        let slot = Arc::new(Mutex::new(None));
+        let err = backend
+            .download_and_install_update(
+                "https://github.com/linwe2012/media-shack/releases/download/v9.9.9/test.zip",
+                "test.zip",
+                false,
+                slot.clone(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("currently running"),
+            "Expected active encode guard error, got: {err}"
+        );
+
+        let err_untrusted = backend
+            .download_and_install_update(
+                "https://evil.example.com/payload.zip",
+                "payload.zip",
+                true,
+                slot,
+            )
+            .unwrap_err();
+        assert!(err_untrusted.contains("untrusted"));
+        let paused_q = backend.scheduler.db.get_queue(&q.id).unwrap().unwrap();
+        assert!(!paused_q.is_running);
+        assert!(paused_q.is_paused);
+        assert_eq!(paused_q.waiting_reason.as_deref(), Some("Paused for update"));
+
+        backend.release_instance_lock();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

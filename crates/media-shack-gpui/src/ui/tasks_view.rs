@@ -3,7 +3,7 @@ use crate::analysis::CacheStats;
 use crate::tasks::{ResourceBudgets, TaskRecord};
 use crate::ui::palette::{modal_backdrop, modal_btn};
 use crate::ui::theme::Palette;
-use crate::updater::UpdateCheckResult;
+use crate::updater::{UpdateCheckResult, UpdateDownloadProgress};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
@@ -16,6 +16,10 @@ pub struct TasksUiState {
     pub cache_stats: Option<CacheStats>,
     pub update_result: Option<UpdateCheckResult>,
     pub updating: bool,
+    pub update_progress: Option<UpdateDownloadProgress>,
+    pub update_error: Option<String>,
+    pub update_downloaded_path: Option<String>,
+    pub update_confirm_force: bool,
 }
 
 impl MediaShackApp {

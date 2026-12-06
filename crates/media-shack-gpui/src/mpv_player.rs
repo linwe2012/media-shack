@@ -2,8 +2,9 @@ use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // libmpv C API constants (ABI v2, mpv/client.h & mpv/render.h)
 const MPV_FORMAT_STRING: c_int = 1;
@@ -173,6 +174,13 @@ impl Drop for MpvCore {
 
 impl MpvCore {
     fn open_with_path() -> Result<(Self, String), (Option<String>, String)> {
+        Self::open_with_options(false, false)
+    }
+
+    fn open_with_options(
+        no_audio: bool,
+        disable_cache: bool,
+    ) -> Result<(Self, String), (Option<String>, String)> {
         let mut last_err = String::from("libmpv not found");
         let mut loaded: Option<(Library, String)> = None;
         for path in candidate_libmpv_paths() {
@@ -249,6 +257,17 @@ impl MpvCore {
             set_opt("input-vo-keyboard", "no");
             set_opt("audio-display", "no");
             set_opt("pause", "yes");
+            if no_audio {
+                set_opt("ao", "null");
+                set_opt("mute", "yes");
+                set_opt("aid", "no");
+                set_opt("sid", "no");
+            }
+            if disable_cache {
+                set_opt("cache", "no");
+                set_opt("demuxer-readahead-secs", "0");
+                set_opt("hr-seek", "yes");
+            }
 
             let rc = fn_init(handle);
             if rc < 0 {
@@ -463,6 +482,126 @@ impl MpvCore {
             path_ready: true,
         }
     }
+
+    fn decode_frame_at_time(
+        &mut self,
+        path: &Path,
+        seek_secs: f64,
+        max_width: u32,
+    ) -> Result<(RgbaImage, f64), String> {
+        if !path.is_file() {
+            return Err(format!("Media file not found: {}", path.display()));
+        }
+        let path_str = path.to_string_lossy().to_string();
+        let seek_clamped = seek_secs.max(0.0);
+        if seek_clamped > 0.05 {
+            self.set_prop_str("start", &format!("+{seek_clamped:.3}"));
+        } else {
+            self.set_prop_str("start", "none");
+        }
+        self.set_prop_str("pause", "yes");
+        self.expected_path = Some(path_str.clone());
+        self.file_ready = false;
+        self.run_command(&["loadfile", &path_str, "replace"]);
+        let _ = unsafe { (self.fn_render_update)(self.render_ctx) };
+
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let mut ready_to_render = false;
+        while Instant::now() < deadline {
+            let flags = unsafe { (self.fn_render_update)(self.render_ctx) };
+            let current_path = self.get_string("path");
+            let idle_active = self.get_flag("idle-active");
+            let vo_configured = self.get_flag("vo-configured");
+            let time_pos_opt = self.get_double("time-pos");
+            let eof = self.get_flag("eof-reached");
+
+            let path_matches = current_path.as_deref() == Some(path_str.as_str());
+            if path_matches && !idle_active && vo_configured && time_pos_opt.is_some() {
+                if (flags & MPV_RENDER_UPDATE_FRAME) != 0 || ready_to_render {
+                    ready_to_render = true;
+                    break;
+                }
+                // Give mpv one brief beat after VO configuration to decode the initial frame.
+                ready_to_render = true;
+            } else if path_matches && eof && !vo_configured {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        let res = if !ready_to_render {
+            Err("Waiting for first decodable frame in libmpv".to_string())
+        } else {
+            let matched_ts = self.get_double("time-pos").unwrap_or(seek_clamped).max(0.0);
+            let src_w = self
+                .get_double("video-params/w")
+                .or_else(|| self.get_double("dwidth"))
+                .unwrap_or(640.0)
+                .max(2.0);
+            let src_h = self
+                .get_double("video-params/h")
+                .or_else(|| self.get_double("dheight"))
+                .unwrap_or(360.0)
+                .max(2.0);
+            let max_w = max_width.clamp(160, 1920) as f64;
+            let scale = if src_w > max_w { max_w / src_w } else { 1.0 };
+            let mut w = ((src_w * scale).round() as u32).max(2);
+            let mut h = ((src_h * scale).round() as u32).max(2);
+            w &= !1;
+            h &= !1;
+            w = w.max(2);
+            h = h.max(2);
+
+            let stride = (w as usize) * 4;
+            let needed = stride * (h as usize);
+            if self.pixel_buf.len() != needed {
+                self.pixel_buf.resize(needed, 0);
+            } else {
+                self.pixel_buf.fill(0);
+            }
+            let mut size = [w as c_int, h as c_int];
+            let format = CString::new("bgra").unwrap();
+            let mut stride_val = stride;
+            let mut params = [
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_SIZE,
+                    data: size.as_mut_ptr().cast::<c_void>(),
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_FORMAT,
+                    data: format.as_ptr() as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_STRIDE,
+                    data: (&mut stride_val as *mut usize).cast::<c_void>(),
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_SW_POINTER,
+                    data: self.pixel_buf.as_mut_ptr().cast::<c_void>(),
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_INVALID,
+                    data: std::ptr::null_mut(),
+                },
+            ];
+            let rc = unsafe { (self.fn_render_render)(self.render_ctx, params.as_mut_ptr()) };
+            if rc >= 0 && self.pixel_buf.iter().any(|&b| b != 0) {
+                RgbaImage::from_raw(w, h, self.pixel_buf.clone())
+                    .map(|img| (img, matched_ts))
+                    .ok_or_else(|| "Failed building decoded BGRA frame buffer".to_string())
+            } else {
+                Err("libmpv returned empty frame buffer".to_string())
+            }
+        };
+
+        // Immediately release file handle (important for active .mkv.ffq-part staging files on Windows).
+        self.set_prop_str("start", "none");
+        self.expected_path = None;
+        self.file_ready = false;
+        self.run_command(&["stop"]);
+        let _ = unsafe { (self.fn_render_update)(self.render_ctx) };
+        res
+    }
 }
 
 #[derive(Clone)]
@@ -584,5 +723,136 @@ impl MpvPlayer {
     pub fn poll_frame(&self, width: u32, height: u32, force_render: bool) -> Option<MpvFrameUpdate> {
         let mut core = self.core.lock().ok()?;
         Some(core.poll_frame(width, height, force_render))
+    }
+}
+
+/// Lazy, in-process `libmpv` single-frame grabber used by GPUI live/comparison previews
+/// without spawning short-lived `ffmpeg.exe` child processes.
+pub struct MpvFrameGrabber {
+    core: Mutex<Option<MpvCore>>,
+}
+
+impl Default for MpvFrameGrabber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MpvFrameGrabber {
+    pub fn new() -> Self {
+        Self {
+            core: Mutex::new(None),
+        }
+    }
+
+    pub fn ensure_ready(&self) -> Result<(), String> {
+        let mut guard = self.core.lock().map_err(|_| "Grabber lock poisoned".to_string())?;
+        if guard.is_none() {
+            let (core, _) = MpvCore::open_with_options(true, true).map_err(|(_, e)| e)?;
+            *guard = Some(core);
+        }
+        Ok(())
+    }
+
+    pub fn decode_frame_at(
+        &self,
+        path: &Path,
+        seek_secs: f64,
+        max_width: u32,
+    ) -> Result<(RgbaImage, f64), String> {
+        let mut guard = self.core.lock().map_err(|_| "Grabber lock poisoned".to_string())?;
+        if guard.is_none() {
+            let (core, _) = MpvCore::open_with_options(true, true).map_err(|(_, e)| e)?;
+            *guard = Some(core);
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| "libmpv grabber unavailable".to_string())?
+            .decode_frame_at_time(path, seek_secs, max_width)
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut guard) = self.core.lock() {
+            *guard = None;
+        }
+    }
+}
+
+pub fn render_image_from_bgra(img: RgbaImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new(vec![Frame::new(img)]))
+}
+
+/// Compute amplified pixel-difference visualization + MAE% + PSNR dB directly from
+/// two in-memory BGRA frames (zero JPEG encode/decode round-trip).
+pub fn compute_frame_delta_bgra(
+    orig_bgra: &RgbaImage,
+    enc_bgra: &RgbaImage,
+    gain: f64,
+) -> (Arc<RenderImage>, f64, f64) {
+    use image::{imageops::FilterType, Rgba};
+    let (w, h) = enc_bgra.dimensions();
+    let resized_orig;
+    let orig_ref = if orig_bgra.dimensions() != (w, h) {
+        resized_orig = image::imageops::resize(orig_bgra, w, h, FilterType::Triangle);
+        &resized_orig
+    } else {
+        orig_bgra
+    };
+
+    let gain_clamped = gain.clamp(1.0, 32.0);
+    let mut delta_img = RgbaImage::new(w, h);
+    let mut abs_sum: u64 = 0;
+    let mut sq_sum: u64 = 0;
+    let total_channels = (w as u64) * (h as u64) * 3;
+
+    for (x, y, ep) in enc_bgra.enumerate_pixels() {
+        let op = orig_ref.get_pixel(x, y);
+        let d0 = (op[0] as i32 - ep[0] as i32).unsigned_abs();
+        let d1 = (op[1] as i32 - ep[1] as i32).unsigned_abs();
+        let d2 = (op[2] as i32 - ep[2] as i32).unsigned_abs();
+        abs_sum += (d0 + d1 + d2) as u64;
+        sq_sum += (d0 * d0 + d1 * d1 + d2 * d2) as u64;
+
+        let s0 = ((d0 as f64) * gain_clamped).min(255.0) as u8;
+        let s1 = ((d1 as f64) * gain_clamped).min(255.0) as u8;
+        let s2 = ((d2 as f64) * gain_clamped).min(255.0) as u8;
+        delta_img.put_pixel(x, y, Rgba([s0, s1, s2, 255]));
+    }
+
+    let mae_pct = if total_channels > 0 {
+        (abs_sum as f64 / total_channels as f64) / 255.0 * 100.0
+    } else {
+        0.0
+    };
+    let mse = if total_channels > 0 {
+        sq_sum as f64 / total_channels as f64
+    } else {
+        0.0
+    };
+    let psnr_db = if mse > 1e-9 {
+        20.0 * (255.0f64 / mse.sqrt()).log10()
+    } else {
+        99.9
+    };
+
+    (render_image_from_bgra(delta_img), mae_pct, psnr_db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn compute_frame_delta_bgra_reports_exact_metrics_for_identical_and_different_frames() {
+        let a = RgbaImage::from_pixel(4, 4, Rgba([20, 40, 60, 255]));
+        let (_img_same, mae_same, psnr_same) = compute_frame_delta_bgra(&a, &a, 4.0);
+        assert_eq!(mae_same, 0.0);
+        assert_eq!(psnr_same, 99.9);
+
+        let b = RgbaImage::from_pixel(4, 4, Rgba([30, 50, 70, 255]));
+        let (_img_diff, mae_diff, psnr_diff) = compute_frame_delta_bgra(&a, &b, 4.0);
+        assert!((mae_diff - (10.0 / 255.0 * 100.0)).abs() < 1e-6);
+        assert!((psnr_diff - (20.0 * (255.0_f64 / 10.0).log10())).abs() < 1e-4);
     }
 }

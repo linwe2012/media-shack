@@ -3962,7 +3962,6 @@ impl MediaShackApp {
                         }
                         this.sidebar_tab = SidebarTab::JobDetails;
                         this.sidebar_open = true;
-                        this.inline_compare.show_video_player = false;
                         this.ensure_detail_job_loaded(&jid_select, cx);
                         this.sync_inline_preview_for_selected(cx);
                         cx.notify();

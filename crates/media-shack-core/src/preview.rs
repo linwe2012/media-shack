@@ -23,6 +23,7 @@ pub struct PreviewManager {
     pub live_state_lock: Arc<Mutex<()>>,
     pub live_media_time: Arc<Mutex<f64>>,
     pub live_seek_target: Arc<Mutex<Option<f64>>>,
+    pub live_last_read: Arc<Mutex<Instant>>,
     pub active_packet_buffer: Arc<Mutex<Option<(String, PreviewPacketBuffer)>>>,
     pub active_partial_path: Arc<Mutex<Option<(String, PathBuf, ContainerFormat)>>>,
     pub active_source_path: Arc<Mutex<Option<(String, PathBuf)>>>,
@@ -44,6 +45,7 @@ impl PreviewManager {
             live_state_lock: Arc::new(Mutex::new(())),
             live_media_time: Arc::new(Mutex::new(0.0)),
             live_seek_target: Arc::new(Mutex::new(None)),
+            live_last_read: Arc::new(Mutex::new(Instant::now())),
             active_packet_buffer: Arc::new(Mutex::new(None)),
             active_partial_path: Arc::new(Mutex::new(None)),
             active_source_path: Arc::new(Mutex::new(None)),
@@ -106,6 +108,34 @@ impl PreviewManager {
         }
         if let Ok(mut pb) = self.active_packet_buffer.lock() {
             *pb = None;
+        }
+    }
+
+    pub fn active_encode_preview_sources(
+        &self,
+        job_id: &str,
+    ) -> (Option<(PathBuf, ContainerFormat)>, Option<PathBuf>, f64) {
+        let partial = self
+            .active_partial_path
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(jid, _, _)| jid == job_id)
+            .map(|(_, path, container)| (path, container));
+        let source = self
+            .active_source_path
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(jid, _)| jid == job_id)
+            .map(|(_, path)| path);
+        let enc_time = self.live_media_time.lock().map(|g| *g).unwrap_or(0.0);
+        (partial, source, enc_time)
+    }
+
+    pub fn touch_live_read(&self) {
+        if let Ok(mut lr) = self.live_last_read.lock() {
+            *lr = Instant::now();
         }
     }
 
@@ -516,6 +546,7 @@ impl PreviewManager {
             if let Ok(mut st) = self.live_seek_target.lock() {
                 *st = None;
             }
+            self.touch_live_read();
             if let Ok(mut li) = self.live_info.lock() {
                 *li = Some(LivePreviewInfo {
                     job_id: job_id.clone(),
@@ -539,6 +570,15 @@ impl PreviewManager {
                 && pm.live_session_id.load(Ordering::SeqCst) == session_id
             {
                 let tick_start = Instant::now();
+                let timed_out_idle = pm
+                    .live_last_read
+                    .lock()
+                    .map(|lr| lr.elapsed() > Duration::from_secs(4))
+                    .unwrap_or(false);
+                if timed_out_idle {
+                    pm.stop_live_preview_if_session(session_id);
+                    break;
+                }
                 let pinned_seek = {
                     let _guard = pm.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
                     if pm.live_session_id.load(Ordering::SeqCst) != session_id {
@@ -782,6 +822,7 @@ impl PreviewManager {
         delta_gain: f64,
     ) -> Result<LiveComparisonBundle, String> {
         let clamped = target_secs.map(|t| t.max(0.0));
+        self.touch_live_read();
         let (active_session_id, effective_request_id) = {
             let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
             let cur_session = self.live_session_id.load(Ordering::SeqCst);
@@ -841,6 +882,7 @@ impl PreviewManager {
     }
 
     pub fn get_live_comparison_bundle(&self, include_delta: bool, delta_gain: f64) -> LiveComparisonBundle {
+        self.touch_live_read();
         let info = self.live_info.lock().ok().and_then(|g| g.clone());
         let enc_opt = self.latest_live_jpeg.lock().ok().and_then(|g| g.clone());
         let orig_opt = self.latest_live_orig_jpeg.lock().ok().and_then(|g| g.clone());

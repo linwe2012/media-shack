@@ -1172,6 +1172,151 @@ impl MediaShackApp {
         }
     }
 
+    pub(super) fn start_app_update_download(
+        &mut self,
+        dl_url: String,
+        asset_name: String,
+        expected_size: Option<u64>,
+        force_quit_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tasks_ui.updating {
+            return;
+        }
+        self.tasks_ui.updating = true;
+        self.tasks_ui.update_error = None;
+        self.tasks_ui.update_confirm_force = false;
+        self.tasks_ui.update_progress = Some(crate::updater::UpdateDownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: expected_size,
+            percent: expected_size.map(|_| 0.0),
+            status: "downloading".to_string(),
+        });
+        self.settings_banner = Some(format!("Downloading {asset_name}…"));
+        cx.notify();
+
+        let progress_slot: Arc<Mutex<Option<crate::updater::UpdateDownloadProgress>>> =
+            Arc::new(Mutex::new(None));
+        let done_flag = Arc::new(AtomicBool::new(false));
+
+        let poll_slot = progress_slot.clone();
+        let poll_done = done_flag.clone();
+        cx.spawn(async move |this, cx| {
+            let mut last_bytes: Option<u64> = None;
+            let mut last_total: Option<u64> = None;
+            let mut last_status = String::new();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if poll_done.load(Ordering::Acquire) {
+                    break;
+                }
+                let latest = poll_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(prog) = latest {
+                    let changed = last_bytes != Some(prog.downloaded_bytes)
+                        || last_total != prog.total_bytes
+                        || last_status != prog.status;
+                    if changed {
+                        last_bytes = Some(prog.downloaded_bytes);
+                        last_total = prog.total_bytes;
+                        last_status = prog.status.clone();
+                        if this
+                            .update(cx, |app, cx| {
+                                if app.tasks_ui.updating {
+                                    app.tasks_ui.update_progress = Some(prog);
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+
+        let backend = self.backend.clone();
+        let worker_slot = progress_slot.clone();
+        let worker_done = done_flag;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = backend.download_and_install_update(
+                        &dl_url,
+                        &asset_name,
+                        force_quit_active,
+                        worker_slot,
+                    );
+                    worker_done.store(true, Ordering::Release);
+                    out
+                })
+                .await;
+            let final_prog = progress_slot.lock().ok().and_then(|g| g.clone());
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(outcome) => {
+                        app.tasks_ui.update_downloaded_path = (!outcome.downloaded_path.trim().is_empty())
+                            .then_some(outcome.downloaded_path.clone());
+                        app.tasks_ui.update_error = None;
+                        app.settings_banner = Some(outcome.message.clone());
+                        if let Some(fp) = final_prog {
+                            app.tasks_ui.update_progress = Some(fp);
+                        }
+                        if outcome.requires_restart {
+                            app.tasks_ui.update_progress = Some(crate::updater::UpdateDownloadProgress {
+                                downloaded_bytes: app
+                                    .tasks_ui
+                                    .update_progress
+                                    .as_ref()
+                                    .map(|p| p.downloaded_bytes)
+                                    .unwrap_or(0),
+                                total_bytes: app
+                                    .tasks_ui
+                                    .update_progress
+                                    .as_ref()
+                                    .and_then(|p| p.total_bytes),
+                                percent: Some(100.0),
+                                status: "installing".to_string(),
+                            });
+                            app.backend.release_instance_lock();
+                            cx.notify();
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_secs(3));
+                                std::process::exit(0);
+                            });
+                            cx.spawn(async move |_, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(180))
+                                    .await;
+                                cx.update(|cx| cx.quit());
+                            })
+                            .detach();
+                        } else {
+                            app.tasks_ui.updating = false;
+                            app.tasks_ui.update_progress = None;
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        app.tasks_ui.updating = false;
+                        app.tasks_ui.update_progress = None;
+                        if err.to_ascii_lowercase().contains("currently running") {
+                            app.tasks_ui.update_confirm_force = true;
+                        }
+                        app.tasks_ui.update_error = Some(err.clone());
+                        app.settings_banner = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_persisted_ui_filters_value(&mut self, val: &serde_json::Value) {
         {
             if let Some(obj) = val.get("gpui").and_then(|v| v.as_object()) {
@@ -11761,6 +11906,11 @@ impl MediaShackApp {
         self.preview_frame_loading = false;
         self.preview_playback_gen = self.preview_playback_gen.wrapping_add(1);
         self.preview_seek_gen = self.preview_seek_gen.wrapping_add(1);
+        let sid = self.inline_compare.live_session_id;
+        if sid != 0 {
+            self.inline_compare.live_session_id = 0;
+            self.backend.stop_live_preview_if_session(sid);
+        }
         if let Some(ref mpv) = self.mpv_player {
             mpv.set_paused(true);
         }
@@ -19539,61 +19689,193 @@ impl MediaShackApp {
                                         .asset_name
                                         .clone()
                                         .unwrap_or_else(|| format!("media-shack-{}.installer", upd.tag_name));
+                                    let expected_size = upd.asset_size;
                                     let has_asset = upd.asset_url.is_some();
+                                    let prog = self.tasks_ui.update_progress.clone();
+                                    let btn_label = if self.tasks_ui.updating {
+                                        match prog.as_ref().map(|p| p.status.as_str()) {
+                                            Some("installing") => "Restarting…".to_string(),
+                                            Some("preparing") => "Preparing…".to_string(),
+                                            _ => prog
+                                                .as_ref()
+                                                .and_then(|p| p.percent)
+                                                .map(|pct| format!("Downloading {}%", pct.round() as u32))
+                                                .unwrap_or_else(|| "Downloading…".to_string()),
+                                        }
+                                    } else if has_asset {
+                                        "Download & Install".to_string()
+                                    } else {
+                                        "Open Release".to_string()
+                                    };
+                                    let dl_url_force = dl_url.clone();
+                                    let asset_name_force = asset_name.clone();
+                                    let dl_url_btn = dl_url.clone();
+                                    let asset_name_btn = asset_name.clone();
                                     d.child(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .p(px(10.0))
-                                            .rounded(px(8.0))
-                                            .bg(Palette::accent_soft())
-                                            .text_xs()
-                                            .child(div().text_color(Palette::accent_text()).child(format!(
-                                                "{} ready ({})",
-                                                upd.release_name, asset_name
-                                            )))
-                                            .child(crate::ui::palette::modal_btn(
-                                                "st-install-update",
-                                                if self.tasks_ui.updating {
-                                                    "Installing…"
-                                                } else if has_asset {
-                                                    "Download & Install"
-                                                } else {
-                                                    "Open Release"
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .p(px(10.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(Palette::accent_soft())
+                                                    .text_xs()
+                                                    .child(div().text_color(Palette::accent_text()).child(format!(
+                                                        "{} ready ({})",
+                                                        upd.release_name, asset_name
+                                                    )))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .when(
+                                                                self.tasks_ui.update_confirm_force
+                                                                    && has_asset
+                                                                    && !self.tasks_ui.updating,
+                                                                |row| {
+                                                                    let u = dl_url_force.clone();
+                                                                    let a = asset_name_force.clone();
+                                                                    row.child(crate::ui::palette::modal_btn(
+                                                                        "st-force-install-update",
+                                                                        "Pause Encodes & Update",
+                                                                        false,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.start_app_update_download(
+                                                                                u.clone(),
+                                                                                a.clone(),
+                                                                                expected_size,
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                        }),
+                                                                    ))
+                                                                },
+                                                            )
+                                                            .child(crate::ui::palette::modal_btn(
+                                                                "st-install-update",
+                                                                btn_label,
+                                                                true,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    if !has_asset {
+                                                                        let _ = this.backend.open_external_url(&dl_url_btn);
+                                                                        return;
+                                                                    }
+                                                                    this.start_app_update_download(
+                                                                        dl_url_btn.clone(),
+                                                                        asset_name_btn.clone(),
+                                                                        expected_size,
+                                                                        false,
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )),
+                                                    ),
+                                            )
+                                            .when_some(
+                                                self.tasks_ui
+                                                    .update_progress
+                                                    .as_ref()
+                                                    .filter(|_| self.tasks_ui.updating)
+                                                    .cloned(),
+                                                |col, p| {
+                                                    let status_text = match p.status.as_str() {
+                                                        "preparing" => {
+                                                            format!("Extracting & preparing {asset_name}…")
+                                                        }
+                                                        "installing" => {
+                                                            "Applying update and restarting Media Shack…"
+                                                                .to_string()
+                                                        }
+                                                        _ => {
+                                                            let dl_str = format_bytes(p.downloaded_bytes);
+                                                            match (p.total_bytes, p.percent) {
+                                                                (Some(tot), Some(pct)) => format!(
+                                                                    "Downloading {asset_name}: {dl_str} / {} ({:.0}%)",
+                                                                    format_bytes(tot),
+                                                                    pct
+                                                                ),
+                                                                (Some(tot), None) => format!(
+                                                                    "Downloading {asset_name}: {dl_str} / {}",
+                                                                    format_bytes(tot)
+                                                                ),
+                                                                _ => format!("Downloading {asset_name}: {dl_str}"),
+                                                            }
+                                                        }
+                                                    };
+                                                    let frac = match p.status.as_str() {
+                                                        "preparing" | "installing" => 1.0_f32,
+                                                        _ => p
+                                                            .percent
+                                                            .map(|pct| (pct as f32 / 100.0).clamp(0.02, 1.0))
+                                                            .unwrap_or(0.35),
+                                                    };
+                                                    col.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(5.0))
+                                                            .px(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(Palette::muted())
+                                                                    .child(status_text),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .h(px(6.0))
+                                                                    .w_full()
+                                                                    .rounded_full()
+                                                                    .bg(Palette::canvas())
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(relative(frac))
+                                                                            .rounded_full()
+                                                                            .bg(Palette::accent()),
+                                                                    ),
+                                                            ),
+                                                    )
                                                 },
-                                                true,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if !has_asset {
-                                                        let _ = this.backend.open_external_url(&dl_url);
-                                                        return;
-                                                    }
-                                                    if this.tasks_ui.updating {
-                                                        return;
-                                                    }
-                                                    this.tasks_ui.updating = true;
-                                                    this.settings_banner = Some("Downloading release installer…".to_string());
-                                                    cx.notify();
-                                                    let backend = this.backend.clone();
-                                                    let u = dl_url.clone();
-                                                    let a = asset_name.clone();
-                                                    cx.spawn(async move |this, cx| {
-                                                        let res = cx
-                                                            .background_executor()
-                                                            .spawn(async move { backend.download_and_install_update(&u, &a) })
-                                                            .await;
-                                                        let _ = this.update(cx, |app, cx| {
-                                                            app.tasks_ui.updating = false;
-                                                            app.settings_banner = Some(match res {
-                                                                Ok(msg) => msg,
-                                                                Err(e) => e,
-                                                            });
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                    .detach();
-                                                }),
-                                            )),
+                                            )
+                                            .when_some(
+                                                self.tasks_ui
+                                                    .update_error
+                                                    .as_ref()
+                                                    .filter(|_| !self.tasks_ui.updating)
+                                                    .cloned(),
+                                                |col, err| {
+                                                    col.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::danger())
+                                                            .child(err),
+                                                    )
+                                                },
+                                            )
+                                            .when_some(
+                                                self.tasks_ui
+                                                    .update_downloaded_path
+                                                    .as_ref()
+                                                    .filter(|_| !self.tasks_ui.updating)
+                                                    .cloned(),
+                                                |col, path| {
+                                                    col.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child(format!("Saved update package: {path}")),
+                                                    )
+                                                },
+                                            ),
                                     )
                                 },
                             )

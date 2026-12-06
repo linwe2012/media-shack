@@ -385,10 +385,10 @@ where
             .map_err(|e| format!("Error writing update file: {e}"))?;
         downloaded += n as u64;
 
-        if last_emit.elapsed() >= Duration::from_millis(200) {
+        if last_emit.elapsed() >= Duration::from_millis(100) {
             let pct = total_bytes.and_then(|t| {
                 if t > 0 {
-                    Some((downloaded as f64 / t as f64) * 100.0)
+                    Some(((downloaded as f64 / t as f64) * 100.0).min(100.0))
                 } else {
                     None
                 }
@@ -411,6 +411,13 @@ where
         let _ = std::fs::remove_file(&part_path);
         return Err("Downloaded update file was empty.".to_string());
     }
+
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes: downloaded,
+        total_bytes: total_bytes.or(Some(downloaded)),
+        percent: Some(100.0),
+        status: "downloading".to_string(),
+    });
 
     if dest_path.exists() {
         let _ = std::fs::remove_file(&dest_path);
@@ -988,6 +995,119 @@ fn resolve_portable_staged_root(staged_dir: &Path, expected_exe_name: &str) -> R
 }
 
 #[cfg(target_os = "windows")]
+fn build_windows_nsis_update_script(
+    pid: u32,
+    installer_path: &Path,
+    cur_exe: &Path,
+    script_path: &Path,
+) -> String {
+    let ps_installer = ps_single_quote(&installer_path.to_string_lossy());
+    let ps_exe = ps_single_quote(&cur_exe.to_string_lossy());
+    let ps_script = ps_single_quote(&script_path.to_string_lossy());
+
+    format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$oldPid = {pid}
+for ($i = 0; $i -lt 240; $i++) {{
+  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 250
+}}
+if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {{
+  Write-Error "Previous process PID $oldPid did not exit within 60s; aborting self-update."
+  exit 1
+}}
+Start-Sleep -Milliseconds 400
+$installer = {ps_installer}
+$exePath = {ps_exe}
+$selfScript = {ps_script}
+$proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+if (Test-Path $exePath) {{
+  Start-Process -FilePath $exePath
+}}
+Remove-Item -Path $selfScript -Force
+"#
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_portable_update_script(
+    pid: u32,
+    staged_dir: &Path,
+    staged_root: &Path,
+    install_dir: &Path,
+    zip_path: &Path,
+    cur_exe: &Path,
+    script_path: &Path,
+) -> String {
+    let ps_staged_dir = ps_single_quote(&staged_dir.to_string_lossy());
+    let ps_staged_root = ps_single_quote(&staged_root.to_string_lossy());
+    let ps_install_dir = ps_single_quote(&install_dir.to_string_lossy());
+    let ps_zip = ps_single_quote(&zip_path.to_string_lossy());
+    let ps_exe = ps_single_quote(&cur_exe.to_string_lossy());
+    let ps_script = ps_single_quote(&script_path.to_string_lossy());
+
+    format!(
+        r#"$ErrorActionPreference = 'Continue'
+$oldPid = {pid}
+for ($i = 0; $i -lt 240; $i++) {{
+  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 250
+}}
+if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {{
+  Write-Error "Previous process PID $oldPid did not exit within 60s; aborting portable update."
+  exit 1
+}}
+Start-Sleep -Milliseconds 500
+$stagedDir = {ps_staged_dir}
+$stagedRoot = {ps_staged_root}
+$installDir = {ps_install_dir}
+$zipFile = {ps_zip}
+$exePath = {ps_exe}
+$selfScript = {ps_script}
+$copyFailed = $false
+
+Get-ChildItem -LiteralPath $stagedRoot -Force | ForEach-Object {{
+  if ($_.Name -ieq 'data') {{ return }}
+  $dest = Join-Path $installDir $_.Name
+  for ($try = 0; $try -lt 30; $try++) {{
+    try {{
+      if ($_.PSIsContainer) {{
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force -ErrorAction Stop
+      }} else {{
+        Copy-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
+      }}
+      break
+    }} catch {{
+      if ($try -eq 29) {{
+        $copyFailed = $true
+        Write-Error $_
+      }}
+      Start-Sleep -Milliseconds 250
+    }}
+  }}
+}}
+
+if ($copyFailed) {{
+  Write-Error "Portable update failed copying one or more locked files; keeping staged archive and skipping relaunch."
+  exit 1
+}}
+
+Get-ChildItem -LiteralPath $installDir -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.FullName -notlike (Join-Path $installDir 'data\*') }} |
+  ForEach-Object {{ Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }}
+
+if (Test-Path $exePath) {{
+  Start-Process -FilePath $exePath
+}}
+Remove-Item -LiteralPath $stagedDir -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+"#
+    )
+}
+
+#[cfg(target_os = "windows")]
 fn prepare_windows_self_update<F>(
     updates_dir: &Path,
     installer_path: &Path,
@@ -1047,27 +1167,7 @@ where
     let uid = Uuid::new_v4().to_string();
     let script_path = updates_dir.join(format!("apply-update-{uid}.ps1"));
     let pid = std::process::id();
-    let ps_installer = ps_single_quote(&installer_path.to_string_lossy());
-    let ps_exe = ps_single_quote(&cur_exe.to_string_lossy());
-    let ps_script = ps_single_quote(&script_path.to_string_lossy());
-
-    let ps_body = format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
-$oldPid = {pid}
-for ($i = 0; $i -lt 120; $i++) {{
-  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 250
-}}
-$installer = {ps_installer}
-$exePath = {ps_exe}
-$selfScript = {ps_script}
-$proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
-if (Test-Path $exePath) {{
-  Start-Process -FilePath $exePath
-}}
-Remove-Item -Path $selfScript -Force
-"#
-    );
+    let ps_body = build_windows_nsis_update_script(pid, installer_path, &cur_exe, &script_path);
 
     std::fs::write(&script_path, ps_body)
         .map_err(|e| format!("Failed writing Windows updater script: {e}"))?;
@@ -1159,58 +1259,14 @@ where
 
     let script_path = updates_dir.join(format!("apply-portable-update-{uid}.ps1"));
     let pid = std::process::id();
-    let ps_staged_dir = ps_single_quote(&staged_dir.to_string_lossy());
-    let ps_staged_root = ps_single_quote(&staged_root.to_string_lossy());
-    let ps_install_dir = ps_single_quote(&install_dir.to_string_lossy());
-    let ps_zip = ps_single_quote(&zip_path.to_string_lossy());
-    let ps_exe = ps_single_quote(&cur_exe.to_string_lossy());
-    let ps_script = ps_single_quote(&script_path.to_string_lossy());
-
-    let ps_body = format!(
-        r#"$ErrorActionPreference = 'Continue'
-$oldPid = {pid}
-for ($i = 0; $i -lt 120; $i++) {{
-  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 250
-}}
-Start-Sleep -Milliseconds 300
-$stagedDir = {ps_staged_dir}
-$stagedRoot = {ps_staged_root}
-$installDir = {ps_install_dir}
-$zipFile = {ps_zip}
-$exePath = {ps_exe}
-$selfScript = {ps_script}
-
-Get-ChildItem -LiteralPath $stagedRoot -Force | ForEach-Object {{
-  if ($_.Name -ieq 'data') {{ return }}
-  $dest = Join-Path $installDir $_.Name
-  for ($try = 0; $try -lt 20; $try++) {{
-    try {{
-      if ($_.PSIsContainer) {{
-        New-Item -ItemType Directory -Force -Path $dest | Out-Null
-        Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force -ErrorAction Stop
-      }} else {{
-        Copy-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
-      }}
-      break
-    }} catch {{
-      if ($try -eq 19) {{ Write-Error $_ }}
-      Start-Sleep -Milliseconds 250
-    }}
-  }}
-}}
-
-Get-ChildItem -LiteralPath $installDir -Recurse -File -ErrorAction SilentlyContinue |
-  Where-Object {{ $_.FullName -notlike (Join-Path $installDir 'data\*') }} |
-  ForEach-Object {{ Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }}
-
-if (Test-Path $exePath) {{
-  Start-Process -FilePath $exePath
-}}
-Remove-Item -LiteralPath $stagedDir -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
-"#
+    let ps_body = build_windows_portable_update_script(
+        pid,
+        &staged_dir,
+        &staged_root,
+        install_dir,
+        zip_path,
+        cur_exe,
+        &script_path,
     );
 
     std::fs::write(&script_path, ps_body)
@@ -1389,6 +1445,33 @@ mod tests {
 
         let empty = tempfile::TempDir::new().unwrap();
         assert!(resolve_portable_staged_root(empty.path(), "media-shack.exe").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_update_scripts_abort_when_old_pid_lingers_or_copy_fails() {
+        let portable = build_windows_portable_update_script(
+            4242,
+            Path::new(r"C:\updates\staged"),
+            Path::new(r"C:\updates\staged\root"),
+            Path::new(r"E:\Programs\media-shack-gpui"),
+            Path::new(r"C:\updates\update.zip"),
+            Path::new(r"E:\Programs\media-shack-gpui\media-shack-gpui.exe"),
+            Path::new(r"C:\updates\apply.ps1"),
+        );
+        assert!(portable.contains("$oldPid = 4242"));
+        assert!(portable.contains("aborting portable update"));
+        assert!(portable.contains("if ($copyFailed)"));
+        assert!(portable.contains("exit 1"));
+
+        let nsis = build_windows_nsis_update_script(
+            4242,
+            Path::new(r"C:\updates\setup.exe"),
+            Path::new(r"C:\Program Files\Media Shack\media-shack.exe"),
+            Path::new(r"C:\updates\apply.ps1"),
+        );
+        assert!(nsis.contains("aborting self-update"));
+        assert!(nsis.contains("exit 1"));
     }
 
     #[test]
