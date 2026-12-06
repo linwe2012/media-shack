@@ -480,15 +480,15 @@
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact} class:tc-virtual-table={virtualTotalPx > 0}>
   <thead>
     <tr>
-      <th class="col-chk" style="width:36px;" onclick={(event) => {
+      <th class="col-chk" style="width:28px;" onclick={(event) => {
         if (event.target instanceof Element && event.target.closest('input')) return;
         if (masterInput && !masterInput.disabled) props.onToggleAll(!masterInput.checked);
       }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'} aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
       {#if visibleCols.rowNum}
-        <th class="col-rownum muted tabular-nums" style="width:42px;">#</th>
+        <th class="col-rownum muted tabular-nums" style="width:32px;">#</th>
       {/if}
       {#if showPreviewCol && visibleCols.preview}
-        <th class="col-preview" style="width:84px;">Preview</th>
+        <th class="col-preview" style="width:78px;">Preview</th>
       {/if}
       {#each columns.filter(([key]) => (compact || key !== 'target') && isColVisible(key)) as [key, label] (key)}
         <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} aria-sort={sortColumn === key ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
@@ -503,7 +503,7 @@
           {#if !compact}<span class="col-resize-handle" data-resize-col={key} title="Drag to resize · Double-click to reset widths"></span>{/if}
         </th>
       {/each}
-      {#if compact}<th>Actions</th>{:else}<th style="width:132px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
+      {#if compact}<th>Actions</th>{:else}<th style="width:124px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
   {#if virtualTopPx > 0}
@@ -594,8 +594,8 @@
         {#if compact}<td class="tc-compact-recipe muted">{row.recipe}</td>{/if}
         {#if visibleCols.status}<td data-col="status" data-status-cell class:tc-compact-status={compact}>
           {#if progress}
-            <div class="tabular-nums" style:min-width="185px">
-              <div style="font-size:11px;font-weight:600;color:var(--accent-text);">{progress.summary}</div>
+            <div class="tabular-nums" style:min-width="0">
+              <div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div>
               <div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div>
             </div>
           {:else}

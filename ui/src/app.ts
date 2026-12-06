@@ -1134,8 +1134,8 @@ export function startApp() {
     return cols;
   }
 
-  const ENCODE_COL_DEFAULTS = { chk: 36, rowNum: 42, preview: 84, file: 230, codec: 88, res: 102, duration: 84, size: 90, bitrate: 96, status: 210, actions: 216 };
-  const QUEUE_COL_DEFAULTS = { chk: 34, rank: 44, video: 240, recipe: 165, source: 68, compression: 195, status: 112, actions: 228 };
+  const ENCODE_COL_DEFAULTS = { chk: 28, rowNum: 32, preview: 78, file: 260, codec: 68, res: 84, duration: 64, size: 74, bitrate: 78, status: 96, actions: 124 };
+  const QUEUE_COL_DEFAULTS = { chk: 28, rank: 34, video: 230, recipe: 140, source: 68, compression: 148, status: 92, actions: 172 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -1156,8 +1156,8 @@ export function startApp() {
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
-  let encodeColWidths = loadColWidths("ms_encode_col_widths_v6", ENCODE_COL_DEFAULTS);
-  let queueColWidths = loadColWidths("ms_queue_col_widths_v6", QUEUE_COL_DEFAULTS);
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v7", ENCODE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v7", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -4272,22 +4272,22 @@ export function startApp() {
     tbl.insertBefore(colgroup, tbl.firstChild);
 
     const MIN_COL_WIDTHS: Record<string, number> = {
-      chk: 34,
-      rowNum: 42,
-      preview: 84,
-      rank: 32,
-      file: 160,
+      chk: 28,
+      rowNum: 32,
+      preview: 78,
+      rank: 34,
+      file: 150,
       video: 140,
-      recipe: 110,
-      codec: 88,
-      res: 102,
-      duration: 84,
-      size: 90,
-      source: 56,
-      bitrate: 96,
-      compression: 130,
-      status: 96,
-      actions: 124,
+      recipe: 100,
+      codec: 64,
+      res: 78,
+      duration: 58,
+      size: 68,
+      source: 62,
+      bitrate: 72,
+      compression: 110,
+      status: 84,
+      actions: 116,
     };
 
     function applyFittedWidths(lockedKey?: string) {
@@ -4296,7 +4296,7 @@ export function startApp() {
       const raw: Record<string, number> = {};
       let totalRaw = 0;
       for (const k of colKeys) {
-        raw[k] = k === "chk" ? (defaultsMap[k] || 36) : k === "rowNum" ? 42 : k === "preview" ? 84 : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 110));
+        raw[k] = k === "chk" ? (defaultsMap[k] || 28) : k === "rowNum" ? (defaultsMap[k] || 32) : k === "preview" ? (defaultsMap[k] || 78) : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 96));
         totalRaw += raw[k];
       }
       if (freeScroll) {
@@ -4327,9 +4327,9 @@ export function startApp() {
         return;
       }
 
-      // Keep compact metadata columns at their full default widths so #, Source, Codec,
-      // Resolution, Duration, Size, and Bitrate never bloat or truncate; let File/Video and Status flex.
-      const fixedKeys = new Set<string>(["chk", "rowNum", "rank", "preview", "codec", "res", "duration", "size", "source", "bitrate", "actions"]);
+      // Keep compact metadata columns at their tight default widths so checkbox, #, Source, Codec,
+      // Resolution, Duration, Size, Bitrate, Status, and Actions never bloat; let File/Video/Recipe/Compression flex.
+      const fixedKeys = new Set<string>(["chk", "rowNum", "rank", "preview", "codec", "res", "duration", "size", "source", "bitrate", "status", "actions"]);
       if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
       let fixedSum = 0;
       for (const k of fixedKeys) {
@@ -5760,7 +5760,7 @@ export function startApp() {
       encodeRowsIsVirtual = false;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v6", (next) => { encodeColWidths = next; });
+      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v7", (next) => { encodeColWidths = next; });
     } else {
       if (cacheMatches && !encodeRowsIsVirtual) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
@@ -7074,7 +7074,7 @@ export function startApp() {
     queryHtml(el, "#qp-reset-col-widths")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       queueColWidths = { ...QUEUE_COL_DEFAULTS };
-      saveColWidths("ms_queue_col_widths_v6", queueColWidths);
+      saveColWidths("ms_queue_col_widths_v7", queueColWidths);
       queuePageRowsColsSig = null;
       closeAllQpMenus();
       renderTabQueueView(q, tabJobs);
@@ -7379,17 +7379,18 @@ export function startApp() {
     const qpColsSig = qpCols.join(",");
     if (!queuePageRowsController) {
       queuePageRowsController = mount(QueuePageRows, { renderer: undefined, target: wrap, props });
+      queuePageRowsController.update(tableState);
       queuePageRowsMountTarget = wrap;
       queuePageRowsQueueId = q.id;
       queuePageRowsColsSig = qpColsSig;
-      const table = queuePageRowsController.getTable();
-      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v6", (next) => { queueColWidths = next; }, true);
+      const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
+      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v7", (next) => { queueColWidths = next; });
     } else {
       queuePageRowsController.update(tableState);
       if (queuePageRowsColsSig !== qpColsSig) {
         queuePageRowsColsSig = qpColsSig;
-        const table = queuePageRowsController.getTable();
-        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v6", (next) => { queueColWidths = next; }, true);
+        const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
+        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v7", (next) => { queueColWidths = next; });
       }
     }
   }

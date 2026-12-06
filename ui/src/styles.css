@@ -4255,15 +4255,18 @@ input[type="radio"] {
 .transcode-table.tc-fixed tbody tr.tc-row > td.col-chk,
 .transcode-table.tc-fixed thead th:has(> input[type="checkbox"]),
 .transcode-table.tc-fixed tbody tr.tc-row > td:has(> input[type="checkbox"]) {
-  padding-inline: 4px;
+  padding-inline: 3px;
   text-align: center;
   text-overflow: clip;
   overflow: visible;
 }
 
 .transcode-table.tc-fixed thead th.col-rank,
-.transcode-table.tc-fixed tbody tr.tc-row > td.col-rank {
-  padding-inline: 6px;
+.transcode-table.tc-fixed tbody tr.tc-row > td.col-rank,
+.transcode-table.tc-fixed thead th.col-rownum,
+.transcode-table.tc-fixed tbody tr.tc-row > td.col-rownum {
+  padding-inline: 4px;
+  text-align: center;
 }
 
 #qp-table-wrap.transcode-table-wrap {
@@ -4274,7 +4277,8 @@ input[type="radio"] {
 }
 
 .transcode-table.tc-fixed tbody tr.tc-row > td.col-actions {
-  overflow: visible;
+  overflow: hidden;
+  padding-inline: 6px;
 }
 
 .btn.btn-replace-active {
