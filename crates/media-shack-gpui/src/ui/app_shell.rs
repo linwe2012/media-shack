@@ -647,7 +647,7 @@ impl MediaShackApp {
         });
         let output_tmpl_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("$sourceFolder/encoded/$sourceFileName")
+                .placeholder("Default: ${stem}.${tag}.${ext}")
                 .default_value(init_tmpl)
         });
         let regex_find_input = cx.new(|cx| {
@@ -15141,6 +15141,29 @@ impl MediaShackApp {
                                             )),
                                     )
                                     .child(Input::new(&self.output_tmpl_input).with_size(ComponentSize::XSmall))
+                                    .when(output.path_template.is_none(), |d| {
+                                        let default_tag = tab.recipe.filename_tag();
+                                        let default_ext = tab.recipe.container.ext();
+                                        let default_dir = if tab.destination_root.is_some() {
+                                            "$destRoot/$relDir"
+                                        } else {
+                                            "$sourceFolder"
+                                        };
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .font_family(if cfg!(target_os = "macos") {
+                                                    "Menlo"
+                                                } else {
+                                                    "Consolas"
+                                                })
+                                                .truncate()
+                                                .child(format!(
+                                                    "Default → {default_dir}/video.{default_tag}.{default_ext}"
+                                                )),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex()
@@ -15296,7 +15319,7 @@ impl MediaShackApp {
                                                 .border_color(Palette::border())
                                                 .text_xs()
                                                 .text_color(Palette::muted())
-                                                .child("Variables: $sourceFolder · $sourceFilePath · $sourceFileName · $sourceFileNameStem · $sourceExt · $ext · $tag · $codec · $crf · $destRoot · $relDir"),
+                                                .child("Default: $sourceFolder/${stem}.${tag}.${ext} (or $destRoot/$relDir/… when Base Folder is set). Variables: $sourceFolder · $sourceFilePath · $sourceFileName · $sourceFileNameStem · $sourceExt · $ext · $tag · $codec · $crf · $destRoot · $relDir"),
                                         )
                                     }),
                             )

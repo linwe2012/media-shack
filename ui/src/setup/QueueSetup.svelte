@@ -476,13 +476,22 @@
             <button type="button" class="help-q-btn" data-help-toggle="help-tmpl-box" aria-expanded={Boolean(help["help-tmpl-box"])} class:active={help["help-tmpl-box"]} onclick={() => help["help-tmpl-box"] = !help["help-tmpl-box"]} title="Available template variables">?</button>
           </span>
         </div>
-        <input id="inp-out-template" onchange={(event) => setOutput("path_template", event.currentTarget.value.trim() || null)} type="text" value={output?.path_template ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Default: &#123;stem&#125;.&#123;tag&#125;.&#123;ext&#125;" />
+        <input id="inp-out-template" onchange={(event) => setOutput("path_template", event.currentTarget.value.trim() || null)} type="text" value={output?.path_template ?? ""} class="full-input mono" style="font-size:11px;" placeholder="Default: &#36;&#123;stem&#125;.&#36;&#123;tag&#125;.&#36;&#123;ext&#125;" />
         <div class="out-preset-chips">
-          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="" class:active={!output?.path_template} title="Default naming in Base Folder">Default</button>
+          <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="" class:active={!output?.path_template} title={'Default: $sourceFolder/${stem}.${tag}.${ext} (or $destRoot/$relDir/…)'}>Default</button>
           <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="$sourceFolder/encoded/$sourceFileName" class:active={output?.path_template === "$sourceFolder/encoded/$sourceFileName"} title="Put in encoded subfolder">$sourceFolder/encoded</button>
           <button type="button" class="out-chip-btn" onclick={(event) => setOutput("path_template", event.currentTarget.dataset.outTmpl || null)} data-out-tmpl="$sourceFilePath/..&#47;&#36;&#123;sourceFileNameStem&#125;.encoded.&#36;&#123;ext&#125;" class:active={output?.path_template === '$sourceFilePath/../${sourceFileNameStem}.encoded.${ext}'} title="Adjacent .encoded file">../*.encoded</button>
         </div>
+        {#if !output?.path_template}
+          {@const defaultTag = recipe?.family === "remux" ? "remux" : (recipe?.codec === "av1" ? "av1" : "hevc")}
+          {@const defaultExt = recipe?.container === "mp4" ? "mp4" : "mkv"}
+          {@const defaultDir = queue?.destination_root ? "$destRoot/$relDir" : "$sourceFolder"}
+          <div class="muted mono truncate" style="font-size:10.5px;line-height:1.35;" title={`Default output: ${defaultDir}/video.${defaultTag}.${defaultExt}`}>
+            Default → {defaultDir}/video.{defaultTag}.{defaultExt}
+          </div>
+        {/if}
         <div id="help-tmpl-box" class="help-tip-box" class:hidden={!help["help-tmpl-box"]}>
+          <strong>Default:</strong> <code>$sourceFolder/&#36;&#123;stem&#125;.&#36;&#123;tag&#125;.&#36;&#123;ext&#125;</code> (or <code>$destRoot/$relDir/…</code> when Base Folder is set).<br>
           <strong>Variables (<code>$var</code> or <code>&#36;&#123;var&#125;</code>):</strong><br>
           <code>$sourceFolder</code> · <code>$sourceFilePath</code> · <code>$sourceFileName</code><br>
           <code>$sourceFileNameStem</code> · <code>$sourceExt</code> · <code>$ext</code> · <code>$tag</code> · <code>$codec</code> · <code>$crf</code> · <code>$destRoot</code> · <code>$relDir</code>
