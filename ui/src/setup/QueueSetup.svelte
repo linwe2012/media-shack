@@ -95,6 +95,41 @@
     });
   }
 
+  const QUICK_CUSTOM_FLAGS: ReadonlyArray<{ label: string; flag: string }> = [
+    { label: '1080p', flag: '-vf "scale=-2:1080"' },
+    { label: 'Deblock', flag: '-x265-params "deblock=-1,-1"' },
+    { label: '128k AAC', flag: '-c:a aac -b:a 128k' },
+  ];
+
+  const COMMON_CUSTOM_FLAGS: ReadonlyArray<{ label: string; flag: string }> = [
+    { label: 'Scale to 1080p', flag: '-vf "scale=-2:1080"' },
+    { label: 'Scale to 720p', flag: '-vf "scale=-2:720"' },
+    { label: 'Cap FPS at 30', flag: '-vf "fps=30"' },
+    { label: 'Deinterlace (yadif)', flag: '-vf "yadif"' },
+    { label: 'Audio: 128k AAC', flag: '-c:a aac -b:a 128k' },
+    { label: 'Audio: 192k AAC', flag: '-c:a aac -b:a 192k' },
+    { label: 'Audio: 128k Opus', flag: '-c:a libopus -b:a 128k' },
+    { label: 'Downmix Stereo', flag: '-ac 2' },
+    { label: 'Strip Audio', flag: '-an' },
+    { label: 'Strip Subtitles', flag: '-sn' },
+    { label: 'Strip Metadata', flag: '-map_metadata -1' },
+    { label: 'HEVC Deblock (-1,-1)', flag: '-x265-params "deblock=-1,-1"' },
+    { label: 'Keyframes every 2s (60f)', flag: '-g 60' },
+    { label: 'Limit CPU Threads (4)', flag: '-threads 4' },
+  ];
+
+  function hasCustomFlag(flag: string): boolean {
+    return Boolean(recipe?.custom_flags && recipe.custom_flags.includes(flag));
+  }
+
+  function toggleCustomFlag(flag: string) {
+    const cur = (recipe?.custom_flags ?? '').trim();
+    const next = cur.includes(flag)
+      ? cur.replace(flag, '').replace(/\s+/g, ' ').trim()
+      : (cur ? `${cur} ${flag}` : flag);
+    return setRecipe('custom_flags', next || null);
+  }
+
   function setHevcDenoise(value: number) {
     const clamped = Math.min(2000, Math.max(0, Math.round(value) || 0));
     return update(({ recipe }) => {
@@ -344,15 +379,47 @@
           type="text"
           class="full-input mono"
           style="font-size:11px;"
-          placeholder='e.g. -vf "scale=-2:1080" -x265-params "deblock=-1,-1"'
+          placeholder='e.g. -vf "scale=-2:1080" -c:a aac -b:a 128k'
           value={recipe?.custom_flags ?? ""}
           onchange={(event) => {
             const cleaned = event.currentTarget.value.trim();
             setRecipe("custom_flags", cleaned ? cleaned : null);
           }}
         />
+        <div class="flag-chip-row">
+          {#each QUICK_CUSTOM_FLAGS as item (item.flag)}
+            {@const active = hasCustomFlag(item.flag)}
+            <button
+              type="button"
+              class="flag-chip"
+              class:active={active}
+              onclick={() => toggleCustomFlag(item.flag)}
+              title={item.flag}
+            >
+              {active ? '✓' : '+'} {item.label}
+            </button>
+          {/each}
+        </div>
+        <select
+          id="sel-common-flags"
+          class="full-input"
+          aria-label="Add common FFmpeg flag"
+          value=""
+          onchange={(event) => {
+            const val = event.currentTarget.value;
+            event.currentTarget.value = '';
+            if (val) toggleCustomFlag(val);
+          }}
+        >
+          <option value="">Add common flag…</option>
+          {#each COMMON_CUSTOM_FLAGS as item (item.flag)}
+            <option value={item.flag}>
+              {hasCustomFlag(item.flag) ? '✓ ' : '+ '}{item.label} ({item.flag})
+            </option>
+          {/each}
+        </select>
         <div id="help-custom-flags-box" class="help-tip-box" class:hidden={!help["help-custom-flags-box"]}>
-          <strong>Custom FFmpeg Output Flags:</strong><br>Appended to the FFmpeg output command for this queue (supports single/double quotes).<br>• Examples: <code>-vf "scale=-2:1080"</code>, <code>-svtav1-params tune=0:film-grain=8</code>, <code>-b:a 128k</code>, <code>-threads 4</code>.<br>• Saved automatically with queue profiles and named presets. Click <strong>Apply to Waiting</strong> to update already-queued items.
+          <strong>Custom FFmpeg Output Flags:</strong><br>Type any FFmpeg output flags above, toggle a quick chip, or pick from the common flags dropdown (supports single/double quotes).<br>• Saved automatically with queue profiles and named presets. Click <strong>Apply to Waiting</strong> to update already-queued items.
         </div>
       </div>
 

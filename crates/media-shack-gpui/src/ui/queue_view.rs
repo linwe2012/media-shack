@@ -1550,6 +1550,7 @@ impl MediaShackApp {
             })
     }
 
+    #[allow(dead_code)]
     fn render_dual_progress_card(
         &self,
         tab: Option<&QueueTab>,

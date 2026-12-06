@@ -9254,6 +9254,40 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   flex-shrink: 0;
 }
 
+.flag-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 5px 0;
+}
+
+.flag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.flag-chip:hover {
+  background: var(--hover-bg, var(--surface-elevated));
+  color: var(--text);
+}
+
+.flag-chip.active {
+  background: var(--accent-soft, rgba(59, 130, 246, 0.14));
+  border-color: var(--accent-border, var(--accent));
+  color: var(--accent-text, var(--accent));
+}
+
+
 
 
 
