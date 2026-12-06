@@ -5088,11 +5088,7 @@ impl MediaShackApp {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .min_h(px(38.0))
-            .px(px(2.0))
-            .pb(px(6.0))
-            .border_b_1()
-            .border_color(Palette::border())
+            .min_h(px(30.0))
             // Left: Segmented Videos | Queue toggle (matches mockup + mode-switcher)
             .child(
                 div()
@@ -10180,8 +10176,9 @@ impl MediaShackApp {
             .flex_1()
             .min_w_0()
             .h_full()
-            .p(px(12.0))
-            .gap(px(8.0));
+            .px(px(12.0))
+            .py(px(6.0))
+            .gap(px(6.0));
 
         if let Some(ref msg) = self.status_message {
             let is_err = self.status_is_error;

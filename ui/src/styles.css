@@ -2243,7 +2243,7 @@ body {
 .mode-view {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
 .queue-controls-bar {
@@ -9011,10 +9011,9 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-height: 38px;
-  padding: 4px 2px 6px;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--border);
+  min-height: 30px;
+  padding: 0;
+  margin-bottom: 0;
   flex-shrink: 0;
   flex-wrap: nowrap;
 }
