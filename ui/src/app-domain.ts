@@ -33,6 +33,7 @@ export interface EncodeRecipe {
   film_grain_denoise?: boolean;
   hevc_denoise?: number | null;
   custom_flags?: string | null;
+  tolerant_decode?: boolean;
   is_custom: boolean;
   preset_name: string | null;
 }

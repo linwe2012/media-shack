@@ -88,6 +88,7 @@
       recipe.film_grain = null;
       recipe.film_grain_denoise = true;
       recipe.hevc_denoise = null;
+      recipe.tolerant_decode = false;
       applyCodecDefaults(recipe);
     });
   }
@@ -366,6 +367,22 @@
         </div>
         <div id="help-tenbit-box" class="help-tip-box" class:hidden={!help["help-tenbit-box"]}>
           <strong>10-bit Color Depth (default: ON):</strong><br>• <strong>On:</strong> Encodes in 10-bit (<code>yuv420p10le</code>, 1024 shades/channel) with smoother gradients, similar or slightly smaller files, and ~15–25% slower encoding.<br>• <strong>Off:</strong> Encodes in 8-bit (<code>yuv420p</code>, 256 shades/channel) for faster encoding and broader legacy player compatibility.
+        </div>
+      </div>
+
+      <div class="field-block">
+        <div class="check-row-card" style="padding-top:2px;">
+          <div class="min-w-0">
+            <div class="check-title" style="display:inline-flex;align-items:center;">
+              <label for="chk-tolerant-decode" style="cursor:pointer;">Tolerant Decode</label>
+              <button type="button" class="help-q-btn" data-help-toggle="help-tolerant-box" aria-expanded={Boolean(help["help-tolerant-box"])} class:active={help["help-tolerant-box"]} onclick={() => help["help-tolerant-box"] = !help["help-tolerant-box"]} title="What does Tolerant Decode do?">?</button>
+            </div>
+            <div class="check-sub">Skip corrupt input frames instead of aborting</div>
+          </div>
+          <input id="chk-tolerant-decode" onchange={(event) => setRecipe("tolerant_decode", event.currentTarget.checked)} type="checkbox" class="switch-chk" checked={Boolean(recipe?.tolerant_decode)} />
+        </div>
+        <div id="help-tolerant-box" class="help-tip-box" class:hidden={!help["help-tolerant-box"]}>
+          <strong>Tolerant Decode (default: OFF):</strong><br>• <strong>Off:</strong> Strict mode (<code>-xerror</code>); aborts immediately on damaged H.264/HEVC packets so silent corruption is never missed.<br>• <strong>On:</strong> Omits <code>-xerror</code> and adds <code>-err_detect ignore_err -fflags +discardcorrupt+genpts</code> to conceal or skip corrupt frames and finish encoding the rest of the file.
         </div>
       </div>
 

@@ -928,15 +928,26 @@ fn assemble_ffmpeg_argv(
     let mut args = vec![
         "-hide_banner".to_string(),
         "-n".to_string(),
-        "-xerror".to_string(),
+    ];
+    if !recipe.tolerant_decode {
+        args.push("-xerror".to_string());
+    }
+    args.extend([
         "-nostats".to_string(),
         "-progress".to_string(),
         "pipe:1".to_string(),
         "-protocol_whitelist".to_string(),
         "file,pipe".to_string(),
-        "-fflags".to_string(),
-        "+genpts".to_string(),
-    ];
+    ]);
+    if recipe.tolerant_decode {
+        args.push("-err_detect".to_string());
+        args.push("ignore_err".to_string());
+        args.push("-fflags".to_string());
+        args.push("+discardcorrupt+genpts".to_string());
+    } else {
+        args.push("-fflags".to_string());
+        args.push("+genpts".to_string());
+    }
 
     if preserve_rotation && recipe.family == PresetFamily::Archive {
         args.push("-noautorotate".to_string());
@@ -1616,5 +1627,45 @@ mod fgs_denoise_tests {
             plan.argv.iter().filter(|a| *a == "-x265-params").count(),
             1
         );
+    }
+
+    #[test]
+    fn tolerant_decode_drops_xerror_and_adds_resilient_input_flags() {
+        let probe = sample_probe();
+        let mut recipe = EncodeRecipe::default_for(
+            PresetFamily::Archive,
+            PresetVariant::Balanced,
+            VideoCodec::Av1,
+            ContainerFormat::Mkv,
+        );
+        let strict = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(strict.argv.iter().any(|a| a == "-xerror"));
+        assert!(!strict.argv.iter().any(|a| a == "-err_detect"));
+        let ff_idx = strict.argv.iter().position(|a| a == "-fflags").unwrap();
+        assert_eq!(strict.argv[ff_idx + 1], "+genpts");
+
+        recipe.tolerant_decode = true;
+        let tolerant = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert!(!tolerant.argv.iter().any(|a| a == "-xerror"));
+        let ed_idx = tolerant
+            .argv
+            .iter()
+            .position(|a| a == "-err_detect")
+            .expect("expected -err_detect");
+        assert_eq!(tolerant.argv[ed_idx + 1], "ignore_err");
+        let ff_idx2 = tolerant.argv.iter().position(|a| a == "-fflags").unwrap();
+        assert_eq!(tolerant.argv[ff_idx2 + 1], "+discardcorrupt+genpts");
+        let in_idx = tolerant.argv.iter().position(|a| a == "-i").unwrap();
+        assert!(ed_idx < in_idx && ff_idx2 < in_idx);
     }
 }

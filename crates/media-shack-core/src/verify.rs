@@ -116,7 +116,9 @@ pub fn verify_staged_output(
                             src.rotation, actual.rotation
                         ));
                     }
-                    check_stream_duration(src, actual, &mut mismatches);
+                    if !recipe.tolerant_decode {
+                        check_stream_duration(src, actual, &mut mismatches);
+                    }
                 }
             }
             TrackAction::Copy => {
@@ -166,33 +168,41 @@ pub fn verify_staged_output(
     }
 
     // Format duration / completeness check
-    match (source_probe.format.duration_secs, out_probe.format.duration_secs) {
-        (Some(sd), Some(od)) if sd > 0.0 => {
-            let tol = compute_duration_tolerance(source_probe, sd);
-            if (sd - od).abs() > tol {
-                mismatches.push(format!(
-                    "Duration mismatch: source {sd:.3}s vs output {od:.3}s (tol {tol:.3}s)"
-                ));
+    if recipe.tolerant_decode {
+        if let Some(od) = out_probe.format.duration_secs {
+            if od <= 0.0 {
+                mismatches.push("Tolerant decode produced 0s output duration".to_string());
             }
         }
-        _ => {
-            // Missing duration requires a frame-count completeness check against source
-            match (
-                count_video_frames(ffprobe_path, source_path),
-                count_video_frames(ffprobe_path, staged_path),
-            ) {
-                (Ok(sf), Ok(of)) if sf > 0 => {
-                    if sf != of {
-                        mismatches.push(format!(
-                            "Frame count completeness mismatch (unknown duration): source {sf} frames vs output {of} frames"
-                        ));
+    } else {
+        match (source_probe.format.duration_secs, out_probe.format.duration_secs) {
+            (Some(sd), Some(od)) if sd > 0.0 => {
+                let tol = compute_duration_tolerance(source_probe, sd);
+                if (sd - od).abs() > tol {
+                    mismatches.push(format!(
+                        "Duration mismatch: source {sd:.3}s vs output {od:.3}s (tol {tol:.3}s)"
+                    ));
+                }
+            }
+            _ => {
+                // Missing duration requires a frame-count completeness check against source
+                match (
+                    count_video_frames(ffprobe_path, source_path),
+                    count_video_frames(ffprobe_path, staged_path),
+                ) {
+                    (Ok(sf), Ok(of)) if sf > 0 => {
+                        if sf != of {
+                            mismatches.push(format!(
+                                "Frame count completeness mismatch (unknown duration): source {sf} frames vs output {of} frames"
+                            ));
+                        }
                     }
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    mismatches.push(format!("Completeness frame count failed: {e}"));
-                }
-                _ => {
-                    mismatches.push("Could not verify completeness: missing duration and 0 video frames".to_string());
+                    (Err(e), _) | (_, Err(e)) => {
+                        mismatches.push(format!("Completeness frame count failed: {e}"));
+                    }
+                    _ => {
+                        mismatches.push("Could not verify completeness: missing duration and 0 video frames".to_string());
+                    }
                 }
             }
         }
@@ -229,7 +239,13 @@ pub fn verify_staged_output(
         output_bytes,
         full_decode_verified: full_decode_ok,
         summary: if full_decode_ok {
-            "Verified structure, timing, and full A/V decode".to_string()
+            if recipe.tolerant_decode {
+                "Verified structure and full A/V decode (tolerant decode)".to_string()
+            } else {
+                "Verified structure, timing, and full A/V decode".to_string()
+            }
+        } else if recipe.tolerant_decode {
+            "Verified structure and streams (tolerant decode)".to_string()
         } else {
             "Verified structure, streams, and timing".to_string()
         },

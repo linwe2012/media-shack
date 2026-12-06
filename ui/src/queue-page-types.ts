@@ -20,6 +20,9 @@ export type QueuePageRow = {
   jobStatus: string;
   status: string;
   statusClass: string;
+  sameSourceCount: number;
+  sameSourcePresetCount: number;
+  sameSourceFilterActive: boolean;
   progress: { percent: number; summary: string } | null;
   compression: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'starting' | 'empty'; warn?: boolean };
   actions: QueuePageAction[];
@@ -28,6 +31,7 @@ export type QueuePageRow = {
     message: string;
     isFailed: boolean;
     recoverable: boolean;
+    canRetryTolerant?: boolean;
     sameCount: number;
     diagnostics: string | null;
     command: string | null;

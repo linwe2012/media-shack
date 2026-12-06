@@ -310,7 +310,7 @@ fn container_label(c: ContainerFormat) -> &'static str {
 
 fn recipe_summary(j: &JobRecord) -> String {
     let container = container_label(j.recipe.container);
-    if j.recipe.family == PresetFamily::Remux {
+    let base = if j.recipe.family == PresetFamily::Remux {
         format!("Remux · {container}")
     } else {
         format!(
@@ -318,6 +318,11 @@ fn recipe_summary(j: &JobRecord) -> String {
             codec_label(j.recipe.codec),
             j.recipe.crf
         )
+    };
+    if j.recipe.tolerant_decode {
+        format!("{base} · Tolerant")
+    } else {
+        base
     }
 }
 
@@ -3605,6 +3610,13 @@ impl MediaShackApp {
             }
             overflow_items.push(("remove".to_string(), "Remove from Queue".to_string(), true));
         } else {
+            if job.status == JobStatus::Failed && !recoverable && !job.recipe.tolerant_decode {
+                overflow_items.push((
+                    "retry-tolerant".to_string(),
+                    "Retry Tolerant (skip corrupt frames)".to_string(),
+                    false,
+                ));
+            }
             if job.status != JobStatus::BelowSavingsTarget && job.status != JobStatus::Listed {
                 overflow_items.push((
                     "requeue".to_string(),
@@ -3685,6 +3697,9 @@ impl MediaShackApp {
         let jid_replace_name = job_file_name(&job).to_string();
         let jid_src_btn = job.source_path.clone();
         let jid_retry = job.id.clone();
+        let jid_retry_tolerant = job.id.clone();
+        let can_retry_tolerant =
+            job.status == JobStatus::Failed && !recoverable && !job.recipe.tolerant_decode;
         let jid_requeue_btn = job.id.clone();
         let jid_resolve_btn = job.id.clone();
         let jid_menu_toggle = job.id.clone();
@@ -4683,6 +4698,37 @@ impl MediaShackApp {
                                                     }),
                                             )
                                         })
+                                        .when(can_retry_tolerant, |b| {
+                                            let jid_tol = jid_retry_tolerant.clone();
+                                            b.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "qp-retry-tol-{row_i}"
+                                                    )))
+                                                    .px(px(7.0))
+                                                    .py(px(2.5))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::accent())
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::accent_fg())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match this.backend.retry_jobs_tolerant(
+                                                            std::slice::from_ref(&jid_tol),
+                                                        ) {
+                                                            Ok(_) => {
+                                                                this.queue_checked_ids.remove(&jid_tol);
+                                                                this.set_status("Retrying with tolerant decode (skipping corrupt input frames).");
+                                                                this.reload_active_queue_data(cx);
+                                                            }
+                                                            Err(e) => this.set_error(e),
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Retry Tolerant"),
+                                            )
+                                        })
                                         .when(recoverable, |b| {
                                             b.child(
                                                 div()
@@ -4902,6 +4948,21 @@ impl MediaShackApp {
             return;
         }
         match action {
+            "retry-tolerant" => {
+                match self
+                    .backend
+                    .retry_jobs_tolerant(std::slice::from_ref(&job.id))
+                {
+                    Ok(_) => {
+                        self.queue_checked_ids.remove(&job.id);
+                        self.set_status(
+                            "Retrying with tolerant decode (skipping corrupt input frames).",
+                        );
+                        self.reload_active_queue_data(cx);
+                    }
+                    Err(e) => self.set_error(e),
+                }
+            }
             "reveal-source" => {
                 if let Err(e) = self.backend.reveal_output(&job.source_path) {
                     self.set_error(e);

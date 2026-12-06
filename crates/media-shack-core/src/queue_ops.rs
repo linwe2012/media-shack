@@ -1146,6 +1146,55 @@ pub fn retry_jobs_in_scheduler(sched: &Scheduler, job_ids: &[String]) -> Result<
     Ok(count)
 }
 
+/// Retries failed/canceled/interrupted/needs-attention jobs with tolerant decoding enabled
+/// (omits `-xerror` and adds `-err_detect ignore_err -fflags +discardcorrupt+genpts`).
+pub fn retry_jobs_tolerant_in_scheduler(
+    sched: &Scheduler,
+    job_ids: &[String],
+) -> Result<usize, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let mut count = 0usize;
+    let mut errors = Vec::new();
+    let mut touched_queues = HashSet::new();
+    let now = Utc::now().timestamp();
+    for id in job_ids {
+        let Some(mut job) = sched.db.get_job(id)? else {
+            errors.push("Job not found".to_string());
+            continue;
+        };
+        if !job.status.is_retryable() {
+            errors.push(
+                "Only failed, canceled, interrupted, or needs-attention jobs can be retried."
+                    .to_string(),
+            );
+            continue;
+        }
+        job.recipe.tolerant_decode = true;
+        job.recipe.is_custom = !job.recipe.matches_builtin_defaults();
+        job.updated_at = now;
+        sched.db.upsert_job(&job)?;
+        match sched.retry_job_with_fresh_preflight(id) {
+            Ok(mut retried) => {
+                if retried.status == JobStatus::Ready {
+                    retried.status_reason = Some("Retrying with tolerant decode".to_string());
+                    retried.updated_at = Utc::now().timestamp();
+                    let _ = sched.db.upsert_job(&retried);
+                    touched_queues.insert(retried.queue_id);
+                }
+                count += 1;
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    resume_queues_if_no_consent(sched, &touched_queues);
+    sched.wake_scheduler();
+    sched.emit_snapshot_changed();
+    if count == 0 && !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    Ok(count)
+}
+
 fn resolve_saved_preset_recipe(
     db: &Database,
     preset_id: &str,

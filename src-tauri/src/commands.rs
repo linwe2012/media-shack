@@ -1807,6 +1807,14 @@ pub fn retry_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<us
 }
 
 #[tauri::command]
+pub fn retry_jobs_tolerant(
+    state: State<'_, AppState>,
+    job_ids: Vec<String>,
+) -> Result<usize, String> {
+    crate::queue_ops::retry_jobs_tolerant_in_scheduler(&state.scheduler, &job_ids)
+}
+
+#[tauri::command]
 pub fn retry_job_with_preset(
     state: State<'_, AppState>,
     job_id: String,

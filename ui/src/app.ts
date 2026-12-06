@@ -5540,6 +5540,7 @@ export function startApp() {
           canDeinterlace: hasGatedIssue && gatedMsg.includes("interlaced"),
           canConvertPixFmt: hasGatedIssue && (gatedMsg.includes("pixel format") || gatedMsg.includes("unknown pixel")),
           canEncodeHdr: hasGatedIssue && (gatedMsg.includes("hdr") || gatedMsg.includes("wide-gamut")),
+          canRetryTolerant: job.status === "failed" && !recoverable && !job.recipe?.tolerant_decode,
           sameCount,
           diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
           command: job.plan?.printable_command || null,
@@ -5718,6 +5719,12 @@ export function startApp() {
             if (action === "requeue") { void requeueJobsWithCurrentSetup(q, [id]); return; }
             if (action === "replace-orig") { void replaceOriginalWithCompletedJob(job); return; }
             if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }); return; }
+            if (action === "retry-tolerant") {
+              invoke("retry_jobs_tolerant", { jobIds: [id] })
+                .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
+                .catch((error) => showToast(String(error), "warn"));
+              return;
+            }
             if (action === "resolve") { openResolveStagedModal(id); return; }
             if (action === "repair") { openForwardModal([id] as never, "repair", "file needing repair", false); return; }
             if (action === "fix-mkv") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, container: "mkv" } } }); return; }
@@ -6572,6 +6579,9 @@ export function startApp() {
           actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
         } else if (["failed", "interrupted", "canceled", "needs_attention"].includes(job.status)) {
           actions.push({ id: "retry", label: "Retry", title: "Retry this job", className: "btn btn-sm btn-secondary" });
+          if (job.status === "failed" && !job.recipe?.tolerant_decode) {
+            overflowActions.push({ id: "retry-tolerant", label: "Retry Tolerant (skip corrupt frames)", title: "Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts", className: "btn btn-sm btn-secondary" });
+          }
         }
         if (job.source_path && !job.source_path.startsWith("mock://")) {
           actions.push({ id: "reveal-source", label: "Open in Finder", title: "Open in Finder", className: "btn btn-ghost btn-sm row-finder-btn" });
@@ -6607,7 +6617,7 @@ export function startApp() {
         busy: isBusy, canMoveUp: Boolean(waiting && waiting.position > 0), canMoveDown: Boolean(waiting && waiting.position < waiting.total - 1),
         name: jobFileName(job), sourcePath: job.source_path, queueName: q.name,
         mediaSummary: `${info.codec} · ${info.res} · ${info.dur > 0 ? fmtDuration(info.dur) : "—"}`,
-        target: job.recipe.family === "remux" ? `Remux · ${job.recipe.container.toUpperCase()}` : `${job.recipe.codec.toUpperCase()} CRF ${job.recipe.crf} · ${job.recipe.container.toUpperCase()}`,
+        target: (job.recipe.family === "remux" ? `Remux · ${job.recipe.container.toUpperCase()}` : `${job.recipe.codec.toUpperCase()} CRF ${job.recipe.crf} · ${job.recipe.container.toUpperCase()}`) + (job.recipe.tolerant_decode ? " · Tolerant" : ""),
         destinationPath: job.destination_path, destinationName: job.destination_path.split(/[/\\]/).pop() || "",
         sourceSize: fmtBytes(job.input_bytes), status, statusClass,
         jobStatus: job.status,
@@ -6626,6 +6636,7 @@ export function startApp() {
           })(),
           isFailed: job.status === "failed",
           recoverable,
+          canRetryTolerant: job.status === "failed" && !recoverable && !job.recipe?.tolerant_decode,
           sameCount,
           diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
           command: job.plan?.printable_command || null,
@@ -7092,6 +7103,13 @@ export function startApp() {
         if (action === "retry") {
           queueCheckedIds.delete(id);
           await invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
+          return;
+        }
+        if (action === "retry-tolerant") {
+          queueCheckedIds.delete(id);
+          await invoke("retry_jobs_tolerant", { jobIds: [id] })
+            .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
+            .catch((error) => showToast(String(error), "warn"));
           return;
         }
         if (action.startsWith("retry-preset:")) {

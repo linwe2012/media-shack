@@ -38,6 +38,7 @@ export type EncodeQueueRow = {
     canDeinterlace?: boolean;
     canConvertPixFmt?: boolean;
     canEncodeHdr?: boolean;
+    canRetryTolerant?: boolean;
     sameCount: number;
     diagnostics: string | null;
     command: string | null;

@@ -157,12 +157,33 @@
           {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
         </div></td>{/if}
         <td class="min-w-0"><div class="inline-row" style="gap:6px;">
-          <span class="job-status-icon" class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)} class:done={row.jobStatus === 'completed'} class:failed={['failed','needs_attention'].includes(row.jobStatus)} class:paused={['interrupted','canceled'].includes(row.jobStatus)} aria-hidden="true">
-            {#if row.jobStatus === 'completed'}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
-            {:else if ['failed','needs_attention'].includes(row.jobStatus)}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
-            {:else if ['probing','encoding','verifying','publishing'].includes(row.jobStatus) && progress}<svg class="ms-spinner" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
-            {:else}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>{/if}
-          </span>
+          {#if row.sameSourceCount > 1}
+            <button
+              type="button"
+              class="job-status-icon job-same-video-marker"
+              class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)}
+              class:done={row.jobStatus === 'completed'}
+              class:failed={['failed','needs_attention'].includes(row.jobStatus)}
+              class:paused={['interrupted','canceled'].includes(row.jobStatus)}
+              class:is-active={row.sameSourceFilterActive}
+              title={row.sameSourceFilterActive
+                ? `Showing only this video (${row.sameSourceCount} encodes · ${row.sameSourcePresetCount} ${row.sameSourcePresetCount === 1 ? 'preset' : 'presets'}) — click to show all`
+                : `Encoded ${row.sameSourceCount}× in queue (${row.sameSourcePresetCount} ${row.sameSourcePresetCount === 1 ? 'preset' : 'presets'}) — click to filter to this video`}
+              aria-label={`Filter queue to ${row.name} (${row.sameSourceCount} encodes)`}
+              aria-pressed={row.sameSourceFilterActive}
+              onclick={(event) => { event.stopPropagation(); props.onAction(row.id, 'filter-same-video'); }}
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span class="tabular-nums">{row.sameSourceCount}</span>
+            </button>
+          {:else}
+            <span class="job-status-icon" class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)} class:done={row.jobStatus === 'completed'} class:failed={['failed','needs_attention'].includes(row.jobStatus)} class:paused={['interrupted','canceled'].includes(row.jobStatus)} aria-hidden="true">
+              {#if row.jobStatus === 'completed'}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
+              {:else if ['failed','needs_attention'].includes(row.jobStatus)}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
+              {:else if ['probing','encoding','verifying','publishing'].includes(row.jobStatus) && progress}<svg class="ms-spinner" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+              {:else}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>{/if}
+            </span>
+          {/if}
           <div class="min-w-0" style="flex:1;">
             <div class="truncate"><strong title={row.sourcePath}>{row.name}</strong></div>
             <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
@@ -202,6 +223,7 @@
       </tr>
       {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
         {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
+        {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-primary" title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts" onclick={() => props.onAction(row.id, 'retry-tolerant')}>Retry Tolerant</button>{/if}
         {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" onclick={() => props.onAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
       </div></div>
       {#if logOpen && (row.error.diagnostics || row.error.command)}

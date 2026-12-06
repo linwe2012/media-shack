@@ -282,6 +282,7 @@ pub fn run() {
             commands::get_queue_recovery_settings,
             commands::set_queue_recovery_settings,
             commands::retry_jobs,
+            commands::retry_jobs_tolerant,
             commands::retry_job_with_preset,
             commands::reveal_output,
             commands::open_output_player,

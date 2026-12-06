@@ -631,6 +631,7 @@
                 {#if row.error.canEncodeHdr}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-hdr" title="Encode in 10-bit preserving HDR metadata">Encode HDR (10-bit)</button>{/if}
                 {#if row.error.canRemux}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-remux" title="Switch this file to lossless Remux (stream copy)">Remux (Copy)</button>{/if}
                 {#if row.error.canMkv}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-mkv">Use MKV</button>{/if}
+                {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-primary" data-row-action="retry-tolerant" title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts">Retry Tolerant</button>{/if}
                 <button type="button" class="btn btn-sm btn-secondary" data-row-action="repair">Send to Repair</button>
               {/if}
             </div>

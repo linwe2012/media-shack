@@ -315,6 +315,35 @@ impl MediaShackApp {
                                 ))
                             },
                         )
+                        .when(
+                            row.status == JobStatus::Failed
+                                && !full_job.is_some_and(|j| j.recipe.tolerant_decode),
+                            |d| {
+                                let jid = job_id.clone();
+                                d.child(detail_pill_btn(
+                                    "jd-retry-tolerant",
+                                    IconName::RefreshCw,
+                                    "Retry Tolerant",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        match this
+                                            .backend
+                                            .retry_jobs_tolerant(std::slice::from_ref(&jid))
+                                        {
+                                            Ok(n) => {
+                                                this.detail_job_id = None;
+                                                this.set_status(format!(
+                                                    "Retrying {n} job(s) with tolerant decode."
+                                                ));
+                                                this.reload_meta_only(cx);
+                                            }
+                                            Err(err) => this.set_error(err),
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            },
+                        )
                         .when(is_editable, |d| {
                             let full_opt = full_job.cloned();
                             let jid = job_id.clone();

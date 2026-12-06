@@ -115,6 +115,8 @@ pub struct EncodeRecipe {
     pub hevc_denoise: Option<u16>,
     #[serde(default)]
     pub custom_flags: Option<String>,
+    #[serde(default)]
+    pub tolerant_decode: bool,
     pub is_custom: bool,
     pub preset_name: Option<String>,
 }
@@ -156,6 +158,7 @@ impl EncodeRecipe {
             film_grain_denoise: true,
             hevc_denoise: None,
             custom_flags: None,
+            tolerant_decode: false,
             is_custom: false,
             preset_name: None,
         }
@@ -180,6 +183,7 @@ impl EncodeRecipe {
             && self.film_grain.unwrap_or(0) == 0
             && self.hevc_denoise.unwrap_or(0) == 0
             && self.custom_flags.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && !self.tolerant_decode
     }
 
     pub fn parsed_custom_flags(&self) -> Vec<String> {
@@ -192,6 +196,7 @@ impl EncodeRecipe {
         }
         if self.family != other.family
             || self.container != other.container
+            || self.tolerant_decode != other.tolerant_decode
             || norm_str(self.custom_flags.as_deref()) != norm_str(other.custom_flags.as_deref())
         {
             return false;

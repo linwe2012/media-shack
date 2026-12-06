@@ -6,12 +6,12 @@ const defaults = {
 } as const;
 
 export function isCustomRecipe(recipe: EncodeRecipe) {
-  if (recipe.family === "remux") return Boolean(recipe.custom_flags?.trim());
+  if (recipe.family === "remux") return Boolean(recipe.custom_flags?.trim()) || Boolean(recipe.tolerant_decode);
   const [crf, effort] = defaults[recipe.variant][recipe.codec];
   return recipe.crf !== crf || recipe.effort !== effort
     || Boolean(recipe.tune) || !recipe.ten_bit || Boolean(recipe.aq_mode)
     || (recipe.film_grain ?? 0) > 0 || (recipe.hevc_denoise ?? 0) > 0
-    || Boolean(recipe.custom_flags?.trim());
+    || Boolean(recipe.custom_flags?.trim()) || Boolean(recipe.tolerant_decode);
 }
 
 export function applyCodecDefaults(recipe: EncodeRecipe) {
@@ -41,7 +41,7 @@ export function applyCodecDefaults(recipe: EncodeRecipe) {
 
 export function recipesMatchExactly(a: EncodeRecipe, b: EncodeRecipe): boolean {
   const normStr = (s: string | null | undefined) => (s ?? "").trim();
-  if (a.family !== b.family || a.container !== b.container || normStr(a.custom_flags) !== normStr(b.custom_flags)) {
+  if (a.family !== b.family || a.container !== b.container || Boolean(a.tolerant_decode) !== Boolean(b.tolerant_decode) || normStr(a.custom_flags) !== normStr(b.custom_flags)) {
     return false;
   }
   if (a.family === "remux") return true;

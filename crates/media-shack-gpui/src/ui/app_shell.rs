@@ -13170,6 +13170,7 @@ impl MediaShackApp {
         let help_effort = self.setup_help_open.contains("effort");
         let help_tune = self.setup_help_open.contains("tune");
         let help_tenbit = self.setup_help_open.contains("tenbit");
+        let help_tolerant = self.setup_help_open.contains("tolerant");
         let help_fgs = self.setup_help_open.contains("fgs");
         let help_hevc_nr = self.setup_help_open.contains("hevc_nr");
         let help_flags = self.setup_help_open.contains("flags");
@@ -13226,6 +13227,7 @@ impl MediaShackApp {
         let tab_best = tab.clone();
         let tab_anime = tab.clone();
         let tab_10bit = tab.clone();
+        let tab_tolerant = tab.clone();
         let tab_fgs = tab.clone();
         let tab_hevc_nr = tab.clone();
         let tab_clr_flags = tab.clone();
@@ -14909,6 +14911,70 @@ impl MediaShackApp {
                                                 .text_xs()
                                                 .text_color(Palette::muted())
                                                 .child("On: 10-bit (yuv420p10le) gives smoother gradients and less banding (~15-25% slower). Off: 8-bit (yuv420p) for faster encodes and legacy players."),
+                                        )
+                                    }),
+                            )
+                            // Tolerant Decode toggle
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id("toggle-tolerant-decode")
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .pt(px(2.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = tab_tolerant.clone();
+                                                next.recipe.tolerant_decode = !next.recipe.tolerant_decode;
+                                                if this.backend.update_queue_tab(&next).is_ok() {
+                                                    this.reload_meta_only(cx);
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("Tolerant Decode")
+                                                            .child(help_btn(
+                                                                "help-btn-tolerant",
+                                                                "tolerant",
+                                                                help_tolerant,
+                                                                cx,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child("Skip corrupt input frames instead of aborting"),
+                                                    ),
+                                            )
+                                            .child(render_toggle_pill(recipe.tolerant_decode)),
+                                    )
+                                    .when(help_tolerant, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Off (default): Strict mode (-xerror) aborts on corrupt packets. On: Omits -xerror and adds -err_detect ignore_err -fflags +discardcorrupt+genpts to conceal/skip damaged frames and finish encoding."),
                                         )
                                     }),
                             )
