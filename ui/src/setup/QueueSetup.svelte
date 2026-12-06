@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { EncodeRecipe, OutputConfig } from '../app-domain';
   import type { QueueSettingsPatch } from './setup-types';
-  import { applyCodecDefaults } from './recipe';
+  import { applyCodecDefaults, recipesMatchExactly } from './recipe';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
   import { formatBytes } from '../format-media';
 
@@ -31,8 +31,13 @@
   let advanced = $state(false);
   let help = $state<Record<string, boolean>>({});
   let crfDraft = $state<number>();
-  let namedPreset = $state('');
-  const selectedNamedPreset = $derived(setup?.presets.some((preset) => preset.id === namedPreset) ? namedPreset : '');
+  const matchedPreset = $derived.by(() => {
+    if (!recipe || !setup?.presets?.length) return null;
+    const matches = setup.presets.filter((preset) => recipesMatchExactly(recipe, preset.recipe));
+    if (matches.length === 0) return null;
+    return matches.find((preset) => preset.name === recipe.preset_name) ?? matches[0];
+  });
+  const selectedNamedPreset = $derived(matchedPreset?.id ?? '');
   const advancedSummary = $derived(queue
     ? `${queue.priority} · ${queue.keep_awake ? 'Keep awake' : 'Allow sleep'} · ${queue.error_policy === 'continue' ? 'Continue on error' : 'Pause on error'}`
     : 'Background · Keep awake · Continue on error');
@@ -430,8 +435,8 @@
             id="sel-named-preset" class="full-input" aria-label="Saved preset"
             value={selectedNamedPreset}
             onchange={(event) => {
-              namedPreset = event.currentTarget.value;
-              if (namedPreset) setup?.choosePreset(namedPreset);
+              const chosenId = event.currentTarget.value;
+              if (chosenId) setup?.choosePreset(chosenId);
             }}
           >
             <option value="">Load saved preset…</option>
@@ -442,6 +447,9 @@
           <button id="btn-save-named-preset" onclick={() => setup?.savePreset()} class="btn btn-ghost btn-sm" type="button">Save…</button>
           <button id="btn-delete-named-preset" class="btn btn-ghost btn-sm" class:hidden={!selectedNamedPreset} onclick={() => run(() => setup?.deletePreset(selectedNamedPreset))} type="button" title="Delete preset">×</button>
         </div>
+        {#if matchedPreset}
+          <div class="muted" style="font-size:11px;color:var(--ok);margin-top:4px;">✓ Matches saved preset <strong>{matchedPreset.name}</strong></div>
+        {/if}
       </div>
     </div>
   </div>

@@ -38,3 +38,27 @@ export function applyCodecDefaults(recipe: EncodeRecipe) {
   }
   recipe.is_custom = isCustomRecipe(recipe);
 }
+
+export function recipesMatchExactly(a: EncodeRecipe, b: EncodeRecipe): boolean {
+  const normStr = (s: string | null | undefined) => (s ?? "").trim();
+  if (a.family !== b.family || a.container !== b.container || normStr(a.custom_flags) !== normStr(b.custom_flags)) {
+    return false;
+  }
+  if (a.family === "remux") return true;
+  if (
+    a.codec !== b.codec
+    || a.crf !== b.crf
+    || a.effort.trim().toLowerCase() !== b.effort.trim().toLowerCase()
+    || Boolean(a.ten_bit) !== Boolean(b.ten_bit)
+  ) {
+    return false;
+  }
+  if (a.codec === "av1") {
+    const g1 = (a.film_grain ?? 0) > 0 ? a.film_grain : 0;
+    const g2 = (b.film_grain ?? 0) > 0 ? b.film_grain : 0;
+    return g1 === g2 && (g1 === 0 || Boolean(a.film_grain_denoise) === Boolean(b.film_grain_denoise));
+  }
+  return normStr(a.tune) === normStr(b.tune)
+    && ((a.aq_mode ?? 0) > 0 ? a.aq_mode : 0) === ((b.aq_mode ?? 0) > 0 ? b.aq_mode : 0)
+    && ((a.hevc_denoise ?? 0) > 0 ? a.hevc_denoise : 0) === ((b.hevc_denoise ?? 0) > 0 ? b.hevc_denoise : 0);
+}

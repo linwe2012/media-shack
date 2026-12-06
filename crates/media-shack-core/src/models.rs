@@ -186,6 +186,38 @@ impl EncodeRecipe {
         parse_custom_ffmpeg_flags(self.custom_flags.as_deref())
     }
 
+    pub fn matches_settings(&self, other: &Self) -> bool {
+        let norm_str = |s: Option<&str>| s.map(str::trim).filter(|v| !v.is_empty());
+        if self.family != other.family
+            || self.container != other.container
+            || norm_str(self.custom_flags.as_deref()) != norm_str(other.custom_flags.as_deref())
+        {
+            return false;
+        }
+        if self.family == PresetFamily::Remux {
+            return true;
+        }
+        if self.codec != other.codec
+            || self.crf != other.crf
+            || self.effort.trim().to_ascii_lowercase() != other.effort.trim().to_ascii_lowercase()
+            || self.ten_bit != other.ten_bit
+        {
+            return false;
+        }
+        match self.codec {
+            VideoCodec::Av1 => {
+                let g1 = self.film_grain.filter(|&v| v > 0);
+                let g2 = other.film_grain.filter(|&v| v > 0);
+                g1 == g2 && (g1.is_none() || self.film_grain_denoise == other.film_grain_denoise)
+            }
+            VideoCodec::Hevc => {
+                norm_str(self.tune.as_deref()) == norm_str(other.tune.as_deref())
+                    && self.aq_mode.filter(|&v| v > 0) == other.aq_mode.filter(|&v| v > 0)
+                    && self.hevc_denoise.filter(|&v| v > 0) == other.hevc_denoise.filter(|&v| v > 0)
+            }
+        }
+    }
+
     pub fn filename_tag(&self) -> String {
         match self.family {
             PresetFamily::Remux => "remux".to_string(),

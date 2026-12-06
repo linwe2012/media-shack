@@ -14734,6 +14734,17 @@ impl MediaShackApp {
                             // Saved Presets (+ Save Preset & Delete)
                             .child({
                                 let qid_pr = tab.id.clone();
+                                let matched_preset = named_presets
+                                    .iter()
+                                    .filter(|pr| recipe.matches_settings(&pr.recipe))
+                                    .find(|pr| recipe.preset_name.as_deref() == Some(pr.name.as_str()))
+                                    .or_else(|| {
+                                        named_presets
+                                            .iter()
+                                            .find(|pr| recipe.matches_settings(&pr.recipe))
+                                    });
+                                let matched_preset_id = matched_preset.map(|pr| pr.id.clone());
+                                let matched_preset_name = matched_preset.map(|pr| pr.name.clone());
                                 div()
                                     .flex()
                                     .flex_col()
@@ -14773,8 +14784,8 @@ impl MediaShackApp {
                                                 .flex_wrap()
                                                 .gap(px(4.0))
                                                 .children(named_presets.into_iter().map(|pr| {
-                                                    let on = recipe.preset_name.as_deref()
-                                                        == Some(pr.name.as_str());
+                                                    let on = matched_preset_id.as_deref()
+                                                        == Some(pr.id.as_str());
                                                     let qid_p = qid_pr.clone();
                                                     let pid = pr.id.clone();
                                                     let pid_del = pr.id.clone();
@@ -14837,6 +14848,13 @@ impl MediaShackApp {
                                                                 }
                                                             },
                                                         ))
+                                                        .when(on, |b| {
+                                                            b.child(lucide_icon(
+                                                                IconName::Check,
+                                                                10.5,
+                                                                Palette::accent_text(),
+                                                            ))
+                                                        })
                                                         .child(pr.name)
                                                         .child(
                                                             div()
@@ -14849,6 +14867,19 @@ impl MediaShackApp {
                                                                 .child(lucide_icon(IconName::X, 10.0, Palette::muted())),
                                                         )
                                                 })),
+                                        )
+                                    })
+                                    .when_some(matched_preset_name, |d, name| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .pt(px(2.0))
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::ok())
+                                                .child(lucide_icon(IconName::Check, 11.0, Palette::ok()))
+                                                .child(format!("Matches saved preset \"{name}\"")),
                                         )
                                     })
                             })
