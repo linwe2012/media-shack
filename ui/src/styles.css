@@ -4639,8 +4639,9 @@ input[type="radio"] {
 .transcode-table.tc-fixed.qp-table thead th[data-column="status"] {
   overflow: visible;
   padding-inline: 0;
-  color: transparent;
 }
+
+.transcode-table.tc-fixed.qp-table thead th.qp-status-collapsed { color: transparent; }
 
 .transcode-table.tc-fixed.qp-table thead th.qp-status-collapsed > .col-resize-handle {
   top: auto;
@@ -4702,6 +4703,7 @@ input[type="radio"] {
   gap: 3px;
   width: max-content;
   max-width: 100%;
+  justify-content: flex-start;
 }
 
 .qp-table .qp-act-left {

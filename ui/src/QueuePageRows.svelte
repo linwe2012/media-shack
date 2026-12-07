@@ -228,7 +228,7 @@
     {#if visibleCols.source}<th class="col-th" data-column="source" style="text-align:right;" ondragstart={(event) => handleColumnDragStart(event, 'source')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'source')}>Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.compression}<th class="col-th" data-column="compression" ondragstart={(event) => handleColumnDragStart(event, 'compression')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'compression')}>Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.status}<th class="col-th qp-status-draggable" data-column="status" draggable="true" title="Drag to move this column" ondragstart={(event) => handleColumnDragStart(event, 'status')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'status')}>Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    <th class="col-th" data-column="actions" style="text-align:right;" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'actions')}>Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
+    <th class="col-th" data-column="actions" style="text-align:left;" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'actions')}>Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
   </tr></thead>
   {#each rows as row (row.id)}
     {@const progress = progressById.get(row.id) ?? row.progress}
@@ -289,7 +289,7 @@
           {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
           {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
         </td>{/if}
-        <td class="col-actions" data-column="actions" style="text-align:right;">
+        <td class="col-actions" data-column="actions" style="text-align:left;">
           <div class="qp-actions-slots">
             <div class="qp-act-left">
               {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
