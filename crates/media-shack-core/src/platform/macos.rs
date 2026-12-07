@@ -157,7 +157,7 @@ pub struct SupervisedChild {
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
-    // Closing/dropping this pipe write end signals the supervisor that the parent exited
+    // Closing/dropping this pipe write end signals the supervisor to terminate its child group
     _control_pipe_write: Option<File>,
     pgid: i32,
 }
@@ -168,6 +168,20 @@ impl SupervisedChild {
     }
 
     pub fn kill_group(&mut self) {
+        // When running under the supervisor, close the control pipe first so the live supervisor
+        // receives EOF and terminates ffmpeg's separate process group (-child_pid). Killing
+        // -self.pgid first would kill the supervisor before it can reap ffmpeg, leaving ffmpeg orphaned.
+        if let Some(control_pipe) = self._control_pipe_write.take() {
+            drop(control_pipe);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+                    Err(_) => break,
+                }
+            }
+        }
         if self.pgid > 0 {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
@@ -183,7 +197,8 @@ pub fn spawn_supervised_ffmpeg(
     priority: ProcessPriority,
 ) -> Result<SupervisedChild, String> {
     // Create a pipe whose read end is inherited by the supervisor process.
-    // On parent crash/SIGKILL, the OS closes the write end and supervisor receives EOF, reaping its process group.
+    // On parent crash/SIGKILL or explicit stop, closing the write end sends EOF to the supervisor,
+    // which immediately terminates and reaps ffmpeg's process group.
     let mut fds: [RawFd; 2] = [0; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(format!("pipe() failed: {}", std::io::Error::last_os_error()));
@@ -265,7 +280,14 @@ pub fn spawn_supervised_ffmpeg(
     unsafe {
         libc::close(read_fd);
     }
-    let control_write = unsafe { File::from_raw_fd(write_fd) };
+    let control_write = if use_supervisor {
+        Some(unsafe { File::from_raw_fd(write_fd) })
+    } else {
+        unsafe {
+            libc::close(write_fd);
+        }
+        None
+    };
     let pgid = child.id() as i32;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -276,7 +298,7 @@ pub fn spawn_supervised_ffmpeg(
         stdin,
         stdout,
         stderr,
-        _control_pipe_write: Some(control_write),
+        _control_pipe_write: control_write,
         pgid,
     })
 }
@@ -320,6 +342,8 @@ pub fn run_supervisor_entrypoint(args: &[String]) -> i32 {
 
     // Monitor parent pipe EOF in a dedicated thread; child runs in its own PGID (-child_pid)
     // so terminating -child_pid never kills this supervisor before it can escalate to SIGKILL.
+    // The main thread is blocked in `child.wait()`, so if ffmpeg exits promptly on SIGTERM the
+    // supervisor exits immediately without waiting the full 150ms escalation window.
     std::thread::spawn(move || {
         let mut pipe_file = unsafe { File::from_raw_fd(control_fd) };
         let mut buf = [0u8; 16];
@@ -332,7 +356,7 @@ pub fn run_supervisor_entrypoint(args: &[String]) -> i32 {
                             libc::kill(-child_pid, libc::SIGTERM);
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    std::thread::sleep(std::time::Duration::from_millis(150));
                     unsafe {
                         libc::kill(child_pid, libc::SIGKILL);
                         if child_pid > 1 {

@@ -92,6 +92,19 @@ impl SupervisedChild {
     }
 
     pub fn kill_group(&mut self) {
+        // Close the supervisor control pipe first so the live supervisor receives EOF and
+        // terminates ffmpeg's separate process group (-child_pid) cleanly without orphaning it.
+        if let Some(control_pipe) = self._control_pipe_write.take() {
+            drop(control_pipe);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+                    Err(_) => break,
+                }
+            }
+        }
         if self.pgid > 0 {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
@@ -183,7 +196,14 @@ pub fn spawn_supervised_ffmpeg(
     unsafe {
         libc::close(read_fd);
     }
-    let control_write = unsafe { File::from_raw_fd(write_fd) };
+    let control_write = if use_supervisor {
+        Some(unsafe { File::from_raw_fd(write_fd) })
+    } else {
+        unsafe {
+            libc::close(write_fd);
+        }
+        None
+    };
     let pgid = child.id() as i32;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -194,7 +214,7 @@ pub fn spawn_supervised_ffmpeg(
         stdin,
         stdout,
         stderr,
-        _control_pipe_write: Some(control_write),
+        _control_pipe_write: control_write,
         pgid,
     })
 }
@@ -246,7 +266,7 @@ pub fn run_supervisor_entrypoint(args: &[String]) -> i32 {
                             libc::kill(-child_pid, libc::SIGTERM);
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    std::thread::sleep(std::time::Duration::from_millis(150));
                     unsafe {
                         libc::kill(child_pid, libc::SIGKILL);
                         if child_pid > 1 {

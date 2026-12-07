@@ -2,7 +2,7 @@ use crate::models::*;
 use crate::planner::materialize_argv;
 use crate::platform::{disk_space_for_path, spawn_supervised_ffmpeg};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -534,8 +534,6 @@ pub fn run_ffmpeg_attempt_with_pid(
     let mut last_space_check = Instant::now();
     let mut disk_crossed: Option<(u64, u64)> = None;
     let mut was_canceled = false;
-    let mut sent_quit = false;
-    let mut quit_sent_at: Option<Instant> = None;
 
     let exit_status = loop {
         match supervised.child.try_wait() {
@@ -544,56 +542,36 @@ pub fn run_ffmpeg_attempt_with_pid(
             Err(_) => break None,
         }
 
-        if params.cancel_flag.load(Ordering::Relaxed) && !was_canceled {
+        let mut should_terminate = false;
+        if params.cancel_flag.load(Ordering::Relaxed) {
             was_canceled = true;
-            if let Some(ref mut stdin) = stdin_opt {
-                let _ = stdin.write_all(b"q\n");
-                let _ = stdin.flush();
-            }
-            sent_quit = true;
-            quit_sent_at = Some(Instant::now());
-        }
-
-        if !sent_quit
-            && early_abort_triggered
-                .lock()
-                .map(|g| g.is_some())
-                .unwrap_or(false)
+            should_terminate = true;
+        } else if early_abort_triggered
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
         {
-            if let Some(ref mut stdin) = stdin_opt {
-                let _ = stdin.write_all(b"q\n");
-                let _ = stdin.flush();
-            }
-            sent_quit = true;
-            quit_sent_at = Some(Instant::now());
-        }
-
-        if params.reserve_bytes > 0 && last_space_check.elapsed() >= Duration::from_secs(2) {
+            should_terminate = true;
+        } else if params.reserve_bytes > 0 && last_space_check.elapsed() >= Duration::from_secs(2) {
             last_space_check = Instant::now();
             if let Ok(vs) = disk_space_for_path(params.staging_dir) {
                 if vs.free_bytes < params.reserve_bytes {
                     disk_crossed = Some((vs.free_bytes, params.reserve_bytes));
-                    if !sent_quit {
-                        if let Some(ref mut stdin) = stdin_opt {
-                            let _ = stdin.write_all(b"q\n");
-                            let _ = stdin.flush();
-                        }
-                        sent_quit = true;
-                        quit_sent_at = Some(Instant::now());
-                    }
+                    should_terminate = true;
                 }
             }
         }
 
-        if let Some(qt) = quit_sent_at {
-            if qt.elapsed() >= Duration::from_secs(3) {
-                supervised.kill_group();
-                let st = supervised.child.wait().ok();
-                break st;
-            }
+        if should_terminate {
+            // Partial output is discarded immediately on cancel/early-abort/disk-reserve,
+            // so terminate right away via the supervisor control pipe instead of waiting on `q`.
+            drop(stdin_opt.take());
+            supervised.kill_group();
+            let st = supervised.child.wait().ok();
+            break st;
         }
 
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(40));
     };
 
     if let Some(slot) = active_encode_pids {
@@ -792,5 +770,46 @@ Conversion failed!
         let hit_larger = evaluate_early_abort(pol, 10.5, Some(100.0), Some(0.85), 1_000_000)
             .expect("expected early abort on larger projection");
         assert!(hit_larger.1 < 0.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_terminates_supervised_child_and_closes_pipes_promptly() {
+        use crate::models::ProcessPriority;
+        use crate::platform::spawn_supervised_ffmpeg;
+        use std::io::Read;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        // Trap SIGTERM inside the child so we exercise the full control-pipe EOF -> SIGTERM -> SIGKILL path.
+        let args = vec![
+            "-c".to_string(),
+            "trap '' TERM; sleep 60".to_string(),
+        ];
+        let mut sup = spawn_supervised_ffmpeg(Path::new("/bin/sh"), &args, ProcessPriority::Normal)
+            .expect("spawn supervised shell");
+        let mut stdout = sup.stdout.take().expect("stdout pipe");
+        let mut stderr = sup.stderr.take().expect("stderr pipe");
+        let out_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+        });
+        let err_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+        });
+
+        // Give the child a moment to install the SIGTERM trap.
+        std::thread::sleep(Duration::from_millis(80));
+        let t0 = Instant::now();
+        sup.kill_group();
+        let _ = sup.child.wait();
+        out_handle.join().expect("stdout pipe should close without hanging");
+        err_handle.join().expect("stderr pipe should close without hanging");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "kill_group took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }
