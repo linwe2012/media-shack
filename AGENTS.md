@@ -2,6 +2,8 @@
 
 > **Start here to save tokens:** Read [`PROJECT_MAP.md`](./PROJECT_MAP.md) for a concise architecture and file/function index instead of scanning the codebase.
 >
+> **Mandatory before writing or reviewing any UI or task-control code:** Read [`UI_UX_GUIDELINES.md`](./UI_UX_GUIDELINES.md) first and verify every change against its expected standards, hard failures, flags, and Code Review vs. Computer Use verification split (Hide vs. Deactivate with state preservation, working Stop/Cancel for long-running tasks, viewport-visible non-blocking feedback, destructive vs. regenerable actions, draft-safe forms & double-submit guards, visual hierarchy with at most one primary CTA per card/section, and <150 ms local responsiveness).
+>
 > **Sandboxed / Task-Mode Agents Only:** If your shell cannot run `cargo`, `gh`, or `git push` directly on the host, read [`task_mode.md`](./task_mode.md) for the `.dev-executor` host-runner workflow and multi-agent coordination rules. If you already have direct host shell access (e.g., Antigravity or a local CLI agent), **skip `task_mode.md`** and run commands directly.
 
 ## Architecture & Platform Targets
