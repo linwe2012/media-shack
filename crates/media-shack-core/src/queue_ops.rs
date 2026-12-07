@@ -195,6 +195,142 @@ fn apply_config_and_recipe_to_job(
     Ok(())
 }
 
+/// When a source has multiple ready variants, save each result alongside the source
+/// so one encode cannot replace the input before its siblings finish. The user can
+/// then choose a completed variant from the Multiple Codec view.
+fn keep_pending_variants_for_comparison(
+    q: &QueueTab,
+    jobs: &mut [JobRecord],
+    reserved: &mut HashSet<String>,
+) -> HashSet<String> {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, job) in jobs.iter().enumerate() {
+        if !matches!(
+            job.status,
+            JobStatus::Ready | JobStatus::Queued | JobStatus::Completed
+        ) {
+            continue;
+        }
+        let key = job
+            .source_fingerprint
+            .as_ref()
+            .map(|fp| format!("{}:{}", fp.volume_id, fp.file_id))
+            .unwrap_or_else(|| {
+                crate::catalog::normalize_display_path(Path::new(&job.source_path)).to_lowercase()
+            });
+        groups.entry(key).or_default().push(index);
+    }
+
+    let mut changed = HashSet::new();
+    for indexes in groups.values().filter(|indexes| indexes.len() > 1) {
+        let has_auto_replace = indexes.iter().any(|&index| {
+            let job = &jobs[index];
+            matches!(job.status, JobStatus::Ready | JobStatus::Queued)
+                && job.output_mode == OutputMode::ReplaceOriginal
+        });
+        if !has_auto_replace {
+            continue;
+        }
+        for &index in indexes {
+            let job = &mut jobs[index];
+            if !matches!(job.status, JobStatus::Ready | JobStatus::Queued)
+                || job.output_mode != OutputMode::ReplaceOriginal
+            {
+                continue;
+            }
+            reserved.remove(&job.destination_path.to_ascii_lowercase());
+            let dest_root = q
+                .destination_root
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    derive_destination_root_from_job(
+                        Path::new(&job.destination_path),
+                        Path::new(&job.source_rel_path),
+                    )
+                });
+            let mut template_config = q.output_config.clone();
+            template_config.mode = OutputMode::TemplateFolder;
+            let base = resolve_destination_path_with_config(
+                Path::new(&job.source_path),
+                Path::new(&job.source_rel_path),
+                &dest_root,
+                &job.recipe,
+                &template_config,
+                reserved,
+            )
+            .unwrap_or_else(|_| {
+                dest_root.join(format!(
+                    "video.{}.{}",
+                    job.recipe.filename_tag(),
+                    job.recipe.container.ext()
+                ))
+            });
+            reserved.remove(&base.to_string_lossy().to_ascii_lowercase());
+            let base_stem = base
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "video".to_string());
+            let sanitize = |value: &str| {
+                let safe = crate::planner::sanitize_path_segment(value);
+                let mut result = String::new();
+                for character in safe.chars() {
+                    if character.is_ascii_alphanumeric() {
+                        result.push(character.to_ascii_lowercase());
+                    } else if !result.is_empty() && !result.ends_with('-') {
+                        result.push('-');
+                    }
+                }
+                result.trim_matches('-').to_string()
+            };
+            let setting_tag = if job.recipe.family == crate::models::PresetFamily::Remux {
+                "remux".to_string()
+            } else {
+                format!(
+                    "{}-crf{}-{}-{}{}",
+                    job.recipe.codec.short_tag(),
+                    job.recipe.crf,
+                    sanitize(&format!("{:?}", job.recipe.variant)),
+                    sanitize(&job.recipe.effort),
+                    job.recipe
+                        .preset_name
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .map(|name| format!("-{}", sanitize(name)))
+                        .unwrap_or_default(),
+                )
+            };
+            let unique_tag = &job.id[..job.id.len().min(8)];
+            let ext = job.recipe.container.ext();
+            let mut suffix = 0u32;
+            let destination = loop {
+                let extra = if suffix == 0 {
+                    String::new()
+                } else {
+                    format!("-{suffix}")
+                };
+                let candidate = base.parent().unwrap_or(&dest_root).join(format!(
+                    "{base_stem}.{setting_tag}.{unique_tag}{extra}.{ext}"
+                ));
+                let key = candidate.to_string_lossy().to_ascii_lowercase();
+                if !reserved.contains(&key) && !candidate.exists() {
+                    reserved.insert(key);
+                    break candidate;
+                }
+                suffix = suffix.saturating_add(1);
+            };
+            job.output_mode = OutputMode::TemplateFolder;
+            job.destination_path = destination.to_string_lossy().to_string();
+            job.status_reason = Some(
+                "Multiple variants queued; output saved separately for comparison.".to_string(),
+            );
+            job.updated_at = Utc::now().timestamp();
+            changed.insert(job.id.clone());
+        }
+    }
+    changed
+}
+
 /// Repairs any waiting/ready jobs whose `destination_path` still aliases `source_path`
 /// in TemplateFolder mode (e.g., placeholder paths from initial folder scan or mode switches).
 fn repair_aliased_template_destinations(
@@ -292,7 +428,10 @@ pub fn validate_preflight_before_run(q: &QueueTab, jobs: &[&JobRecord]) -> Resul
     for j in jobs {
         let src = Path::new(&j.source_path);
         if !src.is_file() {
-            return Err(format!("Source file missing before start: {}", j.source_path));
+            return Err(format!(
+                "Source file missing before start: {}",
+                j.source_path
+            ));
         }
         let dst = Path::new(&j.destination_path);
         if j.output_mode == OutputMode::TemplateFolder && dst == src {
@@ -358,11 +497,13 @@ pub fn enqueue_jobs_in_db(
         .collect();
     for jid in job_ids {
         if !selected_map.contains_key(jid) {
-            return Err(format!("Selected item '{jid}' does not belong to this tab."));
+            return Err(format!(
+                "Selected item '{jid}' does not belong to this tab."
+            ));
         }
     }
 
-    let mut jobs = db.list_ready_or_queued_jobs_for_queue(queue_id)?;
+    let mut jobs = db.list_jobs_for_queue(queue_id)?;
     apply_output_regex_to_stem("check", &q.output_config)?;
     let mut reserved = db.list_all_destination_paths()?;
 
@@ -420,10 +561,7 @@ pub fn enqueue_jobs_in_db(
         );
         let is_running = matches!(
             existing.status,
-            JobStatus::Probing
-                | JobStatus::Encoding
-                | JobStatus::Verifying
-                | JobStatus::Publishing
+            JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
         );
         let is_queued_diff_setup = matches!(existing.status, JobStatus::Ready | JobStatus::Queued)
             && existing.destination_path != existing.source_path
@@ -484,7 +622,9 @@ pub fn enqueue_jobs_in_db(
             true,
             should_clone,
         )?;
-        if updated.status == JobStatus::Ready && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
+        if updated.status == JobStatus::Ready
+            && updated.plan.as_ref().map(|p| p.is_ready).unwrap_or(false)
+        {
             staged_candidates.push((jid.clone(), updated));
         } else if let Some(reason) = updated.error_message.or_else(|| {
             updated
@@ -496,16 +636,45 @@ pub fn enqueue_jobs_in_db(
         }
     }
 
-    let candidate_ids: Vec<String> = staged_candidates.iter().map(|(_, j)| j.id.clone()).collect();
+    let mut variants_by_id: HashMap<String, JobRecord> = jobs
+        .iter()
+        .map(|job| (job.id.clone(), job.clone()))
+        .collect();
+    for (_, candidate) in &staged_candidates {
+        variants_by_id.insert(candidate.id.clone(), candidate.clone());
+    }
+    let mut variant_jobs: Vec<JobRecord> = variants_by_id.into_values().collect();
+    let variant_changes =
+        keep_pending_variants_for_comparison(&q, &mut variant_jobs, &mut reserved);
+    for updated in variant_jobs {
+        if !variant_changes.contains(&updated.id) {
+            continue;
+        }
+        if let Some((_, candidate)) = staged_candidates
+            .iter_mut()
+            .find(|(_, candidate)| candidate.id == updated.id)
+        {
+            *candidate = updated;
+        } else {
+            db.upsert_job(&updated)?;
+            if let Some(existing) = jobs.iter_mut().find(|job| job.id == updated.id) {
+                *existing = updated;
+            }
+        }
+    }
+
+    let candidate_ids: Vec<String> = staged_candidates
+        .iter()
+        .map(|(_, j)| j.id.clone())
+        .collect();
     if candidate_ids.is_empty()
-        && !jobs
-            .iter()
-            .any(|j| sel_set.contains(&j.id) && matches!(j.status, JobStatus::Ready | JobStatus::Queued))
+        && !jobs.iter().any(|j| {
+            sel_set.contains(&j.id) && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+        })
     {
-        return Err(blocked_reasons
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "No checked ready videos could be added to the Queue.".to_string()));
+        return Err(blocked_reasons.into_iter().next().unwrap_or_else(|| {
+            "No checked ready videos could be added to the Queue.".to_string()
+        }));
     }
 
     if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed != Some(true) {
@@ -548,10 +717,7 @@ pub fn enqueue_jobs_in_db(
     let start_pos = db.next_job_position(queue_id)?;
     // Only preflight-validate the jobs being enqueued right now so an unrelated/unselected
     // job sitting in the tab never blocks adding the user's selected video(s).
-    let preflight_targets: Vec<&JobRecord> = staged_candidates
-        .iter()
-        .map(|(_, j)| j)
-        .collect();
+    let preflight_targets: Vec<&JobRecord> = staged_candidates.iter().map(|(_, j)| j).collect();
     validate_preflight_before_run(&q, &preflight_targets)?;
     let _ = repair_aliased_template_destinations(db, &q, &mut jobs)?;
 
@@ -579,7 +745,9 @@ pub fn enqueue_jobs_in_db(
     if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true) {
         let unconsented_ids: Vec<String> = jobs
             .iter()
-            .filter(|j| matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none())
+            .filter(|j| {
+                matches!(j.status, JobStatus::Ready | JobStatus::Queued) && j.consent_id.is_none()
+            })
             .map(|j| j.id.clone())
             .collect();
         if !unconsented_ids.is_empty() {
@@ -691,7 +859,10 @@ pub fn start_queue_in_scheduler(
             if sel_set.contains(&j.id)
                 && matches!(
                     j.status,
-                    JobStatus::Listed | JobStatus::Canceled | JobStatus::Failed | JobStatus::Interrupted
+                    JobStatus::Listed
+                        | JobStatus::Canceled
+                        | JobStatus::Failed
+                        | JobStatus::Interrupted
                 )
             {
                 let _ = apply_queue_config_to_job(
@@ -721,8 +892,7 @@ pub fn start_queue_in_scheduler(
         let selected_ready: Vec<JobRecord> = jobs
             .iter()
             .filter(|j| {
-                sel_set.contains(&j.id)
-                    && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+                sel_set.contains(&j.id) && matches!(j.status, JobStatus::Ready | JobStatus::Queued)
             })
             .cloned()
             .collect();
@@ -733,6 +903,11 @@ pub fn start_queue_in_scheduler(
 
     if repair_aliased_template_destinations(&sched.db, &q, &mut jobs)? {
         sched.emit_snapshot_changed();
+    }
+
+    let variant_changes = keep_pending_variants_for_comparison(&q, &mut jobs, &mut reserved);
+    for job in jobs.iter().filter(|job| variant_changes.contains(&job.id)) {
+        sched.db.upsert_job(job)?;
     }
 
     let ready_jobs: Vec<JobRecord> = jobs
@@ -833,7 +1008,10 @@ pub fn stop_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<(), Stri
 }
 
 /// Stop all active and waiting jobs in a queue and pause the queue so no further jobs start.
-pub fn stop_all_queue_jobs_in_scheduler(sched: &Scheduler, queue_id: &str) -> Result<usize, String> {
+pub fn stop_all_queue_jobs_in_scheduler(
+    sched: &Scheduler,
+    queue_id: &str,
+) -> Result<usize, String> {
     if let Some(mut q) = sched.db.get_queue(queue_id)? {
         q.is_paused = true;
         q.is_running = false;
@@ -902,7 +1080,9 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
                 && job
                     .error_message
                     .as_deref()
-                    .map(|m| m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured"))
+                    .map(|m| {
+                        m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured")
+                    })
                     .unwrap_or(false)
             {
                 job.status = JobStatus::Listed;
@@ -945,11 +1125,13 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
                         let src = PathBuf::from(&job.source_path);
                         match probe_file(&fp_bin, &src) {
                             Ok(pr) => {
-                                let pl = build_track_plan(&src, &pr, &job.recipe, &job.compat_overrides);
+                                let pl =
+                                    build_track_plan(&src, &pr, &job.recipe, &job.compat_overrides);
                                 if !pl.is_ready {
                                     job.status = JobStatus::NeedsAttention;
                                     job.error_stage = Some("planning".to_string());
-                                    job.error_message = pl.issues.first().map(|i| i.summary.clone());
+                                    job.error_message =
+                                        pl.issues.first().map(|i| i.summary.clone());
                                 } else {
                                     if !matches!(job.status, JobStatus::Queued | JobStatus::Ready) {
                                         job.status = JobStatus::Listed;
@@ -1029,8 +1211,33 @@ pub fn start_all_ready_queues_in_scheduler(
     if candidate_queues.is_empty() {
         return Err("No items waiting in the Encode Queue.".to_string());
     }
+    let mut reserved: HashSet<String> = all_jobs
+        .iter()
+        .map(|job| job.destination_path.to_ascii_lowercase())
+        .collect();
     for (q, q_ready) in &mut candidate_queues {
         let _ = repair_aliased_template_destinations(&sched.db, q, q_ready)?;
+        let mut queue_jobs: Vec<JobRecord> = all_jobs
+            .iter()
+            .filter(|job| job.queue_id == q.id)
+            .cloned()
+            .collect();
+        for ready in q_ready.iter() {
+            if let Some(existing) = queue_jobs.iter_mut().find(|job| job.id == ready.id) {
+                *existing = ready.clone();
+            }
+        }
+        let variant_changes =
+            keep_pending_variants_for_comparison(q, &mut queue_jobs, &mut reserved);
+        for updated in queue_jobs
+            .into_iter()
+            .filter(|job| variant_changes.contains(&job.id))
+        {
+            sched.db.upsert_job(&updated)?;
+            if let Some(ready) = q_ready.iter_mut().find(|job| job.id == updated.id) {
+                *ready = updated;
+            }
+        }
         let refs: Vec<&JobRecord> = q_ready.iter().collect();
         validate_preflight_before_run(q, &refs)?;
     }
@@ -1060,7 +1267,8 @@ pub fn start_all_ready_queues_in_scheduler(
     }
 
     for (mut q, q_ready) in candidate_queues {
-        if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true) {
+        if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile && consent_confirmed == Some(true)
+        {
             let ids: Vec<String> = q_ready
                 .iter()
                 .filter(|j| j.consent_id.is_none())
@@ -1212,11 +1420,7 @@ fn resolve_saved_preset_recipe(
     }
 
     if want_profile {
-        if let Some(prof) = db
-            .list_profiles()?
-            .into_iter()
-            .find(|p| p.id == preset_id)
-        {
+        if let Some(prof) = db.list_profiles()?.into_iter().find(|p| p.id == preset_id) {
             let mut r = prof.recipe;
             r.preset_name = Some(prof.name.clone());
             r.is_custom = !r.matches_builtin_defaults();
@@ -1276,21 +1480,22 @@ pub fn retry_job_with_preset_in_scheduler(
     let mut reserved = sched.db.list_all_destination_paths()?;
     let now = Utc::now().timestamp();
 
-    let mut updated = job.clone();
-    clear_stale_job_attempt_state(&mut updated, true);
-    updated.updated_at = now;
     if is_active {
         sched.cancel_active_job(Some(&job.id));
-        updated.id = Uuid::new_v4().to_string();
-        updated.status = JobStatus::Listed;
-        updated.position = sched.db.next_job_position(&job.queue_id)?;
-        updated.created_at = now;
-        updated.completed_at = None;
-    } else if job.status == JobStatus::Completed {
-        updated.completed_at = None;
     }
 
-    let preserve_old_dest = is_active || job.status == JobStatus::Completed;
+    // Always keep the existing job row and any old encoded output on disk intact,
+    // and insert a fresh job directly underneath at `job.position + 1`.
+    let mut updated = job.clone();
+    clear_stale_job_attempt_state(&mut updated, true);
+    updated.id = Uuid::new_v4().to_string();
+    updated.status = JobStatus::Listed;
+    updated.created_at = now;
+    updated.updated_at = now;
+    updated.completed_at = None;
+    sched.db.shift_job_positions_after(&job.queue_id, job.position)?;
+    updated.position = job.position + 1;
+
     apply_config_and_recipe_to_job(
         &q,
         &preset_recipe,
@@ -1298,7 +1503,7 @@ pub fn retry_job_with_preset_in_scheduler(
         &mut reserved,
         ffprobe_opt.as_ref(),
         true,
-        preserve_old_dest,
+        true,
     )?;
     if let Ok(fp) = capture_file_identity(src_path) {
         updated.source_fingerprint = Some(fp);
@@ -1460,7 +1665,12 @@ pub fn check_queue_preflight_in_db(
     let queue_jobs = db.list_jobs_for_queue(queue_id)?;
     let pending: Vec<JobRecord> = queue_jobs
         .into_iter()
-        .filter(|j| !matches!(j.status, JobStatus::Completed | JobStatus::BelowSavingsTarget))
+        .filter(|j| {
+            !matches!(
+                j.status,
+                JobStatus::Completed | JobStatus::BelowSavingsTarget
+            )
+        })
         .collect();
     let mut reserved: HashSet<String> = HashSet::new();
     let mut blocking_errors = Vec::new();
@@ -1522,10 +1732,12 @@ pub fn check_queue_preflight_in_db(
                     blocking_errors.push(msg);
                 }
             } else {
-                item_warnings.push("Original will be replaced via fault-tolerant staging".to_string());
+                item_warnings
+                    .push("Original will be replaced via fault-tolerant staging".to_string());
             }
         } else if target_exists {
-            item_warnings.push("Target file already exists; next free suffix will be used".to_string());
+            item_warnings
+                .push("Target file already exists; next free suffix will be used".to_string());
         }
 
         let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1559,10 +1771,9 @@ pub fn check_queue_preflight_in_db(
                     || q.cleanup_policy == CleanupPolicy::TrashAfterEachFile)
                     && !c.supports_trash
                 {
-                    let note = c
-                        .trash_note
-                        .clone()
-                        .unwrap_or_else(|| "OS Trash unavailable on destination filesystem.".to_string());
+                    let note = c.trash_note.clone().unwrap_or_else(|| {
+                        "OS Trash unavailable on destination filesystem.".to_string()
+                    });
                     let w = format!(
                         "{note} Replacement will keep or permanently delete original only after verification."
                     );
@@ -1690,7 +1901,8 @@ pub fn execute_single_job_resolution(
 
     match action {
         "publish_no_replace" => {
-            let staged_str = staged_str.ok_or_else(|| "No staged output file found to move.".to_string())?;
+            let staged_str =
+                staged_str.ok_or_else(|| "No staged output file found to move.".to_string())?;
             let staged_p = Path::new(&staged_str);
             if !staged_p.is_file() {
                 return Err(format!("Staged output file missing: {staged_str}"));
@@ -1727,7 +1939,8 @@ pub fn execute_single_job_resolution(
             }
         }
         "fault_tolerant_replace" => {
-            let staged_str = staged_str.ok_or_else(|| "No staged output file found to replace with.".to_string())?;
+            let staged_str = staged_str
+                .ok_or_else(|| "No staged output file found to replace with.".to_string())?;
             let staged_p = Path::new(&staged_str);
             if !staged_p.is_file() {
                 return Err(format!("Staged output file missing: {staged_str}"));
@@ -1780,7 +1993,10 @@ pub fn execute_single_job_resolution(
         }
         "confirm_delete_original" => {
             if !final_dest.is_file() {
-                return Err(format!("Published output not found at {}", final_dest.display()));
+                return Err(format!(
+                    "Published output not found at {}",
+                    final_dest.display()
+                ));
             }
             let out_bytes = std::fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
             let src_p = Path::new(&job.source_path);
@@ -1880,7 +2096,8 @@ pub fn execute_single_job_resolution(
                             return Ok(job);
                         }
                         PublishOutcome::DestinationExists => {
-                            return Err("Could not find free filename; choose location manually.".to_string())
+                            return Err("Could not find free filename; choose location manually."
+                                .to_string())
                         }
                         PublishOutcome::Error(e) => return Err(e),
                     }
@@ -2022,49 +2239,50 @@ pub fn batch_resolve_staged_publish_in_scheduler(
         };
 
         reserved.remove(&job.destination_path.to_ascii_lowercase());
-        let computed_target = if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some() {
-            let src_p = Path::new(&job.source_path);
-            let dest_root = target_dir
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    src_p
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .to_path_buf()
-                });
-            let rel_p = if target_dir.is_some() && custom_tmpl.is_none() {
-                src_p
-                    .file_name()
+        let computed_target =
+            if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some() {
+                let src_p = Path::new(&job.source_path);
+                let dest_root = target_dir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&job.source_rel_path))
-            } else {
-                PathBuf::from(&job.source_rel_path)
-            };
-            match resolve_destination_path_with_config(
-                src_p,
-                &rel_p,
-                &dest_root,
-                &job.recipe,
-                &custom_cfg,
-                &mut reserved,
-            ) {
-                Ok(p) => Some(p.to_string_lossy().to_string()),
-                Err(e) => {
-                    failed += 1;
-                    results.push(BatchResolveItemResult {
-                        job_id: jid.clone(),
-                        ok: false,
-                        destination_path: None,
-                        error: Some(e),
+                    .unwrap_or_else(|| {
+                        src_p
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .to_path_buf()
                     });
-                    continue;
+                let rel_p = if target_dir.is_some() && custom_tmpl.is_none() {
+                    src_p
+                        .file_name()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from(&job.source_rel_path))
+                } else {
+                    PathBuf::from(&job.source_rel_path)
+                };
+                match resolve_destination_path_with_config(
+                    src_p,
+                    &rel_p,
+                    &dest_root,
+                    &job.recipe,
+                    &custom_cfg,
+                    &mut reserved,
+                ) {
+                    Ok(p) => Some(p.to_string_lossy().to_string()),
+                    Err(e) => {
+                        failed += 1;
+                        results.push(BatchResolveItemResult {
+                            job_id: jid.clone(),
+                            ok: false,
+                            destination_path: None,
+                            error: Some(e),
+                        });
+                        continue;
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         match execute_single_job_resolution(
             sched,
@@ -2120,10 +2338,16 @@ pub fn replace_original_with_completed_output_in_db(
         return Err("This output has already replaced the original file.".to_string());
     }
     if !src_p.is_file() {
-        return Err(format!("Original source file not found: {}", src_p.display()));
+        return Err(format!(
+            "Original source file not found: {}",
+            src_p.display()
+        ));
     }
     if !cur_out_p.is_file() {
-        return Err(format!("Completed output file not found: {}", cur_out_p.display()));
+        return Err(format!(
+            "Completed output file not found: {}",
+            cur_out_p.display()
+        ));
     }
     if is_file_protected(db, Some(&src_p), job.source_fingerprint.as_ref())? {
         return Err("Original source file is protected and cannot be replaced.".to_string());
@@ -2179,27 +2403,53 @@ pub fn replace_original_with_completed_output_in_db(
     let now = Utc::now().timestamp();
     let new_dest_str = replace_dest.to_string_lossy().to_string();
     let new_out_fp = capture_file_identity_with_blake3(&replace_dest).ok();
+    let replaced_name = replace_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string());
 
+    // The selected output is now the current source too. Rebinding this row keeps
+    // all variants grouped under the current on-disk file without requiring a rescan.
+    job.source_path = new_dest_str.clone();
+    job.source_rel_path = match Path::new(&job.source_rel_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Some(parent) => parent
+            .join(replaced_name.as_deref().unwrap_or("video"))
+            .to_string_lossy()
+            .replace('\\', "/"),
+        None => replaced_name.clone().unwrap_or_else(|| "video".to_string()),
+    };
+    job.source_fingerprint = new_out_fp.clone();
     job.destination_path = new_dest_str.clone();
     job.output_mode = OutputMode::ReplaceOriginal;
     job.cleanup_outcome = CleanupOutcome::Trashed;
     job.cleanup_error = None;
     job.output_bytes = Some(out_bytes);
     job.output_fingerprint = new_out_fp.clone();
-    job.status_reason = Some(format!("Replaced original at {}", replace_dest.display()));
+    job.status_reason = Some(format!(
+        "Replaced {} with {}",
+        src_p.display(),
+        replace_dest.display()
+    ));
     job.updated_at = now;
     db.upsert_job(&job)?;
 
-    // Keep passive Listed sibling rows in other tabs synced to the new replacement file
-    // (updating extension/size/fingerprint or path when container changed).
+    // Keep sibling rows in other tabs synced to the selected replacement file
+    // (including completed variants and retryable terminal rows).
     let norm_src = crate::catalog::normalize_display_path(&src_p);
-    let replaced_name = replace_dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_string());
     for mut sibling in all_jobs {
         if sibling.id != job.id
-            && sibling.status == JobStatus::Listed
+            && !matches!(
+                sibling.status,
+                JobStatus::Queued
+                    | JobStatus::Probing
+                    | JobStatus::Ready
+                    | JobStatus::Encoding
+                    | JobStatus::Verifying
+                    | JobStatus::Publishing
+            )
             && crate::cleanup::job_references_same_source(
                 &sibling,
                 &norm_src,
@@ -2209,19 +2459,38 @@ pub fn replace_original_with_completed_output_in_db(
             sibling.source_path = new_dest_str.clone();
             if let Some(ref new_name) = replaced_name {
                 let rel_p = Path::new(&sibling.source_rel_path);
-                sibling.source_rel_path = match rel_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sibling.source_rel_path = match rel_p.parent().filter(|p| !p.as_os_str().is_empty())
+                {
                     Some(parent) => parent.join(new_name).to_string_lossy().replace('\\', "/"),
                     None => new_name.to_string(),
                 };
             }
-            sibling.input_bytes = out_bytes;
+            if sibling.status != JobStatus::Completed {
+                sibling.input_bytes = out_bytes;
+            }
             sibling.source_fingerprint = new_out_fp.clone();
             sibling.probe = None;
             sibling.plan = None;
             sibling.updated_at = now;
-            let _ = db.upsert_job(&sibling);
+            db.upsert_job(&sibling)?;
         }
     }
+
+    if let Some(fp) = new_out_fp.as_ref() {
+        if let Err(error) =
+            crate::catalog::rebind_replaced_catalog_location(db, &src_p, &replace_dest, fp)
+        {
+            job.status_reason = Some(format!(
+                "Replaced original at {}; library reference update failed: {error}",
+                replace_dest.display()
+            ));
+            db.upsert_job(&job)?;
+        }
+    }
+
+    // Preview and thumbnail entries are keyed to the old source path and file
+    // identity. Drop that owner reference so the next view resolves the new file.
+    crate::cache::purge_owner(db, "source", &src_p.to_string_lossy());
 
     Ok(job)
 }
@@ -2248,7 +2517,10 @@ pub fn trash_selected_originals_in_scheduler(
             Ok(true) => {
                 results.push((
                     jid.clone(),
-                    Err("Protected source — original is locked against cleanup across tabs.".to_string()),
+                    Err(
+                        "Protected source — original is locked against cleanup across tabs."
+                            .to_string(),
+                    ),
                 ));
                 continue;
             }
@@ -2256,7 +2528,9 @@ pub fn trash_selected_originals_in_scheduler(
             Err(e) => {
                 results.push((
                     jid.clone(),
-                    Err(format!("Cannot verify protection state ({e}); kept safely.")),
+                    Err(format!(
+                        "Cannot verify protection state ({e}); kept safely."
+                    )),
                 ));
                 continue;
             }
@@ -2287,14 +2561,21 @@ pub fn revert_single_job_in_db(db: &Database, job_id: &str) -> Result<String, St
     let src_p = Path::new(&job.source_path);
     let dst_p = Path::new(&job.destination_path);
     if !src_p.is_file() {
-        return Err("Original source file is missing on disk; keeping encoded file safely.".to_string());
+        return Err(
+            "Original source file is missing on disk; keeping encoded file safely.".to_string(),
+        );
     }
     if src_p == dst_p {
-        return Err("Original and destination paths are identical; refusing to remove file.".to_string());
+        return Err(
+            "Original and destination paths are identical; refusing to remove file.".to_string(),
+        );
     }
     if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
         if sc == dc {
-            return Err("Original and destination resolve to the same file; keeping file safely.".to_string());
+            return Err(
+                "Original and destination resolve to the same file; keeping file safely."
+                    .to_string(),
+            );
         }
     }
 
@@ -2307,14 +2588,17 @@ pub fn revert_single_job_in_db(db: &Database, job_id: &str) -> Result<String, St
     } else {
         capture_file_identity(src_p)
     }
-    .map_err(|e| format!("Failed verifying original source identity ({e}); keeping encoded output safely."))?;
+    .map_err(|e| {
+        format!("Failed verifying original source identity ({e}); keeping encoded output safely.")
+    })?;
 
     if current_src.file_id != recorded_src.file_id
         || current_src.volume_id != recorded_src.volume_id
         || current_src.size_bytes != recorded_src.size_bytes
         || current_src.mtime_ns != recorded_src.mtime_ns
         || current_src.head_hash != recorded_src.head_hash
-        || (recorded_src.full_blake3.is_some() && current_src.full_blake3 != recorded_src.full_blake3)
+        || (recorded_src.full_blake3.is_some()
+            && current_src.full_blake3 != recorded_src.full_blake3)
     {
         return Err(
             "Original source file changed or was replaced since import; keeping encoded output safely."
@@ -2336,7 +2620,9 @@ pub fn revert_single_job_in_db(db: &Database, job_id: &str) -> Result<String, St
             format!("Failed verifying encoded output identity ({e}); refusing to remove destination file.")
         })?;
 
-        if current_src.file_id == current_out.file_id && current_src.volume_id == current_out.volume_id {
+        if current_src.file_id == current_out.file_id
+            && current_src.volume_id == current_out.volume_id
+        {
             return Err(
                 "Original and encoded file share the same file identity (hardlink/alias); keeping file safely."
                     .to_string(),
@@ -2596,11 +2882,17 @@ mod tests {
             enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), None).unwrap();
         assert!(resp.started);
         assert_eq!(updated.len(), 1);
-        assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Ready);
+        assert_eq!(
+            db.get_job(&job.id).unwrap().unwrap().status,
+            JobStatus::Ready
+        );
 
         let removed = dequeue_jobs_in_db(&db, std::slice::from_ref(&job.id)).unwrap();
         assert_eq!(removed, 1);
-        assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+        assert_eq!(
+            db.get_job(&job.id).unwrap().unwrap().status,
+            JobStatus::Listed
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2631,7 +2923,10 @@ mod tests {
 
         let res = enqueue_jobs_in_db(&db, None, &q.id, std::slice::from_ref(&job.id), None);
         assert!(res.is_err());
-        assert_eq!(db.get_job(&job.id).unwrap().unwrap().status, JobStatus::Listed);
+        assert_eq!(
+            db.get_job(&job.id).unwrap().unwrap().status,
+            JobStatus::Listed
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2645,7 +2940,8 @@ mod tests {
         let mut valid = seed_job(&db, &dir, &q.id, "valid_src.mp4", JobStatus::Completed);
         let dst1 = PathBuf::from(&valid.destination_path);
         std::fs::write(&dst1, b"verified encoded output bytes 1").unwrap();
-        valid.source_fingerprint = Some(capture_file_identity_with_blake3(Path::new(&valid.source_path)).unwrap());
+        valid.source_fingerprint =
+            Some(capture_file_identity_with_blake3(Path::new(&valid.source_path)).unwrap());
         valid.output_fingerprint = Some(capture_file_identity_with_blake3(&dst1).unwrap());
         valid.output_bytes = Some(31);
         db.upsert_job(&valid).unwrap();
@@ -2653,44 +2949,63 @@ mod tests {
         assert!(revert_single_job_in_db(&db, &valid.id).is_ok());
         assert!(Path::new(&valid.source_path).is_file());
         assert!(!dst1.exists());
-        assert_eq!(db.get_job(&valid.id).unwrap().unwrap().status, JobStatus::BelowSavingsTarget);
+        assert_eq!(
+            db.get_job(&valid.id).unwrap().unwrap().status,
+            JobStatus::BelowSavingsTarget
+        );
 
         // 2. Same-size unrelated file at output path must NOT be deleted
         let mut swapped_out = seed_job(&db, &dir, &q.id, "swap_out_src.mp4", JobStatus::Completed);
         let dst2 = PathBuf::from(&swapped_out.destination_path);
         std::fs::write(&dst2, b"original encoded bytes 12345678").unwrap();
-        swapped_out.source_fingerprint = Some(capture_file_identity_with_blake3(Path::new(&swapped_out.source_path)).unwrap());
+        swapped_out.source_fingerprint =
+            Some(capture_file_identity_with_blake3(Path::new(&swapped_out.source_path)).unwrap());
         swapped_out.output_fingerprint = Some(capture_file_identity_with_blake3(&dst2).unwrap());
         swapped_out.output_bytes = Some(31);
         db.upsert_job(&swapped_out).unwrap();
         std::fs::write(&dst2, b"UNRELATED USER FILE!!! 12345678").unwrap();
 
         assert!(revert_single_job_in_db(&db, &swapped_out.id).is_err());
-        assert_eq!(std::fs::read(&dst2).unwrap(), b"UNRELATED USER FILE!!! 12345678");
+        assert_eq!(
+            std::fs::read(&dst2).unwrap(),
+            b"UNRELATED USER FILE!!! 12345678"
+        );
 
         // 3. Same-size unrelated file at source path must NOT delete genuine output
         let mut swapped_src = seed_job(&db, &dir, &q.id, "swap_src_src.mp4", JobStatus::Completed);
         let dst3 = PathBuf::from(&swapped_src.destination_path);
         std::fs::write(&dst3, b"genuine encoded output bytes 33").unwrap();
-        swapped_src.source_fingerprint = Some(capture_file_identity_with_blake3(Path::new(&swapped_src.source_path)).unwrap());
+        swapped_src.source_fingerprint =
+            Some(capture_file_identity_with_blake3(Path::new(&swapped_src.source_path)).unwrap());
         swapped_src.output_fingerprint = Some(capture_file_identity_with_blake3(&dst3).unwrap());
         swapped_src.output_bytes = Some(31);
         db.upsert_job(&swapped_src).unwrap();
-        std::fs::write(Path::new(&swapped_src.source_path), b"REPLACED SOURCE BYTES FOR TEST!!!!").unwrap();
+        std::fs::write(
+            Path::new(&swapped_src.source_path),
+            b"REPLACED SOURCE BYTES FOR TEST!!!!",
+        )
+        .unwrap();
 
         assert!(revert_single_job_in_db(&db, &swapped_src.id).is_err());
-        assert_eq!(std::fs::read(&dst3).unwrap(), b"genuine encoded output bytes 33");
+        assert_eq!(
+            std::fs::read(&dst3).unwrap(),
+            b"genuine encoded output bytes 33"
+        );
 
         // 4. Legacy job missing output_fingerprint must be rejected safely
         let mut legacy = seed_job(&db, &dir, &q.id, "legacy_src.mp4", JobStatus::Completed);
         let dst4 = PathBuf::from(&legacy.destination_path);
         std::fs::write(&dst4, b"legacy output bytes preserved").unwrap();
-        legacy.source_fingerprint = Some(capture_file_identity(Path::new(&legacy.source_path)).unwrap());
+        legacy.source_fingerprint =
+            Some(capture_file_identity(Path::new(&legacy.source_path)).unwrap());
         legacy.output_fingerprint = None;
         db.upsert_job(&legacy).unwrap();
 
         assert!(revert_single_job_in_db(&db, &legacy.id).is_err());
-        assert_eq!(std::fs::read(&dst4).unwrap(), b"legacy output bytes preserved");
+        assert_eq!(
+            std::fs::read(&dst4).unwrap(),
+            b"legacy output bytes preserved"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2867,6 +3182,40 @@ mod tests {
     }
 
     #[test]
+    fn auto_replace_variants_get_distinct_comparison_outputs() {
+        let dir = temp_test_dir("auto_replace_variant_outputs");
+        let db = Database::open(&dir).unwrap();
+        let mut q = seed_queue(&db, &dir);
+        q.output_config.mode = OutputMode::ReplaceOriginal;
+        q.output_config.replace_behavior = ReplaceBehavior::AutoDeleteOriginal;
+        q.destination_root = Some(dir.to_string_lossy().to_string());
+
+        let mut first = seed_job(&db, &dir, &q.id, "sample.mp4", JobStatus::Ready);
+        first.output_mode = OutputMode::ReplaceOriginal;
+        first.replace_behavior = ReplaceBehavior::AutoDeleteOriginal;
+        first.destination_path = first.source_path.clone();
+        first.recipe.preset_name = Some("Compact HEVC".to_string());
+
+        let mut second = first.clone();
+        second.id = Uuid::new_v4().to_string();
+        second.position += 1;
+        second.recipe.effort = "slow".to_string();
+        second.recipe.preset_name = Some("Archive HEVC".to_string());
+
+        let mut variants = [first, second];
+        let mut reserved = HashSet::from([variants[0].source_path.to_ascii_lowercase()]);
+        let changed = keep_pending_variants_for_comparison(&q, &mut variants, &mut reserved);
+        assert_eq!(changed.len(), 2);
+        // Verify the helper generates separate names from each recipe identity.
+        assert_ne!(variants[0].destination_path, variants[1].destination_path);
+        assert!(variants.iter().all(|job| job.output_mode == OutputMode::TemplateFolder));
+        assert!(variants.iter().any(|job| job.destination_path.contains("compact-hevc")));
+        assert!(variants.iter().any(|job| job.destination_path.contains("archive-hevc")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn replace_original_succeeds_with_listed_sibling_and_syncs_it() {
         let dir = temp_test_dir("replace_with_listed_sibling");
         let db = Database::open(&dir).unwrap();
@@ -2890,20 +3239,57 @@ mod tests {
 
         let mut listed_sibling = seed_job(&db, &dir, &q2.id, "sample.mp4", JobStatus::Listed);
         listed_sibling.source_rel_path = "sub/sample.mp4".to_string();
-        listed_sibling.source_fingerprint = Some(src_fp);
+        listed_sibling.source_fingerprint = Some(src_fp.clone());
         db.upsert_job(&listed_sibling).unwrap();
 
+        let mut completed_sibling = seed_job(&db, &dir, &q1.id, "sample.mp4", JobStatus::Completed);
+        completed_sibling.source_fingerprint = Some(src_fp);
+        completed_sibling.destination_path = dir
+            .join("encoded/sample.av1.mp4")
+            .to_string_lossy()
+            .to_string();
+        db.upsert_job(&completed_sibling).unwrap();
+
         let updated = replace_original_with_completed_output_in_db(&db, &completed.id)
-            .expect("passive Listed sibling in another tab must not block replace");
+            .expect("passive and completed sibling variants must not block replace");
         let expected_dest = dir.join("sample.mkv");
-        assert_eq!(updated.destination_path, expected_dest.to_string_lossy().as_ref());
-        assert!(expected_dest.is_file(), "replaced file should exist at sample.mkv");
-        assert!(!src.exists(), "old sample.mp4 source should be removed/trashed");
+        assert_eq!(
+            updated.destination_path,
+            expected_dest.to_string_lossy().as_ref()
+        );
+        assert!(
+            expected_dest.is_file(),
+            "replaced file should exist at sample.mkv"
+        );
+        assert!(
+            !src.exists(),
+            "old sample.mp4 source should be removed/trashed"
+        );
 
         let synced = db.get_job(&listed_sibling.id).unwrap().unwrap();
         assert_eq!(synced.source_path, expected_dest.to_string_lossy().as_ref());
         assert_eq!(synced.source_rel_path, "sub/sample.mkv");
         assert_eq!(synced.input_bytes, 27);
+
+        let synced_variant = db.get_job(&completed_sibling.id).unwrap().unwrap();
+        assert_eq!(synced_variant.status, JobStatus::Completed);
+        assert_eq!(
+            synced_variant.source_path,
+            expected_dest.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            synced_variant.input_bytes, 34,
+            "historical input size stays tied to this encode"
+        );
+        let replaced_job = db.get_job(&completed.id).unwrap().unwrap();
+        assert_eq!(
+            replaced_job.source_path,
+            expected_dest.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            replaced_job.input_bytes, 34,
+            "replacement must preserve savings metrics"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2945,10 +3331,14 @@ mod tests {
         };
         db.save_profile(&saved_profile).unwrap();
 
-        // 1) BelowSavingsTarget retries in-place with Saved NamedPreset
+        // 1) BelowSavingsTarget keeps existing row + inserts a new job directly underneath (position + 1)
         let mut larger_job = seed_job(&db, &dir, &q.id, "clip1.mp4", JobStatus::BelowSavingsTarget);
         larger_job.output_bytes = Some(99_999);
         db.upsert_job(&larger_job).unwrap();
+        let trailing_job = seed_job(&db, &dir, &q.id, "clip2.mp4", JobStatus::Encoding);
+        db.upsert_job(&trailing_job).unwrap();
+        let orig_pos1 = larger_job.position;
+        let orig_pos2 = trailing_job.position;
 
         let retried1 = retry_job_with_preset_in_scheduler(
             &sched,
@@ -2957,26 +3347,30 @@ mod tests {
             Some("preset"),
         )
         .expect("retry below-savings with named preset");
-        assert_eq!(retried1.id, larger_job.id);
+        assert_ne!(retried1.id, larger_job.id);
+        assert_eq!(retried1.position, orig_pos1 + 1);
         assert_eq!(retried1.status, JobStatus::Ready);
         assert_eq!(retried1.recipe.codec, VideoCodec::Hevc);
         assert_eq!(retried1.recipe.crf, 28);
         assert_eq!(retried1.recipe.container, ContainerFormat::Mp4);
         assert!(retried1.destination_path.ends_with(".mp4"));
         assert!(retried1.output_bytes.is_none());
+        // Original job remains intact, trailing job shifted down by 1
+        let orig_after = db.get_job(&larger_job.id).unwrap().unwrap();
+        assert_eq!(orig_after.output_bytes, Some(99_999));
+        let trailing_after = db.get_job(&trailing_job.id).unwrap().unwrap();
+        assert_eq!(trailing_after.position, orig_pos2 + 1);
 
-        // 2) Active Encoding job cancels safely & clones a fresh attempt with saved Profile
-        let active_job = seed_job(&db, &dir, &q.id, "clip2.mp4", JobStatus::Encoding);
-        db.upsert_job(&active_job).unwrap();
-
+        // 2) Active Encoding job cancels safely & inserts a fresh attempt directly underneath
         let retried2 = retry_job_with_preset_in_scheduler(
             &sched,
-            &active_job.id,
+            &trailing_job.id,
             &saved_profile.id,
             Some("profile"),
         )
         .expect("retry active job with workflow profile");
-        assert_ne!(retried2.id, active_job.id);
+        assert_ne!(retried2.id, trailing_job.id);
+        assert_eq!(retried2.position, trailing_after.position + 1);
         assert_eq!(retried2.status, JobStatus::Ready);
         assert_eq!(retried2.recipe.codec, VideoCodec::Av1);
         assert_eq!(retried2.recipe.crf, 34);

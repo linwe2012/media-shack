@@ -33,7 +33,8 @@ impl Database {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         if dest_path.exists() {
-            std::fs::remove_file(dest_path).map_err(|e| format!("Destination already exists and cannot be replaced: {e}"))?;
+            std::fs::remove_file(dest_path)
+                .map_err(|e| format!("Destination already exists and cannot be replaced: {e}"))?;
         }
         let conn = self.lock_conn()?;
         let escaped = dest_path.to_string_lossy().replace('\'', "''");
@@ -65,7 +66,8 @@ impl Database {
     }
 
     pub fn in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|e| format!("SQLite in-memory error: {e}"))?;
+        let conn =
+            Connection::open_in_memory().map_err(|e| format!("SQLite in-memory error: {e}"))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(|e| format!("Pragma error: {e}"))?;
         let db = Self {
@@ -670,10 +672,8 @@ impl Database {
             )
             .unwrap_or(0);
         if has_job_encode_elapsed == 0 {
-            conn.execute_batch(
-                "ALTER TABLE jobs ADD COLUMN encode_elapsed_secs REAL;",
-            )
-            .map_err(|e| format!("Schema reconcile job encode_elapsed_secs failed: {e}"))?;
+            conn.execute_batch("ALTER TABLE jobs ADD COLUMN encode_elapsed_secs REAL;")
+                .map_err(|e| format!("Schema reconcile job encode_elapsed_secs failed: {e}"))?;
         }
         for (col_name, col_type) in [
             ("video_codec", "TEXT"),
@@ -690,8 +690,10 @@ impl Database {
                 )
                 .unwrap_or(0);
             if has_col == 0 {
-                conn.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {col_name} {col_type};"))
-                    .map_err(|e| format!("Schema reconcile job {col_name} failed: {e}"))?;
+                conn.execute_batch(&format!(
+                    "ALTER TABLE jobs ADD COLUMN {col_name} {col_type};"
+                ))
+                .map_err(|e| format!("Schema reconcile job {col_name} failed: {e}"))?;
             }
         }
         conn.execute_batch(
@@ -726,7 +728,8 @@ impl Database {
                         .map_err(|e| e.to_string())?;
                     for (id, probe_s) in rows_to_fix {
                         let parsed = serde_json::from_str::<ProbeResult>(&probe_s).ok();
-                        let (codec, width, height, dur, br) = Self::extract_probe_summary(parsed.as_ref());
+                        let (codec, width, height, dur, br) =
+                            Self::extract_probe_summary(parsed.as_ref());
                         let dur_marker = dur.or(Some(0.0));
                         let _ = upd.execute(params![codec, width, height, dur_marker, br, id]);
                     }
@@ -827,9 +830,18 @@ impl Database {
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;
 
-        let _ = conn.execute("ALTER TABLE analysis_jobs ADD COLUMN attempt_generation INTEGER NOT NULL DEFAULT 1", []);
-        let _ = conn.execute("ALTER TABLE media_files ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 1", []);
-        let _ = conn.execute("ALTER TABLE media_files ADD COLUMN analysis_unverified INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute(
+            "ALTER TABLE analysis_jobs ADD COLUMN attempt_generation INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE media_files ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE media_files ADD COLUMN analysis_unverified INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         // Demote any legacy GPUI-imported rows that were mistakenly inserted as `ready` with
         // placeholder `destination_path == source_path` in TemplateFolder mode back to `listed`
@@ -877,7 +889,10 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_setting<T: for<'de> serde::Deserialize<'de>>(&self, key: &str) -> Result<Option<T>, String> {
+    pub fn get_setting<T: for<'de> serde::Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let val: Option<String> = conn
             .query_row(
@@ -888,7 +903,9 @@ impl Database {
             .optional()
             .map_err(|e| e.to_string())?;
         match val {
-            Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| e.to_string()),
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| e.to_string()),
             None => Ok(None),
         }
     }
@@ -922,7 +939,9 @@ impl Database {
             .optional()
             .map_err(|e| e.to_string())?;
         match raw {
-            Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| e.to_string()),
+            Some(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| e.to_string()),
             None => Ok(None),
         }
     }
@@ -941,7 +960,9 @@ impl Database {
     pub fn list_named_presets(&self) -> Result<Vec<NamedPreset>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare("SELECT id, name, recipe_json, created_at FROM named_presets ORDER BY name ASC")
+            .prepare(
+                "SELECT id, name, recipe_json, created_at FROM named_presets ORDER BY name ASC",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -949,8 +970,8 @@ impl Database {
                 let name: String = r.get(1)?;
                 let rjson: String = r.get(2)?;
                 let created_at: i64 = r.get(3)?;
-                let recipe: EncodeRecipe =
-                    serde_json::from_str(&rjson).unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
+                let recipe: EncodeRecipe = serde_json::from_str(&rjson)
+                    .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
                 Ok(NamedPreset {
                     id,
                     name,
@@ -959,14 +980,23 @@ impl Database {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
-    pub fn save_named_preset(&self, name: &str, recipe: &EncodeRecipe) -> Result<NamedPreset, String> {
+    pub fn save_named_preset(
+        &self,
+        name: &str,
+        recipe: &EncodeRecipe,
+    ) -> Result<NamedPreset, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp();
         let existing: Option<String> = conn
-            .query_row("SELECT id FROM named_presets WHERE name = ?1", params![name], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM named_presets WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| e.to_string())?;
         let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -1006,7 +1036,9 @@ impl Database {
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for item in rows {
-            let p = item.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            let p = item
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             out.push(p);
         }
         Ok(out)
@@ -1094,7 +1126,8 @@ impl Database {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_queue(&self, queue_id: &str) -> Result<Option<QueueTab>, String> {
@@ -1276,7 +1309,7 @@ impl Database {
                          ORDER BY pi.updated_at DESC LIMIT 1) AS active_staged_size,
                         min_savings_mb,
                         encode_elapsed_secs
-                 FROM jobs WHERE queue_id = ?1 ORDER BY position ASC",
+                 FROM jobs WHERE queue_id = ?1 ORDER BY position ASC, created_at ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
@@ -1316,7 +1349,7 @@ impl Database {
                  WHERE queue_id = ?1
                    AND status != 'listed'
                    AND NOT (status = 'canceled' AND status_reason = 'Not selected')
-                 ORDER BY position ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
@@ -1368,7 +1401,7 @@ impl Database {
                            LIMIT ?2
                        )
                    )
-                 ORDER BY position ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id, terminal_limit as i64])
@@ -1470,7 +1503,7 @@ impl Database {
                         encode_elapsed_secs
                  FROM jobs
                  WHERE queue_id = ?1 AND status = 'completed'
-                 ORDER BY position ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
@@ -1560,7 +1593,10 @@ impl Database {
     }
 
     /// Fetches only Ready/Queued jobs in a queue for preflight and consent checks.
-    pub fn list_ready_or_queued_jobs_for_queue(&self, queue_id: &str) -> Result<Vec<JobRecord>, String> {
+    pub fn list_ready_or_queued_jobs_for_queue(
+        &self,
+        queue_id: &str,
+    ) -> Result<Vec<JobRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
@@ -1579,7 +1615,7 @@ impl Database {
                         encode_elapsed_secs
                  FROM jobs
                  WHERE queue_id = ?1 AND status IN ('ready', 'queued')
-                 ORDER BY position ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         Self::collect_jobs(&mut stmt, params![queue_id])
@@ -1599,7 +1635,7 @@ impl Database {
                         COALESCE(json_extract(plan_json, '$.is_ready'), 0)
                  FROM jobs
                  WHERE queue_id = ?1 AND status IN ('ready', 'queued')
-                 ORDER BY position ASC
+                 ORDER BY position ASC, created_at ASC, id ASC
                  LIMIT ?2 OFFSET ?3",
             )
             .map_err(|e| e.to_string())?;
@@ -1614,7 +1650,8 @@ impl Database {
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, dest_volume_id, recipe_json, plan_is_ready) = row.map_err(|e| e.to_string())?;
+            let (id, dest_volume_id, recipe_json, plan_is_ready) =
+                row.map_err(|e| e.to_string())?;
             let recipe: EncodeRecipe = serde_json::from_str(&recipe_json)
                 .unwrap_or_else(|_| EncodeRecipe::archive_balanced_default());
             out.push(PendingJobCandidate {
@@ -1743,7 +1780,9 @@ impl Database {
         Ok((has_waiting_ready, has_unconsented_waiting))
     }
 
-    pub fn list_tab_job_summaries(&self) -> Result<std::collections::HashMap<String, TabJobSummary>, String> {
+    pub fn list_tab_job_summaries(
+        &self,
+    ) -> Result<std::collections::HashMap<String, TabJobSummary>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
@@ -1751,7 +1790,12 @@ impl Database {
                         COUNT(*),
                         COALESCE(SUM(input_bytes), 0),
                         SUM(CASE WHEN status = 'encoding' THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN status IN ('encoding', 'verifying', 'publishing') THEN 1 ELSE 0 END)
+                        SUM(CASE WHEN status IN ('encoding', 'verifying', 'publishing') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN status != 'listed' AND NOT (status = 'canceled' AND COALESCE(status_reason, '') = 'Not selected') THEN 1 ELSE 0 END),
+                        COALESCE(SUM(CASE WHEN status != 'listed' AND NOT (status = 'canceled' AND COALESCE(status_reason, '') = 'Not selected') THEN input_bytes ELSE 0 END), 0),
+                        SUM(CASE WHEN status IN ('completed', 'below_savings_target') THEN 1 ELSE 0 END),
+                        COALESCE(SUM(CASE WHEN status IN ('completed', 'below_savings_target') THEN input_bytes ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status IN ('encoding', 'verifying', 'publishing') THEN input_bytes ELSE 0 END), 0)
                  FROM jobs
                  GROUP BY queue_id",
             )
@@ -1765,6 +1809,11 @@ impl Database {
                         total_bytes: r.get::<_, i64>(2)?.max(0) as u64,
                         encoding_count: r.get::<_, i64>(3)?.max(0) as usize,
                         active_count: r.get::<_, i64>(4)?.max(0) as usize,
+                        queued_count: r.get::<_, i64>(5)?.max(0) as usize,
+                        queued_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                        done_count: r.get::<_, i64>(7)?.max(0) as usize,
+                        done_bytes: r.get::<_, i64>(8)?.max(0) as u64,
+                        active_bytes: r.get::<_, i64>(9)?.max(0) as u64,
                         sources: Vec::new(),
                     },
                 ))
@@ -1891,7 +1940,10 @@ impl Database {
                 "{select_cols} WHERE queue_id = ?1 AND (LOWER(source_rel_path) LIKE ?2 OR LOWER(source_path) LIKE ?2) ORDER BY {order_col} {order_dir}, position ASC LIMIT ?3 OFFSET ?4"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            Self::collect_jobs(&mut stmt, params![queue_id, pat, limit as i64, offset as i64])?
+            Self::collect_jobs(
+                &mut stmt,
+                params![queue_id, pat, limit as i64, offset as i64],
+            )?
         } else {
             let sql = format!(
                 "{select_cols} WHERE queue_id = ?1 ORDER BY {order_col} {order_dir}, position ASC LIMIT ?2 OFFSET ?3"
@@ -1906,7 +1958,13 @@ impl Database {
     #[allow(clippy::type_complexity)]
     fn extract_probe_summary(
         probe: Option<&ProbeResult>,
-    ) -> (Option<String>, Option<i64>, Option<i64>, Option<f64>, Option<i64>) {
+    ) -> (
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<f64>,
+        Option<i64>,
+    ) {
         let Some(p) = probe else {
             return (None, None, None, None, None);
         };
@@ -1917,13 +1975,22 @@ impl Database {
         let video_codec = v.map(|s| s.codec_name.clone());
         let video_width = v.and_then(|s| s.width).map(|w| w as i64);
         let video_height = v.and_then(|s| s.height).map(|h| h as i64);
-        let duration_secs = p.format.duration_secs.or_else(|| v.and_then(|s| s.duration_secs));
+        let duration_secs = p
+            .format
+            .duration_secs
+            .or_else(|| v.and_then(|s| s.duration_secs));
         let bitrate_bps = p
             .format
             .bit_rate
             .or_else(|| v.and_then(|s| s.bit_rate))
             .map(|b| b as i64);
-        (video_codec, video_width, video_height, duration_secs, bitrate_bps)
+        (
+            video_codec,
+            video_width,
+            video_height,
+            duration_secs,
+            bitrate_bps,
+        )
     }
 
     pub fn list_job_rows_for_queue_page(
@@ -2010,7 +2077,9 @@ impl Database {
             let mapped = stmt
                 .query_map(params![queue_id, pat, limit as i64, offset as i64], map_row)
                 .map_err(|e| e.to_string())?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
         } else {
             let sql = format!(
                 "{select_cols} WHERE queue_id = ?1 ORDER BY {order_col} {order_dir}, position ASC LIMIT ?2 OFFSET ?3"
@@ -2019,19 +2088,26 @@ impl Database {
             let mapped = stmt
                 .query_map(params![queue_id, limit as i64, offset as i64], map_row)
                 .map_err(|e| e.to_string())?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
         };
 
         Ok((items, total_count, total_bytes))
     }
 
-    pub fn get_tab_dir_mtimes(&self, queue_id: &str) -> Result<std::collections::HashMap<String, i64>, String> {
+    pub fn get_tab_dir_mtimes(
+        &self,
+        queue_id: &str,
+    ) -> Result<std::collections::HashMap<String, i64>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare("SELECT dir_path, mtime_ns FROM tab_dir_mtimes WHERE queue_id = ?1")
             .map_err(|e| e.to_string())?;
         let mapped = stmt
-            .query_map(params![queue_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .query_map(params![queue_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
             .map_err(|e| e.to_string())?;
         let mut out = std::collections::HashMap::new();
         for (p, m) in mapped.flatten() {
@@ -2040,14 +2116,23 @@ impl Database {
         Ok(out)
     }
 
-    pub fn replace_tab_dir_mtimes(&self, queue_id: &str, mtimes: &std::collections::HashMap<String, i64>) -> Result<(), String> {
+    pub fn replace_tab_dir_mtimes(
+        &self,
+        queue_id: &str,
+        mtimes: &std::collections::HashMap<String, i64>,
+    ) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM tab_dir_mtimes WHERE queue_id = ?1", params![queue_id])
-            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM tab_dir_mtimes WHERE queue_id = ?1",
+            params![queue_id],
+        )
+        .map_err(|e| e.to_string())?;
         {
             let mut stmt = tx
-                .prepare("INSERT INTO tab_dir_mtimes (queue_id, dir_path, mtime_ns) VALUES (?1, ?2, ?3)")
+                .prepare(
+                    "INSERT INTO tab_dir_mtimes (queue_id, dir_path, mtime_ns) VALUES (?1, ?2, ?3)",
+                )
                 .map_err(|e| e.to_string())?;
             for (dir_path, mtime_ns) in mtimes {
                 stmt.execute(params![queue_id, dir_path, mtime_ns])
@@ -2127,7 +2212,10 @@ impl Database {
         Ok(items.pop())
     }
 
-    fn collect_jobs<P: rusqlite::Params>(stmt: &mut rusqlite::Statement<'_>, p: P) -> Result<Vec<JobRecord>, String> {
+    fn collect_jobs<P: rusqlite::Params>(
+        stmt: &mut rusqlite::Statement<'_>,
+        p: P,
+    ) -> Result<Vec<JobRecord>, String> {
         let rows = stmt
             .query_map(p, |r| {
                 let fp_s: Option<String> = r.get(7)?;
@@ -2145,9 +2233,12 @@ impl Database {
                 let staged_sz_raw: Option<i64> = r.get(37)?;
                 let min_savings_mb: f64 = r.get::<_, Option<f64>>(38)?.unwrap_or(0.0);
                 let encode_elapsed_secs: Option<f64> = r.get(39)?;
-                let staged_fs_len = staged_raw
-                    .as_deref()
-                    .and_then(|p| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len()));
+                let staged_fs_len = staged_raw.as_deref().and_then(|p| {
+                    std::fs::metadata(p)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                });
                 let staged_exists = staged_fs_len.is_some();
                 Ok(JobRecord {
                     id: r.get(0)?,
@@ -2208,7 +2299,8 @@ impl Database {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub fn upsert_job(&self, j: &JobRecord) -> Result<(), String> {
@@ -2574,6 +2666,22 @@ impl Database {
         Ok(max_pos.map(|p| p + 1).unwrap_or(0))
     }
 
+    /// Shift all jobs in `queue_id` with `position > after_position` down by +1
+    /// so a newly inserted job can occupy `after_position + 1` directly underneath.
+    pub fn shift_job_positions_after(
+        &self,
+        queue_id: &str,
+        after_position: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE jobs SET position = position + 1 WHERE queue_id = ?1 AND position > ?2",
+            params![queue_id, after_position],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn record_attempt_start(
         &self,
         attempt_id: &str,
@@ -2619,7 +2727,8 @@ impl Database {
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2705,10 +2814,14 @@ impl Database {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
-    pub fn get_latest_publish_intent_for_job(&self, job_id: &str) -> Result<Option<PublishIntentRecord>, String> {
+    pub fn get_latest_publish_intent_for_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<PublishIntentRecord>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT intent_id, job_id, attempt_id, staged_path, staged_volume_id,
@@ -2755,7 +2868,10 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_cleanup_consent(&self, consent_id: &str) -> Result<Option<(String, String, String)>, String> {
+    pub fn get_cleanup_consent(
+        &self,
+        consent_id: &str,
+    ) -> Result<Option<(String, String, String)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT queue_id, batch_id, source_manifest_json FROM cleanup_consents WHERE consent_id = ?1",
@@ -2842,7 +2958,8 @@ impl Database {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_volume_reserve(&self, volume_id: &str) -> Result<Option<u64>, String> {
@@ -2858,7 +2975,12 @@ impl Database {
         Ok(v.map(|x| x.max(0) as u64))
     }
 
-    pub fn set_volume_reserve(&self, volume_id: &str, mount_hint: &str, reserve_bytes: u64) -> Result<(), String> {
+    pub fn set_volume_reserve(
+        &self,
+        volume_id: &str,
+        mount_hint: &str,
+        reserve_bytes: u64,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Utc::now().timestamp();
         conn.execute(
@@ -2880,10 +3002,14 @@ impl Database {
                 Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64))
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
-    pub fn get_workspace_json<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> Result<T, String> {
+    pub fn get_workspace_json<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        key: &str,
+    ) -> Result<T, String> {
         match self.get_setting::<String>(key)? {
             Some(raw) if !raw.trim().is_empty() => {
                 Ok(serde_json::from_str(&raw).unwrap_or_default())
@@ -2892,7 +3018,10 @@ impl Database {
         }
     }
 
-    pub fn get_workspace_json_strict<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> Result<T, String> {
+    pub fn get_workspace_json_strict<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        key: &str,
+    ) -> Result<T, String> {
         match self.get_setting::<String>(key)? {
             Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
                 .map_err(|e| format!("Corrupted safety state in '{key}': {e}")),
@@ -2900,7 +3029,11 @@ impl Database {
         }
     }
 
-    pub fn set_workspace_json<T: serde::Serialize>(&self, key: &str, val: &T) -> Result<(), String> {
+    pub fn set_workspace_json<T: serde::Serialize>(
+        &self,
+        key: &str,
+        val: &T,
+    ) -> Result<(), String> {
         let raw = serde_json::to_string(val).map_err(|e| e.to_string())?;
         self.set_setting(key, &raw)
     }
@@ -3044,8 +3177,11 @@ impl Database {
     pub fn clear_ai_extraction_cache(&self, kind: Option<&str>) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let deleted = if let Some(k) = kind {
-            conn.execute("DELETE FROM ai_extraction_cache WHERE kind = ?1", params![k])
-                .map_err(|e| e.to_string())?
+            conn.execute(
+                "DELETE FROM ai_extraction_cache WHERE kind = ?1",
+                params![k],
+            )
+            .map_err(|e| e.to_string())?
         } else {
             conn.execute("DELETE FROM ai_extraction_cache", [])
                 .map_err(|e| e.to_string())?
@@ -3089,13 +3225,19 @@ impl Database {
             .optional()
             .map_err(|e| e.to_string())?;
         let Some((kind, qid, payload, state)) = row else {
-            return Err("Reviewed action plan not found or expired. Run a fresh preview first.".to_string());
+            return Err(
+                "Reviewed action plan not found or expired. Run a fresh preview first.".to_string(),
+            );
         };
         if kind != expected_kind {
-            return Err(format!("Plan type mismatch (expected {expected_kind}, got {kind})."));
+            return Err(format!(
+                "Plan type mismatch (expected {expected_kind}, got {kind})."
+            ));
         }
         if state != "reviewed" {
-            return Err(format!("Action plan is no longer valid ({state}); run a fresh preview."));
+            return Err(format!(
+                "Action plan is no longer valid ({state}); run a fresh preview."
+            ));
         }
         tx.execute(
             "UPDATE reviewed_action_plans SET state = 'consumed', consumed_at = ?1 WHERE plan_id = ?2",
@@ -3149,7 +3291,8 @@ impl Database {
             )
             .map_err(|e| format!("Journal write failed: {e}"))?;
         }
-        tx.commit().map_err(|e| format!("Journal commit failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Journal commit failed: {e}"))?;
         Ok(())
     }
 
@@ -3223,7 +3366,8 @@ impl Database {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -3293,6 +3437,7 @@ pub struct JobRowSummary {
     pub video_height: Option<u32>,
     pub duration_secs: Option<f64>,
     pub bitrate_bps: Option<u64>,
+    pub created_at: i64,
 }
 
 impl JobRowSummary {
@@ -3333,10 +3478,10 @@ impl Database {
             .prepare(
                 "SELECT id, queue_id, position, source_path, source_rel_path, status,
                         input_bytes, output_bytes, video_codec, video_width, video_height,
-                        duration_secs, bitrate_bps
+                        duration_secs, bitrate_bps, created_at
                  FROM jobs
                  WHERE queue_id = ?1
-                 ORDER BY position ASC",
+                 ORDER BY position ASC, created_at ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -3360,10 +3505,12 @@ impl Database {
                     video_height: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
                     duration_secs: r.get(11)?,
                     bitrate_bps: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+                    created_at: r.get(13)?,
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_dir_scan_cache(

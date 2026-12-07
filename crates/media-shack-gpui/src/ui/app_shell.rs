@@ -153,6 +153,45 @@ enum ViewDisplayMode {
     Gallery,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct VideoListColWidths {
+    codec: f32,
+    res: f32,
+    dur: f32,
+    size: f32,
+    bitrate: f32,
+    status: f32,
+    actions: f32,
+}
+
+impl Default for VideoListColWidths {
+    fn default() -> Self {
+        Self {
+            codec: 64.0,
+            res: 84.0,
+            dur: 66.0,
+            size: 70.0,
+            bitrate: 78.0,
+            status: 106.0,
+            actions: 48.0,
+        }
+    }
+}
+
+impl VideoListColWidths {
+    fn clamped(self) -> Self {
+        Self {
+            codec: self.codec.clamp(48.0, 180.0),
+            res: self.res.clamp(64.0, 220.0),
+            dur: self.dur.clamp(44.0, 180.0),
+            size: self.size.clamp(52.0, 180.0),
+            bitrate: self.bitrate.clamp(56.0, 200.0),
+            status: self.status.clamp(76.0, 280.0),
+            actions: self.actions.clamp(44.0, 180.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MetricBarKind {
     Size,
@@ -196,6 +235,8 @@ pub struct MediaShackApp {
     show_size_col: bool,
     show_bitrate_col: bool,
     show_status_col: bool,
+    video_col_widths: VideoListColWidths,
+    video_resizing_col: Option<(&'static str, f32, f32)>,
     columns_menu_open: bool,
     metric_bar_kind: MetricBarKind,
     metric_bar_menu_open: bool,
@@ -369,6 +410,7 @@ pub struct MediaShackApp {
     pub(super) replace_larger_modal: Option<ReplaceLargerModalState>,
     pub(super) storyboard_frames: Option<(String, Vec<(f64, std::path::PathBuf)>)>,
     pub(super) storyboard_loading: bool,
+    pub(super) storyboard_error: Option<String>,
     pub(super) compare_state: PreviewCompareState,
     pub(super) inline_compare: InlinePreviewCompareState,
     pub(super) repair_ui: RepairUiState,
@@ -851,7 +893,7 @@ impl MediaShackApp {
             });
 
         let mut app = Self {
-            backend,
+            backend: backend.clone(),
             meta: initial_meta,
             tab_rows_cache,
             loading_tab_id: None,
@@ -882,6 +924,14 @@ impl MediaShackApp {
             show_size_col: true,
             show_bitrate_col: true,
             show_status_col: true,
+            video_col_widths: backend
+                .get_ui_filters()
+                .ok()
+                .and_then(|v| v.get("gpui_video_cols_v1").cloned())
+                .and_then(|v| serde_json::from_value::<VideoListColWidths>(v).ok())
+                .map(VideoListColWidths::clamped)
+                .unwrap_or_default(),
+            video_resizing_col: None,
             columns_menu_open: false,
             metric_bar_kind: MetricBarKind::Size,
             metric_bar_menu_open: false,
@@ -1065,6 +1115,7 @@ impl MediaShackApp {
             replace_larger_modal: None,
             storyboard_frames: None,
             storyboard_loading: false,
+            storyboard_error: None,
             compare_state: PreviewCompareState::default(),
             inline_compare: InlinePreviewCompareState::default(),
             repair_ui: RepairUiState::default(),
@@ -5828,10 +5879,10 @@ impl MediaShackApp {
                     div()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
+                        .gap(px(10.0))
                         .flex_1()
                         .min_w_0()
+                        .px(px(6.0))
                         .overflow_hidden()
                         .text_size(px(11.5))
                         // Current video progress bar
@@ -5839,18 +5890,22 @@ impl MediaShackApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .flex_shrink_0()
+                                .gap(px(6.0))
+                                .flex_auto()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .text_color(Palette::muted())
                                         .font_weight(FontWeight::MEDIUM)
+                                        .flex_shrink_0()
                                         .child("Current"),
                                 )
                                 .child(
                                     div()
-                                        .w(px(54.0))
-                                        .h(px(5.0))
+                                        .flex_1()
+                                        .min_w(px(36.0))
+                                        .h(px(6.0))
                                         .rounded_full()
                                         .bg(Palette::surface_elevated())
                                         .overflow_hidden()
@@ -5868,6 +5923,7 @@ impl MediaShackApp {
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::text())
+                                        .flex_shrink_0()
                                         .child(cur_stat),
                                 ),
                         )
@@ -5893,7 +5949,8 @@ impl MediaShackApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
+                                .flex_auto()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .child(
@@ -5906,12 +5963,12 @@ impl MediaShackApp {
                                 .child(
                                     div()
                                         .flex()
-                                        .w(px(54.0))
-                                        .h(px(5.0))
+                                        .flex_1()
+                                        .min_w(px(36.0))
+                                        .h(px(6.0))
                                         .rounded_full()
                                         .bg(Palette::surface_elevated())
                                         .overflow_hidden()
-                                        .flex_shrink_0()
                                         .children(tot_segs.into_iter().enumerate().map(
                                             |(idx, (pct, col))| {
                                                 div()
@@ -9705,6 +9762,19 @@ impl MediaShackApp {
                     })
                 })
                 .unwrap_or(false);
+        let some_filtered_checked = !all_filtered_checked
+            && filtered_count > 0
+            && !self.selected_ids.is_empty()
+            && self
+                .active_rows()
+                .map(|rows| {
+                    self.cached_filtered_indices.iter().any(|&ix| {
+                        rows.get(ix)
+                            .map(|j| self.selected_ids.contains(&j.id))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
         let sort_icon = |asc: SortBy, desc: SortBy| -> Option<IconName> {
             if self.sort_by == asc {
                 Some(IconName::ChevronUp)
@@ -9713,6 +9783,37 @@ impl MediaShackApp {
             } else {
                 None
             }
+        };
+        let vcols = self.video_col_widths;
+        let is_video_resizing = self.video_resizing_col.is_some();
+        let make_resize_handle = |col_key: &'static str, cur_w: f32, cx: &mut Context<Self>| {
+            div()
+                .id(SharedString::from(format!("vl-col-res-{col_key}")))
+                .w(px(6.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            this.video_col_widths = VideoListColWidths::default();
+                            this.video_resizing_col = None;
+                            if let Ok(v) = serde_json::to_value(this.video_col_widths) {
+                                let _ = this.backend.save_ui_filters("gpui_video_cols_v1", v);
+                            }
+                        } else {
+                            this.video_resizing_col =
+                                Some((col_key, f32::from(ev.position.x), cur_w));
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(div().w(px(1.0)).h(px(11.0)).bg(Palette::border_strong()))
         };
 
         div()
@@ -9725,6 +9826,36 @@ impl MediaShackApp {
             .border_1()
             .border_color(Palette::border())
             .overflow_hidden()
+            .when(is_video_resizing, |el| {
+                el.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    if let Some((col_key, start_x, start_w)) = this.video_resizing_col {
+                        let dx = f32::from(ev.position.x) - start_x;
+                        let next = (start_w + dx).round();
+                        match col_key {
+                            "codec" => this.video_col_widths.codec = next.clamp(48.0, 180.0),
+                            "res" => this.video_col_widths.res = next.clamp(64.0, 220.0),
+                            "dur" => this.video_col_widths.dur = next.clamp(44.0, 180.0),
+                            "size" => this.video_col_widths.size = next.clamp(52.0, 180.0),
+                            "bitrate" => this.video_col_widths.bitrate = next.clamp(56.0, 200.0),
+                            "status" => this.video_col_widths.status = next.clamp(76.0, 280.0),
+                            "actions" => this.video_col_widths.actions = next.clamp(44.0, 180.0),
+                            _ => {}
+                        }
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.video_resizing_col.take().is_some() {
+                            if let Ok(v) = serde_json::to_value(this.video_col_widths) {
+                                let _ = this.backend.save_ui_filters("gpui_video_cols_v1", v);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
             .child(
                 // Fixed Table Header matching original Media Shack column order:
                 // Checkbox | File | Codec | Resolution | Duration | Size | Bitrate | Status | Actions
@@ -9759,19 +9890,19 @@ impl MediaShackApp {
                                     .rounded(px(4.5))
                                     .cursor_pointer()
                                     .border_1()
-                                    .border_color(if all_filtered_checked {
+                                    .border_color(if all_filtered_checked || some_filtered_checked {
                                         Palette::accent()
                                     } else {
                                         Palette::border_strong()
                                     })
-                                    .bg(if all_filtered_checked {
+                                    .bg(if all_filtered_checked || some_filtered_checked {
                                         Palette::accent()
                                     } else {
                                         rgba(0x00000000)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(rows) = this.active_rows().cloned() {
-                                            if all_filtered_checked {
+                                            if all_filtered_checked || some_filtered_checked {
                                                 for &ix in &this.cached_filtered_indices {
                                                     if let Some(job) = rows.get(ix) {
                                                         this.selected_ids.remove(&job.id);
@@ -9794,6 +9925,15 @@ impl MediaShackApp {
                                             10.5,
                                             Palette::accent_fg(),
                                         ))
+                                    })
+                                    .when(some_filtered_checked, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(8.0))
+                                                .h(px(2.0))
+                                                .rounded_full()
+                                                .bg(Palette::accent_fg()),
+                                        )
                                     }),
                             ),
                     )
@@ -9848,152 +9988,200 @@ impl MediaShackApp {
                     .when(self.show_codec_col, |el| {
                         el.child(
                             div()
-                                .id("hdr-codec")
+                                .w(px(vcols.codec))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(3.0))
-                                .w(px(64.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(Palette::text()))
-                                .when(
-                                    matches!(self.sort_by, SortBy::CodecAsc | SortBy::CodecDesc),
-                                    |el| el.text_color(Palette::text()),
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("hdr-codec")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(Palette::text()))
+                                        .when(
+                                            matches!(self.sort_by, SortBy::CodecAsc | SortBy::CodecDesc),
+                                            |el| el.text_color(Palette::text()),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sort_by = this.sort_by.toggle(SortBy::CodecAsc, SortBy::CodecDesc);
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child("Codec")
+                                        .when_some(sort_icon(SortBy::CodecAsc, SortBy::CodecDesc), |el, ic| {
+                                            el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
+                                        }),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sort_by = this.sort_by.toggle(SortBy::CodecAsc, SortBy::CodecDesc);
-                                    this.rebuild_filtered_cache();
-                                    cx.notify();
-                                }))
-                                .child("Codec")
-                                .when_some(sort_icon(SortBy::CodecAsc, SortBy::CodecDesc), |el, ic| {
-                                    el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
-                                }),
+                                .child(make_resize_handle("codec", vcols.codec, cx)),
                         )
                     })
                     .when(self.show_res_col, |el| {
                         el.child(
                             div()
-                                .id("hdr-res")
+                                .w(px(vcols.res))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(3.0))
-                                .w(px(84.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(Palette::text()))
-                                .when(
-                                    matches!(self.sort_by, SortBy::ResAsc | SortBy::ResDesc),
-                                    |el| el.text_color(Palette::text()),
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("hdr-res")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(Palette::text()))
+                                        .when(
+                                            matches!(self.sort_by, SortBy::ResAsc | SortBy::ResDesc),
+                                            |el| el.text_color(Palette::text()),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sort_by = this.sort_by.toggle(SortBy::ResDesc, SortBy::ResAsc);
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child("Resolution")
+                                        .when_some(sort_icon(SortBy::ResAsc, SortBy::ResDesc), |el, ic| {
+                                            el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
+                                        }),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sort_by = this.sort_by.toggle(SortBy::ResDesc, SortBy::ResAsc);
-                                    this.rebuild_filtered_cache();
-                                    cx.notify();
-                                }))
-                                .child("Resolution")
-                                .when_some(sort_icon(SortBy::ResAsc, SortBy::ResDesc), |el, ic| {
-                                    el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
-                                }),
+                                .child(make_resize_handle("res", vcols.res, cx)),
                         )
                     })
                     .when(self.show_dur_col, |el| {
                         let dur_sorted =
                             matches!(self.sort_by, SortBy::DurationAsc | SortBy::DurationDesc);
+                        let dur_tight = vcols.dur < 62.0 || dur_sorted;
                         el.child(
                             div()
-                                .id("hdr-dur")
+                                .w(px(vcols.dur))
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(3.0))
-                                .w(px(66.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .tooltip(shell_tooltip("Duration"))
-                                .hover(|s| s.text_color(Palette::text()))
-                                .when(dur_sorted, |el| el.text_color(Palette::text()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sort_by =
-                                        this.sort_by.toggle(SortBy::DurationDesc, SortBy::DurationAsc);
-                                    this.rebuild_filtered_cache();
-                                    cx.notify();
-                                }))
-                                .child(if dur_sorted {
-                                    lucide_icon(IconName::Clock, 12.5, Palette::text())
-                                        .into_any_element()
-                                } else {
-                                    "Duration".into_any_element()
-                                })
-                                .when_some(
-                                    sort_icon(SortBy::DurationAsc, SortBy::DurationDesc),
-                                    |el, ic| el.child(lucide_icon(ic, 11.0, Palette::accent_text())),
-                                ),
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .id("hdr-dur")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .tooltip(shell_tooltip("Duration"))
+                                        .hover(|s| s.text_color(Palette::text()))
+                                        .when(dur_sorted, |el| el.text_color(Palette::text()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sort_by =
+                                                this.sort_by.toggle(SortBy::DurationDesc, SortBy::DurationAsc);
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(if dur_tight {
+                                            lucide_icon(IconName::Clock, 12.5, Palette::text())
+                                                .into_any_element()
+                                        } else {
+                                            "Duration".into_any_element()
+                                        })
+                                        .when_some(
+                                            sort_icon(SortBy::DurationAsc, SortBy::DurationDesc),
+                                            |el, ic| el.child(lucide_icon(ic, 11.0, Palette::accent_text())),
+                                        ),
+                                )
+                                .child(make_resize_handle("dur", vcols.dur, cx)),
                         )
                     })
                     .when(self.show_size_col, |el| {
                         el.child(
                             div()
-                                .id("hdr-size")
-                                .w(px(70.0))
+                                .w(px(vcols.size))
                                 .flex_shrink_0()
-                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .justify_end()
                                 .gap(px(3.0))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(Palette::text()))
-                                .when(
-                                    matches!(self.sort_by, SortBy::SizeAsc | SortBy::SizeDesc),
-                                    |el| el.text_color(Palette::text()),
+                                .child(
+                                    div()
+                                        .id("hdr-size")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(3.0))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(Palette::text()))
+                                        .when(
+                                            matches!(self.sort_by, SortBy::SizeAsc | SortBy::SizeDesc),
+                                            |el| el.text_color(Palette::text()),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sort_by = this.sort_by.toggle(SortBy::SizeDesc, SortBy::SizeAsc);
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .when_some(sort_icon(SortBy::SizeAsc, SortBy::SizeDesc), |el, ic| {
+                                            el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
+                                        })
+                                        .child("Size"),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sort_by = this.sort_by.toggle(SortBy::SizeDesc, SortBy::SizeAsc);
-                                    this.rebuild_filtered_cache();
-                                    cx.notify();
-                                }))
-                                .when_some(sort_icon(SortBy::SizeAsc, SortBy::SizeDesc), |el, ic| {
-                                    el.child(lucide_icon(ic, 11.0, Palette::accent_text()))
-                                })
-                                .child("Size"),
+                                .child(make_resize_handle("size", vcols.size, cx)),
                         )
                     })
                     .when(self.show_bitrate_col, |el| {
                         el.child(
                             div()
-                                .id("hdr-br")
-                                .w(px(78.0))
+                                .w(px(vcols.bitrate))
                                 .flex_shrink_0()
-                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .justify_end()
                                 .gap(px(3.0))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(Palette::text()))
-                                .when(
-                                    matches!(self.sort_by, SortBy::BitrateAsc | SortBy::BitrateDesc),
-                                    |el| el.text_color(Palette::text()),
+                                .child(
+                                    div()
+                                        .id("hdr-br")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(3.0))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(Palette::text()))
+                                        .when(
+                                            matches!(self.sort_by, SortBy::BitrateAsc | SortBy::BitrateDesc),
+                                            |el| el.text_color(Palette::text()),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sort_by =
+                                                this.sort_by.toggle(SortBy::BitrateDesc, SortBy::BitrateAsc);
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .when_some(
+                                            sort_icon(SortBy::BitrateAsc, SortBy::BitrateDesc),
+                                            |el, ic| el.child(lucide_icon(ic, 11.0, Palette::accent_text())),
+                                        )
+                                        .child("Bitrate"),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sort_by =
-                                        this.sort_by.toggle(SortBy::BitrateDesc, SortBy::BitrateAsc);
-                                    this.rebuild_filtered_cache();
-                                    cx.notify();
-                                }))
-                                .when_some(
-                                    sort_icon(SortBy::BitrateAsc, SortBy::BitrateDesc),
-                                    |el, ic| el.child(lucide_icon(ic, 11.0, Palette::accent_text())),
-                                )
-                                .child("Bitrate"),
+                                .child(make_resize_handle("bitrate", vcols.bitrate, cx)),
                         )
                     })
                     .when(active_mode == TabType::Explore || self.show_status_col, |el| {
@@ -10002,27 +10190,36 @@ impl MediaShackApp {
                                 .w(if active_mode == TabType::Explore {
                                     px(236.0)
                                 } else {
-                                    px(106.0)
+                                    px(vcols.status)
                                 })
                                 .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .child(if active_mode == TabType::Explore {
                                     "Triage Actions"
                                 } else {
                                     "Status"
+                                })
+                                .when(active_mode != TabType::Explore, |d| {
+                                    d.child(make_resize_handle("status", vcols.status, cx))
                                 }),
                         )
                     })
                     .when(active_mode != TabType::Explore, |el| {
                         el.child(
                             div()
-                                .w(px(48.0))
+                                .w(px(vcols.actions))
                                 .flex_shrink_0()
                                 .flex()
+                                .items_center()
                                 .justify_end()
+                                .gap(px(3.0))
                                 .whitespace_nowrap()
-                                .child("Actions"),
+                                .child("Actions")
+                                .child(make_resize_handle("actions", vcols.actions, cx)),
                         )
                     }),
             )
@@ -10144,6 +10341,7 @@ impl MediaShackApp {
                         let show_size = this.show_size_col;
                         let show_bitrate = this.show_bitrate_col;
                         let show_status = this.show_status_col;
+                        let vcols = this.video_col_widths;
                         let active_mode = this
                             .active_tab()
                             .map(|t| t.tab_type)
@@ -10439,11 +10637,11 @@ impl MediaShackApp {
                                                     }),
                                             ),
                                     )
-                                    // Colored Codec Pill Badge (exact 64px width matching header)
+                                    // Colored Codec Pill Badge (matches resizable header width)
                                     .when(show_codec, |el| {
                                         el.child(
                                             div()
-                                                .w(px(64.0))
+                                                .w(px(vcols.codec))
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .flex()
@@ -10465,7 +10663,7 @@ impl MediaShackApp {
                                     .when(show_res, |el| {
                                         el.child(
                                             div()
-                                                .w(px(84.0))
+                                                .w(px(vcols.res))
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
@@ -10477,7 +10675,7 @@ impl MediaShackApp {
                                     .when(show_dur, |el| {
                                         el.child(
                                             div()
-                                                .w(px(66.0))
+                                                .w(px(vcols.dur))
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
@@ -10489,7 +10687,7 @@ impl MediaShackApp {
                                     .when(show_size, |el| {
                                         el.child(
                                             div()
-                                                .w(px(70.0))
+                                                .w(px(vcols.size))
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .flex()
@@ -10504,7 +10702,7 @@ impl MediaShackApp {
                                     .when(show_bitrate, |el| {
                                         el.child(
                                             div()
-                                                .w(px(78.0))
+                                                .w(px(vcols.bitrate))
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .flex()
@@ -10521,7 +10719,7 @@ impl MediaShackApp {
                                             .w(if active_mode == TabType::Explore {
                                                 px(236.0)
                                             } else {
-                                                px(106.0)
+                                                px(vcols.status)
                                             })
                                             .flex_shrink_0()
                                             .overflow_hidden()
@@ -10681,7 +10879,7 @@ impl MediaShackApp {
                                         let id_inspect = id.clone();
                                         el.child(
                                             div()
-                                                .w(px(48.0))
+                                                .w(px(vcols.actions))
                                                 .flex_shrink_0()
                                                 .flex()
                                                 .justify_end()
