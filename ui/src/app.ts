@@ -1105,7 +1105,9 @@ export function startApp() {
   }
   let queuePageFilter: "all" | "active" | "completed" | "undecided" | "failed" = "all";
   let queuePageSameVideoPath: string | null = null;
-  let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null } | null = null;
+  let queuePageHighlightedJobId: string | null = null;
+  let queuePageHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null; scrollToRow: (id: string) => void } | null = null;
   let queuePageRowsMountTarget: HTMLDivElement | null = null;
   let queuePageRowsQueueId: string | null = null;
   let queuePageRowsColsSig: string | null = null;
@@ -6619,7 +6621,9 @@ export function startApp() {
     const waitingByQueue = new Map<string, JobRecord[]>();
     const sameSourceCounts = new Map<string, number>();
     const sameSourcePresets = new Map<string, Set<string>>();
-    for (const job of allQueued) {
+    const replacedBySource = new Map<string, { jobId: string; rank: number }>();
+    for (let i = 0; i < allQueued.length; i++) {
+      const job = allQueued[i];
       const sp = (job.source_path || "").trim();
       if (sp) {
         sameSourceCounts.set(sp, (sameSourceCounts.get(sp) || 0) + 1);
@@ -6632,6 +6636,13 @@ export function startApp() {
           sameSourcePresets.set(sp, presets);
         }
         presets.add(recipeKey);
+        if (
+          job.status === "completed"
+          && (job.cleanup_outcome === "trashed" || job.output_mode === "replace_original" || job.destination_path === job.source_path)
+          && !replacedBySource.has(sp)
+        ) {
+          replacedBySource.set(sp, { jobId: job.id, rank: i + 1 });
+        }
       }
       if (!["ready", "queued"].includes(job.status)) continue;
       const group = waitingByQueue.get(job.queue_id) || [];
@@ -6694,7 +6705,22 @@ export function startApp() {
         }
         actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
-        if (canReplaceOrig) {
+        const siblingSrc = (job.source_path || "").trim();
+        const replacedSibling = siblingSrc ? replacedBySource.get(siblingSrc) : undefined;
+        if (canReplaceOrig && replacedSibling && replacedSibling.jobId !== job.id) {
+          actions.push({
+            id: `jump-replaced:${replacedSibling.jobId}`,
+            label: `Replaced #${replacedSibling.rank} ↗`,
+            title: `Original was already replaced by #${replacedSibling.rank} — click to jump to and highlight that row`,
+            className: "btn btn-sm btn-replace-sibling",
+          });
+          overflowActions.push({
+            id: "replace-orig",
+            label: "Replace original with this output…",
+            title: "Replace the original file with this output even though another encode already replaced it",
+            className: "btn btn-sm btn-secondary",
+          });
+        } else if (canReplaceOrig) {
           actions.push({ id: "replace-orig", label: "Replace", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-replace-active" });
         } else {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
@@ -6749,6 +6775,7 @@ export function startApp() {
       const sameSourcePresetCount = srcKey ? (sameSourcePresets.get(srcKey)?.size || 1) : 1;
       return {
         id: job.id, rank: index + 1, visible: visibleIds.has(job.id), checked: queueCheckedIds.has(job.id), selected: job.id === selectedJobId,
+        highlighted: queuePageHighlightedJobId === job.id,
         busy: isBusy, canMoveUp: Boolean(waiting && waiting.position > 0), canMoveDown: Boolean(waiting && waiting.position < waiting.total - 1),
         name: jobFileName(job), sourcePath: job.source_path, queueName: q.name,
         mediaSummary: `${info.codec} · ${info.res} · ${info.dur > 0 ? fmtDuration(info.dur) : "—"}`,
@@ -7283,6 +7310,33 @@ export function startApp() {
         if (action === "show") { await invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "reveal-source") { await invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "requeue") { await requeueJobsWithCurrentSetup(currentQueue, [id]); return; }
+        if (action.startsWith("jump-replaced:")) {
+          const targetId = action.slice("jump-replaced:".length);
+          if (!targetId) return;
+          if (!queuePageVisibleIds.has(targetId)) {
+            queuePageFilter = "all";
+          }
+          selectedJobId = targetId;
+          sidebarMode = "job";
+          queuePageHighlightedJobId = targetId;
+          if (queuePageHighlightTimer) clearTimeout(queuePageHighlightTimer);
+          renderTabQueueView(currentQueue, activeQueueJobs());
+          renderSidebar();
+          requestAnimationFrame(() => {
+            queuePageRowsController?.scrollToRow(targetId);
+          });
+          queuePageHighlightTimer = setTimeout(() => {
+            queuePageHighlightTimer = null;
+            if (queuePageHighlightedJobId === targetId) {
+              queuePageHighlightedJobId = null;
+              const aq = activeQueue();
+              if (aq && activeMode(aq) === "encode" && activeEncodeSubView(aq) === "queue") {
+                renderTabQueueView(aq, activeQueueJobs());
+              }
+            }
+          }, 2400);
+          return;
+        }
         if (action === "replace-orig") { await replaceOriginalWithCompletedJob(job); return; }
         if (action === "resolve") { openResolveStagedModal(id); return; }
         if (action === "retry") {

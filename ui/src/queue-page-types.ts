@@ -6,6 +6,7 @@ export type QueuePageRow = {
   visible: boolean;
   checked: boolean;
   selected: boolean;
+  highlighted?: boolean;
   busy: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;

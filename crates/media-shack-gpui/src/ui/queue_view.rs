@@ -108,6 +108,8 @@ pub(super) struct QueuePageState {
     pub priority_menu_open: bool,
     pub cols_menu_open: bool,
     pub more_menu_open: bool,
+    pub highlighted_job_id: Option<String>,
+    pub highlight_gen: u64,
     pub col_widths: QueuePageColWidths,
     pub visible_cols: QueuePageVisibleCols,
     pub resizing_col: Option<(&'static str, f32, f32)>,
@@ -134,6 +136,8 @@ impl Default for QueuePageState {
             priority_menu_open: false,
             cols_menu_open: false,
             more_menu_open: false,
+            highlighted_job_id: None,
+            highlight_gen: 0,
             col_widths: QueuePageColWidths::default(),
             visible_cols: QueuePageVisibleCols::default(),
             resizing_col: None,
@@ -609,10 +613,20 @@ impl MediaShackApp {
             .unwrap_or_default();
 
         let mut same_source_counts: HashMap<String, usize> = HashMap::new();
-        for j in &all_queued {
+        let mut replaced_by_source: HashMap<String, (String, usize)> = HashMap::new();
+        for (idx, j) in all_queued.iter().enumerate() {
             let sp = j.source_path.trim();
             if !sp.is_empty() {
                 *same_source_counts.entry(sp.to_string()).or_insert(0) += 1;
+                if j.status == JobStatus::Completed
+                    && (j.cleanup_outcome == CleanupOutcome::Trashed
+                        || j.output_mode == crate::models::OutputMode::ReplaceOriginal
+                        || j.destination_path == j.source_path)
+                {
+                    replaced_by_source
+                        .entry(sp.to_string())
+                        .or_insert_with(|| (j.id.clone(), idx + 1));
+                }
             }
         }
         let active_same_video: Option<String> = self
@@ -1408,6 +1422,10 @@ impl MediaShackApp {
                                                 let same_src_active = active_same_video
                                                     .as_deref()
                                                     .is_some_and(|sp| !src_key.is_empty() && sp == src_key);
+                                                let replaced_sibling = replaced_by_source
+                                                    .get(src_key)
+                                                    .filter(|(rid, _)| rid != &job.id)
+                                                    .cloned();
                                                 self.render_queue_row(
                                                     row_i,
                                                     job,
@@ -1416,6 +1434,7 @@ impl MediaShackApp {
                                                     vis,
                                                     same_src_cnt,
                                                     same_src_active,
+                                                    replaced_sibling,
                                                     &sel_vis_arc,
                                                     &all_queued_arc,
                                                     &waiting_ids_arc,
@@ -3589,6 +3608,7 @@ impl MediaShackApp {
         vis: QueuePageVisibleCols,
         same_source_count: usize,
         same_source_filter_active: bool,
+        replaced_sibling: Option<(String, usize)>,
         sel_vis_arc: &Arc<Vec<String>>,
         all_queued_arc: &Arc<Vec<JobRecord>>,
         waiting_ids_arc: &Arc<Vec<String>>,
@@ -3603,6 +3623,7 @@ impl MediaShackApp {
         let is_waiting = matches!(job.status, JobStatus::Ready | JobStatus::Queued);
         let is_stoppable = is_busy || is_waiting;
         let is_sel = self.selected_job_id.as_deref() == Some(job.id.as_str());
+        let is_highlighted = self.queue_ui.highlighted_job_id.as_deref() == Some(job.id.as_str());
         let is_checked = self.queue_checked_ids.contains(&job.id);
         let recoverable = is_publish_recoverable(&job);
         let menu_open = self.queue_ui.open_menu_job_id.as_deref() == Some(job.id.as_str());
@@ -3794,6 +3815,13 @@ impl MediaShackApp {
         // Overflow menu entries: (id, label, is_danger)
         let mut overflow_items: Vec<(String, String, bool)> = Vec::new();
         if job.status == JobStatus::Completed {
+            if can_replace_orig && replaced_sibling.is_some() {
+                overflow_items.push((
+                    "replace-orig".to_string(),
+                    "Replace original with this output…".to_string(),
+                    false,
+                ));
+            }
             if has_source_file {
                 overflow_items.push((
                     "reveal-source".to_string(),
@@ -3923,7 +3951,12 @@ impl MediaShackApp {
             .flex_col()
             .w_full()
             .border_b_1()
-            .border_color(Palette::border())
+            .border_color(if is_highlighted {
+                Palette::accent()
+            } else {
+                Palette::border()
+            })
+            .when(is_highlighted, |el| el.border_t_1().border_l_2())
             // Main Row
             .child(
                 div()
@@ -3935,7 +3968,9 @@ impl MediaShackApp {
                     .px(px(10.0))
                     .py(px(5.0))
                     .gap(px(6.0))
-                    .bg(if is_sel || is_checked {
+                    .bg(if is_highlighted {
+                        Palette::accent_soft()
+                    } else if is_sel || is_checked {
                         Palette::accent_soft()
                     } else {
                         Palette::surface()
@@ -4405,7 +4440,59 @@ impl MediaShackApp {
                                                 }))
                                                 .child("Show"),
                                         )
-                                        .child(if can_replace_orig {
+                                        .child(if let Some((target_id, target_rank)) = replaced_sibling.filter(|_| can_replace_orig) {
+                                            let target_id_click = target_id.clone();
+                                            div()
+                                                .id(SharedString::from(format!("qp-jump-replaced-{row_i}")))
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(6.0))
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::warn_soft())
+                                                .border_1()
+                                                .border_color(Palette::warn())
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Palette::warn())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let qid = this.active_queue_id();
+                                                    if !qid.is_empty() {
+                                                        this.queue_ui.filter_by_tab.insert(qid, "all");
+                                                    }
+                                                    this.selected_job_id = Some(target_id_click.clone());
+                                                    if let Some(rows) = this.active_rows() {
+                                                        this.selected_job_index =
+                                                            rows.iter().position(|r| r.id == target_id_click);
+                                                    }
+                                                    this.sidebar_tab = SidebarTab::JobDetails;
+                                                    this.sidebar_open = true;
+                                                    this.ensure_detail_job_loaded(&target_id_click, cx);
+                                                    this.queue_ui.highlighted_job_id = Some(target_id_click.clone());
+                                                    this.queue_ui.highlight_gen = this.queue_ui.highlight_gen.wrapping_add(1);
+                                                    let hl_gen = this.queue_ui.highlight_gen;
+                                                    let approx_y = ((target_rank.saturating_sub(1)) as f32 * 48.0).max(0.0);
+                                                    this.queue_ui.scroll_handle.set_offset(point(px(0.0), px(-approx_y)));
+                                                    cx.spawn(async move |weak, cx| {
+                                                        cx.background_executor()
+                                                            .timer(std::time::Duration::from_millis(2400))
+                                                            .await;
+                                                        let _ = weak.update(cx, |app, cx| {
+                                                            if app.queue_ui.highlight_gen == hl_gen {
+                                                                app.queue_ui.highlighted_job_id = None;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    })
+                                                    .detach();
+                                                    cx.notify();
+                                                }))
+                                                .child(format!("Replaced #{target_rank} ↗"))
+                                                .into_any_element()
+                                        } else if can_replace_orig {
                                             div()
                                                 .id(SharedString::from(format!("qp-replace-{row_i}")))
                                                 .flex_shrink_0()

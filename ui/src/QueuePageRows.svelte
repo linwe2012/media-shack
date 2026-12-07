@@ -66,6 +66,12 @@
 
   export function getTable(): HTMLTableElement | null { return table || null; }
 
+  export function scrollToRow(id: string): void {
+    if (!table) return;
+    const rowEl = table.querySelector<HTMLTableRowElement>(`tr[data-job-id="${CSS.escape(id)}"]`);
+    rowEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
   function closeMenu(): void {
     openMenuRowId = null;
     openMenuTriggerEl = null;
@@ -144,7 +150,7 @@
     {@const progress = progressById.get(row.id) ?? row.progress}
     {@const compression = compressionById.get(row.id) ?? row.compression}
     <tbody>
-      <tr class="tc-row" class:selected={row.selected} class:menu-open={openMenuRowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" onclick={(event) => {
+      <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" onclick={(event) => {
         if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
         props.onSelect(row.id);
       }}>
