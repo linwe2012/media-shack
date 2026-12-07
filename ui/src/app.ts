@@ -1156,7 +1156,7 @@ export function startApp() {
   }
 
   const ENCODE_COL_DEFAULTS = { chk: 32, rowNum: 38, preview: 84, file: 280, codec: 86, res: 106, duration: 104, size: 74, bitrate: 86, status: 140, actions: 300 };
-  const QUEUE_COL_DEFAULTS = { chk: 32, rank: 42, video: 260, recipe: 176, source: 88, compression: 216, status: 136, actions: 256 };
+  const QUEUE_COL_DEFAULTS = { chk: 32, rank: 42, video: 190, recipe: 150, source: 76, compression: 156, status: 92, actions: 204 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -1168,7 +1168,6 @@ export function startApp() {
             const width = parsed[key];
             if (typeof width === "number" && Number.isFinite(width) && (width > 0 || (key === "status" && width === 0))) merged[key] = width;
           }
-          if (key === "ms_queue_col_widths_v8" && merged.rank === 58) merged.rank = 42;
           return merged as T;
         }
       }
@@ -1187,6 +1186,10 @@ export function startApp() {
     if (encodeColWidths[key] === ENCODE_COL_LEGACY_DEFAULTS[key]) encodeColWidths[key] = ENCODE_COL_DEFAULTS[key];
   }
   let queueColWidths = loadColWidths("ms_queue_col_widths_v8", QUEUE_COL_DEFAULTS);
+  const QUEUE_COL_LEGACY_DEFAULTS = { chk: 32, rank: 58, video: 260, recipe: 176, source: 88, compression: 216, status: 136, actions: 256 };
+  for (const key of Object.keys(QUEUE_COL_LEGACY_DEFAULTS) as (keyof typeof QUEUE_COL_LEGACY_DEFAULTS)[]) {
+    if (queueColWidths[key] === QUEUE_COL_LEGACY_DEFAULTS[key]) queueColWidths[key] = QUEUE_COL_DEFAULTS[key];
+  }
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -7542,13 +7545,13 @@ export function startApp() {
       queuePageRowsQueueId = q.id;
       queuePageRowsColsSig = qpColsSig;
       const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
-      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
+      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, false);
     } else {
       queuePageRowsController.update(tableState);
       if (queuePageRowsColsSig !== qpColsSig) {
         queuePageRowsColsSig = qpColsSig;
         const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
-        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
+        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, false);
       }
     }
     if (sameQueueTab) {

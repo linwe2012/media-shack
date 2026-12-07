@@ -4629,7 +4629,7 @@ input[type="radio"] {
 .qp-table thead th,
 .qp-table tbody tr.tc-row > td {
   min-width: 0;
-  padding: 6px 8px;
+  padding: 5px 6px;
 }
 
 .qp-table .col-resize-handle {
@@ -4700,16 +4700,20 @@ input[type="radio"] {
 
 .qp-table .qp-actions-slots {
   gap: 3px;
+  width: max-content;
+  max-width: 100%;
 }
 
 .qp-table .qp-act-left {
-  width: 62px;
+  width: auto;
+  min-width: 0;
   gap: 3px;
+  flex-shrink: 1;
 }
 
 .qp-table .qp-act-left > .btn {
-  min-width: 56px;
-  max-width: 76px;
+  min-width: 0;
+  max-width: 116px;
   padding-inline: 6px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4717,7 +4721,8 @@ input[type="radio"] {
 }
 
 .qp-table .qp-act-right {
-  width: 90px;
+  width: auto;
+  min-width: 0;
   gap: 3px;
 }
 
