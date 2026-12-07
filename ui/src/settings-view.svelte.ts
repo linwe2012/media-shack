@@ -186,6 +186,8 @@ export interface SettingsViewState {
   showStatusBar: boolean;
   showInlinePreview: boolean;
   previewMuted: boolean;
+  confirmReplaceLarger: boolean;
+  confirmReplaceLargerSessionMuted: boolean;
   isDevBuild: boolean;
   devSandboxEnabled: boolean;
   tableFontSize: number;
@@ -246,6 +248,8 @@ export const settingsView = $state<SettingsViewState>({
   showStatusBar: true,
   showInlinePreview: true,
   previewMuted: false,
+  confirmReplaceLarger: true,
+  confirmReplaceLargerSessionMuted: false,
   isDevBuild: false,
   devSandboxEnabled: false,
   tableFontSize: 11,

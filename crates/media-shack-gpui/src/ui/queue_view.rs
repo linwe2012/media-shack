@@ -664,9 +664,24 @@ impl MediaShackApp {
             .iter()
             .filter(|j| j.status == JobStatus::Completed)
             .collect();
+        let replaced_source_paths: std::collections::HashSet<&str> = all_queued
+            .iter()
+            .filter(|j| {
+                j.status == JobStatus::Completed
+                    && (j.cleanup_outcome == CleanupOutcome::Trashed
+                        || j.output_mode == crate::models::OutputMode::ReplaceOriginal
+                        || j.destination_path == j.source_path)
+            })
+            .map(|j| j.source_path.trim())
+            .filter(|sp| !sp.is_empty())
+            .collect();
         let undecided_list: Vec<&JobRecord> = scoped_queued
             .iter()
             .filter(|j| {
+                let sp = j.source_path.trim();
+                if !sp.is_empty() && replaced_source_paths.contains(sp) {
+                    return false;
+                }
                 (j.status == JobStatus::Completed
                     && j.cleanup_outcome != CleanupOutcome::Trashed
                     && !j.destination_path.is_empty()
@@ -3994,6 +4009,16 @@ impl MediaShackApp {
         let jid_show = job.destination_path.clone();
         let jid_replace = job.id.clone();
         let jid_replace_name = job_file_name(&job).to_string();
+        let jid_replace_dest = std::path::Path::new(&job.destination_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&job.destination_path)
+            .to_string();
+        let jid_replace_in_bytes = job.input_bytes;
+        let jid_replace_out_bytes = job.output_bytes.or(job.staged_bytes).unwrap_or(0);
+        let is_larger_than_original = jid_replace_out_bytes > 0
+            && jid_replace_in_bytes > 0
+            && jid_replace_out_bytes > jid_replace_in_bytes;
         let jid_src_btn = job.source_path.clone();
         let jid_retry = job.id.clone();
         let jid_retry_tolerant = job.id.clone();
@@ -4699,29 +4724,42 @@ impl MediaShackApp {
                                                         .py(px(2.5))
                                                         .rounded(px(5.0))
                                                         .cursor_pointer()
-                                                        .bg(Palette::accent_soft())
+                                                        .bg(if is_larger_than_original {
+                                                            Palette::warn().opacity(0.14)
+                                                        } else {
+                                                            Palette::accent_soft()
+                                                        })
                                                         .border_1()
-                                                        .border_color(Palette::accent_border())
-                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .border_color(if is_larger_than_original {
+                                                            Palette::warn().opacity(0.50)
+                                                        } else {
+                                                            Palette::accent_border()
+                                                        })
+                                                        .hover(move |s| {
+                                                            s.bg(if is_larger_than_original {
+                                                                Palette::warn().opacity(0.24)
+                                                            } else {
+                                                                Palette::hover_bg()
+                                                            })
+                                                        })
                                                         .text_size(px(10.5))
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(Palette::accent_text())
+                                                        .text_color(if is_larger_than_original {
+                                                            Palette::warn()
+                                                        } else {
+                                                            Palette::accent_text()
+                                                        })
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            this.release_inline_preview_handles();
-                                                            match this
-                                                                .backend
-                                                                .replace_original_with_completed_output(&jid_replace)
-                                                            {
-                                                                Ok(_) => {
-                                                                    this.set_status(format!(
-                                                                        "Replaced original \"{jid_replace_name}\" with encoded output."
-                                                                    ));
-                                                                    this.reload_active_queue_data(cx);
-                                                                }
-                                                                Err(e) => this.set_error(e),
-                                                            }
-                                                            cx.notify();
+                                                            this.request_replace_original_for_job(
+                                                                jid_replace.clone(),
+                                                                jid_replace_name.clone(),
+                                                                jid_replace_dest.clone(),
+                                                                jid_replace_in_bytes,
+                                                                jid_replace_out_bytes,
+                                                                false,
+                                                                cx,
+                                                            );
                                                         }))
                                                         .child("Replace")
                                                         .into_any_element()
@@ -5240,20 +5278,21 @@ impl MediaShackApp {
                 }
             }
             "replace-orig" => {
-                self.release_inline_preview_handles();
-                match self
-                    .backend
-                    .replace_original_with_completed_output(&job.id)
-                {
-                    Ok(_) => {
-                        self.set_status(format!(
-                            "Replaced original \"{}\" with encoded output.",
-                            job_file_name(job)
-                        ));
-                        self.reload_active_queue_data(cx);
-                    }
-                    Err(e) => self.set_error(e),
-                }
+                let dest_name = std::path::Path::new(&job.destination_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&job.destination_path)
+                    .to_string();
+                let out_bytes = job.output_bytes.or(job.staged_bytes).unwrap_or(0);
+                self.request_replace_original_for_job(
+                    job.id.clone(),
+                    job_file_name(job).to_string(),
+                    dest_name,
+                    job.input_bytes,
+                    out_bytes,
+                    false,
+                    cx,
+                );
             }
             "compare" => {
                 self.open_preview_compare_for_job(&job.id, cx);

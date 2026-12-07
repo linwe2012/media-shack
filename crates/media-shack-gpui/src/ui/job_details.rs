@@ -506,24 +506,70 @@ impl MediaShackApp {
                         .when(is_completed, |d| {
                             if can_replace {
                                 let jid = job_id.clone();
-                                d.child(detail_pill_btn(
-                                    "jd-replace-orig",
-                                    IconName::ShieldCheck,
-                                    "Replace Original",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.release_inline_preview_handles();
-                                        match this.backend.replace_original_with_completed_output(&jid) {
-                                            Ok(_) => {
-                                                this.detail_job_id = None;
-                                                this.set_status("Replaced original with completed output.");
-                                                this.reload_meta_only(cx);
-                                            }
-                                            Err(e) => this.set_error(e),
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
+                                let src_name = full_job
+                                    .and_then(|j| std::path::Path::new(&j.source_path).file_name().and_then(|s| s.to_str()))
+                                    .unwrap_or(&row.source_rel_path)
+                                    .to_string();
+                                let dest_name = full_job
+                                    .and_then(|j| std::path::Path::new(&j.destination_path).file_name().and_then(|s| s.to_str()))
+                                    .unwrap_or("encoded output")
+                                    .to_string();
+                                let in_bytes = full_job.map(|j| j.input_bytes).unwrap_or(row.input_bytes);
+                                let out_bytes = full_job
+                                    .and_then(|j| j.output_bytes.or(j.staged_bytes))
+                                    .unwrap_or(0);
+                                let is_larger = out_bytes > 0 && in_bytes > 0 && out_bytes > in_bytes;
+                                if is_larger {
+                                    d.child(
+                                        div()
+                                            .id("jd-replace-orig")
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .px(px(9.0))
+                                            .py(px(4.5))
+                                            .rounded(px(6.0))
+                                            .bg(Palette::warn().opacity(0.14))
+                                            .border_1()
+                                            .border_color(Palette::warn().opacity(0.50))
+                                            .hover(|s| s.bg(Palette::warn().opacity(0.24)))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::warn())
+                                            .child(lucide_icon(IconName::TriangleAlert, 12.0, Palette::warn()))
+                                            .child("Replace Original")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request_replace_original_for_job(
+                                                    jid.clone(),
+                                                    src_name.clone(),
+                                                    dest_name.clone(),
+                                                    in_bytes,
+                                                    out_bytes,
+                                                    true,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                } else {
+                                    d.child(detail_pill_btn(
+                                        "jd-replace-orig",
+                                        IconName::ShieldCheck,
+                                        "Replace Original",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.request_replace_original_for_job(
+                                                jid.clone(),
+                                                src_name.clone(),
+                                                dest_name.clone(),
+                                                in_bytes,
+                                                out_bytes,
+                                                true,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                }
                             } else {
                                 d.child(
                                     div()

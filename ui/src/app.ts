@@ -1123,7 +1123,7 @@ export function startApp() {
   let queuePageSameVideoPath: string | null = null;
   let queuePageHighlightedJobId: string | null = null;
   let queuePageHighlightTimer: ReturnType<typeof setTimeout> | null = null;
-  let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; getTable: () => HTMLTableElement | null; scrollToRow: (id: string) => void } | null = null;
+  let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; updateSelected: (id: string | null) => void; getTable: () => HTMLTableElement | null; scrollToRow: (id: string) => void } | null = null;
   let queuePageRowsMountTarget: HTMLDivElement | null = null;
   let queuePageRowsQueueId: string | null = null;
   let queuePageRowsColsSig: string | null = null;
@@ -1298,13 +1298,12 @@ export function startApp() {
     }
   }
 
-  async function replaceOriginalWithCompletedJob(job: JobRecord) {
-    const srcName = job.source_path.split(/[\\/]/).pop() || jobFileName(job);
-    const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
-    const ok = window.confirm(
-      `Replace original "${srcName}" with encoded "${destName}"?\n\nThe original file will be moved to Trash and this output will become the replacement in the original folder.`
-    );
-    if (!ok) return;
+  function isJobOutputLargerThanOriginal(job: JobRecord): boolean {
+    const outBytes = knownJobOutputBytes(job);
+    return outBytes > 0 && job.input_bytes > 0 && outBytes > job.input_bytes;
+  }
+
+  async function executeReplaceOriginalWithCompletedJob(job: JobRecord, srcName: string, destName: string) {
     try {
       await releaseActiveVideoHandles();
       await invoke("replace_original_with_completed_output", { jobId: job.id });
@@ -1312,6 +1311,94 @@ export function startApp() {
     } catch (err) {
       showToast(String(err), "warn");
     }
+  }
+
+  async function replaceOriginalWithCompletedJob(job: JobRecord) {
+    const srcName = job.source_path.split(/[\\/]/).pop() || jobFileName(job);
+    const destName = job.destination_path.split(/[\\/]/).pop() || job.destination_path;
+    if (isJobOutputLargerThanOriginal(job)) {
+      if (!settingsView.confirmReplaceLarger || settingsView.confirmReplaceLargerSessionMuted) {
+        await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
+        return;
+      }
+      const outBytes = knownJobOutputBytes(job);
+      const pctLarger = Math.round(((outBytes - job.input_bytes) / job.input_bytes) * 100);
+      const diffBytes = outBytes - job.input_bytes;
+      let dontAskAgain = false;
+      let scope: "session" | "forever" = "session";
+      let submitting = false;
+
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "replace-warn-summary";
+      bodyEl.innerHTML = `
+        <p style="margin:0;">The encoded output <strong>${escapeHtml(destName)}</strong> is larger than the original file <strong>${escapeHtml(srcName)}</strong>.</p>
+        <div class="replace-warn-callout">
+          <span class="tabular-nums">${escapeHtml(fmtBytes(job.input_bytes))} → ${escapeHtml(fmtBytes(outBytes))}</span>
+          <span class="replace-warn-delta">+${pctLarger}% larger (+${escapeHtml(fmtBytes(diffBytes))})</span>
+        </div>
+        <p class="muted" style="margin:0;font-size:12px;">If you continue, the original file will be moved to Trash and replaced by this larger output in the original folder.</p>
+        <div class="replace-warn-pref">
+          <label class="inline-row" style="gap:8px;cursor:pointer;font-size:12px;">
+            <input id="chk-replace-larger-dont-ask" type="checkbox" />
+            <span>Don't ask again when replacing with a larger output</span>
+          </label>
+          <div id="replace-larger-scope-row" class="replace-warn-scope-row hidden">
+            <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
+              <button type="button" class="tab-mode-btn active" data-replace-scope="session" aria-pressed="true">This session</button>
+              <button type="button" class="tab-mode-btn" data-replace-scope="forever" aria-pressed="false">Forever</button>
+            </div>
+            <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
+          </div>
+        </div>
+      `;
+
+      const chk = bodyEl.querySelector<HTMLInputElement>("#chk-replace-larger-dont-ask");
+      const scopeRow = bodyEl.querySelector<HTMLElement>("#replace-larger-scope-row");
+      const scopeBtns = Array.from(bodyEl.querySelectorAll<HTMLButtonElement>("[data-replace-scope]"));
+      chk?.addEventListener("change", () => {
+        dontAskAgain = Boolean(chk.checked);
+        scopeRow?.classList.toggle("hidden", !dontAskAgain);
+      });
+      scopeBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const val = btn.getAttribute("data-replace-scope");
+          if (val !== "session" && val !== "forever") return;
+          scope = val;
+          scopeBtns.forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("active", active);
+            b.setAttribute("aria-pressed", String(active));
+          });
+        });
+      });
+
+      openModalEl("Replace with larger output?", bodyEl, [
+        { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
+        {
+          label: "Replace Anyway",
+          cls: "btn btn-warn",
+          onClick: async () => {
+            if (submitting) return;
+            submitting = true;
+            if (dontAskAgain) {
+              if (scope === "forever") {
+                window.dispatchEvent(new CustomEvent("ms-settings-confirm-replace-larger", { detail: { enabled: false, sessionMuted: false } }));
+              } else {
+                window.dispatchEvent(new CustomEvent("ms-settings-confirm-replace-larger", { detail: { sessionMuted: true } }));
+              }
+            }
+            closeModal();
+            await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
+          },
+        },
+      ]);
+      return;
+    }
+    const ok = window.confirm(
+      `Replace original "${srcName}" with encoded "${destName}"?\n\nThe original file will be moved to Trash and this output will become the replacement in the original folder.`
+    );
+    if (!ok) return;
+    await executeReplaceOriginalWithCompletedJob(job, srcName, destName);
   }
 
   function jobFileName(j: JobRecord): string {
@@ -4293,7 +4380,7 @@ export function startApp() {
       chk: 28,
       rowNum: 32,
       preview: 76,
-      rank: 42,
+      rank: 48,
       file: 140,
       video: 140,
       recipe: 100,
@@ -5434,7 +5521,15 @@ export function startApp() {
         actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         if (canReplaceOrig) {
-          actions.push({ id: "replace-orig", label: "Replace", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-replace-active" });
+          const largerThanOrig = isJobOutputLargerThanOriginal(job);
+          actions.push({
+            id: "replace-orig",
+            label: "Replace",
+            title: largerThanOrig
+              ? "Output is larger than the original file — click to confirm replacing original (moves original to Trash)"
+              : "Replace original file with this output (moves original to Trash)",
+            className: largerThanOrig ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-replace-active",
+          });
         } else {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
           actions.push({ id: "replace-orig", label: "Replaced", title: isReplacedOrig ? "Original file has already been replaced" : "Original file already moved to Trash", className: "btn btn-sm btn-replace-done", disabled: true });
@@ -6677,7 +6772,15 @@ export function startApp() {
             className: "btn btn-sm btn-secondary",
           });
         } else if (canReplaceOrig) {
-          actions.push({ id: "replace-orig", label: "Replace", title: "Replace original file with this output (moves original to Trash)", className: "btn btn-sm btn-replace-active" });
+          const largerThanOrig = isJobOutputLargerThanOriginal(job);
+          actions.push({
+            id: "replace-orig",
+            label: "Replace",
+            title: largerThanOrig
+              ? "Output is larger than the original file — click to confirm replacing original (moves original to Trash)"
+              : "Replace original file with this output (moves original to Trash)",
+            className: largerThanOrig ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-replace-active",
+          });
         } else {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
           actions.push({ id: "replace-orig", label: "Replaced", title: isReplacedOrig ? "Original file has already been replaced" : "Original file already moved to Trash", className: "btn btn-sm btn-replace-done", disabled: true });
@@ -6780,6 +6883,11 @@ export function startApp() {
     const el = $("tab-encode-queue-view");
     if (!el || !q || !snapshot) return;
     const existingTableWrap = queryHtmlAs<HTMLDivElement>(el, "#qp-table-wrap");
+    const sameQueueTab = queuePageRowsQueueId === q.id;
+    const prevElScrollTop = sameQueueTab ? el.scrollTop : 0;
+    const prevElScrollLeft = sameQueueTab ? el.scrollLeft : 0;
+    const prevWrapScrollTop = sameQueueTab && existingTableWrap ? existingTableWrap.scrollTop : 0;
+    const prevWrapScrollLeft = sameQueueTab && existingTableWrap ? existingTableWrap.scrollLeft : 0;
     if (queuePageRowsController && (queuePageRowsMountTarget !== existingTableWrap || queuePageRowsQueueId !== q.id)) {
       unmount(queuePageRowsController);
       queuePageRowsController = null;
@@ -6806,10 +6914,25 @@ export function startApp() {
       ["ready", "queued", "probing", "encoding", "verifying", "publishing"].includes(j.status)
     );
     const completedList = scopedQueued.filter((j) => j.status === "completed");
-    const undecidedList = scopedQueued.filter((j) =>
-      (j.status === "completed" && j.cleanup_outcome !== "trashed" && Boolean(j.destination_path) && j.destination_path !== j.source_path)
-      || (j.status === "needs_attention" && j.error_stage === "confirm_replace")
-    );
+    const replacedSourcePaths = new Set<string>();
+    for (const j of allQueued) {
+      const sp = (j.source_path || "").trim();
+      if (
+        sp
+        && j.status === "completed"
+        && (j.cleanup_outcome === "trashed" || j.output_mode === "replace_original" || j.destination_path === j.source_path)
+      ) {
+        replacedSourcePaths.add(sp);
+      }
+    }
+    const undecidedList = scopedQueued.filter((j) => {
+      const sp = (j.source_path || "").trim();
+      if (sp && replacedSourcePaths.has(sp)) return false;
+      return (
+        (j.status === "completed" && j.cleanup_outcome !== "trashed" && Boolean(j.destination_path) && j.destination_path !== j.source_path)
+        || (j.status === "needs_attention" && j.error_stage === "confirm_replace")
+      );
+    });
     const failedList = scopedQueued.filter((j) =>
       ["failed", "interrupted", "below_savings_target", "needs_attention", "canceled"].includes(j.status)
     );
@@ -7253,7 +7376,7 @@ export function startApp() {
         selectedJobId = id;
         sidebarMode = "job";
         sidebarOpen = true;
-        renderTabQueueView(activeQueue(), activeQueueJobs());
+        queuePageRowsController?.updateSelected(id);
         renderSidebar();
         void ensureFullJobDetailLoaded(id);
       },
@@ -7415,6 +7538,14 @@ export function startApp() {
         const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
         if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
       }
+    }
+    if (sameQueueTab) {
+      if (wrap) {
+        wrap.scrollTop = prevWrapScrollTop;
+        wrap.scrollLeft = prevWrapScrollLeft;
+      }
+      el.scrollTop = prevElScrollTop;
+      el.scrollLeft = prevElScrollLeft;
     }
   }
 

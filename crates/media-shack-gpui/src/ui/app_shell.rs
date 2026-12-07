@@ -11,7 +11,7 @@ use crate::models::{
 use crate::mpv_player::{MpvPlayer, MpvStatus};
 use crate::ui::library_view::LibraryUiState;
 use crate::ui::organize_view::OrganizeUiState;
-use crate::ui::palette::{PendingCleanupConsent, SaveNameKind};
+use crate::ui::palette::{PendingCleanupConsent, ReplaceLargerModalState, SaveNameKind};
 use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
 use crate::ui::queue_view::QueuePageState;
 use crate::ui::repair_view::RepairUiState;
@@ -360,6 +360,8 @@ pub struct MediaShackApp {
     pub(super) detail_job_record: Option<JobRecord>,
     pub(super) preflight_report: Option<QueuePreflightReport>,
     pub(super) pending_cleanup_consent: Option<PendingCleanupConsent>,
+    pub(super) skip_confirm_replace_larger_session: bool,
+    pub(super) replace_larger_modal: Option<ReplaceLargerModalState>,
     pub(super) storyboard_frames: Option<(String, Vec<(f64, std::path::PathBuf)>)>,
     pub(super) storyboard_loading: bool,
     pub(super) compare_state: PreviewCompareState,
@@ -1019,6 +1021,8 @@ impl MediaShackApp {
             detail_job_record: None,
             preflight_report: None,
             pending_cleanup_consent: None,
+            skip_confirm_replace_larger_session: false,
+            replace_larger_modal: None,
             storyboard_frames: None,
             storyboard_loading: false,
             compare_state: PreviewCompareState::default(),
@@ -3634,6 +3638,9 @@ impl MediaShackApp {
                         changed = true;
                     }
                     if self.pending_cleanup_consent.take().is_some() {
+                        changed = true;
+                    }
+                    if self.replace_larger_modal.take().is_some() {
                         changed = true;
                     }
                     if self.job_edit_id.take().is_some() {
@@ -19316,6 +19323,54 @@ impl MediaShackApp {
                                             ),
                                     )
                                     .child(render_toggle_pill(s.show_inline_preview)),
+                            )
+                            .child(
+                                div()
+                                    .id("st-confirm-replace-larger")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let currently_on = this.ui_settings.confirm_replace_larger
+                                            && !this.skip_confirm_replace_larger_session;
+                                        this.ui_settings.confirm_replace_larger = !currently_on;
+                                        this.skip_confirm_replace_larger_session = false;
+                                        this.persist_settings();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Confirm replace when output is larger"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child(
+                                                        if s.confirm_replace_larger
+                                                            && self.skip_confirm_replace_larger_session
+                                                        {
+                                                            "Muted for this session — toggle on to re-enable immediately"
+                                                        } else {
+                                                            "Ask before replacing an original video with a larger encoded output"
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(
+                                        s.confirm_replace_larger
+                                            && !self.skip_confirm_replace_larger_session,
+                                    )),
                             )
                             .child(
                                 div()

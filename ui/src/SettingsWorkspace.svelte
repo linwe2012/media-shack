@@ -269,6 +269,25 @@
       </div>
       <input id="st-auto-resume-queue" type="checkbox" class="switch-chk" checked={settingsView.autoResumeQueue} onchange={(event) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: settingsView.autoRetryInterrupted, autoResumeQueue: event.currentTarget.checked })} />
     </label>
+    <label class="check-row-card settings-toggle-tile">
+      <div class="min-w-0">
+        <div class="check-title">Confirm replace when output is larger</div>
+        <div class="check-sub">
+          {#if settingsView.confirmReplaceLarger && settingsView.confirmReplaceLargerSessionMuted}
+            Muted for this session — toggle on to re-enable immediately
+          {:else}
+            Ask before replacing an original video with a larger encoded output
+          {/if}
+        </div>
+      </div>
+      <input
+        id="st-confirm-replace-larger"
+        type="checkbox"
+        class="switch-chk"
+        checked={settingsView.confirmReplaceLarger && !settingsView.confirmReplaceLargerSessionMuted}
+        onchange={(event) => emit('ms-settings-confirm-replace-larger', { enabled: event.currentTarget.checked, sessionMuted: false })}
+      />
+    </label>
   </div>
   <div class="hairline-h settings-divider"></div>
   <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
