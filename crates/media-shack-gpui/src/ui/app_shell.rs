@@ -9,6 +9,7 @@ use crate::models::{
     QueueTab, ReplaceBehavior, TabType, VideoCodec,
 };
 use crate::mpv_player::{MpvPlayer, MpvStatus};
+use crate::ui::components::*;
 use crate::ui::library_view::LibraryUiState;
 use crate::ui::organize_view::OrganizeUiState;
 use crate::ui::palette::{PendingCleanupConsent, ReplaceLargerModalState, SaveNameKind};
@@ -22,7 +23,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarAxis};
-use gpui_kit::component::{Icon, Sizable, Size as ComponentSize};
+use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -160,8 +161,6 @@ enum MetricBarKind {
     Off,
 }
 
-
-
 pub struct MediaShackApp {
     pub(super) backend: Arc<Backend>,
     /// Lightweight metadata snapshot (<1 ms, zero `jobs` rows).
@@ -207,6 +206,7 @@ pub struct MediaShackApp {
     poster_cache_paths: HashMap<String, std::path::PathBuf>,
     poster_inflight_keys: HashSet<String>,
     poster_retry_after: HashMap<String, std::time::Instant>,
+    poster_error_by_source: HashMap<String, String>,
     poster_last_visible_range: std::ops::Range<usize>,
     poster_scroll_debounce_gen: u64,
     poster_tab_preload_gen: u64,
@@ -215,8 +215,11 @@ pub struct MediaShackApp {
     poster_warmed_tabs: HashSet<String>,
     poster_warm_total: usize,
     poster_warm_done: usize,
+    poster_warm_sources: Vec<String>,
+    preview_jobs_popover_open: bool,
     poster_retry_wake_at: Option<std::time::Instant>,
     poster_retry_wake_gen: u64,
+    last_taskbar_progress: super::taskbar_progress::TaskbarProgressState,
     last_filter_ms: f64,
     is_generating_stress: bool,
     is_rescanning: bool,
@@ -224,6 +227,8 @@ pub struct MediaShackApp {
     lineage_expanded_tabs: HashSet<String>,
     lineage_popover_open: bool,
     running_encodes_popover_open: bool,
+    bg_tasks_popover_open: bool,
+    bg_task_policy: media_shack_core::tasks::BackgroundTaskPolicy,
     pub(super) encode_run_order: HashMap<String, u64>,
     next_encode_run_seq: u64,
     armed_remove_source: Option<(String, std::time::Instant)>,
@@ -422,7 +427,7 @@ impl StartupBootBundle {
         let initial_custom_vocab = backend.get_visual_tag_custom_vocab();
         let initial_ui_filters = backend.get_ui_filters().ok();
         Self {
-            backend,
+            backend: backend.clone(),
             ui_settings,
             initial_llm_api_key,
             initial_meta,
@@ -491,8 +496,7 @@ impl MediaShackApp {
             cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.titlebar_alpha as f32));
         let bg_alpha_slider =
             cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32));
-        let preview_seek_slider =
-            cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
+        let preview_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
 
         let sub_crf = cx.subscribe(&crf_slider, |this, _, event: &MediaSliderEvent, cx| {
             let MediaSliderEvent::Change(val) = *event;
@@ -544,30 +548,33 @@ impl MediaShackApp {
                 }
             },
         );
-        let sub_seek = cx.subscribe(&preview_seek_slider, |this, _, event: &MediaSliderEvent, cx| {
-            let MediaSliderEvent::Change(val) = *event;
-            let target_secs = f64::from(val);
-            let job = this
-                .selected_job_index
-                .and_then(|ix| this.active_rows()?.get(ix))
-                .or_else(|| {
-                    let first_ix = *this.cached_filtered_indices.first()?;
-                    this.active_rows()?.get(first_ix)
-                })
-                .cloned();
-            if let Some(job) = job {
-                if !job.source_path.starts_with("mock://") {
-                    let dur = if this.preview_job_id.as_deref() == Some(job.id.as_str())
-                        && this.preview_duration_secs > 0.0
-                    {
-                        this.preview_duration_secs
-                    } else {
-                        job.duration_secs.unwrap_or(60.0).max(1.0)
-                    };
-                    this.seek_inline_preview(job.id, job.source_path, target_secs, dur, cx);
+        let sub_seek = cx.subscribe(
+            &preview_seek_slider,
+            |this, _, event: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *event;
+                let target_secs = f64::from(val);
+                let job = this
+                    .selected_job_index
+                    .and_then(|ix| this.active_rows()?.get(ix))
+                    .or_else(|| {
+                        let first_ix = *this.cached_filtered_indices.first()?;
+                        this.active_rows()?.get(first_ix)
+                    })
+                    .cloned();
+                if let Some(job) = job {
+                    if !job.source_path.starts_with("mock://") {
+                        let dur = if this.preview_job_id.as_deref() == Some(job.id.as_str())
+                            && this.preview_duration_secs > 0.0
+                        {
+                            this.preview_duration_secs
+                        } else {
+                            job.duration_secs.unwrap_or(60.0).max(1.0)
+                        };
+                        this.seek_inline_preview(job.id, job.source_path, target_secs, dur, cx);
+                    }
                 }
-            }
-        });
+            },
+        );
         let initial_progress = initial_meta
             .as_ref()
             .and_then(|s| s.active_progress.clone());
@@ -600,7 +607,10 @@ impl MediaShackApp {
                     BackendEvent::SnapshotChanged => needs_meta = true,
                     BackendEvent::JobProgress(p) => latest_progress = Some(p),
                     BackendEvent::Other(name, _) => {
-                        if name == "task_updated" || name == "tasks_updated" || name == "catalog_updated" {
+                        if name == "task_updated"
+                            || name == "tasks_updated"
+                            || name == "catalog_updated"
+                        {
                             needs_tasks = true;
                         }
                     }
@@ -645,7 +655,9 @@ impl MediaShackApp {
                     app.sync_encode_run_order();
                     app.meta = Some(m);
                     app.sync_live_speed_history_from_meta();
-                    if app.queue_view_active || app.queue_ui.queued_jobs_cache.contains_key(&active_qid) {
+                    if app.queue_view_active
+                        || app.queue_ui.queued_jobs_cache.contains_key(&active_qid)
+                    {
                         app.ensure_queue_jobs_loaded(&active_qid, true, cx);
                     }
                     if count_changed || active_is_encoding {
@@ -659,8 +671,12 @@ impl MediaShackApp {
                 }
                 if let Some(prog) = latest_progress {
                     app.record_live_speed_point(&prog);
-                    if matches!(prog.status, JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing) {
-                        app.active_progresses.insert(prog.job_id.clone(), prog.clone());
+                    if matches!(
+                        prog.status,
+                        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                    ) {
+                        app.active_progresses
+                            .insert(prog.job_id.clone(), prog.clone());
                     } else {
                         app.active_progresses.remove(&prog.job_id);
                     }
@@ -680,8 +696,10 @@ impl MediaShackApp {
 
         let initial_preview_muted = ui_settings.preview_muted;
 
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files, paths, regex…"));
-        let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action…"));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search files, paths, regex…"));
+        let palette_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action…"));
         let rename_tab_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tab name"));
         let save_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name…"));
         let init_tab_opt = initial_meta.as_ref().and_then(|m| {
@@ -739,30 +757,28 @@ impl MediaShackApp {
         });
         let ocr_alias_from_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("OCR alias (e.g. @user_old)"));
-        let ocr_alias_to_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Canonical creator (e.g. UserName)"));
+        let ocr_alias_to_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Canonical creator (e.g. UserName)"));
         let job_edit_dest_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Destination output path"));
         let batch_resolve_dest_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Optional target folder override"));
         let text_rule_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Include path or text in video (Enter to add)…")
+            InputState::new(window, cx).placeholder("Include path or text in video (Enter to add)…")
         });
 
-        let organize_ui = OrganizeUiState::new(
-            initial_similario,
-            initial_custom_vocab,
-            window,
-            cx,
-        );
+        let organize_ui = OrganizeUiState::new(initial_similario, initial_custom_vocab, window, cx);
         let library_ui = LibraryUiState::new(window, cx);
 
-        let sub_text_rule = cx.subscribe_in(&text_rule_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.add_text_filter_rule(window, cx);
-            }
-        });
+        let sub_text_rule = cx.subscribe_in(
+            &text_rule_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_text_filter_rule(window, cx);
+                }
+            },
+        );
 
         let sub_search = cx.subscribe(&search_input, |this, inp, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -774,8 +790,10 @@ impl MediaShackApp {
                 }
             }
         });
-        let sub_pal = cx.subscribe_in(&palette_input, window, |this, inp, ev: &InputEvent, window, cx| {
-            match ev {
+        let sub_pal = cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, inp, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     this.palette_query = inp.read(cx).value().to_string();
                     this.palette_selected_idx = 0;
@@ -783,15 +801,18 @@ impl MediaShackApp {
                 }
                 InputEvent::PressEnter { .. } => {
                     let actions = this.palette_actions();
-                    if let Some(act) = actions.get(this.palette_selected_idx).or_else(|| actions.first()) {
+                    if let Some(act) = actions
+                        .get(this.palette_selected_idx)
+                        .or_else(|| actions.first())
+                    {
                         let run = act.run;
                         this.palette_open = false;
                         (run)(this, window, cx);
                     }
                 }
                 _ => {}
-            }
-        });
+            },
+        );
         let sub_ren = cx.subscribe(&rename_tab_input, |this, inp, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 if let Some(qid) = this.rename_tab_id.clone() {
@@ -806,26 +827,28 @@ impl MediaShackApp {
                 }
             }
         });
-        let sub_lib_search = cx.subscribe(&library_ui.search_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.run_library_query(cx);
-            }
-        });
-        let sub_custom_flags = cx.subscribe(&custom_flags_input, |this, inp, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                let raw = inp.read(cx).value().trim().to_string();
-                let next_val = if raw.is_empty() { None } else { Some(raw) };
-                if let Some(tab) = this.active_tab().cloned() {
-                    if tab.recipe.custom_flags != next_val {
-                        let mut next = tab;
-                        next.recipe.custom_flags = next_val;
-                        if this.backend.update_queue_tab(&next).is_ok() {
-                            this.reload_meta_only(cx);
+        let sub_lib_search =
+            cx.subscribe(&library_ui.search_input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.run_library_query(cx);
+                }
+            });
+        let sub_custom_flags =
+            cx.subscribe(&custom_flags_input, |this, inp, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = inp.read(cx).value().trim().to_string();
+                    let next_val = if raw.is_empty() { None } else { Some(raw) };
+                    if let Some(tab) = this.active_tab().cloned() {
+                        if tab.recipe.custom_flags != next_val {
+                            let mut next = tab;
+                            next.recipe.custom_flags = next_val;
+                            if this.backend.update_queue_tab(&next).is_ok() {
+                                this.reload_meta_only(cx);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
         let mut app = Self {
             backend,
@@ -869,6 +892,7 @@ impl MediaShackApp {
             poster_cache_paths: HashMap::new(),
             poster_inflight_keys: HashSet::new(),
             poster_retry_after: HashMap::new(),
+            poster_error_by_source: HashMap::new(),
             poster_last_visible_range: 0..0,
             poster_scroll_debounce_gen: 0,
             poster_tab_preload_gen: 0,
@@ -877,8 +901,11 @@ impl MediaShackApp {
             poster_warmed_tabs: HashSet::new(),
             poster_warm_total: 0,
             poster_warm_done: 0,
+            poster_warm_sources: Vec::new(),
+            preview_jobs_popover_open: false,
             poster_retry_wake_at: None,
             poster_retry_wake_gen: 0,
+            last_taskbar_progress: super::taskbar_progress::TaskbarProgressState::None,
             last_filter_ms: 0.0,
             is_generating_stress: false,
             is_rescanning: false,
@@ -886,6 +913,8 @@ impl MediaShackApp {
             lineage_expanded_tabs: HashSet::new(),
             lineage_popover_open: false,
             running_encodes_popover_open: false,
+            bg_tasks_popover_open: false,
+            bg_task_policy: backend.tasks_get_policy().unwrap_or_default(),
             encode_run_order: HashMap::new(),
             next_encode_run_seq: 1,
             armed_remove_source: None,
@@ -937,7 +966,18 @@ impl MediaShackApp {
             titlebar_alpha_slider,
             bg_alpha_slider,
             preview_seek_slider,
-            _slider_subs: vec![sub_crf, sub_tb, sub_bg, sub_seek, sub_search, sub_text_rule, sub_pal, sub_ren, sub_lib_search, sub_custom_flags],
+            _slider_subs: vec![
+                sub_crf,
+                sub_tb,
+                sub_bg,
+                sub_seek,
+                sub_search,
+                sub_text_rule,
+                sub_pal,
+                sub_ren,
+                sub_lib_search,
+                sub_custom_flags,
+            ],
             codec_filter: CodecFilter::All,
             selected_codecs: HashSet::new(),
             status_filter: "all",
@@ -1040,7 +1080,10 @@ impl MediaShackApp {
         app.sync_live_speed_history_from_meta();
         let init_qid = app.active_queue_id();
         if !init_qid.is_empty() {
-            if app.active_tab().is_some_and(|t| t.tab_type == TabType::Organize) {
+            if app
+                .active_tab()
+                .is_some_and(|t| t.tab_type == TabType::Organize)
+            {
                 app.refresh_organize_overview(&init_qid);
             }
             app.ensure_tab_rows_loaded(&init_qid, true, cx);
@@ -1059,7 +1102,8 @@ impl MediaShackApp {
                 let _ = this.update(cx, |app, cx| {
                     if let Ok(info) = res {
                         if info.update_available {
-                            app.update_badge_text = format!("Update {} available", info.latest_version);
+                            app.update_badge_text =
+                                format!("Update {} available", info.latest_version);
                         } else {
                             app.update_badge_text = "Up to date".to_string();
                         }
@@ -1260,18 +1304,19 @@ impl MediaShackApp {
                 })
                 .await;
             let final_prog = progress_slot.lock().ok().and_then(|g| g.clone());
-            let _ = this.update(cx, |app, cx| {
-                match res {
-                    Ok(outcome) => {
-                        app.tasks_ui.update_downloaded_path = (!outcome.downloaded_path.trim().is_empty())
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(outcome) => {
+                    app.tasks_ui.update_downloaded_path =
+                        (!outcome.downloaded_path.trim().is_empty())
                             .then_some(outcome.downloaded_path.clone());
-                        app.tasks_ui.update_error = None;
-                        app.settings_banner = Some(outcome.message.clone());
-                        if let Some(fp) = final_prog {
-                            app.tasks_ui.update_progress = Some(fp);
-                        }
-                        if outcome.requires_restart {
-                            app.tasks_ui.update_progress = Some(crate::updater::UpdateDownloadProgress {
+                    app.tasks_ui.update_error = None;
+                    app.settings_banner = Some(outcome.message.clone());
+                    if let Some(fp) = final_prog {
+                        app.tasks_ui.update_progress = Some(fp);
+                    }
+                    if outcome.requires_restart {
+                        app.tasks_ui.update_progress =
+                            Some(crate::updater::UpdateDownloadProgress {
                                 downloaded_bytes: app
                                     .tasks_ui
                                     .update_progress
@@ -1286,35 +1331,34 @@ impl MediaShackApp {
                                 percent: Some(100.0),
                                 status: "installing".to_string(),
                             });
-                            app.backend.release_instance_lock();
-                            cx.notify();
-                            std::thread::spawn(|| {
-                                std::thread::sleep(Duration::from_secs(3));
-                                std::process::exit(0);
-                            });
-                            cx.spawn(async move |_, cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(180))
-                                    .await;
-                                cx.update(|cx| cx.quit());
-                            })
-                            .detach();
-                        } else {
-                            app.tasks_ui.updating = false;
-                            app.tasks_ui.update_progress = None;
-                            cx.notify();
-                        }
-                    }
-                    Err(err) => {
+                        app.backend.release_instance_lock();
+                        cx.notify();
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_secs(3));
+                            std::process::exit(0);
+                        });
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(180))
+                                .await;
+                            cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    } else {
                         app.tasks_ui.updating = false;
                         app.tasks_ui.update_progress = None;
-                        if err.to_ascii_lowercase().contains("currently running") {
-                            app.tasks_ui.update_confirm_force = true;
-                        }
-                        app.tasks_ui.update_error = Some(err.clone());
-                        app.settings_banner = Some(err);
                         cx.notify();
                     }
+                }
+                Err(err) => {
+                    app.tasks_ui.updating = false;
+                    app.tasks_ui.update_progress = None;
+                    if err.to_ascii_lowercase().contains("currently running") {
+                        app.tasks_ui.update_confirm_force = true;
+                    }
+                    app.tasks_ui.update_error = Some(err.clone());
+                    app.settings_banner = Some(err);
+                    cx.notify();
                 }
             });
         })
@@ -1335,7 +1379,9 @@ impl MediaShackApp {
                     self.size_min_mb = mb;
                     if mb >= 1024.0 {
                         self.size_unit_gb = true;
-                        self.size_input_text = format!("{:.1}", mb / 1024.0).trim_end_matches(".0").to_string();
+                        self.size_input_text = format!("{:.1}", mb / 1024.0)
+                            .trim_end_matches(".0")
+                            .to_string();
                     } else if mb > 0.0 {
                         self.size_unit_gb = false;
                         self.size_input_text = format!("{:.0}", mb);
@@ -1347,7 +1393,8 @@ impl MediaShackApp {
                 if let Some(br) = obj.get("bitrate_mbps").and_then(|v| v.as_f64()) {
                     self.bitrate_mbps = br;
                     if br > 0.0 {
-                        self.bitrate_input_text = format!("{:.1}", br).trim_end_matches(".0").to_string();
+                        self.bitrate_input_text =
+                            format!("{:.1}", br).trim_end_matches(".0").to_string();
                     }
                 }
                 if let Some(lt) = obj.get("bitrate_lt").and_then(|v| v.as_bool()) {
@@ -2025,7 +2072,11 @@ impl MediaShackApp {
                                             cx.notify();
                                         }
                                     }))
-                                    .child(if is_canceling { "Canceling…" } else { "Cancel" }),
+                                    .child(if is_canceling {
+                                        "Canceling…"
+                                    } else {
+                                        "Cancel"
+                                    }),
                             ),
                     ),
             )
@@ -2124,19 +2175,15 @@ impl MediaShackApp {
                                     .child(prog.current_item.clone()),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(if prog.skipped_existing > 0 {
-                                format!(
-                                    "{} already in tab · {}",
-                                    format_thousands(prog.skipped_existing),
-                                    prog.source_label
-                                )
-                            } else {
-                                prog.source_label.clone()
-                            }),
-                    ),
+                    .child(div().flex_shrink_0().child(if prog.skipped_existing > 0 {
+                        format!(
+                            "{} already in tab · {}",
+                            format_thousands(prog.skipped_existing),
+                            prog.source_label
+                        )
+                    } else {
+                        prog.source_label.clone()
+                    })),
             )
     }
 
@@ -2194,7 +2241,12 @@ impl MediaShackApp {
     /// Ensures the given tab's compact scalar rows are in `tab_rows_cache`.
     /// - Cache hit (`!force`): instant (<2 ms), zero SQLite queries!
     /// - Cache miss (`force` or first open): loads scalar columns asynchronously on background thread.
-    pub(super) fn ensure_tab_rows_loaded(&mut self, queue_id: &str, force: bool, cx: &mut Context<Self>) {
+    pub(super) fn ensure_tab_rows_loaded(
+        &mut self,
+        queue_id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         if force {
             self.poster_warmed_tabs.remove(queue_id);
         }
@@ -2246,7 +2298,11 @@ impl MediaShackApp {
         .detach();
     }
 
-    fn render_metric_bar_dropdown(&self, prefix: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_metric_bar_dropdown(
+        &self,
+        prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let current_icon = match self.metric_bar_kind {
             MetricBarKind::Size => IconName::Database,
             MetricBarKind::Bitrate => IconName::Activity,
@@ -2298,20 +2354,10 @@ impl MediaShackApp {
             .when(self.metric_bar_menu_open, |el| {
                 el.child(
                     deferred(
-                        div()
+                        dropdown_menu_surface(138.0)
                             .absolute()
                             .top(px(CTRL_BAR_HEIGHT + 4.0))
                             .right_0()
-                            .w(px(138.0))
-                            .p(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::surface())
-                            .border_1()
-                            .border_color(Palette::border_strong())
-                            .shadow_md()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
                             .children(opts.into_iter().map(|(kind, label, icon)| {
                                 let active = self.metric_bar_kind == kind;
                                 div()
@@ -2429,20 +2475,10 @@ impl MediaShackApp {
             .when(self.columns_menu_open, |el| {
                 el.child(
                     deferred(
-                        div()
+                        dropdown_menu_surface(164.0)
                             .absolute()
                             .top(px(CTRL_BAR_HEIGHT + 4.0))
                             .right_0()
-                            .w(px(164.0))
-                            .p(px(4.0))
-                            .rounded(px(9.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border_strong())
-                            .shadow_md()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
                             .children(cols.into_iter().map(|(key, label, active)| {
                                 div()
                                     .id(SharedString::from(format!("{prefix}-col-opt-{key}")))
@@ -2479,7 +2515,9 @@ impl MediaShackApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         match key {
-                                            "row_num" => this.show_row_num_col = !this.show_row_num_col,
+                                            "row_num" => {
+                                                this.show_row_num_col = !this.show_row_num_col
+                                            }
                                             "preview" => {
                                                 this.show_preview_col = !this.show_preview_col;
                                                 if this.show_preview_col {
@@ -2490,8 +2528,12 @@ impl MediaShackApp {
                                             "res" => this.show_res_col = !this.show_res_col,
                                             "dur" => this.show_dur_col = !this.show_dur_col,
                                             "size" => this.show_size_col = !this.show_size_col,
-                                            "bitrate" => this.show_bitrate_col = !this.show_bitrate_col,
-                                            "status" => this.show_status_col = !this.show_status_col,
+                                            "bitrate" => {
+                                                this.show_bitrate_col = !this.show_bitrate_col
+                                            }
+                                            "status" => {
+                                                this.show_status_col = !this.show_status_col
+                                            }
                                             _ => {}
                                         }
                                         cx.notify();
@@ -2550,7 +2592,29 @@ impl MediaShackApp {
     /// tabs or scrolling hits already-computed previews without placeholders.
     /// Phase 1 hydrates already-cached disk posters into `poster_cache_paths` off the UI thread.
     /// Phase 2 warms uncached posters in small parallel batches while reporting status bar progress.
+    pub(super) fn apply_bg_task_policy(
+        &mut self,
+        next: media_shack_core::tasks::BackgroundTaskPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(saved) = self.backend.tasks_save_policy(next) {
+            self.bg_task_policy = saved.clone();
+            if !saved.previews_enabled || saved.previews_paused {
+                self.poster_tab_preload_gen = self.poster_tab_preload_gen.wrapping_add(1);
+                self.poster_bg_loading_active = false;
+                self.poster_prewarm_active_qid = None;
+            } else {
+                self.ensure_posters_warmed_for_active_tab(cx);
+            }
+            self.refresh_tasks_and_cache(cx);
+            cx.notify();
+        }
+    }
+
     fn ensure_posters_warmed_for_active_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.bg_task_policy.previews_enabled || self.bg_task_policy.previews_paused {
+            return;
+        }
         if !self.show_preview_col && self.view_display_mode != ViewDisplayMode::Gallery {
             return;
         }
@@ -2595,6 +2659,7 @@ impl MediaShackApp {
         self.poster_prewarm_active_qid = (!qid.is_empty()).then(|| qid.clone());
         self.poster_warm_total = 0;
         self.poster_warm_done = 0;
+        self.poster_warm_sources.clear();
 
         let active_priority_indices: Vec<usize> = if active_rows_arc.is_some()
             && !active_already_warmed
@@ -2703,6 +2768,8 @@ impl MediaShackApp {
                             }
                             app.poster_warm_total =
                                 app.poster_warm_total.saturating_add(candidates.len());
+                            app.poster_warm_sources
+                                .extend(candidates.iter().map(|(src, _)| src.clone()));
                             cx.notify();
                             true
                         })
@@ -2799,8 +2866,7 @@ impl MediaShackApp {
                                 run_batch.push((src, dur));
                             }
                             if skipped > 0 {
-                                app.poster_warm_done =
-                                    app.poster_warm_done.saturating_add(skipped);
+                                app.poster_warm_done = app.poster_warm_done.saturating_add(skipped);
                             }
                             Some(run_batch)
                         })
@@ -2814,7 +2880,7 @@ impl MediaShackApp {
                         continue;
                     }
                     let b = backend.clone();
-                    let results: Vec<(String, Option<std::path::PathBuf>)> = cx
+                    let results: Vec<(String, Result<std::path::PathBuf, String>)> = cx
                         .background_executor()
                         .spawn(async move { warm_poster_batch_parallel(&b, batch) })
                         .await;
@@ -2826,12 +2892,17 @@ impl MediaShackApp {
                             let count = results.len();
                             for (src, path) in results {
                                 app.poster_inflight_keys.remove(&src);
-                                if let Some(p) = path {
-                                    app.poster_retry_after.remove(&src);
-                                    app.poster_cache_paths.insert(src, p);
-                                } else {
-                                    app.poster_retry_after.insert(src, retry_until);
-                                    any_failed = true;
+                                match path {
+                                    Ok(p) => {
+                                        app.poster_retry_after.remove(&src);
+                                        app.poster_error_by_source.remove(&src);
+                                        app.poster_cache_paths.insert(src, p);
+                                    }
+                                    Err(err) => {
+                                        app.poster_retry_after.insert(src.clone(), retry_until);
+                                        app.poster_error_by_source.insert(src, err);
+                                        any_failed = true;
+                                    }
                                 }
                             }
                             tab_had_failure |= any_failed;
@@ -2862,6 +2933,7 @@ impl MediaShackApp {
                 if app.poster_tab_preload_gen == preload_gen {
                     app.poster_bg_loading_active = false;
                     app.poster_prewarm_active_qid = None;
+                    app.poster_warm_sources.clear();
                     if app.poster_inflight_keys.is_empty() {
                         app.poster_warm_total = 0;
                         app.poster_warm_done = 0;
@@ -2958,32 +3030,41 @@ impl MediaShackApp {
         if self.poster_inflight_keys.len() == to_warm.len() {
             self.poster_warm_total = to_warm.len();
             self.poster_warm_done = 0;
+            self.poster_warm_sources.clear();
         } else {
             self.poster_warm_total = self.poster_warm_total.saturating_add(to_warm.len());
         }
+        self.poster_warm_sources
+            .extend(to_warm.iter().map(|(src, _)| src.clone()));
         cx.notify();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             for chunk in to_warm.chunks(4) {
                 let batch: Vec<(String, Option<f64>)> = chunk.to_vec();
                 let b = backend.clone();
-                let results: Vec<(String, Option<std::path::PathBuf>)> = cx
+                let results: Vec<(String, Result<std::path::PathBuf, String>)> = cx
                     .background_executor()
                     .spawn(async move { warm_poster_batch_parallel(&b, batch) })
                     .await;
                 let keep_going = this
                     .update(cx, |app, cx| {
-                        let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        let retry_until =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
                         let mut any_failed = false;
                         let count = results.len();
                         for (src, path) in results {
                             app.poster_inflight_keys.remove(&src);
-                            if let Some(p) = path {
-                                app.poster_retry_after.remove(&src);
-                                app.poster_cache_paths.insert(src, p);
-                            } else {
-                                app.poster_retry_after.insert(src, retry_until);
-                                any_failed = true;
+                            match path {
+                                Ok(p) => {
+                                    app.poster_retry_after.remove(&src);
+                                    app.poster_error_by_source.remove(&src);
+                                    app.poster_cache_paths.insert(src, p);
+                                }
+                                Err(err) => {
+                                    app.poster_retry_after.insert(src.clone(), retry_until);
+                                    app.poster_error_by_source.insert(src, err);
+                                    any_failed = true;
+                                }
                             }
                         }
                         app.poster_warm_done = app.poster_warm_done.saturating_add(count);
@@ -3218,8 +3299,14 @@ impl MediaShackApp {
         let active_mode = tab.tab_type;
         let sel_id = self.selected_job_id.as_deref();
 
-        let mut compiled_include_rules: Vec<(TextRuleTarget, crate::queue_ops::CompiledSearchPattern)> = Vec::new();
-        let mut compiled_exclude_rules: Vec<(TextRuleTarget, crate::queue_ops::CompiledSearchPattern)> = Vec::new();
+        let mut compiled_include_rules: Vec<(
+            TextRuleTarget,
+            crate::queue_ops::CompiledSearchPattern,
+        )> = Vec::new();
+        let mut compiled_exclude_rules: Vec<(
+            TextRuleTarget,
+            crate::queue_ops::CompiledSearchPattern,
+        )> = Vec::new();
         for rule in &self.text_rules {
             match crate::queue_ops::CompiledSearchPattern::compile(
                 &rule.value,
@@ -3234,7 +3321,8 @@ impl MediaShackApp {
                 }
             }
         }
-        let has_text_rules = !compiled_include_rules.is_empty() || !compiled_exclude_rules.is_empty();
+        let has_text_rules =
+            !compiled_include_rules.is_empty() || !compiled_exclude_rules.is_empty();
         let include_any = self.text_include_match == TextIncludeMatch::Any;
         let mut indices = Vec::with_capacity(rows.len());
         let mut ready_count = 0usize;
@@ -3417,7 +3505,9 @@ impl MediaShackApp {
                 }
             }
             if active_mode != TabType::Explore && has_text_rules {
-                let matches_rule = |target: TextRuleTarget, pat: &crate::queue_ops::CompiledSearchPattern| -> bool {
+                let matches_rule = |target: TextRuleTarget,
+                                    pat: &crate::queue_ops::CompiledSearchPattern|
+                 -> bool {
                     match target {
                         TextRuleTarget::Name => pat.is_match(j.filename_ref()),
                         TextRuleTarget::Path => {
@@ -3500,12 +3590,10 @@ impl MediaShackApp {
                     .unwrap_or(0.0)
                     .total_cmp(&rows[b].duration_secs.unwrap_or(0.0))
             }),
-            SortBy::NameAsc => {
-                indices.sort_unstable_by(|&a, &b| rows[a].filename_ref().cmp(rows[b].filename_ref()))
-            }
-            SortBy::NameDesc => {
-                indices.sort_unstable_by(|&a, &b| rows[b].filename_ref().cmp(rows[a].filename_ref()))
-            }
+            SortBy::NameAsc => indices
+                .sort_unstable_by(|&a, &b| rows[a].filename_ref().cmp(rows[b].filename_ref())),
+            SortBy::NameDesc => indices
+                .sort_unstable_by(|&a, &b| rows[b].filename_ref().cmp(rows[a].filename_ref())),
             SortBy::CodecAsc => {
                 indices.sort_unstable_by(|&a, &b| rows[a].video_codec.cmp(&rows[b].video_codec))
             }
@@ -3513,13 +3601,17 @@ impl MediaShackApp {
                 indices.sort_unstable_by(|&a, &b| rows[b].video_codec.cmp(&rows[a].video_codec))
             }
             SortBy::ResDesc => indices.sort_unstable_by(|&a, &b| {
-                let pa = u64::from(rows[a].video_width.unwrap_or(0)) * u64::from(rows[a].video_height.unwrap_or(0));
-                let pb = u64::from(rows[b].video_width.unwrap_or(0)) * u64::from(rows[b].video_height.unwrap_or(0));
+                let pa = u64::from(rows[a].video_width.unwrap_or(0))
+                    * u64::from(rows[a].video_height.unwrap_or(0));
+                let pb = u64::from(rows[b].video_width.unwrap_or(0))
+                    * u64::from(rows[b].video_height.unwrap_or(0));
                 pb.cmp(&pa)
             }),
             SortBy::ResAsc => indices.sort_unstable_by(|&a, &b| {
-                let pa = u64::from(rows[a].video_width.unwrap_or(0)) * u64::from(rows[a].video_height.unwrap_or(0));
-                let pb = u64::from(rows[b].video_width.unwrap_or(0)) * u64::from(rows[b].video_height.unwrap_or(0));
+                let pa = u64::from(rows[a].video_width.unwrap_or(0))
+                    * u64::from(rows[a].video_height.unwrap_or(0));
+                let pb = u64::from(rows[b].video_width.unwrap_or(0))
+                    * u64::from(rows[b].video_height.unwrap_or(0));
                 pa.cmp(&pb)
             }),
         }
@@ -3543,7 +3635,11 @@ impl MediaShackApp {
             CustomFilterField::Size => {
                 let val = self.size_input_text.trim().parse::<f64>().unwrap_or(0.0);
                 self.size_min_mb = if val > 0.0 {
-                    if self.size_unit_gb { val * 1024.0 } else { val }
+                    if self.size_unit_gb {
+                        val * 1024.0
+                    } else {
+                        val
+                    }
                 } else {
                     0.0
                 };
@@ -3573,7 +3669,12 @@ impl MediaShackApp {
         self.persist_ui_filters();
     }
 
-    fn handle_filter_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_filter_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = ev.keystroke.key.as_str();
         if (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control) && key == "p" {
             if self.palette_open {
@@ -3601,7 +3702,10 @@ impl MediaShackApp {
                 }
                 "enter" => {
                     let actions = self.palette_actions();
-                    if let Some(act) = actions.get(self.palette_selected_idx).or_else(|| actions.first()) {
+                    if let Some(act) = actions
+                        .get(self.palette_selected_idx)
+                        .or_else(|| actions.first())
+                    {
                         let run = act.run;
                         self.palette_open = false;
                         (run)(self, window, cx);
@@ -3693,6 +3797,10 @@ impl MediaShackApp {
                         self.running_encodes_popover_open = false;
                         changed = true;
                     }
+                    if self.bg_tasks_popover_open {
+                        self.bg_tasks_popover_open = false;
+                        changed = true;
+                    }
                     if self.settings_open {
                         self.settings_open = false;
                         changed = true;
@@ -3705,7 +3813,9 @@ impl MediaShackApp {
                         cx.notify();
                     }
                 }
-                "up" | "down" if !self.settings_open && !self.cached_filtered_indices.is_empty() => {
+                "up" | "down"
+                    if !self.settings_open && !self.cached_filtered_indices.is_empty() =>
+                {
                     if let Some(rows) = self.active_rows().cloned() {
                         let cur_pos = self.selected_job_id.as_deref().and_then(|sid| {
                             self.cached_filtered_indices
@@ -3787,7 +3897,11 @@ impl MediaShackApp {
                     .and_then(|s| {
                         let mut chars = s.chars();
                         let c = chars.next()?;
-                        if chars.next().is_none() { Some(c) } else { None }
+                        if chars.next().is_none() {
+                            Some(c)
+                        } else {
+                            None
+                        }
                     });
                 if let Some(c) = ch {
                     let allow_dot = field != CustomFilterField::Resolution;
@@ -3797,7 +3911,9 @@ impl MediaShackApp {
                         CustomFilterField::Resolution => &mut self.res_input_text,
                         CustomFilterField::Duration => &mut self.dur_input_text,
                     };
-                    if buf.len() < 8 && (c.is_ascii_digit() || (allow_dot && c == '.' && !buf.contains('.'))) {
+                    if buf.len() < 8
+                        && (c.is_ascii_digit() || (allow_dot && c == '.' && !buf.contains('.')))
+                    {
                         buf.push(c);
                         self.apply_custom_filter_input(field);
                         self.rebuild_filtered_cache();
@@ -3988,7 +4104,11 @@ impl MediaShackApp {
             .items_end()
             .justify_between()
             .h(px(40.0))
-            .pl(px(if cfg!(target_os = "macos") { 78.0 } else { 10.0 }))
+            .pl(px(if cfg!(target_os = "macos") {
+                78.0
+            } else {
+                10.0
+            }))
             .pr(px(if cfg!(target_os = "macos") { 12.0 } else { 0.0 }))
             .bg(Palette::tab_strip())
             .when(self.library_view_active && !self.settings_open, |el| {
@@ -4075,313 +4195,427 @@ impl MediaShackApp {
                             }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .children((0..queues.len()).map(|idx| {
-                        let tab = &queues[idx];
-                        let is_active = tab.id == active_qid && !self.settings_open;
-                        let next_is_active = queues
-                            .get(idx + 1)
-                            .map(|next| next.id == active_qid && !self.settings_open)
-                            .unwrap_or(false);
-                        let count = summaries
-                            .get(&tab.id)
-                            .map(|s| s.total_count)
-                            .unwrap_or(0);
-                        let qid_select = tab.id.clone();
-                        let qid_close = tab.id.clone();
-                        let tab_name = tab.name.clone();
-                        let mode_icon = mode_icon_name(tab.tab_type);
-                        let live_pct = self
-                            .active_progress
-                            .as_ref()
-                            .filter(|p| p.queue_id == tab.id)
-                            .and_then(|p| {
-                                p.duration_secs
-                                    .filter(|d| *d > 0.0)
-                                    .map(|d| ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0))
-                            });
-
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .child(
-                        div()
-                            .id(SharedString::from(format!("tab-{}", tab.id)))
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(6.0))
-                            .h(px(36.0))
-                            .px(px(12.0))
-                            .rounded_t(px(10.0))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .bg(if is_active {
-                                Palette::active_tab_bg()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .when(is_active && Palette::is_translucent(), |el| {
-                                el.border_t_1()
-                                    .border_l_1()
-                                    .border_r_1()
-                                    .border_color(Palette::border())
-                            })
-                            .text_color(if is_active {
-                                Palette::text()
-                            } else {
-                                Palette::muted()
-                            })
-                            .when(!is_active, |el| {
-                                el.hover(|s| s.bg(Palette::tab_hover()).text_color(Palette::text()))
-                            })
-                            .text_size(px(12.5))
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .on_mouse_down(MouseButton::Left, {
-                                let qid_dbl = tab.id.clone();
-                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
-                                    if ev.click_count >= 2 {
-                                        if let Some(ref mut meta) = this.meta {
-                                            meta.active_queue_id = qid_dbl.clone();
+                                let tab = &queues[idx];
+                                let is_active = tab.id == active_qid && !self.settings_open;
+                                let next_is_active = queues
+                                    .get(idx + 1)
+                                    .map(|next| next.id == active_qid && !self.settings_open)
+                                    .unwrap_or(false);
+                                let count =
+                                    summaries.get(&tab.id).map(|s| s.total_count).unwrap_or(0);
+                                let qid_select = tab.id.clone();
+                                let qid_close = tab.id.clone();
+                                let tab_name = tab.name.clone();
+                                let mode_icon = mode_icon_name(tab.tab_type);
+                                let summary = summaries.get(&tab.id);
+                                let enc_busy = tab.tab_type == TabType::Encode
+                                    && tab.is_running
+                                    && !tab.is_paused
+                                    && summary.map(|s| s.active_count > 0).unwrap_or(false);
+                                let cur_job_avg_pct = {
+                                    let mut sum = 0.0f64;
+                                    let mut n = 0usize;
+                                    for p in self
+                                        .active_progresses
+                                        .values()
+                                        .filter(|p| p.queue_id == tab.id)
+                                    {
+                                        if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
+                                            sum +=
+                                                ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                                            n += 1;
                                         }
-                                        let _ = this.backend.select_queue_tab(&qid_dbl);
-                                        this.open_rename_active_tab(window, cx);
                                     }
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                // Persist outgoing selection & active_queue_id asynchronously so
-                                // tab switches never stall the UI thread on SQLite locks.
-                                let prev_qid = this.active_queue_id();
-                                let prev_selected = if prev_qid.is_empty() {
-                                    None
-                                } else {
-                                    Some((prev_qid, this.selected_ids.clone()))
-                                };
-                                let next_qid_bg = qid_select.clone();
-                                let backend_bg = this.backend.clone();
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        if let Some((pqid, sel)) = prev_selected {
-                                            backend_bg.save_checked_jobs(&pqid, &sel);
-                                        }
-                                        let _ = backend_bg.select_queue_tab(&next_qid_bg);
-                                    })
-                                    .detach();
-
-                                if let Some(ref mut meta) = this.meta {
-                                    meta.active_queue_id = qid_select.clone();
-                                }
-                                this.settings_open = false;
-                                this.library_view_active = false;
-                                this.selected_job_id = None;
-                                this.selected_job_index = None;
-                                this.detail_job_id = None;
-                                this.detail_job_record = None;
-                                this.preflight_report = None;
-                                this.queue_checked_ids.clear();
-                                this.queue_checked_anchor = None;
-                                this.last_checked_anchor = None;
-                                this.tab_drive_status = None;
-                                this.selected_ids = this.backend.load_checked_jobs(&qid_select);
-                                if this.tab_rows_cache.contains_key(&qid_select) {
-                                    this.refresh_tab_drive_status(&qid_select, cx);
-                                }
-                                this.forward_menu_open = false;
-                                this.enc_actions_menu_open = false;
-                                this.lineage_popover_open = false;
-                                this.running_encodes_popover_open = false;
-                                let mut next_is_organize = false;
-                                this.custom_flags_menu_open = false;
-                                if let Some(next_tab) = this.active_tab().cloned() {
-                                    next_is_organize = next_tab.tab_type == TabType::Organize;
-                                    let tmpl = next_tab.output_config.path_template.unwrap_or_default();
-                                    let rxf = next_tab.output_config.regex_find.unwrap_or_default();
-                                    let rxr = next_tab.output_config.regex_replace.unwrap_or_default();
-                                    let cflg = next_tab.recipe.custom_flags.unwrap_or_default();
-                                    this.custom_flags_input.update(cx, |s, cx| s.set_value(cflg, window, cx));
-                                    this.output_tmpl_input.update(cx, |s, cx| s.set_value(tmpl, window, cx));
-                                    this.regex_find_input.update(cx, |s, cx| s.set_value(rxf, window, cx));
-                                    this.regex_replace_input.update(cx, |s, cx| s.set_value(rxr, window, cx));
-                                }
-                                if next_is_organize {
-                                    this.refresh_organize_overview(&qid_select);
-                                }
-                                this.queue_ui.open_menu_job_id = None;
-                                this.queue_ui.priority_menu_open = false;
-                                if this.queue_view_active {
-                                    this.ensure_queue_jobs_loaded(&qid_select, true, cx);
-                                }
-                                this.ensure_tab_rows_loaded(&qid_select, false, cx);
-                            }))
-                            .child(lucide_icon(
-                                mode_icon,
-                                13.0,
-                                if is_active {
-                                    Palette::accent_text()
-                                } else {
-                                    Palette::muted()
-                                },
-                            ))
-                            .child(tab_name)
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(if live_pct.is_some() {
-                                        Palette::accent_soft()
-                                    } else if is_active {
-                                        Palette::surface_elevated()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if live_pct.is_some() {
-                                        Palette::accent_text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(match live_pct {
-                                        Some(pct) => format!("{}%", pct.round() as u32),
-                                        None => format_compact_count(count),
-                                    }),
-                            )
-                            .when(tab_count > 1, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("close-{}", tab.id)))
-                                        .p(px(2.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(Palette::surface_elevated()))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.persist_selected_ids();
-                                            if let Err(err) =
-                                                this.backend.delete_queue_tab(&qid_close)
-                                            {
-                                                this.set_error(err);
-                                            } else {
-                                                // Evict closed tab from RAM cache immediately
-                                                this.tab_rows_cache.remove(&qid_close);
-                                                this.status_message = None;
-                                                this.status_is_error = false;
+                                    if n == 0 {
+                                        if let Some(p) = self
+                                            .active_progress
+                                            .as_ref()
+                                            .filter(|p| p.queue_id == tab.id)
+                                        {
+                                            if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
+                                                sum += ((p.out_time_secs / d) * 100.0)
+                                                    .clamp(0.0, 100.0);
+                                                n = 1;
                                             }
-                                            this.reload_meta_only(cx);
-                                            let next_qid = this.active_queue_id();
-                                            if !next_qid.is_empty() {
+                                        }
+                                    }
+                                    (n > 0).then(|| sum / n as f64)
+                                };
+                                let live_pct = if enc_busy {
+                                    if let Some(s) = summary.filter(|s| s.queued_count > 0) {
+                                        let tot_ok_pct = if s.queued_bytes > 0 {
+                                            ((s.done_bytes as f64 / s.queued_bytes as f64) * 100.0)
+                                                .clamp(0.0, 100.0)
+                                        } else {
+                                            ((s.done_count as f64 / s.queued_count as f64) * 100.0)
+                                                .clamp(0.0, 100.0)
+                                        };
+                                        let active_frac_bytes = (s.active_bytes as f64)
+                                            * (cur_job_avg_pct.unwrap_or(0.0) / 100.0);
+                                        let tot_active_pct = if s.queued_bytes > 0 {
+                                            ((active_frac_bytes / s.queued_bytes as f64) * 100.0)
+                                                .clamp(0.0, (100.0 - tot_ok_pct).max(0.0))
+                                        } else {
+                                            0.0
+                                        };
+                                        Some((tot_ok_pct + tot_active_pct).clamp(0.0, 100.0))
+                                    } else {
+                                        cur_job_avg_pct
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("tab-{}", tab.id)))
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .h(px(36.0))
+                                            .px(px(12.0))
+                                            .rounded_t(px(10.0))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .bg(if is_active {
+                                                Palette::active_tab_bg()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .when(is_active && Palette::is_translucent(), |el| {
+                                                el.border_t_1()
+                                                    .border_l_1()
+                                                    .border_r_1()
+                                                    .border_color(Palette::border())
+                                            })
+                                            .text_color(if is_active {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .when(!is_active, |el| {
+                                                el.hover(|s| {
+                                                    s.bg(Palette::tab_hover())
+                                                        .text_color(Palette::text())
+                                                })
+                                            })
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .on_mouse_down(MouseButton::Left, {
+                                                let qid_dbl = tab.id.clone();
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, window, cx| {
+                                                        cx.stop_propagation();
+                                                        if ev.click_count >= 2 {
+                                                            if let Some(ref mut meta) = this.meta {
+                                                                meta.active_queue_id =
+                                                                    qid_dbl.clone();
+                                                            }
+                                                            let _ = this
+                                                                .backend
+                                                                .select_queue_tab(&qid_dbl);
+                                                            this.open_rename_active_tab(window, cx);
+                                                        }
+                                                    },
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                // Persist outgoing selection & active_queue_id asynchronously so
+                                                // tab switches never stall the UI thread on SQLite locks.
+                                                let prev_qid = this.active_queue_id();
+                                                let prev_selected = if prev_qid.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some((prev_qid, this.selected_ids.clone()))
+                                                };
+                                                let next_qid_bg = qid_select.clone();
+                                                let backend_bg = this.backend.clone();
+                                                cx.background_executor()
+                                                    .spawn(async move {
+                                                        if let Some((pqid, sel)) = prev_selected {
+                                                            backend_bg
+                                                                .save_checked_jobs(&pqid, &sel);
+                                                        }
+                                                        let _ = backend_bg
+                                                            .select_queue_tab(&next_qid_bg);
+                                                    })
+                                                    .detach();
+
+                                                if let Some(ref mut meta) = this.meta {
+                                                    meta.active_queue_id = qid_select.clone();
+                                                }
+                                                this.settings_open = false;
+                                                this.library_view_active = false;
                                                 this.selected_job_id = None;
                                                 this.selected_job_index = None;
+                                                this.detail_job_id = None;
+                                                this.detail_job_record = None;
+                                                this.preflight_report = None;
+                                                this.queue_checked_ids.clear();
+                                                this.queue_checked_anchor = None;
+                                                this.last_checked_anchor = None;
+                                                this.tab_drive_status = None;
                                                 this.selected_ids =
-                                                    this.backend.load_checked_jobs(&next_qid);
-                                                this.ensure_tab_rows_loaded(&next_qid, false, cx);
-                                            } else {
-                                                this.selected_ids.clear();
-                                            }
-                                        }))
-                                         .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
-                                 )
-                             })
-                            )
-                            .when(!is_active && !next_is_active, |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .w(px(1.0))
-                                        .h(px(18.0))
-                                        .bg(Palette::border()),
-                                )
-                            })
-                    }))
-                            .when(self.settings_tab_mounted, |el| {
-                                let is_active = self.settings_open;
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .id("tab-settings")
-                                                .flex()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .h(px(36.0))
-                                                .px(px(12.0))
-                                                .rounded_t(px(10.0))
-                                                .whitespace_nowrap()
-                                                .cursor_pointer()
-                                                .bg(if is_active {
-                                                    Palette::active_tab_bg()
-                                                } else {
-                                                    rgba(0x00000000)
-                                                })
-                                                .when(is_active && Palette::is_translucent(), |el2| {
-                                                    el2.border_t_1()
-                                                        .border_l_1()
-                                                        .border_r_1()
-                                                        .border_color(Palette::border())
-                                                })
-                                                .text_color(if is_active {
-                                                    Palette::text()
+                                                    this.backend.load_checked_jobs(&qid_select);
+                                                if this.tab_rows_cache.contains_key(&qid_select) {
+                                                    this.refresh_tab_drive_status(&qid_select, cx);
+                                                }
+                                                this.forward_menu_open = false;
+                                                this.enc_actions_menu_open = false;
+                                                this.lineage_popover_open = false;
+                                                this.running_encodes_popover_open = false;
+                                                let mut next_is_organize = false;
+                                                this.custom_flags_menu_open = false;
+                                                if let Some(next_tab) = this.active_tab().cloned() {
+                                                    next_is_organize =
+                                                        next_tab.tab_type == TabType::Organize;
+                                                    let tmpl = next_tab
+                                                        .output_config
+                                                        .path_template
+                                                        .unwrap_or_default();
+                                                    let rxf = next_tab
+                                                        .output_config
+                                                        .regex_find
+                                                        .unwrap_or_default();
+                                                    let rxr = next_tab
+                                                        .output_config
+                                                        .regex_replace
+                                                        .unwrap_or_default();
+                                                    let cflg = next_tab
+                                                        .recipe
+                                                        .custom_flags
+                                                        .unwrap_or_default();
+                                                    this.custom_flags_input.update(cx, |s, cx| {
+                                                        s.set_value(cflg, window, cx)
+                                                    });
+                                                    this.output_tmpl_input.update(cx, |s, cx| {
+                                                        s.set_value(tmpl, window, cx)
+                                                    });
+                                                    this.regex_find_input.update(cx, |s, cx| {
+                                                        s.set_value(rxf, window, cx)
+                                                    });
+                                                    this.regex_replace_input.update(cx, |s, cx| {
+                                                        s.set_value(rxr, window, cx)
+                                                    });
+                                                }
+                                                if next_is_organize {
+                                                    this.refresh_organize_overview(&qid_select);
+                                                }
+                                                this.queue_ui.open_menu_job_id = None;
+                                                this.queue_ui.priority_menu_open = false;
+                                                if this.queue_view_active {
+                                                    this.ensure_queue_jobs_loaded(
+                                                        &qid_select,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                                this.ensure_tab_rows_loaded(&qid_select, false, cx);
+                                            }))
+                                            .child(lucide_icon(
+                                                mode_icon,
+                                                13.0,
+                                                if is_active {
+                                                    Palette::accent_text()
                                                 } else {
                                                     Palette::muted()
-                                                })
-                                                .when(!is_active, |el2| {
-                                                    el2.hover(|s| s.bg(Palette::tab_hover()).text_color(Palette::text()))
-                                                })
-                                                .text_size(px(12.5))
-                                                .font_weight(if is_active {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.settings_tab_mounted = true;
-                                                    this.settings_open = true;
-                                                    this.library_view_active = false;
-                                                    cx.notify();
-                                                }))
-                                                .child(lucide_icon(
-                                                    IconName::Settings,
-                                                    13.0,
-                                                    if is_active {
+                                                },
+                                            ))
+                                            .child(tab_name)
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(if live_pct.is_some() {
+                                                        Palette::accent_soft()
+                                                    } else if is_active {
+                                                        Palette::surface_elevated()
+                                                    } else {
+                                                        rgba(0x00000000)
+                                                    })
+                                                    .text_color(if live_pct.is_some() {
                                                         Palette::accent_text()
                                                     } else {
                                                         Palette::muted()
-                                                    },
-                                                ))
-                                                .child("Settings")
-                                                .child(
+                                                    })
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(match live_pct {
+                                                        Some(pct) => {
+                                                            format!("{}%", pct.round() as u32)
+                                                        }
+                                                        None => format_compact_count(count),
+                                                    }),
+                                            )
+                                            .when(tab_count > 1, |el| {
+                                                el.child(
                                                     div()
-                                                        .id("btn-close-settings-tab")
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .w(px(16.0))
-                                                        .h(px(16.0))
-                                                        .rounded(px(4.0))
-                                                        .hover(|s| s.bg(Palette::surface_elevated()))
-                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.settings_open = false;
-                                                            this.settings_tab_mounted = false;
-                                                            cx.notify();
-                                                        }))
-                                                        .child(lucide_icon(IconName::X, 11.0, Palette::muted())),
-                                                ),
-                                        ),
+                                                        .id(SharedString::from(format!(
+                                                            "close-{}",
+                                                            tab.id
+                                                        )))
+                                                        .p(px(2.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(Palette::surface_elevated())
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.persist_selected_ids();
+                                                                if let Err(err) = this
+                                                                    .backend
+                                                                    .delete_queue_tab(&qid_close)
+                                                                {
+                                                                    this.set_error(err);
+                                                                } else {
+                                                                    // Evict closed tab from RAM cache immediately
+                                                                    this.tab_rows_cache
+                                                                        .remove(&qid_close);
+                                                                    this.status_message = None;
+                                                                    this.status_is_error = false;
+                                                                }
+                                                                this.reload_meta_only(cx);
+                                                                let next_qid =
+                                                                    this.active_queue_id();
+                                                                if !next_qid.is_empty() {
+                                                                    this.selected_job_id = None;
+                                                                    this.selected_job_index = None;
+                                                                    this.selected_ids = this
+                                                                        .backend
+                                                                        .load_checked_jobs(
+                                                                            &next_qid,
+                                                                        );
+                                                                    this.ensure_tab_rows_loaded(
+                                                                        &next_qid, false, cx,
+                                                                    );
+                                                                } else {
+                                                                    this.selected_ids.clear();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(lucide_icon(
+                                                            IconName::X,
+                                                            11.0,
+                                                            Palette::muted(),
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .when(!is_active && !next_is_active, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(1.0))
+                                                .h(px(18.0))
+                                                .bg(Palette::border()),
+                                        )
+                                    })
+                            }))
+                            .when(self.settings_tab_mounted, |el| {
+                                let is_active = self.settings_open;
+                                el.child(
+                                    div().flex().flex_shrink_0().items_center().child(
+                                        div()
+                                            .id("tab-settings")
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .h(px(36.0))
+                                            .px(px(12.0))
+                                            .rounded_t(px(10.0))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .bg(if is_active {
+                                                Palette::active_tab_bg()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .when(is_active && Palette::is_translucent(), |el2| {
+                                                el2.border_t_1()
+                                                    .border_l_1()
+                                                    .border_r_1()
+                                                    .border_color(Palette::border())
+                                            })
+                                            .text_color(if is_active {
+                                                Palette::text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .when(!is_active, |el2| {
+                                                el2.hover(|s| {
+                                                    s.bg(Palette::tab_hover())
+                                                        .text_color(Palette::text())
+                                                })
+                                            })
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings_tab_mounted = true;
+                                                this.settings_open = true;
+                                                this.library_view_active = false;
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::Settings,
+                                                13.0,
+                                                if is_active {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            ))
+                                            .child("Settings")
+                                            .child(
+                                                div()
+                                                    .id("btn-close-settings-tab")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(4.0))
+                                                    .hover(|s| s.bg(Palette::surface_elevated()))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.settings_open = false;
+                                                        this.settings_tab_mounted = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lucide_icon(
+                                                        IconName::X,
+                                                        11.0,
+                                                        Palette::muted(),
+                                                    )),
+                                            ),
+                                    ),
                                 )
-                            })
+                            }),
                     )
                     .when(tabs_overflowing, |el| {
                         el.child(
@@ -4481,7 +4715,9 @@ impl MediaShackApp {
                                 })
                                 .border_1()
                                 .border_color(Palette::border())
-                                .tooltip(shell_tooltip("Open Settings Tab (Theme, Updates, FFmpeg, Privacy)"))
+                                .tooltip(shell_tooltip(
+                                    "Open Settings Tab (Theme, Updates, FFmpeg, Privacy)",
+                                ))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings_tab_mounted = true;
@@ -4576,11 +4812,15 @@ impl MediaShackApp {
                                         Palette::muted()
                                     })
                                     .when(!is_current, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                        el.hover(|s| {
+                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
+                                        })
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(ref id) = qid {
-                                            if let Err(err) = this.backend.set_queue_tab_type(id, mode) {
+                                            if let Err(err) =
+                                                this.backend.set_queue_tab_type(id, mode)
+                                            {
                                                 this.set_error(err);
                                             }
                                             if mode == TabType::Explore
@@ -4607,58 +4847,17 @@ impl MediaShackApp {
                             })),
                     )
                     .child(div().w(px(1.0)).h(px(20.0)).bg(Palette::border()))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(Palette::border())
-                            .bg(Palette::surface_elevated())
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("btn-add-files")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .cursor_pointer()
-                                    .border_r_1()
-                                    .border_color(Palette::border())
-                                    .text_xs()
-                                    .text_color(Palette::text())
-                                    .hover(|s| s.bg(Palette::seg_active()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_add_files(cx);
-                                    }))
-                                    .child(lucide_icon(IconName::Plus, 13.0, Palette::text()))
-                                    .child("Files"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-add-folder")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(Palette::text())
-                                    .hover(|s| s.bg(Palette::seg_active()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_add_folder(cx);
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::FolderOpen,
-                                        13.0,
-                                        Palette::text(),
-                                    ))
-                                    .child("Folder"),
-                            ),
-                    ),
+                    .child(add_media_segmented_group(
+                        "btn-add-files",
+                        "btn-add-folder",
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_add_files(cx);
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_add_folder(cx);
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -4786,46 +4985,49 @@ impl MediaShackApp {
                                 },
                             )),
                     )
-                    .when(active_mode == TabType::Encode && self.cached_active_count > 0, |el| {
-                        el.child(
-                            div()
-                                .id("btn-view-encode-stats")
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .bg(if self.stats_view_active {
-                                    Palette::accent_soft()
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .hover(|s| s.bg(Palette::surface_elevated()))
-                                .tooltip(shell_tooltip(if self.stats_view_active {
-                                    "Back to Video List"
-                                } else {
-                                    "Stats & Graphs"
-                                }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.stats_view_active = !this.stats_view_active;
-                                    if this.stats_view_active {
-                                        this.queue_view_active = false;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon(
-                                    IconName::ChartColumn,
-                                    14.5,
-                                    if self.stats_view_active {
-                                        Palette::accent_text()
+                    .when(
+                        active_mode == TabType::Encode && self.cached_active_count > 0,
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("btn-view-encode-stats")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(if self.stats_view_active {
+                                        Palette::accent_soft()
                                     } else {
-                                        Palette::muted()
-                                    },
-                                )),
-                        )
-                    })
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(Palette::surface_elevated()))
+                                    .tooltip(shell_tooltip(if self.stats_view_active {
+                                        "Back to Video List"
+                                    } else {
+                                        "Stats & Graphs"
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stats_view_active = !this.stats_view_active;
+                                        if this.stats_view_active {
+                                            this.queue_view_active = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::ChartColumn,
+                                        14.5,
+                                        if self.stats_view_active {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        },
+                                    )),
+                            )
+                        },
+                    )
                     .when(is_running && active_mode != TabType::Encode, |el| {
                         let qid_pause = active_tab.as_ref().map(|t| t.id.clone());
                         el.child(
@@ -4908,11 +5110,14 @@ impl MediaShackApp {
                                         .text_color(Palette::accent_fg())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(ref id) = qid_start {
-                                                let sel: Vec<String> = this.selected_ids.iter().cloned().collect();
+                                                let sel: Vec<String> =
+                                                    this.selected_ids.iter().cloned().collect();
                                                 if sel.is_empty() {
                                                     this.run_start_queue_with_consent(id, None, cx);
                                                 } else {
-                                                    this.run_enqueue_with_consent(id, &sel, None, cx);
+                                                    this.run_enqueue_with_consent(
+                                                        id, &sel, None, cx,
+                                                    );
                                                 }
                                             }
                                         }))
@@ -4974,8 +5179,8 @@ impl MediaShackApp {
             .and_then(|s| active_tab.and_then(|t| s.tab_job_summaries.get(&t.id)))
             .map(|sum| sum.sources.clone())
             .unwrap_or_default();
-        let is_expanded = !qid_for_rescan.is_empty()
-            && self.lineage_expanded_tabs.contains(&qid_for_rescan);
+        let is_expanded =
+            !qid_for_rescan.is_empty() && self.lineage_expanded_tabs.contains(&qid_for_rescan);
         let source_count = sources.len();
         let source_label = meta_info
             .and_then(|m| m.resource_source.clone())
@@ -5013,6 +5218,7 @@ impl MediaShackApp {
                     .child(
                         div()
                             .flex()
+                            .relative()
                             .items_center()
                             .gap(px(6.0))
                             .flex_1()
@@ -5288,7 +5494,10 @@ impl MediaShackApp {
 
     fn render_encode_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab().cloned();
-        let qid = active_tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        let qid = active_tab
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
         let rows = self.active_rows().cloned();
         let videos_count = rows
             .as_ref()
@@ -5336,8 +5545,16 @@ impl MediaShackApp {
                         let replace = match active_row.as_ref() {
                             None => true,
                             Some(cur) => {
-                                let oa = self.encode_run_order.get(&j.id).copied().unwrap_or(u64::MAX);
-                                let ob = self.encode_run_order.get(&cur.id).copied().unwrap_or(u64::MAX);
+                                let oa = self
+                                    .encode_run_order
+                                    .get(&j.id)
+                                    .copied()
+                                    .unwrap_or(u64::MAX);
+                                let ob = self
+                                    .encode_run_order
+                                    .get(&cur.id)
+                                    .copied()
+                                    .unwrap_or(u64::MAX);
                                 (oa, j.position) < (ob, cur.position)
                             }
                         };
@@ -5362,19 +5579,13 @@ impl MediaShackApp {
             }
         }
 
-        let live_prog = self
-            .active_progress
-            .as_ref()
-            .filter(|p| p.queue_id == qid);
+        let live_prog = self.active_progress.as_ref().filter(|p| p.queue_id == qid);
         let is_running = active_row.is_some();
         let pause_scheduled = active_tab
             .as_ref()
             .map(|t| t.pause_after_current)
             .unwrap_or(false);
-        let has_paused_waiting = active_tab
-            .as_ref()
-            .map(|t| t.is_paused)
-            .unwrap_or(false)
+        let has_paused_waiting = active_tab.as_ref().map(|t| t.is_paused).unwrap_or(false)
             && !is_running
             && (waiting_count > 0 || warn_count > 0);
 
@@ -5436,8 +5647,10 @@ impl MediaShackApp {
             0.0
         };
         let tot_warn_pct = if total_bytes > 0 {
-            ((warn_bytes as f64 / total_bytes as f64) * 100.0)
-                .clamp(0.0, (100.0 - tot_ok_pct - tot_active_pct - tot_err_pct).max(0.0))
+            ((warn_bytes as f64 / total_bytes as f64) * 100.0).clamp(
+                0.0,
+                (100.0 - tot_ok_pct - tot_active_pct - tot_err_pct).max(0.0),
+            )
         } else {
             0.0
         };
@@ -5445,9 +5658,15 @@ impl MediaShackApp {
 
         let saved_label: Option<(String, bool)> = if sum_comp_in > 0 && sum_comp_out > 0 {
             if sum_comp_in >= sum_comp_out {
-                Some((format!("{} saved", format_bytes(sum_comp_in - sum_comp_out)), false))
+                Some((
+                    format!("{} saved", format_bytes(sum_comp_in - sum_comp_out)),
+                    false,
+                ))
             } else {
-                Some((format!("+{} larger", format_bytes(sum_comp_out - sum_comp_in)), true))
+                Some((
+                    format!("+{} larger", format_bytes(sum_comp_out - sum_comp_in)),
+                    true,
+                ))
             }
         } else {
             None
@@ -5578,11 +5797,7 @@ impl MediaShackApp {
                             }))
                             .when(is_running || active_count > 0, |el| {
                                 el.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(Palette::ok()),
+                                    div().w(px(6.0)).h(px(6.0)).rounded_full().bg(Palette::ok()),
                                 )
                             })
                             .child("Queue")
@@ -5642,7 +5857,9 @@ impl MediaShackApp {
                                         .child(
                                             div()
                                                 .h_full()
-                                                .w(relative((cur_pct / 100.0).clamp(0.0, 1.0) as f32))
+                                                .w(relative(
+                                                    (cur_pct / 100.0).clamp(0.0, 1.0) as f32
+                                                ))
                                                 .rounded_full()
                                                 .bg(cur_color),
                                         ),
@@ -5654,7 +5871,13 @@ impl MediaShackApp {
                                         .child(cur_stat),
                                 ),
                         )
-                        .child(div().text_color(Palette::muted()).opacity(0.55).flex_shrink_0().child("·"))
+                        .child(
+                            div()
+                                .text_color(Palette::muted())
+                                .opacity(0.55)
+                                .flex_shrink_0()
+                                .child("·"),
+                        )
                         // Total queue progress bar
                         .child({
                             let tot_segs: Vec<(f64, Rgba)> = [
@@ -5689,14 +5912,18 @@ impl MediaShackApp {
                                         .bg(Palette::surface_elevated())
                                         .overflow_hidden()
                                         .flex_shrink_0()
-                                        .children(tot_segs.into_iter().enumerate().map(|(idx, (pct, col))| {
-                                            div()
-                                                .h_full()
-                                                .w(relative((pct / 100.0) as f32))
-                                                .bg(col)
-                                                .when(idx == 0, |d| d.rounded_l_full())
-                                                .when(idx + 1 == seg_len, |d| d.rounded_r_full())
-                                        })),
+                                        .children(tot_segs.into_iter().enumerate().map(
+                                            |(idx, (pct, col))| {
+                                                div()
+                                                    .h_full()
+                                                    .w(relative((pct / 100.0) as f32))
+                                                    .bg(col)
+                                                    .when(idx == 0, |d| d.rounded_l_full())
+                                                    .when(idx + 1 == seg_len, |d| {
+                                                        d.rounded_r_full()
+                                                    })
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -5850,15 +6077,23 @@ impl MediaShackApp {
             )
     }
 
-    fn render_status_bar_lineage_center(&self, vw: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_status_bar_lineage_center(
+        &self,
+        vw: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let active_tab = self.active_tab()?;
         let qid = active_tab.id.clone();
         let meta_info = self.meta.as_ref().and_then(|s| s.tab_meta.get(&qid));
-        let summary = self.meta.as_ref().and_then(|s| s.tab_job_summaries.get(&qid));
-        let sources: Vec<crate::models::TabSourceSummary> = summary
-            .map(|s| s.sources.clone())
-            .unwrap_or_default();
-        let total_count = summary.map(|s| s.total_count).unwrap_or(self.cached_active_count);
+        let summary = self
+            .meta
+            .as_ref()
+            .and_then(|s| s.tab_job_summaries.get(&qid));
+        let sources: Vec<crate::models::TabSourceSummary> =
+            summary.map(|s| s.sources.clone()).unwrap_or_default();
+        let total_count = summary
+            .map(|s| s.total_count)
+            .unwrap_or(self.cached_active_count);
         if total_count == 0 && sources.is_empty() && self.loading_tab_id.is_none() {
             return None;
         }
@@ -5903,7 +6138,8 @@ impl MediaShackApp {
                         .h_full()
                         .max_w(px(460.0))
                         .min_w_0()
-                        .child(
+                        .child({
+                            let lineage_open = self.lineage_popover_open;
                             div()
                                 .id("btn-status-lineage")
                                 .flex()
@@ -5913,12 +6149,18 @@ impl MediaShackApp {
                                 .px(px(10.0))
                                 .min_w_0()
                                 .cursor_pointer()
-                                .bg(if self.lineage_popover_open {
-                                    Palette::surface_elevated()
+                                .bg(if lineage_open {
+                                    Palette::text().opacity(0.11)
                                 } else {
-                                    rgba(0x00000000)
+                                    rgba(0x00000000).into()
                                 })
-                                .hover(|s| s.bg(Palette::surface_elevated()))
+                                .hover(move |s| {
+                                    s.bg(if lineage_open {
+                                        Palette::text().opacity(0.16)
+                                    } else {
+                                        Palette::text().opacity(0.08)
+                                    })
+                                })
                                 .tooltip(shell_tooltip(tip_text))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.running_encodes_popover_open = false;
@@ -5956,8 +6198,8 @@ impl MediaShackApp {
                                             .flex_shrink_0()
                                             .child(size_label),
                                     )
-                                }),
-                        ),
+                                })
+                        }),
                 )
                 .into_any_element(),
         )
@@ -5975,7 +6217,8 @@ impl MediaShackApp {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        self.encode_run_order.retain(|id, _| active_ids.contains(id));
+        self.encode_run_order
+            .retain(|id, _| active_ids.contains(id));
         let mut unseen: Vec<(String, f64)> = self
             .active_progresses
             .iter()
@@ -6008,8 +6251,16 @@ impl MediaShackApp {
             })
             .collect();
         active.sort_by(|a, b| {
-            let oa = self.encode_run_order.get(&a.job_id).copied().unwrap_or(u64::MAX);
-            let ob = self.encode_run_order.get(&b.job_id).copied().unwrap_or(u64::MAX);
+            let oa = self
+                .encode_run_order
+                .get(&a.job_id)
+                .copied()
+                .unwrap_or(u64::MAX);
+            let ob = self
+                .encode_run_order
+                .get(&b.job_id)
+                .copied()
+                .unwrap_or(u64::MAX);
             oa.cmp(&ob)
                 .then_with(|| {
                     b.elapsed_secs
@@ -6086,7 +6337,11 @@ impl MediaShackApp {
 
     fn render_running_encodes_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.ordered_running_encodes();
-        let multi_tab = self.meta.as_ref().map(|m| m.queues.len() > 1).unwrap_or(false);
+        let multi_tab = self
+            .meta
+            .as_ref()
+            .map(|m| m.queues.len() > 1)
+            .unwrap_or(false);
         let count = items.len();
 
         div()
@@ -6162,137 +6417,139 @@ impl MediaShackApp {
                             .max_h(px(280.0))
                             .overflow_y_scroll()
                             .children(items.into_iter().map(|item| {
-                                    let jid = item.job_id;
-                                    let qid = item.queue_id;
-                                    let queue_name = item.queue_name;
-                                    let file_name = item.file_name;
-                                    let pct_opt = item.pct;
-                                    let speed_lbl = item.speed_label;
-                                    let eta_lbl = item.eta_label;
-                                    let status = item.status;
-                                    let pct_text = match pct_opt {
-                                        Some(p) => format!("{:.0}%", p),
-                                        None => status.as_str().to_string(),
-                                    };
-                                    let ratio = pct_opt
-                                        .map(|p| (p.clamp(0.0, 100.0) / 100.0).clamp(0.03, 1.0) as f32)
-                                        .unwrap_or(0.05);
-                                    let jid_click = jid.clone();
-                                    let qid_click = qid.clone();
-                                    div()
-                                        .id(SharedString::from(format!("running-enc-item-{jid}")))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .px(px(9.0))
-                                        .py(px(7.0))
-                                        .rounded(px(7.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.running_encodes_popover_open = false;
-                                            let cur_qid = this
-                                                .meta
-                                                .as_ref()
-                                                .map(|m| m.active_queue_id.clone())
-                                                .unwrap_or_default();
-                                            if cur_qid != qid_click {
-                                                let backend_bg = this.backend.clone();
-                                                let qid_bg = qid_click.clone();
-                                                cx.background_executor()
-                                                    .spawn(async move {
-                                                        let _ = backend_bg.select_queue_tab(&qid_bg);
-                                                    })
-                                                    .detach();
-                                                if let Some(ref mut meta) = this.meta {
-                                                    meta.active_queue_id = qid_click.clone();
-                                                }
+                                let jid = item.job_id;
+                                let qid = item.queue_id;
+                                let queue_name = item.queue_name;
+                                let file_name = item.file_name;
+                                let pct_opt = item.pct;
+                                let speed_lbl = item.speed_label;
+                                let eta_lbl = item.eta_label;
+                                let status = item.status;
+                                let pct_text = match pct_opt {
+                                    Some(p) => format!("{:.0}%", p),
+                                    None => status.as_str().to_string(),
+                                };
+                                let ratio = pct_opt
+                                    .map(|p| (p.clamp(0.0, 100.0) / 100.0).clamp(0.03, 1.0) as f32)
+                                    .unwrap_or(0.05);
+                                let jid_click = jid.clone();
+                                let qid_click = qid.clone();
+                                div()
+                                    .id(SharedString::from(format!("running-enc-item-{jid}")))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .px(px(9.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.running_encodes_popover_open = false;
+                                        let cur_qid = this
+                                            .meta
+                                            .as_ref()
+                                            .map(|m| m.active_queue_id.clone())
+                                            .unwrap_or_default();
+                                        if cur_qid != qid_click {
+                                            let backend_bg = this.backend.clone();
+                                            let qid_bg = qid_click.clone();
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    let _ = backend_bg.select_queue_tab(&qid_bg);
+                                                })
+                                                .detach();
+                                            if let Some(ref mut meta) = this.meta {
+                                                meta.active_queue_id = qid_click.clone();
                                             }
-                                            this.settings_open = false;
-                                            this.library_view_active = false;
-                                            this.queue_view_active = true;
-                                            this.selected_job_id = Some(jid_click.clone());
-                                            this.sidebar_tab = SidebarTab::JobDetails;
-                                            this.ensure_queue_jobs_loaded(&qid_click, true, cx);
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(Palette::text())
-                                                        .child(file_name),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .flex_shrink_0()
-                                                        .text_size(px(10.5))
-                                                        .text_color(Palette::muted())
-                                                        .when(multi_tab, |d| {
-                                                            d.child(
-                                                                div()
-                                                                    .px(px(5.0))
-                                                                    .py(px(1.0))
-                                                                    .rounded(px(4.0))
-                                                                    .bg(Palette::surface_elevated())
-                                                                    .border_1()
-                                                                    .border_color(Palette::border())
-                                                                    .text_size(px(10.0))
-                                                                    .child(queue_name),
-                                                            )
-                                                        })
-                                                        .when(!speed_lbl.is_empty(), |d| d.child(speed_lbl))
-                                                        .when(!eta_lbl.is_empty(), |d| d.child(eta_lbl))
-                                                        .child(
+                                        }
+                                        this.settings_open = false;
+                                        this.library_view_active = false;
+                                        this.queue_view_active = true;
+                                        this.selected_job_id = Some(jid_click.clone());
+                                        this.sidebar_tab = SidebarTab::JobDetails;
+                                        this.ensure_queue_jobs_loaded(&qid_click, true, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::text())
+                                                    .child(file_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.5))
+                                                    .text_color(Palette::muted())
+                                                    .when(multi_tab, |d| {
+                                                        d.child(
                                                             div()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(Palette::text())
-                                                                .child(pct_text),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .h(px(4.0))
-                                                .rounded_full()
-                                                .bg(Palette::canvas())
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .h_full()
-                                                        .w(relative(ratio))
-                                                        .rounded_full()
-                                                        .bg(Palette::accent()),
-                                                ),
-                                        )
-                                },
-                            )),
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(Palette::surface_elevated())
+                                                                .border_1()
+                                                                .border_color(Palette::border())
+                                                                .text_size(px(10.0))
+                                                                .child(queue_name),
+                                                        )
+                                                    })
+                                                    .when(!speed_lbl.is_empty(), |d| {
+                                                        d.child(speed_lbl)
+                                                    })
+                                                    .when(!eta_lbl.is_empty(), |d| d.child(eta_lbl))
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Palette::text())
+                                                            .child(pct_text),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(4.0))
+                                            .rounded_full()
+                                            .bg(Palette::canvas())
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(ratio))
+                                                    .rounded_full()
+                                                    .bg(Palette::accent()),
+                                            ),
+                                    )
+                            })),
                     ),
             )
     }
 
-
     fn render_lineage_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab();
         let qid = active_tab.map(|t| t.id.clone()).unwrap_or_default();
-        let summary = self.meta.as_ref().and_then(|s| s.tab_job_summaries.get(&qid));
-        let sources: Vec<crate::models::TabSourceSummary> = summary
-            .map(|s| s.sources.clone())
-            .unwrap_or_default();
+        let summary = self
+            .meta
+            .as_ref()
+            .and_then(|s| s.tab_job_summaries.get(&qid));
+        let sources: Vec<crate::models::TabSourceSummary> =
+            summary.map(|s| s.sources.clone()).unwrap_or_default();
         let total_bytes = summary
             .map(|s| s.total_bytes)
             .filter(|&b| b > 0)
@@ -6337,9 +6594,9 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
-                            .px(px(12.0))
-                            .py(px(8.0))
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
                             .bg(Palette::surface_elevated())
                             .border_b_1()
                             .border_color(Palette::border())
@@ -6369,65 +6626,19 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(Palette::surface())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .id("btn-pop-add-files")
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .h_full()
-                                                    .px(px(8.0))
-                                                    .cursor_pointer()
-                                                    .border_r_1()
-                                                    .border_color(Palette::border())
-                                                    .hover(|s| s.bg(Palette::seg_active()))
-                                                    .text_xs()
-                                                    .text_color(Palette::text())
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.lineage_popover_open = false;
-                                                        this.trigger_add_files(cx);
-                                                    }))
-                                                    .child(lucide_icon(
-                                                        IconName::Plus,
-                                                        12.5,
-                                                        Palette::text(),
-                                                    ))
-                                                    .child("Files"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("btn-pop-add-folder")
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .h_full()
-                                                    .px(px(8.0))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(Palette::seg_active()))
-                                                    .text_xs()
-                                                    .text_color(Palette::text())
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.lineage_popover_open = false;
-                                                        this.trigger_add_folder(cx);
-                                                    }))
-                                                    .child(lucide_icon(
-                                                        IconName::FolderOpen,
-                                                        12.5,
-                                                        Palette::text(),
-                                                    ))
-                                                    .child("Folder"),
-                                            ),
-                                    )
+                                    .child(add_media_segmented_group(
+                                        "btn-pop-add-files",
+                                        "btn-pop-add-folder",
+                                        true,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.lineage_popover_open = false;
+                                            this.trigger_add_files(cx);
+                                        }),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.lineage_popover_open = false;
+                                            this.trigger_add_folder(cx);
+                                        }),
+                                    ))
                                     .child(
                                         div()
                                             .id("btn-pop-rescan-all")
@@ -6462,9 +6673,9 @@ impl MediaShackApp {
                             .id("status-lineage-pop-list")
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
-                            .px(px(8.0))
-                            .py(px(6.0))
+                            .gap(px(4.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
                             .max_h(px(240.0))
                             .overflow_y_scroll()
                             .when(sources.is_empty(), |el| {
@@ -6829,58 +7040,49 @@ impl MediaShackApp {
                                     .border_color(Palette::border())
                                     .child(lucide_icon(IconName::Search, 12.5, Palette::muted()))
                                     .child(
-                                        div()
-                                            .w(px(176.0))
-                                            .h_full()
-                                            .flex()
-                                            .items_center()
-                                            .child(
-                                                Input::new(&self.search_input)
-                                                    .with_size(ComponentSize::XSmall)
-                                                    .appearance(false)
-                                                    .h_full()
-                                                    .w_full()
-                                                    .px_0()
-                                                    .py_0()
-                                                    .bg(rgba(0x00000000))
-                                                    .border_0(),
-                                            ),
+                                        div().w(px(176.0)).h_full().flex().items_center().child(
+                                            Input::new(&self.search_input)
+                                                .with_size(ComponentSize::XSmall)
+                                                .appearance(false)
+                                                .h_full()
+                                                .w_full()
+                                                .px_0()
+                                                .py_0()
+                                                .bg(rgba(0x00000000))
+                                                .border_0(),
+                                        ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(2.0))
-                                            .children(search_modes.into_iter().map(|(m, lbl)| {
-                                                let on = self.search_mode == m;
-                                                div()
-                                                    .id(SharedString::from(format!("sm-{lbl}")))
-                                                    .flex()
-                                                    .items_center()
-                                                    .h(px(CTRL_BAR_INNER_HEIGHT))
-                                                    .px(px(6.0))
-                                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if on {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if on {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.search_mode = m;
-                                                        this.persist_ui_filters();
-                                                        this.rebuild_filtered_cache();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(lbl)
-                                            })),
-                                    ),
+                                    .child(div().flex().items_center().gap(px(2.0)).children(
+                                        search_modes.into_iter().map(|(m, lbl)| {
+                                            let on = self.search_mode == m;
+                                            div()
+                                                .id(SharedString::from(format!("sm-{lbl}")))
+                                                .flex()
+                                                .items_center()
+                                                .h(px(CTRL_BAR_INNER_HEIGHT))
+                                                .px(px(6.0))
+                                                .rounded(px(CTRL_BAR_INNER_RADIUS))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if on {
+                                                    Palette::seg_active()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .text_color(if on {
+                                                    Palette::text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.search_mode = m;
+                                                    this.persist_ui_filters();
+                                                    this.rebuild_filtered_cache();
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl)
+                                        }),
+                                    )),
                             )
                             .child(
                                 toolbar_control_btn(
@@ -6889,33 +7091,33 @@ impl MediaShackApp {
                                 )
                                 .gap(px(5.0))
                                 .px(px(9.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.filters_drawer_open = !this.filters_drawer_open;
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::SlidersHorizontal,
-                                        12.5,
-                                        if self.filters_drawer_open || active_filters > 0 {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    ))
-                                    .child(if active_filters > 0 {
-                                        format!("Filters ({active_filters})")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.filters_drawer_open = !this.filters_drawer_open;
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(
+                                    IconName::SlidersHorizontal,
+                                    12.5,
+                                    if self.filters_drawer_open || active_filters > 0 {
+                                        Palette::accent_text()
                                     } else {
-                                        "Filters".to_string()
-                                    })
-                                    .child(lucide_icon(
-                                        if self.filters_drawer_open {
-                                            IconName::ChevronUp
-                                        } else {
-                                            IconName::ChevronDown
-                                        },
-                                        12.0,
-                                        Palette::muted(),
-                                    )),
+                                        Palette::muted()
+                                    },
+                                ))
+                                .child(if active_filters > 0 {
+                                    format!("Filters ({active_filters})")
+                                } else {
+                                    "Filters".to_string()
+                                })
+                                .child(lucide_icon(
+                                    if self.filters_drawer_open {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    },
+                                    12.0,
+                                    Palette::muted(),
+                                )),
                             )
                             .when(self.codec_filter != CodecFilter::All, |el| {
                                 el.child(
@@ -6971,7 +7173,11 @@ impl MediaShackApp {
                                             cx.notify();
                                         }))
                                         .child(lbl)
-                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
+                                        .child(lucide_icon(
+                                            IconName::X,
+                                            10.5,
+                                            Palette::accent_text(),
+                                        )),
                                 )
                             })
                             .when(self.bitrate_mbps > 0.0, |el| {
@@ -6995,8 +7201,15 @@ impl MediaShackApp {
                                             this.rebuild_filtered_cache();
                                             cx.notify();
                                         }))
-                                        .child(format!("Bitrate: {op} {:.1} Mbps", self.bitrate_mbps))
-                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
+                                        .child(format!(
+                                            "Bitrate: {op} {:.1} Mbps",
+                                            self.bitrate_mbps
+                                        ))
+                                        .child(lucide_icon(
+                                            IconName::X,
+                                            10.5,
+                                            Palette::accent_text(),
+                                        )),
                                 )
                             })
                             .when(self.res_height > 0, |el| {
@@ -7021,18 +7234,23 @@ impl MediaShackApp {
                                             cx.notify();
                                         }))
                                         .child(format!("Res: {op} {}p", self.res_height))
-                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
+                                        .child(lucide_icon(
+                                            IconName::X,
+                                            10.5,
+                                            Palette::accent_text(),
+                                        )),
                                 )
                             })
                             .when(self.dur_secs > 0, |el| {
                                 let op = if self.dur_lt { "<" } else { "≥" };
-                                let lbl = if self.dur_secs >= 3600 && self.dur_secs.is_multiple_of(60) {
-                                    format!("Dur: {op} {:.1}h", self.dur_secs as f64 / 3600.0)
-                                } else if self.dur_secs >= 60 {
-                                    format!("Dur: {op} {:.1}m", self.dur_secs as f64 / 60.0)
-                                } else {
-                                    format!("Dur: {op} {}s", self.dur_secs)
-                                };
+                                let lbl =
+                                    if self.dur_secs >= 3600 && self.dur_secs.is_multiple_of(60) {
+                                        format!("Dur: {op} {:.1}h", self.dur_secs as f64 / 3600.0)
+                                    } else if self.dur_secs >= 60 {
+                                        format!("Dur: {op} {:.1}m", self.dur_secs as f64 / 60.0)
+                                    } else {
+                                        format!("Dur: {op} {}s", self.dur_secs)
+                                    };
                                 el.child(
                                     div()
                                         .id("chip-clr-dur")
@@ -7053,7 +7271,11 @@ impl MediaShackApp {
                                             cx.notify();
                                         }))
                                         .child(lbl)
-                                        .child(lucide_icon(IconName::X, 10.5, Palette::accent_text())),
+                                        .child(lucide_icon(
+                                            IconName::X,
+                                            10.5,
+                                            Palette::accent_text(),
+                                        )),
                                 )
                             })
                             .children(self.text_rules.iter().map(|rule| {
@@ -7125,14 +7347,17 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .rounded(px(CTRL_BAR_INNER_RADIUS))
                                             .cursor_pointer()
-                                            .bg(if self.view_display_mode == ViewDisplayMode::List {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .when(self.view_display_mode != ViewDisplayMode::List, |el| {
-                                                el.hover(|s| s.bg(Palette::hover_bg()))
-                                            })
+                                            .bg(
+                                                if self.view_display_mode == ViewDisplayMode::List {
+                                                    Palette::seg_active()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                },
+                                            )
+                                            .when(
+                                                self.view_display_mode != ViewDisplayMode::List,
+                                                |el| el.hover(|s| s.bg(Palette::hover_bg())),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.view_display_mode = ViewDisplayMode::List;
                                                 this.ensure_posters_warmed_for_active_tab(cx);
@@ -7158,14 +7383,19 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .rounded(px(CTRL_BAR_INNER_RADIUS))
                                             .cursor_pointer()
-                                            .bg(if self.view_display_mode == ViewDisplayMode::Gallery {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .when(self.view_display_mode != ViewDisplayMode::Gallery, |el| {
-                                                el.hover(|s| s.bg(Palette::hover_bg()))
-                                            })
+                                            .bg(
+                                                if self.view_display_mode
+                                                    == ViewDisplayMode::Gallery
+                                                {
+                                                    Palette::seg_active()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                },
+                                            )
+                                            .when(
+                                                self.view_display_mode != ViewDisplayMode::Gallery,
+                                                |el| el.hover(|s| s.bg(Palette::hover_bg())),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.view_display_mode = ViewDisplayMode::Gallery;
                                                 this.ensure_posters_warmed_for_active_tab(cx);
@@ -7174,7 +7404,9 @@ impl MediaShackApp {
                                             .child(lucide_icon(
                                                 IconName::LayoutGrid,
                                                 13.0,
-                                                if self.view_display_mode == ViewDisplayMode::Gallery {
+                                                if self.view_display_mode
+                                                    == ViewDisplayMode::Gallery
+                                                {
                                                     Palette::text()
                                                 } else {
                                                     Palette::muted()
@@ -7201,27 +7433,30 @@ impl MediaShackApp {
                                 )
                             })
                             .child(
-                                toolbar_control_btn("btn-enc-actions-menu", self.enc_actions_menu_open)
-                                    .gap(px(4.0))
-                                    .px(px(9.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.enc_actions_menu_open = !this.enc_actions_menu_open;
-                                        if this.enc_actions_menu_open {
-                                            this.columns_menu_open = false;
-                                            this.metric_bar_menu_open = false;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("Actions")
-                                    .child(lucide_icon(
-                                        if self.enc_actions_menu_open {
-                                            IconName::ChevronUp
-                                        } else {
-                                            IconName::ChevronDown
-                                        },
-                                        12.0,
-                                        Palette::muted(),
-                                    )),
+                                toolbar_control_btn(
+                                    "btn-enc-actions-menu",
+                                    self.enc_actions_menu_open,
+                                )
+                                .gap(px(4.0))
+                                .px(px(9.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.enc_actions_menu_open = !this.enc_actions_menu_open;
+                                    if this.enc_actions_menu_open {
+                                        this.columns_menu_open = false;
+                                        this.metric_bar_menu_open = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Actions")
+                                .child(lucide_icon(
+                                    if self.enc_actions_menu_open {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    },
+                                    12.0,
+                                    Palette::muted(),
+                                )),
                             ),
                     ),
             )
@@ -7340,11 +7575,7 @@ impl MediaShackApp {
                                         this.rebuild_filtered_cache();
                                         cx.notify();
                                     }))
-                                    .child(lucide_icon(
-                                        IconName::RotateCcw,
-                                        11.5,
-                                        Palette::muted(),
-                                    ))
+                                    .child(lucide_icon(IconName::RotateCcw, 11.5, Palette::muted()))
                                     .child("Reset Sort"),
                             )
                         })
@@ -7382,7 +7613,8 @@ impl MediaShackApp {
                                         let res = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                let counts = backend.reload_ffprobe_for_tab(&qid_bg)?;
+                                                let counts =
+                                                    backend.reload_ffprobe_for_tab(&qid_bg)?;
                                                 let meta = backend.ui_meta_snapshot()?;
                                                 let rows = backend.load_tab_rows(&qid_bg)?;
                                                 Ok::<_, String>((counts, meta, rows))
@@ -7392,16 +7624,22 @@ impl MediaShackApp {
                                             app.reloading_ffprobe_tab = false;
                                             match res {
                                                 Ok(((ok, fail), meta, rows)) => {
-                                                    app.active_progress = meta.active_progress.clone();
+                                                    app.active_progress =
+                                                        meta.active_progress.clone();
                                                     app.meta = Some(meta);
-                                                    app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
+                                                    app.tab_rows_cache
+                                                        .insert(qid.clone(), Arc::new(rows));
                                                     app.last_from_cache = false;
                                                     app.rebuild_filtered_cache();
-        app.ensure_posters_warmed_for_active_tab(cx);
+                                                    app.ensure_posters_warmed_for_active_tab(cx);
                                                     app.status_message = Some(format!(
                                                         "Reloaded ffprobe metadata: {} updated{}.",
                                                         format_thousands(ok),
-                                                        if fail > 0 { format!(", {fail} failed") } else { String::new() }
+                                                        if fail > 0 {
+                                                            format!(", {fail} failed")
+                                                        } else {
+                                                            String::new()
+                                                        }
                                                     ));
                                                 }
                                                 Err(err) => app.status_message = Some(err),
@@ -7411,12 +7649,16 @@ impl MediaShackApp {
                                     })
                                     .detach();
                                 }))
-                                    .child(lucide_icon(IconName::RotateCcw, 11.5, Palette::accent_text()))
-                                    .child(if self.reloading_ffprobe_tab {
-                                        "Reloading ffprobe…"
-                                    } else {
-                                        "Reload ffprobe data"
-                                    }),
+                                .child(lucide_icon(
+                                    IconName::RotateCcw,
+                                    11.5,
+                                    Palette::accent_text(),
+                                ))
+                                .child(if self.reloading_ffprobe_tab {
+                                    "Reloading ffprobe…"
+                                } else {
+                                    "Reload ffprobe data"
+                                }),
                         )
                         .child(
                             div()
@@ -7438,14 +7680,24 @@ impl MediaShackApp {
                                         .active_rows()
                                         .map(|rows| {
                                             rows.iter()
-                                                .filter(|j| matches!(j.status, JobStatus::Failed | JobStatus::Interrupted | JobStatus::NeedsAttention | JobStatus::Canceled))
+                                                .filter(|j| {
+                                                    matches!(
+                                                        j.status,
+                                                        JobStatus::Failed
+                                                            | JobStatus::Interrupted
+                                                            | JobStatus::NeedsAttention
+                                                            | JobStatus::Canceled
+                                                    )
+                                                })
                                                 .map(|j| j.id.clone())
                                                 .collect()
                                         })
                                         .unwrap_or_default();
                                     this.enc_actions_menu_open = false;
                                     if ids.is_empty() {
-                                        this.set_status("No failed/attention jobs to retry in this tab.");
+                                        this.set_status(
+                                            "No failed/attention jobs to retry in this tab.",
+                                        );
                                     } else {
                                         match this.backend.retry_jobs(&ids) {
                                             Ok(n) => {
@@ -7457,7 +7709,11 @@ impl MediaShackApp {
                                     }
                                     cx.notify();
                                 }))
-                                .child(lucide_icon(IconName::RefreshCw, 11.5, Palette::accent_text()))
+                                .child(lucide_icon(
+                                    IconName::RefreshCw,
+                                    11.5,
+                                    Palette::accent_text(),
+                                ))
                                 .child("Retry Failed"),
                         )
                         .when(sel_count > 0, |el| {
@@ -7474,11 +7730,14 @@ impl MediaShackApp {
                                     .text_xs()
                                     .text_color(Palette::text())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let ids: Vec<String> = this.selected_ids.iter().cloned().collect();
+                                        let ids: Vec<String> =
+                                            this.selected_ids.iter().cloned().collect();
                                         this.enc_actions_menu_open = false;
                                         match this.backend.dequeue_jobs(&ids) {
                                             Ok(n) => {
-                                                this.set_status(format!("Moved {n} job(s) back to Listed."));
+                                                this.set_status(format!(
+                                                    "Moved {n} job(s) back to Listed."
+                                                ));
                                                 let qid = this.active_queue_id();
                                                 this.reload_meta_only(cx);
                                                 this.ensure_tab_rows_loaded(&qid, true, cx);
@@ -7503,7 +7762,8 @@ impl MediaShackApp {
                                     .text_color(Palette::accent_text())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.enc_actions_menu_open = false;
-                                        let ids: Vec<String> = this.selected_ids.iter().cloned().collect();
+                                        let ids: Vec<String> =
+                                            this.selected_ids.iter().cloned().collect();
                                         this.open_batch_resolve_modal(ids, cx);
                                         cx.notify();
                                     }))
@@ -7522,7 +7782,8 @@ impl MediaShackApp {
                                     .text_xs()
                                     .text_color(Palette::danger())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let ids: Vec<String> = this.selected_ids.iter().cloned().collect();
+                                        let ids: Vec<String> =
+                                            this.selected_ids.iter().cloned().collect();
                                         this.enc_actions_menu_open = false;
                                         match this.backend.remove_pending_jobs(&ids) {
                                             Ok(n) => {
@@ -7530,7 +7791,9 @@ impl MediaShackApp {
                                                     this.selected_ids.remove(id);
                                                 }
                                                 this.persist_selected_ids();
-                                                this.set_status(format!("Removed {n} item(s) from tab."));
+                                                this.set_status(format!(
+                                                    "Removed {n} item(s) from tab."
+                                                ));
                                                 let qid = this.active_queue_id();
                                                 this.reload_meta_only(cx);
                                                 this.ensure_tab_rows_loaded(&qid, true, cx);
@@ -7593,7 +7856,8 @@ impl MediaShackApp {
             (20.0, "20M", "20"),
             (40.0, "40M", "40"),
         ];
-        let res_presets: [(u32, &str); 4] = [(0, "Any"), (720, "720p"), (1080, "1080p"), (2160, "4K")];
+        let res_presets: [(u32, &str); 4] =
+            [(0, "Any"), (720, "720p"), (1080, "1080p"), (2160, "4K")];
         let dur_presets: [(u32, &str); 5] = [
             (0, "Any"),
             (60, "1m"),
@@ -7840,7 +8104,11 @@ impl MediaShackApp {
                                     .gap(px(5.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::text())
-                                    .child(lucide_icon(IconName::FolderOpen, 12.5, Palette::muted()))
+                                    .child(lucide_icon(
+                                        IconName::FolderOpen,
+                                        12.5,
+                                        Palette::muted(),
+                                    ))
                                     .child("Path & Text Rules"),
                             )
                             .child(if include_count > 1 {
@@ -7855,16 +8123,22 @@ impl MediaShackApp {
                                         div()
                                             .id("fr-inc-match-all")
                                             .cursor_pointer()
-                                            .text_color(if self.text_include_match == TextIncludeMatch::All {
-                                                Palette::accent_text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .font_weight(if self.text_include_match == TextIncludeMatch::All {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
+                                            .text_color(
+                                                if self.text_include_match == TextIncludeMatch::All
+                                                {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            )
+                                            .font_weight(
+                                                if self.text_include_match == TextIncludeMatch::All
+                                                {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                },
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.text_include_match = TextIncludeMatch::All;
                                                 this.persist_ui_filters();
@@ -7878,16 +8152,22 @@ impl MediaShackApp {
                                         div()
                                             .id("fr-inc-match-any")
                                             .cursor_pointer()
-                                            .text_color(if self.text_include_match == TextIncludeMatch::Any {
-                                                Palette::accent_text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .font_weight(if self.text_include_match == TextIncludeMatch::Any {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
+                                            .text_color(
+                                                if self.text_include_match == TextIncludeMatch::Any
+                                                {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            )
+                                            .font_weight(
+                                                if self.text_include_match == TextIncludeMatch::Any
+                                                {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                },
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.text_include_match = TextIncludeMatch::Any;
                                                 this.persist_ui_filters();
@@ -7947,14 +8227,23 @@ impl MediaShackApp {
                                                 Palette::ok()
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.text_rule_draft_action = match this.text_rule_draft_action {
-                                                    TextRuleAction::Include => TextRuleAction::Exclude,
-                                                    TextRuleAction::Exclude => TextRuleAction::Include,
-                                                };
+                                                this.text_rule_draft_action =
+                                                    match this.text_rule_draft_action {
+                                                        TextRuleAction::Include => {
+                                                            TextRuleAction::Exclude
+                                                        }
+                                                        TextRuleAction::Exclude => {
+                                                            TextRuleAction::Include
+                                                        }
+                                                    };
                                                 this.sync_text_rule_placeholder(window, cx);
                                                 cx.notify();
                                             }))
-                                            .child(if draft_is_exc { "− Exclude" } else { "+ Include" }),
+                                            .child(if draft_is_exc {
+                                                "− Exclude"
+                                            } else {
+                                                "+ Include"
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -7972,7 +8261,9 @@ impl MediaShackApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(Palette::text())
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.text_rule_draft_target = match this.text_rule_draft_target {
+                                                this.text_rule_draft_target = match this
+                                                    .text_rule_draft_target
+                                                {
                                                     TextRuleTarget::Any => TextRuleTarget::Path,
                                                     TextRuleTarget::Path => TextRuleTarget::Name,
                                                     TextRuleTarget::Name => TextRuleTarget::Any,
@@ -8026,10 +8317,11 @@ impl MediaShackApp {
                                                 Palette::muted()
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.text_rule_draft_mode = match this.text_rule_draft_mode {
-                                                    TextRuleMode::Text => TextRuleMode::Regex,
-                                                    TextRuleMode::Regex => TextRuleMode::Text,
-                                                };
+                                                this.text_rule_draft_mode =
+                                                    match this.text_rule_draft_mode {
+                                                        TextRuleMode::Text => TextRuleMode::Regex,
+                                                        TextRuleMode::Regex => TextRuleMode::Text,
+                                                    };
                                                 this.sync_text_rule_placeholder(window, cx);
                                                 cx.notify();
                                             }))
@@ -8061,117 +8353,127 @@ impl MediaShackApp {
                             ),
                     )
                     .when(!self.text_rules.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(self.text_rules.iter().map(|rule| {
-                                    let rid = rule.id;
-                                    let is_exc = rule.action == TextRuleAction::Exclude;
-                                    let has_err = self.text_rule_errors.contains_key(&rid);
-                                    let scope_txt = match rule.target {
-                                        TextRuleTarget::Path => "Path",
-                                        TextRuleTarget::Name => "Name",
-                                        TextRuleTarget::Any => "Path & Name",
-                                    };
-                                    let val_txt = if rule.mode == TextRuleMode::Regex {
-                                        format!("/{}/", rule.value)
+                        el.child(div().flex().flex_wrap().gap(px(6.0)).children(
+                            self.text_rules.iter().map(|rule| {
+                                let rid = rule.id;
+                                let is_exc = rule.action == TextRuleAction::Exclude;
+                                let has_err = self.text_rule_errors.contains_key(&rid);
+                                let scope_txt = match rule.target {
+                                    TextRuleTarget::Path => "Path",
+                                    TextRuleTarget::Name => "Name",
+                                    TextRuleTarget::Any => "Path & Name",
+                                };
+                                let val_txt = if rule.mode == TextRuleMode::Regex {
+                                    format!("/{}/", rule.value)
+                                } else {
+                                    format!("\"{}\"", rule.value)
+                                };
+                                let val_disp = if has_err {
+                                    format!("{val_txt} (invalid)")
+                                } else {
+                                    val_txt
+                                };
+                                div()
+                                    .id(SharedString::from(format!("fr-rule-pill-{rid}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .pl(px(4.0))
+                                    .pr(px(6.0))
+                                    .py(px(3.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(if has_err || is_exc {
+                                        Palette::danger()
                                     } else {
-                                        format!("\"{}\"", rule.value)
-                                    };
-                                    let val_disp = if has_err {
-                                        format!("{val_txt} (invalid)")
+                                        Palette::ok()
+                                    })
+                                    .bg(if is_exc {
+                                        Palette::danger_soft()
                                     } else {
-                                        val_txt
-                                    };
-                                    div()
-                                        .id(SharedString::from(format!("fr-rule-pill-{rid}")))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .pl(px(4.0))
-                                        .pr(px(6.0))
-                                        .py(px(3.0))
-                                        .rounded(px(8.0))
-                                        .border_1()
-                                        .border_color(if has_err || is_exc {
-                                            Palette::danger()
-                                        } else {
-                                            Palette::ok()
-                                        })
-                                        .bg(if is_exc {
-                                            Palette::danger_soft()
-                                        } else {
-                                            Palette::ok_soft()
-                                        })
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("fr-rule-flip-{rid}")))
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(if is_exc {
-                                                    Palette::danger_soft()
-                                                } else {
-                                                    Palette::ok_soft()
-                                                })
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if is_exc {
-                                                    Palette::danger()
-                                                } else {
-                                                    Palette::ok()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(r) = this.text_rules.iter_mut().find(|r| r.id == rid) {
-                                                        r.action = match r.action {
-                                                            TextRuleAction::Include => TextRuleAction::Exclude,
-                                                            TextRuleAction::Exclude => TextRuleAction::Include,
-                                                        };
-                                                        this.persist_ui_filters();
-                                                        this.rebuild_filtered_cache();
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(if is_exc { "− Exclude" } else { "+ Include" }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::muted())
-                                                .child(scope_txt),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(Palette::text())
-                                                .max_w(px(240.0))
-                                                .truncate()
-                                                .child(val_disp),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("fr-rule-del-{rid}")))
-                                                .w(px(16.0))
-                                                .h(px(16.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.text_rules.retain(|r| r.id != rid);
+                                        Palette::ok_soft()
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("fr-rule-flip-{rid}")))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if is_exc {
+                                                Palette::danger_soft()
+                                            } else {
+                                                Palette::ok_soft()
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_exc {
+                                                Palette::danger()
+                                            } else {
+                                                Palette::ok()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(r) =
+                                                    this.text_rules.iter_mut().find(|r| r.id == rid)
+                                                {
+                                                    r.action = match r.action {
+                                                        TextRuleAction::Include => {
+                                                            TextRuleAction::Exclude
+                                                        }
+                                                        TextRuleAction::Exclude => {
+                                                            TextRuleAction::Include
+                                                        }
+                                                    };
                                                     this.persist_ui_filters();
                                                     this.rebuild_filtered_cache();
                                                     cx.notify();
-                                                }))
-                                                .child(lucide_icon(IconName::X, 10.5, Palette::muted())),
-                                        )
-                                })),
-                        )
+                                                }
+                                            }))
+                                            .child(if is_exc {
+                                                "− Exclude"
+                                            } else {
+                                                "+ Include"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .child(scope_txt),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::text())
+                                            .max_w(px(240.0))
+                                            .truncate()
+                                            .child(val_disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("fr-rule-del-{rid}")))
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.text_rules.retain(|r| r.id != rid);
+                                                this.persist_ui_filters();
+                                                this.rebuild_filtered_cache();
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::X,
+                                                10.5,
+                                                Palette::muted(),
+                                            )),
+                                    )
+                            }),
+                        ))
                     })
             })
             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
@@ -8199,18 +8501,26 @@ impl MediaShackApp {
                                             .gap(px(5.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::muted())
-                                            .child(lucide_icon(IconName::Film, 12.0, Palette::muted()))
+                                            .child(lucide_icon(
+                                                IconName::Film,
+                                                12.0,
+                                                Palette::muted(),
+                                            ))
                                             .child("Encodings in Queue"),
                                     )
                                     .child(
                                         div()
                                             .id("fr-codec-any")
                                             .cursor_pointer()
-                                            .text_color(if self.selected_codecs.is_empty() && self.codec_filter == CodecFilter::All {
-                                                Palette::accent_text()
-                                            } else {
-                                                Palette::muted()
-                                            })
+                                            .text_color(
+                                                if self.selected_codecs.is_empty()
+                                                    && self.codec_filter == CodecFilter::All
+                                                {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.selected_codecs.clear();
                                                 this.codec_filter = CodecFilter::All;
@@ -8238,84 +8548,80 @@ impl MediaShackApp {
                                             .child("Non-HEVC/AV1"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .children(codec_chips.into_iter().map(|(name, cnt)| {
-                                        let on = self.selected_codecs.contains(name);
-                                        div()
-                                            .id(SharedString::from(format!("fr-cc-{name}")))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if on {
-                                                Palette::accent_soft()
+                            .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                codec_chips.into_iter().map(|(name, cnt)| {
+                                    let on = self.selected_codecs.contains(name);
+                                    div()
+                                        .id(SharedString::from(format!("fr-cc-{name}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if on {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::text()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.codec_filter = CodecFilter::All;
+                                            if this.selected_codecs.contains(name) {
+                                                this.selected_codecs.remove(name);
                                             } else {
-                                                Palette::surface_elevated()
-                                            })
-                                            .border_1()
-                                            .border_color(if on {
-                                                Palette::accent_border()
-                                            } else {
-                                                Palette::border()
-                                            })
-                                            .text_color(if on {
-                                                Palette::accent_text()
-                                            } else {
-                                                Palette::text()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.codec_filter = CodecFilter::All;
-                                                if this.selected_codecs.contains(name) {
-                                                    this.selected_codecs.remove(name);
+                                                this.selected_codecs.insert(name);
+                                            }
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(13.0))
+                                                .h(px(13.0))
+                                                .rounded(px(3.5))
+                                                .border_1()
+                                                .border_color(if on {
+                                                    Palette::accent()
                                                 } else {
-                                                    this.selected_codecs.insert(name);
-                                                }
-                                                this.rebuild_filtered_cache();
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .w(px(13.0))
-                                                    .h(px(13.0))
-                                                    .rounded(px(3.5))
-                                                    .border_1()
-                                                    .border_color(if on {
-                                                        Palette::accent()
-                                                    } else {
-                                                        Palette::border_strong()
-                                                    })
-                                                    .bg(if on {
-                                                        Palette::accent()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .when(on, |c| {
-                                                        c.child(lucide_icon(
-                                                            IconName::Check,
-                                                            9.5,
-                                                            Palette::accent_fg(),
-                                                        ))
-                                                    }),
-                                            )
-                                            .child(name)
-                                            .child(
-                                                div()
-                                                    .text_color(Palette::muted())
-                                                    .child(format!("({})", format_compact_count(cnt))),
-                                            )
-                                    })),
-                            ),
+                                                    Palette::border_strong()
+                                                })
+                                                .bg(if on {
+                                                    Palette::accent()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(on, |c| {
+                                                    c.child(lucide_icon(
+                                                        IconName::Check,
+                                                        9.5,
+                                                        Palette::accent_fg(),
+                                                    ))
+                                                }),
+                                        )
+                                        .child(name)
+                                        .child(
+                                            div()
+                                                .text_color(Palette::muted())
+                                                .child(format!("({})", format_compact_count(cnt))),
+                                        )
+                                }),
+                            )),
                     )
                     .child(
                         div()
@@ -8335,57 +8641,51 @@ impl MediaShackApp {
                                     .child("Job Status"),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .children(
-                                        status_pills
-                                            .into_iter()
-                                            .filter(|(k, _, cnt)| {
-                                                *k == "all" || *cnt > 0 || self.status_filter == *k
-                                            })
-                                            .map(|(k, lbl, cnt)| {
-                                                let on = self.status_filter == k;
-                                                div()
-                                                    .id(SharedString::from(format!("fr-st-{k}")))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .bg(if on {
-                                                        Palette::accent_soft()
-                                                    } else {
-                                                        Palette::surface_elevated()
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if on {
-                                                        Palette::accent_border()
-                                                    } else {
-                                                        Palette::border()
-                                                    })
-                                                    .text_color(if on {
-                                                        Palette::accent_text()
-                                                    } else {
-                                                        Palette::text()
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.status_filter = k;
-                                                        this.rebuild_filtered_cache();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(lbl)
-                                                    .child(
-                                                        div()
-                                                            .text_color(Palette::muted())
-                                                            .child(format!("({})", format_compact_count(cnt))),
-                                                    )
-                                            }),
-                                    ),
+                                div().flex().flex_wrap().gap(px(5.0)).children(
+                                    status_pills
+                                        .into_iter()
+                                        .filter(|(k, _, cnt)| {
+                                            *k == "all" || *cnt > 0 || self.status_filter == *k
+                                        })
+                                        .map(|(k, lbl, cnt)| {
+                                            let on = self.status_filter == k;
+                                            div()
+                                                .id(SharedString::from(format!("fr-st-{k}")))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if on {
+                                                    Palette::accent_soft()
+                                                } else {
+                                                    Palette::surface_elevated()
+                                                })
+                                                .border_1()
+                                                .border_color(if on {
+                                                    Palette::accent_border()
+                                                } else {
+                                                    Palette::border()
+                                                })
+                                                .text_color(if on {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::text()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.status_filter = k;
+                                                    this.rebuild_filtered_cache();
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl)
+                                                .child(div().text_color(Palette::muted()).child(
+                                                    format!("({})", format_compact_count(cnt)),
+                                                ))
+                                        }),
+                                ),
                             ),
                     ),
             )
@@ -8399,7 +8699,11 @@ impl MediaShackApp {
                     .child({
                         let focused = self.active_filter_input == Some(CustomFilterField::Size);
                         let val_disp = if self.size_input_text.is_empty() {
-                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
                         } else if focused {
                             format!("{}|", self.size_input_text)
                         } else {
@@ -8424,7 +8728,11 @@ impl MediaShackApp {
                                     .rounded(px(6.0))
                                     .bg(Palette::canvas())
                                     .border_1()
-                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -8454,13 +8762,16 @@ impl MediaShackApp {
                                             .py(px(3.0))
                                             .cursor_text()
                                             .text_xs()
-                                            .text_color(if self.size_input_text.is_empty() && !focused {
-                                                Palette::muted()
-                                            } else {
-                                                Palette::text()
-                                            })
+                                            .text_color(
+                                                if self.size_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_filter_input = Some(CustomFilterField::Size);
+                                                this.active_filter_input =
+                                                    Some(CustomFilterField::Size);
                                                 window.focus(&this.filter_focus_handle, cx);
                                                 cx.notify();
                                             }))
@@ -8480,19 +8791,18 @@ impl MediaShackApp {
                                             .text_color(Palette::accent_text())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.size_unit_gb = !this.size_unit_gb;
-                                                this.apply_custom_filter_input(CustomFilterField::Size);
+                                                this.apply_custom_filter_input(
+                                                    CustomFilterField::Size,
+                                                );
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
                                             .child(if self.size_unit_gb { "GB" } else { "MB" }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(4.0))
-                                    .children(size_presets.into_iter().enumerate().map(|(i, (mb, lbl, is_gb, txt))| {
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                size_presets.into_iter().enumerate().map(
+                                    |(i, (mb, lbl, is_gb, txt))| {
                                         let on = (self.size_min_mb - mb).abs() < 0.01;
                                         div()
                                             .id(SharedString::from(format!("fr-sz-{i}")))
@@ -8501,8 +8811,16 @@ impl MediaShackApp {
                                             .rounded(px(5.0))
                                             .cursor_pointer()
                                             .text_xs()
-                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
+                                            .bg(if on {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .text_color(if on {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.size_min_mb = mb;
                                                 this.size_unit_gb = is_gb;
@@ -8512,14 +8830,19 @@ impl MediaShackApp {
                                                 cx.notify();
                                             }))
                                             .child(lbl)
-                                    })),
-                            )
+                                    },
+                                ),
+                            ))
                     })
                     // Column 2: Bitrate
                     .child({
                         let focused = self.active_filter_input == Some(CustomFilterField::Bitrate);
                         let val_disp = if self.bitrate_input_text.is_empty() {
-                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
                         } else if focused {
                             format!("{}|", self.bitrate_input_text)
                         } else {
@@ -8544,7 +8867,11 @@ impl MediaShackApp {
                                     .rounded(px(6.0))
                                     .bg(Palette::canvas())
                                     .border_1()
-                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -8574,13 +8901,16 @@ impl MediaShackApp {
                                             .py(px(3.0))
                                             .cursor_text()
                                             .text_xs()
-                                            .text_color(if self.bitrate_input_text.is_empty() && !focused {
-                                                Palette::muted()
-                                            } else {
-                                                Palette::text()
-                                            })
+                                            .text_color(
+                                                if self.bitrate_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_filter_input = Some(CustomFilterField::Bitrate);
+                                                this.active_filter_input =
+                                                    Some(CustomFilterField::Bitrate);
                                                 window.focus(&this.filter_focus_handle, cx);
                                                 cx.notify();
                                             }))
@@ -8599,37 +8929,50 @@ impl MediaShackApp {
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(4.0))
-                                    .children(br_presets.into_iter().enumerate().map(|(i, (mbps, lbl, txt))| {
-                                        let on = (self.bitrate_mbps - mbps).abs() < 0.01;
-                                        div()
-                                            .id(SharedString::from(format!("fr-br-{i}")))
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.bitrate_mbps = mbps;
-                                                this.bitrate_input_text = txt.to_string();
-                                                this.active_filter_input = None;
-                                                this.rebuild_filtered_cache();
-                                                cx.notify();
-                                            }))
-                                            .child(lbl)
-                                    })),
+                                div().flex().flex_wrap().gap(px(4.0)).children(
+                                    br_presets.into_iter().enumerate().map(
+                                        |(i, (mbps, lbl, txt))| {
+                                            let on = (self.bitrate_mbps - mbps).abs() < 0.01;
+                                            div()
+                                                .id(SharedString::from(format!("fr-br-{i}")))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(if on {
+                                                    Palette::accent_soft()
+                                                } else {
+                                                    Palette::surface_elevated()
+                                                })
+                                                .text_color(if on {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.bitrate_mbps = mbps;
+                                                    this.bitrate_input_text = txt.to_string();
+                                                    this.active_filter_input = None;
+                                                    this.rebuild_filtered_cache();
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl)
+                                        },
+                                    ),
+                                ),
                             )
                     })
                     // Column 3: Resolution
                     .child({
-                        let focused = self.active_filter_input == Some(CustomFilterField::Resolution);
+                        let focused =
+                            self.active_filter_input == Some(CustomFilterField::Resolution);
                         let val_disp = if self.res_input_text.is_empty() {
-                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
                         } else if focused {
                             format!("{}|", self.res_input_text)
                         } else {
@@ -8654,7 +8997,11 @@ impl MediaShackApp {
                                     .rounded(px(6.0))
                                     .bg(Palette::canvas())
                                     .border_1()
-                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -8684,13 +9031,16 @@ impl MediaShackApp {
                                             .py(px(3.0))
                                             .cursor_text()
                                             .text_xs()
-                                            .text_color(if self.res_input_text.is_empty() && !focused {
-                                                Palette::muted()
-                                            } else {
-                                                Palette::text()
-                                            })
+                                            .text_color(
+                                                if self.res_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_filter_input = Some(CustomFilterField::Resolution);
+                                                this.active_filter_input =
+                                                    Some(CustomFilterField::Resolution);
                                                 window.focus(&this.filter_focus_handle, cx);
                                                 cx.notify();
                                             }))
@@ -8708,38 +9058,47 @@ impl MediaShackApp {
                                             .child("p"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(4.0))
-                                    .children(res_presets.into_iter().map(|(h, lbl)| {
-                                        let on = self.res_height == h;
-                                        div()
-                                            .id(SharedString::from(format!("fr-res-{h}")))
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.res_height = h;
-                                                this.res_input_text = if h > 0 { h.to_string() } else { String::new() };
-                                                this.active_filter_input = None;
-                                                this.rebuild_filtered_cache();
-                                                cx.notify();
-                                            }))
-                                            .child(lbl)
-                                    })),
-                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                res_presets.into_iter().map(|(h, lbl)| {
+                                    let on = self.res_height == h;
+                                    div()
+                                        .id(SharedString::from(format!("fr-res-{h}")))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.res_height = h;
+                                            this.res_input_text =
+                                                if h > 0 { h.to_string() } else { String::new() };
+                                            this.active_filter_input = None;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ))
                     })
                     // Column 4: Duration
                     .child({
                         let focused = self.active_filter_input == Some(CustomFilterField::Duration);
                         let val_disp = if self.dur_input_text.is_empty() {
-                            if focused { "|".to_string() } else { "Custom…".to_string() }
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Custom…".to_string()
+                            }
                         } else if focused {
                             format!("{}|", self.dur_input_text)
                         } else {
@@ -8769,7 +9128,11 @@ impl MediaShackApp {
                                     .rounded(px(6.0))
                                     .bg(Palette::canvas())
                                     .border_1()
-                                    .border_color(if focused { Palette::accent() } else { Palette::border() })
+                                    .border_color(if focused {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border()
+                                    })
                                     .overflow_hidden()
                                     .child(
                                         div()
@@ -8799,13 +9162,16 @@ impl MediaShackApp {
                                             .py(px(3.0))
                                             .cursor_text()
                                             .text_xs()
-                                            .text_color(if self.dur_input_text.is_empty() && !focused {
-                                                Palette::muted()
-                                            } else {
-                                                Palette::text()
-                                            })
+                                            .text_color(
+                                                if self.dur_input_text.is_empty() && !focused {
+                                                    Palette::muted()
+                                                } else {
+                                                    Palette::text()
+                                                },
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_filter_input = Some(CustomFilterField::Duration);
+                                                this.active_filter_input =
+                                                    Some(CustomFilterField::Duration);
                                                 window.focus(&this.filter_focus_handle, cx);
                                                 cx.notify();
                                             }))
@@ -8829,47 +9195,53 @@ impl MediaShackApp {
                                                     "s" => "h",
                                                     _ => "m",
                                                 };
-                                                this.apply_custom_filter_input(CustomFilterField::Duration);
+                                                this.apply_custom_filter_input(
+                                                    CustomFilterField::Duration,
+                                                );
                                                 this.rebuild_filtered_cache();
                                                 cx.notify();
                                             }))
                                             .child(dur_unit_lbl),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(4.0))
-                                    .children(dur_presets.into_iter().map(|(secs, lbl)| {
-                                        let on = self.dur_secs == secs;
-                                        div()
-                                            .id(SharedString::from(format!("fr-dur-{secs}")))
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                            .text_color(if on { Palette::accent_text() } else { Palette::muted() })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dur_secs = secs;
-                                                if secs == 0 {
-                                                    this.dur_input_text.clear();
-                                                } else if secs >= 3600 {
-                                                    this.dur_unit = "h";
-                                                    this.dur_input_text = format!("{}", secs / 3600);
-                                                } else {
-                                                    this.dur_unit = "m";
-                                                    this.dur_input_text = format!("{}", secs / 60);
-                                                }
-                                                this.active_filter_input = None;
-                                                this.rebuild_filtered_cache();
-                                                cx.notify();
-                                            }))
-                                            .child(lbl)
-                                    })),
-                            )
+                            .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                                dur_presets.into_iter().map(|(secs, lbl)| {
+                                    let on = self.dur_secs == secs;
+                                    div()
+                                        .id(SharedString::from(format!("fr-dur-{secs}")))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dur_secs = secs;
+                                            if secs == 0 {
+                                                this.dur_input_text.clear();
+                                            } else if secs >= 3600 {
+                                                this.dur_unit = "h";
+                                                this.dur_input_text = format!("{}", secs / 3600);
+                                            } else {
+                                                this.dur_unit = "m";
+                                                this.dur_input_text = format!("{}", secs / 60);
+                                            }
+                                            this.active_filter_input = None;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                            ))
                     }),
             )
             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
@@ -8886,7 +9258,13 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(Palette::accent()))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(Palette::accent()),
+                            )
                             .child(
                                 div()
                                     .text_color(Palette::text())
@@ -9059,14 +9437,20 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
-                                    .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .when(self.stats_view_active || self.view_display_mode != ViewDisplayMode::List, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()))
-                                    })
+                                    .bg(
+                                        if !self.stats_view_active
+                                            && self.view_display_mode == ViewDisplayMode::List
+                                        {
+                                            Palette::seg_active()
+                                        } else {
+                                            rgba(0x00000000)
+                                        },
+                                    )
+                                    .when(
+                                        self.stats_view_active
+                                            || self.view_display_mode != ViewDisplayMode::List,
+                                        |el| el.hover(|s| s.bg(Palette::hover_bg())),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stats_view_active = false;
                                         this.view_display_mode = ViewDisplayMode::List;
@@ -9076,7 +9460,9 @@ impl MediaShackApp {
                                     .child(lucide_icon(
                                         IconName::List,
                                         13.0,
-                                        if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List {
+                                        if !self.stats_view_active
+                                            && self.view_display_mode == ViewDisplayMode::List
+                                        {
                                             Palette::text()
                                         } else {
                                             Palette::muted()
@@ -9093,14 +9479,20 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
-                                    .bg(if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .when(self.stats_view_active || self.view_display_mode != ViewDisplayMode::Gallery, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()))
-                                    })
+                                    .bg(
+                                        if !self.stats_view_active
+                                            && self.view_display_mode == ViewDisplayMode::Gallery
+                                        {
+                                            Palette::seg_active()
+                                        } else {
+                                            rgba(0x00000000)
+                                        },
+                                    )
+                                    .when(
+                                        self.stats_view_active
+                                            || self.view_display_mode != ViewDisplayMode::Gallery,
+                                        |el| el.hover(|s| s.bg(Palette::hover_bg())),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stats_view_active = false;
                                         this.view_display_mode = ViewDisplayMode::Gallery;
@@ -9110,7 +9502,9 @@ impl MediaShackApp {
                                     .child(lucide_icon(
                                         IconName::LayoutGrid,
                                         13.0,
-                                        if !self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery {
+                                        if !self.stats_view_active
+                                            && self.view_display_mode == ViewDisplayMode::Gallery
+                                        {
                                             Palette::text()
                                         } else {
                                             Palette::muted()
@@ -9144,7 +9538,9 @@ impl MediaShackApp {
                                         Palette::muted()
                                     })
                                     .when(!self.stats_view_active, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                        el.hover(|s| {
+                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
+                                        })
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stats_view_active = true;
@@ -9162,12 +9558,15 @@ impl MediaShackApp {
                                     .child("Stats & Graphs"),
                             ),
                     )
-                    .when(!self.stats_view_active && self.view_display_mode == ViewDisplayMode::List, |el| {
-                        el.child(self.render_columns_picker("exp", cx))
-                    })
-                    .when(!self.stats_view_active && self.view_display_mode == ViewDisplayMode::Gallery, |el| {
-                        el.child(self.render_metric_bar_dropdown("exp", cx))
-                    })
+                    .when(
+                        !self.stats_view_active && self.view_display_mode == ViewDisplayMode::List,
+                        |el| el.child(self.render_columns_picker("exp", cx)),
+                    )
+                    .when(
+                        !self.stats_view_active
+                            && self.view_display_mode == ViewDisplayMode::Gallery,
+                        |el| el.child(self.render_metric_bar_dropdown("exp", cx)),
+                    )
                     .child(
                         div()
                             .id("exp-sort-toggle")
@@ -9254,8 +9653,7 @@ impl MediaShackApp {
                             .text_xs()
                             .text_color(Palette::text())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let ids: Vec<String> =
-                                    this.selected_ids.iter().cloned().collect();
+                                let ids: Vec<String> = this.selected_ids.iter().cloned().collect();
                                 match this
                                     .backend
                                     .forward_resources_to_tab(&qid, None, mode, &ids)
@@ -9271,7 +9669,8 @@ impl MediaShackApp {
                                         this.persist_selected_ids();
                                         this.forward_menu_open = false;
                                         this.reload_meta_only(cx);
-                                        this.selected_ids = this.backend.load_checked_jobs(&dest_id);
+                                        this.selected_ids =
+                                            this.backend.load_checked_jobs(&dest_id);
                                         this.ensure_tab_rows_loaded(&dest_id, true, cx);
                                     }
                                     Err(err) => {
@@ -9503,6 +9902,8 @@ impl MediaShackApp {
                         )
                     })
                     .when(self.show_dur_col, |el| {
+                        let dur_sorted =
+                            matches!(self.sort_by, SortBy::DurationAsc | SortBy::DurationDesc);
                         el.child(
                             div()
                                 .id("hdr-dur")
@@ -9514,18 +9915,21 @@ impl MediaShackApp {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .cursor_pointer()
+                                .tooltip(shell_tooltip("Duration"))
                                 .hover(|s| s.text_color(Palette::text()))
-                                .when(
-                                    matches!(self.sort_by, SortBy::DurationAsc | SortBy::DurationDesc),
-                                    |el| el.text_color(Palette::text()),
-                                )
+                                .when(dur_sorted, |el| el.text_color(Palette::text()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sort_by =
                                         this.sort_by.toggle(SortBy::DurationDesc, SortBy::DurationAsc);
                                     this.rebuild_filtered_cache();
                                     cx.notify();
                                 }))
-                                .child("Duration")
+                                .child(if dur_sorted {
+                                    lucide_icon(IconName::Clock, 12.5, Palette::text())
+                                        .into_any_element()
+                                } else {
+                                    "Duration".into_any_element()
+                                })
                                 .when_some(
                                     sort_icon(SortBy::DurationAsc, SortBy::DurationDesc),
                                     |el, ic| el.child(lucide_icon(ic, 11.0, Palette::accent_text())),
@@ -9689,6 +10093,44 @@ impl MediaShackApp {
                         let Some(rows) = this.active_rows() else {
                             return Vec::new();
                         };
+                        let mut runnable_order: Vec<&JobRowSummary> = rows
+                            .iter()
+                            .filter(|row| row.status != JobStatus::Listed)
+                            .collect();
+                        runnable_order.sort_by(|a, b| {
+                            a.position
+                                .cmp(&b.position)
+                                .then_with(|| a.created_at.cmp(&b.created_at))
+                                .then_with(|| a.id.cmp(&b.id))
+                        });
+                        let run_rank: HashMap<&str, usize> = runnable_order
+                            .iter()
+                            .enumerate()
+                            .map(|(index, row)| (row.id.as_str(), index + 1))
+                            .collect();
+                        let mut variants_by_source: HashMap<String, Vec<&JobRowSummary>> = HashMap::new();
+                        for candidate in &runnable_order {
+                            variants_by_source
+                                .entry(candidate.source_path.clone())
+                                .or_default()
+                                .push(candidate);
+                        }
+                        let mut variant_labels: HashMap<String, String> = HashMap::new();
+                        for variants in variants_by_source.values_mut() {
+                            variants.sort_by_key(|candidate| {
+                                run_rank.get(candidate.id.as_str()).copied().unwrap_or(usize::MAX)
+                            });
+                            if variants.len() > 1 {
+                                let count = variants.len();
+                                for (index, candidate) in variants.iter().enumerate() {
+                                    let rank = run_rank.get(candidate.id.as_str()).copied().unwrap_or(index + 1);
+                                    variant_labels.insert(
+                                        candidate.id.clone(),
+                                        format!("#{rank} · Variant {}/{}", index + 1, count),
+                                    );
+                                }
+                            }
+                        }
                         let tbl_fs_u8 = this.ui_settings.table_font_size.clamp(9, 16);
                         let cell_fs = px(tbl_fs_u8 as f32);
                         let sub_fs = px((tbl_fs_u8.saturating_sub(1)).max(9) as f32);
@@ -9722,6 +10164,7 @@ impl MediaShackApp {
                                 let id = job.id.clone();
                                 let fname = job.filename_ref().to_string();
                                 let rel_path = job.source_rel_path.clone();
+                                let variant_label = variant_labels.get(&job.id).cloned();
                                 let codec = if job.video_codec.is_empty() {
                                     "—".to_string()
                                 } else {
@@ -9984,7 +10427,16 @@ impl MediaShackApp {
                                                             .text_color(Palette::muted())
                                                             .truncate()
                                                             .child(rel_path),
-                                                    ),
+                                                    )
+                                                    .when_some(variant_label, |d, label| {
+                                                        d.child(
+                                                            div()
+                                                                .text_size(sub_fs)
+                                                                .text_color(Palette::accent_text())
+                                                                .truncate()
+                                                                .child(label),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     // Colored Codec Pill Badge (exact 64px width matching header)
@@ -10468,10 +10920,8 @@ impl MediaShackApp {
             0.0
         };
 
-        let mut codec_rows: Vec<(String, usize, u64)> = codec_map
-            .into_iter()
-            .map(|(k, (c, b))| (k, c, b))
-            .collect();
+        let mut codec_rows: Vec<(String, usize, u64)> =
+            codec_map.into_iter().map(|(k, (c, b))| (k, c, b)).collect();
         codec_rows.sort_by_key(|a| std::cmp::Reverse(a.2));
         let max_codec_bytes = codec_rows.first().map(|r| r.2).unwrap_or(1).max(1);
 
@@ -10534,7 +10984,16 @@ impl MediaShackApp {
             .collect();
 
         // Resolve top 8 rows for rendering
-        type TopRowDisplay = (usize, String, String, String, String, String, String, String);
+        type TopRowDisplay = (
+            usize,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        );
         let top_rows_data: Vec<TopRowDisplay> = self
             .active_rows()
             .map(|rows| {
@@ -11026,9 +11485,7 @@ impl MediaShackApp {
     fn render_workspace_main(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let total_count = self.cached_active_count;
         let active_tab = self.active_tab();
-        let active_mode = active_tab
-            .map(|t| t.tab_type)
-            .unwrap_or(TabType::Encode);
+        let active_mode = active_tab.map(|t| t.tab_type).unwrap_or(TabType::Encode);
 
         let mut container = div()
             .flex()
@@ -11042,9 +11499,21 @@ impl MediaShackApp {
 
         if let Some(ref msg) = self.status_message {
             let is_err = self.status_is_error;
-            let banner_bg = if is_err { Palette::danger_soft() } else { Palette::accent_soft() };
-            let banner_border = if is_err { Palette::danger() } else { Palette::accent_border() };
-            let banner_fg = if is_err { Palette::danger() } else { Palette::accent_text() };
+            let banner_bg = if is_err {
+                Palette::danger_soft()
+            } else {
+                Palette::accent_soft()
+            };
+            let banner_border = if is_err {
+                Palette::danger()
+            } else {
+                Palette::accent_border()
+            };
+            let banner_fg = if is_err {
+                Palette::danger()
+            } else {
+                Palette::accent_text()
+            };
             container = container.child(
                 div()
                     .flex()
@@ -11064,7 +11533,9 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .when(is_err, |el| el.child(lucide_icon(IconName::X, 12.5, banner_fg)))
+                            .when(is_err, |el| {
+                                el.child(lucide_icon(IconName::X, 12.5, banner_fg))
+                            })
                             .child(msg.clone()),
                     )
                     .child(
@@ -11091,10 +11562,9 @@ impl MediaShackApp {
                 if !self.dismissed_paused_banner_tabs.contains(&tab.id) {
                     let qid_resume = tab.id.clone();
                     let qid_dismiss = tab.id.clone();
-                    let reason = tab
-                        .waiting_reason
-                        .clone()
-                        .unwrap_or_else(|| "Queue is paused with waiting jobs ready to resume.".to_string());
+                    let reason = tab.waiting_reason.clone().unwrap_or_else(|| {
+                        "Queue is paused with waiting jobs ready to resume.".to_string()
+                    });
                     container = container.child(
                         div()
                             .flex()
@@ -11108,7 +11578,14 @@ impl MediaShackApp {
                             .border_1()
                             .border_color(Palette::warn())
                             .text_xs()
-                            .child(div().flex_1().min_w_0().truncate().text_color(Palette::warn()).child(reason))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(Palette::warn())
+                                    .child(reason),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -11126,7 +11603,11 @@ impl MediaShackApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_fg())
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.run_start_queue_with_consent(&qid_resume, None, cx);
+                                                this.run_start_queue_with_consent(
+                                                    &qid_resume,
+                                                    None,
+                                                    cx,
+                                                );
                                             }))
                                             .child("Resume Queue"),
                                     )
@@ -11142,7 +11623,8 @@ impl MediaShackApp {
                                             .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.dismissed_paused_banner_tabs.insert(qid_dismiss.clone());
+                                                this.dismissed_paused_banner_tabs
+                                                    .insert(qid_dismiss.clone());
                                                 cx.notify();
                                             }))
                                             .child(lucide_icon(IconName::X, 12.0, Palette::warn())),
@@ -11159,7 +11641,10 @@ impl MediaShackApp {
 
         let in_queue_view =
             active_mode == TabType::Encode && self.queue_view_active && !self.stats_view_active;
-        if !self.ui_settings.show_status_bar && !in_queue_view && (total_count > 0 || self.loading_tab_id.is_some()) {
+        if !self.ui_settings.show_status_bar
+            && !in_queue_view
+            && (total_count > 0 || self.loading_tab_id.is_some())
+        {
             container = container.child(self.render_lineage_bar(cx));
         }
 
@@ -11172,36 +11657,31 @@ impl MediaShackApp {
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| "workspace".to_string());
             return container.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(10.0))
-                            .px(px(28.0))
-                            .py(px(22.0))
-                            .rounded(px(14.0))
-                            .bg(Palette::surface())
-                            .border_1()
-                            .border_color(Palette::border_strong())
-                            .child(lucide_icon(IconName::Clock, 20.0, Palette::accent_text()))
-                            .child(
-                                Label::new(format!("Loading \"{tab_name}\"…"))
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Palette::text()),
-                            )
-                            .child(
-                                Label::new("Reading rows from SQLite in the background…")
-                                    .text_xs()
-                                    .text_color(Palette::muted()),
-                            ),
-                    ),
+                div().flex().flex_1().items_center().justify_center().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(28.0))
+                        .py(px(22.0))
+                        .rounded(px(14.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border_strong())
+                        .child(lucide_icon(IconName::Clock, 20.0, Palette::accent_text()))
+                        .child(
+                            Label::new(format!("Loading \"{tab_name}\"…"))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text()),
+                        )
+                        .child(
+                            Label::new("Reading rows from SQLite in the background…")
+                                .text_xs()
+                                .text_color(Palette::muted()),
+                        ),
+                ),
             );
         }
 
@@ -11315,64 +11795,16 @@ impl MediaShackApp {
                                             .child(lbl)
                                     })),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .pt(px(4.0))
-                                    .child(
-                                        div()
-                                            .id("empty-btn-add-folder")
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .px(px(14.0))
-                                            .py(px(7.0))
-                                            .rounded(px(8.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::accent())
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Palette::accent_fg())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger_add_folder(cx);
-                                            }))
-                                            .child(lucide_icon(
-                                                IconName::FolderOpen,
-                                                13.5,
-                                                Palette::accent_fg(),
-                                            ))
-                                            .child("Browse Folder…"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("empty-btn-add-files")
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .px(px(14.0))
-                                            .py(px(7.0))
-                                            .rounded(px(8.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::surface_elevated())
-                                            .border_1()
-                                            .border_color(Palette::border_strong())
-                                            .hover(|s| s.bg(Palette::seg_active()))
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Palette::text())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger_add_files(cx);
-                                            }))
-                                            .child(lucide_icon(
-                                                IconName::Plus,
-                                                13.5,
-                                                Palette::text(),
-                                            ))
-                                            .child("Add Files…"),
-                                    ),
-                            )
+                            .child(empty_media_actions(
+                                "empty-btn-add-folder",
+                                "empty-btn-add-files",
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_add_folder(cx);
+                                }),
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_add_files(cx);
+                                }),
+                            ))
                             .when(sandbox_blocked, |el| {
                                 el.child(
                                     div()
@@ -11420,14 +11852,11 @@ impl MediaShackApp {
             );
         }
 
-        if let Some(drive_st) = self
-            .tab_drive_status
-            .as_ref()
-            .filter(|st| {
-                !st.offline_mounts.is_empty()
-                    && self.tab_drive_status_queue_id.as_deref() == Some(self.active_queue_id().as_str())
-            })
-        {
+        if let Some(drive_st) = self.tab_drive_status.as_ref().filter(|st| {
+            !st.offline_mounts.is_empty()
+                && self.tab_drive_status_queue_id.as_deref()
+                    == Some(self.active_queue_id().as_str())
+        }) {
             let mounts_label = drive_st
                 .offline_mounts
                 .iter()
@@ -11512,7 +11941,10 @@ impl MediaShackApp {
 
         if active_mode == TabType::Explore {
             container = container.child(self.render_explore_filter_bar(cx));
-        } else if !(active_mode == TabType::Encode && self.queue_view_active && !self.stats_view_active) {
+        } else if !(active_mode == TabType::Encode
+            && self.queue_view_active
+            && !self.stats_view_active)
+        {
             container = container.child(self.render_transcode_controls_bar(cx));
         }
 
@@ -12083,9 +12515,7 @@ impl MediaShackApp {
                                 .to_string(),
                         );
                     }
-                    backend
-                        .warm_poster_for_source(&sp, duration_secs)
-                        .ok_or_else(|| "Unable to extract video poster preview.".to_string())
+                    backend.warm_poster_for_source_result(&sp, duration_secs)
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -12095,7 +12525,8 @@ impl MediaShackApp {
                 app.preview_frame_loading = false;
                 match res {
                     Ok(path) => {
-                        app.poster_cache_paths.insert(source_path.clone(), path.clone());
+                        app.poster_cache_paths
+                            .insert(source_path.clone(), path.clone());
                         app.preview_frame_path = Some(path);
                         app.preview_frame_error = None;
                     }
@@ -12156,6 +12587,7 @@ impl MediaShackApp {
         self.preview_render_image = None;
         self.preview_frame_path = None;
         self.poster_retry_after.remove(&source_path);
+        self.poster_error_by_source.remove(&source_path);
         self.poster_cache_paths.remove(&source_path);
         if self.preview_time_secs > 0.05 {
             self.load_inline_preview_frame(job_id, source_path, self.preview_time_secs, cx);
@@ -12178,6 +12610,7 @@ impl MediaShackApp {
             return;
         }
         self.poster_retry_after.remove(&source_path);
+        self.poster_error_by_source.remove(&source_path);
         self.poster_cache_paths.remove(&source_path);
         self.poster_inflight_keys.insert(source_path.clone());
         let backend = self.backend.clone();
@@ -12185,26 +12618,32 @@ impl MediaShackApp {
             let sp_bg = source_path.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.warm_poster_for_source(&sp_bg, duration_secs) })
+                .spawn(async move { backend.warm_poster_for_source_result(&sp_bg, duration_secs) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.poster_inflight_keys.remove(&source_path);
-                if let Some(p) = res {
-                    app.poster_retry_after.remove(&source_path);
-                    app.poster_cache_paths.insert(source_path.clone(), p.clone());
-                    let matches_selected = app
-                        .selected_job_index
-                        .and_then(|ix| app.active_rows().and_then(|rows| rows.get(ix)))
-                        .is_some_and(|j| j.source_path == source_path);
-                    if matches_selected && app.preview_frame_path.is_none() {
-                        app.preview_frame_path = Some(p);
-                        app.preview_frame_error = None;
+                match res {
+                    Ok(p) => {
+                        app.poster_retry_after.remove(&source_path);
+                        app.poster_error_by_source.remove(&source_path);
+                        app.poster_cache_paths
+                            .insert(source_path.clone(), p.clone());
+                        let matches_selected = app
+                            .selected_job_index
+                            .and_then(|ix| app.active_rows().and_then(|rows| rows.get(ix)))
+                            .is_some_and(|j| j.source_path == source_path);
+                        if matches_selected && app.preview_frame_path.is_none() {
+                            app.preview_frame_path = Some(p);
+                            app.preview_frame_error = None;
+                        }
                     }
-                } else {
-                    app.poster_retry_after.insert(
-                        source_path,
-                        Instant::now() + Duration::from_secs(60),
-                    );
+                    Err(err) => {
+                        app.poster_retry_after.insert(
+                            source_path.clone(),
+                            Instant::now() + Duration::from_secs(60),
+                        );
+                        app.poster_error_by_source.insert(source_path, err);
+                    }
                 }
                 cx.notify();
             });
@@ -12343,8 +12782,9 @@ impl MediaShackApp {
         cx: &mut Context<Self>,
     ) {
         if source_path.starts_with("mock://") {
-            self.preview_frame_error =
-                Some("Synthetic mock video (virtual filesystem — no disk media to play).".to_string());
+            self.preview_frame_error = Some(
+                "Synthetic mock video (virtual filesystem — no disk media to play).".to_string(),
+            );
             cx.notify();
             return;
         }
@@ -12466,50 +12906,48 @@ impl MediaShackApp {
         let mut cur_t = self.preview_time_secs;
         let backend = self.backend.clone();
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let sp = source_path.clone();
-                let t_req = cur_t;
-                let backend_bg = backend.clone();
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { backend_bg.extract_inline_preview_frame(&sp, t_req) })
-                    .await;
-                let mut keep_going = false;
-                let update_res = this.update(cx, |app, cx| {
-                    if !app.preview_playing
-                        || app.preview_playback_gen != my_gen
-                        || app.preview_job_id.as_deref() != Some(job_id.as_str())
-                    {
-                        return;
-                    }
-                    app.preview_time_secs = t_req;
-                    app.sync_preview_seek_slider(cx);
-                    match res {
-                        Ok(path) => {
-                            app.preview_frame_path = Some(path);
-                            app.preview_frame_error = None;
-                            if t_req + 0.35 < dur {
-                                cur_t = t_req + 0.35;
-                                keep_going = true;
-                            } else {
-                                app.preview_playing = false;
-                            }
-                        }
-                        Err(err) => {
-                            app.preview_frame_error = Some(err);
+        cx.spawn(async move |this, cx| loop {
+            let sp = source_path.clone();
+            let t_req = cur_t;
+            let backend_bg = backend.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend_bg.extract_inline_preview_frame(&sp, t_req) })
+                .await;
+            let mut keep_going = false;
+            let update_res = this.update(cx, |app, cx| {
+                if !app.preview_playing
+                    || app.preview_playback_gen != my_gen
+                    || app.preview_job_id.as_deref() != Some(job_id.as_str())
+                {
+                    return;
+                }
+                app.preview_time_secs = t_req;
+                app.sync_preview_seek_slider(cx);
+                match res {
+                    Ok(path) => {
+                        app.preview_frame_path = Some(path);
+                        app.preview_frame_error = None;
+                        if t_req + 0.35 < dur {
+                            cur_t = t_req + 0.35;
+                            keep_going = true;
+                        } else {
                             app.preview_playing = false;
                         }
                     }
-                    cx.notify();
-                });
-                if update_res.is_err() || !keep_going {
-                    break;
+                    Err(err) => {
+                        app.preview_frame_error = Some(err);
+                        app.preview_playing = false;
+                    }
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(240))
-                    .await;
+                cx.notify();
+            });
+            if update_res.is_err() || !keep_going {
+                break;
             }
+            cx.background_executor()
+                .timer(Duration::from_millis(240))
+                .await;
         })
         .detach();
     }
@@ -12630,31 +13068,22 @@ impl MediaShackApp {
                     .items_center()
                     .justify_center()
                     .when(!is_mock, |el| {
-                        el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_inline_preview_play(
-                                jid_stage.clone(),
-                                sp_stage.clone(),
-                                dur,
-                                cx,
-                            );
-                        }))
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_inline_preview_play(
+                                    jid_stage.clone(),
+                                    sp_stage.clone(),
+                                    dur,
+                                    cx,
+                                );
+                            }))
                     })
                     .when_some(render_img.clone(), |el, rimg| {
-                        el.child(
-                            img(rimg)
-                                .w_full()
-                                .h_full()
-                                .object_fit(ObjectFit::Contain),
-                        )
+                        el.child(img(rimg).w_full().h_full().object_fit(ObjectFit::Contain))
                     })
                     .when(render_img.is_none(), |el| {
                         el.when_some(frame_path.clone(), |el2, p| {
-                            el2.child(
-                                img(p)
-                                    .w_full()
-                                    .h_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
+                            el2.child(img(p).w_full().h_full().object_fit(ObjectFit::Contain))
                         })
                     })
                     .when(has_visual && !playing && !is_mock, |el| {
@@ -12713,8 +13142,7 @@ impl MediaShackApp {
                     .when(!has_visual, |el| {
                         let has_err = frame_err.is_some();
                         let msg = if is_mock {
-                            "Synthetic mock video (no disk media to play)."
-                                .to_string()
+                            "Synthetic mock video (no disk media to play).".to_string()
                         } else if let Some(err) = frame_err {
                             err
                         } else if is_same && self.preview_frame_loading {
@@ -13013,9 +13441,8 @@ impl MediaShackApp {
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(Palette::hover_bg()))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Err(err) = this
-                                                        .backend
-                                                        .open_in_default_player(&sp_ext)
+                                                    if let Err(err) =
+                                                        this.backend.open_in_default_player(&sp_ext)
                                                     {
                                                         this.status_message = Some(err);
                                                         cx.notify();
@@ -13124,7 +13551,7 @@ impl MediaShackApp {
         let jid_retry = job.id.clone();
         let sp_retry = job.source_path.clone();
 
-        crate::ui::palette::modal_backdrop(
+        modal_backdrop(
             "preview-popup-backdrop",
             cx.listener(|this, _, _, cx| {
                 this.preview_popup_open = false;
@@ -13161,11 +13588,7 @@ impl MediaShackApp {
                                 .gap(px(8.0))
                                 .min_w_0()
                                 .flex_1()
-                                .child(lucide_icon(
-                                    IconName::Film,
-                                    14.0,
-                                    Palette::accent_text(),
-                                ))
+                                .child(lucide_icon(IconName::Film, 14.0, Palette::accent_text()))
                                 .child(
                                     div()
                                         .text_sm()
@@ -13274,31 +13697,22 @@ impl MediaShackApp {
                         .items_center()
                         .justify_center()
                         .when(!is_mock, |el| {
-                            el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_inline_preview_play(
-                                    jid_stage.clone(),
-                                    sp_stage.clone(),
-                                    dur,
-                                    cx,
-                                );
-                            }))
+                            el.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_inline_preview_play(
+                                        jid_stage.clone(),
+                                        sp_stage.clone(),
+                                        dur,
+                                        cx,
+                                    );
+                                }))
                         })
                         .when_some(render_img.clone(), |el, rimg| {
-                            el.child(
-                                img(rimg)
-                                    .w_full()
-                                    .h_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
+                            el.child(img(rimg).w_full().h_full().object_fit(ObjectFit::Contain))
                         })
                         .when(render_img.is_none(), |el| {
                             el.when_some(frame_path.clone(), |el2, p| {
-                                el2.child(
-                                    img(p)
-                                        .w_full()
-                                        .h_full()
-                                        .object_fit(ObjectFit::Contain),
-                                )
+                                el2.child(img(p).w_full().h_full().object_fit(ObjectFit::Contain))
                             })
                         })
                         .when(has_visual && !playing && !is_mock, |el| {
@@ -13328,8 +13742,7 @@ impl MediaShackApp {
                         .when(!has_visual, |el| {
                             let has_err = frame_err.is_some();
                             let msg = if is_mock {
-                                "Synthetic mock video (no disk media to play)."
-                                    .to_string()
+                                "Synthetic mock video (no disk media to play).".to_string()
                             } else if let Some(err) = frame_err {
                                 err
                             } else if is_same && self.preview_frame_loading {
@@ -13680,7 +14093,9 @@ impl MediaShackApp {
                                         Palette::muted()
                                     })
                                     .when(self.sidebar_tab != SidebarTab::Setup, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                        el.hover(|s| {
+                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
+                                        })
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sidebar_tab = SidebarTab::Setup;
@@ -13710,7 +14125,9 @@ impl MediaShackApp {
                                         Palette::muted()
                                     })
                                     .when(self.sidebar_tab != SidebarTab::JobDetails, |el| {
-                                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                                        el.hover(|s| {
+                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
+                                        })
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.sidebar_tab = SidebarTab::JobDetails;
@@ -13722,46 +14139,49 @@ impl MediaShackApp {
                     ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(
-                div()
-                    .id("sidebar-scroll")
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .p(px(12.0))
-                    .gap(px(10.0))
-                    // ──────────────────────────────────────────────────────────────
-                    // TAB 1: MODE-SPECIFIC SETUP PANEL
-                    // ──────────────────────────────────────────────────────────────
-                    .when(
-                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Encode,
-                        |el| self.render_encode_setup_panel(el, active_tab.clone(), cx),
-                    )
-                    .when(
-                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Explore,
-                        |el| self.render_explore_setup_panel(el, cx),
-                    )
-                    .when(
-                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Organize,
-                        |el| self.render_organize_setup_real(el, active_tab.clone(), cx),
-                    )
-                    .when(
-                        self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Repair,
-                        |el| self.render_repair_setup_real(el, active_tab.clone(), cx),
-                    )
-                    // ──────────────────────────────────────────────────────────────
-                    // TAB 2: MODE-SPECIFIC DETAIL / INSPECTOR PANEL
-                    // ──────────────────────────────────────────────────────────────
-                    .when(self.sidebar_tab == SidebarTab::JobDetails, |el| {
-                        self.render_mode_detail_panel(el, active_mode, active_tab, selected_job, cx)
-                    })
-                    .overflow_y_scrollbar(),
-                    ),
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                    div()
+                        .id("sidebar-scroll")
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .p(px(12.0))
+                        .gap(px(10.0))
+                        // ──────────────────────────────────────────────────────────────
+                        // TAB 1: MODE-SPECIFIC SETUP PANEL
+                        // ──────────────────────────────────────────────────────────────
+                        .when(
+                            self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Encode,
+                            |el| self.render_encode_setup_panel(el, active_tab.clone(), cx),
+                        )
+                        .when(
+                            self.sidebar_tab == SidebarTab::Setup
+                                && active_mode == TabType::Explore,
+                            |el| self.render_explore_setup_panel(el, cx),
+                        )
+                        .when(
+                            self.sidebar_tab == SidebarTab::Setup
+                                && active_mode == TabType::Organize,
+                            |el| self.render_organize_setup_real(el, active_tab.clone(), cx),
+                        )
+                        .when(
+                            self.sidebar_tab == SidebarTab::Setup && active_mode == TabType::Repair,
+                            |el| self.render_repair_setup_real(el, active_tab.clone(), cx),
+                        )
+                        // ──────────────────────────────────────────────────────────────
+                        // TAB 2: MODE-SPECIFIC DETAIL / INSPECTOR PANEL
+                        // ──────────────────────────────────────────────────────────────
+                        .when(self.sidebar_tab == SidebarTab::JobDetails, |el| {
+                            self.render_mode_detail_panel(
+                                el,
+                                active_mode,
+                                active_tab,
+                                selected_job,
+                                cx,
+                            )
+                        })
+                        .overflow_y_scrollbar(),
+                ),
             )
     }
 
@@ -13850,6 +14270,7 @@ impl MediaShackApp {
 
         let help_crf = self.setup_help_open.contains("crf");
         let help_effort = self.setup_help_open.contains("effort");
+        let help_max_res = self.setup_help_open.contains("max_res");
         let help_tune = self.setup_help_open.contains("tune");
         let help_tenbit = self.setup_help_open.contains("tenbit");
         let help_tolerant = self.setup_help_open.contains("tolerant");
@@ -14900,6 +15321,111 @@ impl MediaShackApp {
                                         )
                                     }),
                             )
+                            // Max Resolution (Downsampling)
+                            .child({
+                                let cur_max = recipe.max_height.filter(|&v| v > 0);
+                                let row1: [(Option<u32>, &'static str); 3] = [
+                                    (None, "Original"),
+                                    (Some(2160), "2160p"),
+                                    (Some(1440), "1440p"),
+                                ];
+                                let row2: [(Option<u32>, &'static str); 3] = [
+                                    (Some(1080), "1080p"),
+                                    (Some(720), "720p"),
+                                    (Some(480), "480p"),
+                                ];
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("Max Resolution")
+                                            .child(help_btn(
+                                                "help-btn-max-res",
+                                                "max_res",
+                                                help_max_res,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .p(px(2.0))
+                                            .rounded(px(7.0))
+                                            .bg(Palette::seg_track())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .children([row1, row2].into_iter().map(|opts| {
+                                                div()
+                                                    .flex()
+                                                    .gap(px(2.0))
+                                                    .children(opts.into_iter().map(|(val, lbl)| {
+                                                        let active = cur_max == val;
+                                                        let tab_r = tab.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!("max-res-{lbl}")))
+                                                            .flex_1()
+                                                            .py(px(4.0))
+                                                            .rounded(px(5.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .bg(if active {
+                                                                Palette::seg_active()
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .text_color(if active {
+                                                                Palette::text()
+                                                            } else {
+                                                                Palette::muted()
+                                                            })
+                                                            .when(!active, |d| {
+                                                                d.hover(|s| {
+                                                                    s.bg(Palette::hover_bg())
+                                                                        .text_color(Palette::text())
+                                                                })
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    let mut next = tab_r.clone();
+                                                                    next.recipe.max_height = val;
+                                                                    if this
+                                                                        .backend
+                                                                        .update_queue_tab(&next)
+                                                                        .is_ok()
+                                                                    {
+                                                                        this.reload_meta_only(cx);
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(lbl)
+                                                    }))
+                                            })),
+                                    )
+                                    .when(help_max_res, |d| {
+                                        d.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(7.0))
+                                                .bg(Palette::canvas())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .child("Caps the video's short edge (e.g. 4K 3840×2160 → 1920×1080, or portrait 2160×3840 → 1080×1920) using Lanczos scaling. Smaller videos are never upscaled."),
+                                        )
+                                    })
+                            })
                             // Fine-Tuning (HEVC only: Anime Preset + Content Tune + AQ Mode)
                             .when(!is_av1, |col| {
                                 col.child(
@@ -15054,20 +15580,11 @@ impl MediaShackApp {
                                                         .when(tune_open, |el| {
                                                             el.child(
                                                                 deferred(
-                                                                    div()
+                                                                    dropdown_menu_surface_base()
                                                                         .absolute()
                                                                         .top(px(34.0))
                                                                         .left_0()
                                                                         .min_w(px(172.0))
-                                                                        .p(px(4.0))
-                                                                        .rounded(px(10.0))
-                                                                        .bg(Palette::surface_elevated())
-                                                                        .border_1()
-                                                                        .border_color(Palette::border_strong())
-                                                                        .shadow_md()
-                                                                        .flex()
-                                                                        .flex_col()
-                                                                        .gap(px(2.0))
                                                                         .children(tune_opts.into_iter().map(|(val, lbl)| {
                                                                             let on = recipe.tune.as_deref() == val;
                                                                             let tab_t = tab_for_tune.clone();
@@ -15175,20 +15692,11 @@ impl MediaShackApp {
                                                         .when(aq_open, |el| {
                                                             el.child(
                                                                 deferred(
-                                                                    div()
+                                                                    dropdown_menu_surface_base()
                                                                         .absolute()
                                                                         .top(px(34.0))
                                                                         .right_0()
                                                                         .min_w(px(164.0))
-                                                                        .p(px(4.0))
-                                                                        .rounded(px(10.0))
-                                                                        .bg(Palette::surface_elevated())
-                                                                        .border_1()
-                                                                        .border_color(Palette::border_strong())
-                                                                        .shadow_md()
-                                                                        .flex()
-                                                                        .flex_col()
-                                                                        .gap(px(2.0))
                                                                         .children(aq_opts.into_iter().map(|(val, lbl)| {
                                                                             let on = recipe.aq_mode == val;
                                                                             let tab_a = tab_for_aq.clone();
@@ -15840,7 +16348,7 @@ impl MediaShackApp {
                                             )
                                             .when(custom_flags_open, |el| {
                                                 el.child(deferred(
-                                                    div()
+                                                    dropdown_menu_surface_base()
                                                         .id("common-flags-popover")
                                                         .absolute()
                                                         .top(px(32.0))
@@ -15848,14 +16356,6 @@ impl MediaShackApp {
                                                         .right_0()
                                                         .max_h(px(260.0))
                                                         .overflow_y_scroll()
-                                                        .p(px(4.0))
-                                                        .rounded(px(10.0))
-                                                        .bg(Palette::surface_elevated())
-                                                        .border_1()
-                                                        .border_color(Palette::border_strong())
-                                                        .shadow_md()
-                                                        .flex()
-                                                        .flex_col()
                                                         .gap(px(2.0))
                                                         .children(common_flag_options.into_iter().enumerate().map(|(idx, (lbl, flg))| {
                                                             let on = current_flags_str.contains(flg);
@@ -17816,10 +18316,44 @@ impl MediaShackApp {
                 .border_color(Palette::border())
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Palette::text())
-                        .child(fname),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(fname.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-copy-filename")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .hover(|s| s.bg(Palette::hover_bg()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(fname.clone()));
+                                    this.set_status("Copied filename to clipboard.");
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(IconName::Copy, 10.5, Palette::muted()))
+                                .child("Copy"),
+                        ),
                 )
                 .when(show_rel_path, |d| {
                     d.child(
@@ -17829,25 +18363,20 @@ impl MediaShackApp {
                             .child(job.source_rel_path.clone()),
                     )
                 })
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(Palette::text())
-                        .child(format!(
-                            "{codec_str} · {} · {} · {}",
-                            job.resolution_label(),
-                            format_bitrate(job.bitrate_mbps()),
-                            format_bytes(job.input_bytes),
-                        )),
-                ),
+                .child(div().text_xs().text_color(Palette::text()).child(format!(
+                    "{codec_str} · {} · {} · {}",
+                    job.resolution_label(),
+                    format_bitrate(job.bitrate_mbps()),
+                    format_bytes(job.input_bytes),
+                ))),
         );
 
         if active_mode == TabType::Organize {
-            if let Some(groups) = self
-                .meta
-                .as_ref()
-                .and_then(|m| active_tab.as_ref().and_then(|t| m.tab_dedupe_groups.get(&t.id)))
-            {
+            if let Some(groups) = self.meta.as_ref().and_then(|m| {
+                active_tab
+                    .as_ref()
+                    .and_then(|t| m.tab_dedupe_groups.get(&t.id))
+            }) {
                 if !groups.is_empty() {
                     let (g_idx, g) = groups
                         .iter()
@@ -17874,7 +18403,11 @@ impl MediaShackApp {
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::text())
-                                            .child(format!("Duplicate Group #{} ({})", g_idx + 1, g.match_type)),
+                                            .child(format!(
+                                                "Duplicate Group #{} ({})",
+                                                g_idx + 1,
+                                                g.match_type
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -17897,7 +18430,11 @@ impl MediaShackApp {
                                     .rounded(px(7.0))
                                     .bg(Palette::canvas())
                                     .border_1()
-                                    .border_color(if is_keep { Palette::ok() } else { Palette::border() })
+                                    .border_color(if is_keep {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::border()
+                                    })
                                     .child(
                                         div()
                                             .flex()
@@ -17916,23 +18453,34 @@ impl MediaShackApp {
                                                     .px(px(6.0))
                                                     .py(px(1.0))
                                                     .rounded_full()
-                                                    .bg(if is_keep { Palette::ok_soft() } else { Palette::warn_soft() })
-                                                    .text_color(if is_keep { Palette::ok() } else { Palette::warn() })
-                                                    .child(if is_prot { "★ Protected" } else if is_keep { "Keep Master" } else { "Trash Candidate" }),
+                                                    .bg(if is_keep {
+                                                        Palette::ok_soft()
+                                                    } else {
+                                                        Palette::warn_soft()
+                                                    })
+                                                    .text_color(if is_keep {
+                                                        Palette::ok()
+                                                    } else {
+                                                        Palette::warn()
+                                                    })
+                                                    .child(if is_prot {
+                                                        "★ Protected"
+                                                    } else if is_keep {
+                                                        "Keep Master"
+                                                    } else {
+                                                        "Trash Candidate"
+                                                    }),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(Palette::muted())
-                                            .child(format!(
-                                                "{} · {} · {} · {:.1} Mbps",
-                                                format_bytes(item.input_bytes),
-                                                item.resolution,
-                                                item.codec,
-                                                item.bitrate_mbps
-                                            )),
-                                    )
+                                    .child(div().text_xs().text_color(Palette::muted()).child(
+                                        format!(
+                                            "{} · {} · {} · {:.1} Mbps",
+                                            format_bytes(item.input_bytes),
+                                            item.resolution,
+                                            item.codec,
+                                            item.bitrate_mbps
+                                        ),
+                                    ))
                             })),
                     );
                 }
@@ -17946,10 +18494,7 @@ impl MediaShackApp {
         if active_mode == TabType::Repair {
             out = out.child(self.render_repair_detail_real(&job, cx));
         } else {
-            let full_rec = self
-                .detail_job_record
-                .as_ref()
-                .filter(|d| d.id == job.id);
+            let full_rec = self.detail_job_record.as_ref().filter(|d| d.id == job.id);
             out = out.children(self.render_job_record_detail_sections(&job, full_rec, cx));
 
             if active_mode == TabType::Explore {
@@ -18070,7 +18615,6 @@ impl MediaShackApp {
             "Locate FFmpeg".to_string()
         };
 
-
         // (label, optional_percent_0_to_100, accent_tone)
         let mut active_tasks: Vec<(String, Option<f64>, bool)> = Vec::new();
         if let Some(ref prog) = self.import_progress {
@@ -18093,9 +18637,10 @@ impl MediaShackApp {
                     };
                     active_tasks.push((
                         format!(
-                            "Probing {}/{}",
+                            "Probing {}/{} · {}",
                             format_thousands(prog.probed_done),
                             format_thousands(prog.probed_total),
+                            prog.current_item
                         ),
                         Some(pct),
                         true,
@@ -18166,7 +18711,18 @@ impl MediaShackApp {
             active_tasks.push((lbl, pct, false));
         }
         if self.preview_frame_loading {
-            active_tasks.push(("Loading preview…".to_string(), None, true));
+            let file_name = self
+                .detail_job_record
+                .as_ref()
+                .filter(|j| self.preview_job_id.as_deref() == Some(j.id.as_str()))
+                .map(|j| {
+                    std::path::Path::new(&j.source_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| j.source_rel_path.clone())
+                })
+                .unwrap_or_else(|| "media".to_string());
+            active_tasks.push((format!("Loading preview · {file_name}"), None, true));
         }
         if self.poster_bg_loading_active || !self.poster_inflight_keys.is_empty() {
             let total = self.poster_warm_total.max(self.poster_inflight_keys.len());
@@ -18341,6 +18897,24 @@ impl MediaShackApp {
                     })
 
                     .children(active_tasks.into_iter().map(|(lbl, pct_opt, accent)| {
+                        let is_preview_batch = lbl.starts_with("Loading previews");
+                        let on_demand_preview = self.preview_frame_loading.then(|| {
+                            self.detail_job_record
+                                .as_ref()
+                                .filter(|j| self.preview_job_id.as_deref() == Some(j.id.as_str()))
+                                .map(|j| j.source_path.clone())
+                        }).flatten();
+                        let mut preview_jobs = self.poster_warm_sources.clone();
+                        if let Some(src) = on_demand_preview.as_ref() {
+                            if !preview_jobs.contains(src) {
+                                preview_jobs.insert(0, src.clone());
+                            }
+                        }
+                        let preview_open = self.preview_jobs_popover_open;
+                        let inflight = self.poster_inflight_keys.clone();
+                        let cached = self.poster_cache_paths.keys().cloned().collect::<HashSet<_>>();
+                        let failed = self.poster_retry_after.keys().cloned().collect::<HashSet<_>>();
+                        let failure_reasons = self.poster_error_by_source.clone();
                         let fg = if accent {
                             Palette::accent_text()
                         } else {
@@ -18366,6 +18940,12 @@ impl MediaShackApp {
                             })
                             .text_size(px(11.0))
                             .text_color(fg)
+                            .when(is_preview_batch, |d| {
+                                d.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    this.preview_jobs_popover_open = !this.preview_jobs_popover_open;
+                                    cx.notify();
+                                }))
+                            })
                             .child(lucide_icon(IconName::RefreshCw, 10.0, fg))
                             .child(
                                 div()
@@ -18374,6 +18954,54 @@ impl MediaShackApp {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(lbl),
                             )
+                            .when(is_preview_batch && preview_open, |d| {
+                                d.child(deferred(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(36.0))
+                                        .left_0()
+                                        .w(px(360.0))
+                                        .max_h(px(320.0))
+                                        .p(px(8.0))
+                                        .rounded(px(9.0))
+                                        .bg(Palette::surface())
+                                        .border_1()
+                                        .border_color(Palette::border_strong())
+                                        .shadow_md()
+                                        .id("preview-jobs-list")
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(Palette::text()).child(format!("Preview jobs · {}", preview_jobs.len())))
+                                        .children(preview_jobs.into_iter().enumerate().map(|(idx, src)| {
+                                            let name = std::path::Path::new(&src)
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| src.clone());
+                                            let state = if on_demand_preview.as_deref() == Some(src.as_str()) { "Selected preview" } else if inflight.contains(&src) { "Working" } else if failed.contains(&src) { "Retry available" } else if cached.contains(&src) { "Ready" } else { "Queued" };
+                                            let retry_src = src.clone();
+                                            let error_hint = failure_reasons.get(&src).cloned().unwrap_or_else(|| src.clone());
+                                            div()
+                                                .id(SharedString::from(format!("preview-warm-job-{idx}")))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .py(px(3.0))
+                                                .text_xs()
+                                                .tooltip(shell_tooltip(error_hint.clone()))
+                                                .when(state == "Retry available", |d| {
+                                                    d.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.retry_poster_for_source(retry_src.clone(), None, cx);
+                                                    }))
+                                                })
+                                                .child(div().flex_1().min_w_0().truncate().text_color(Palette::text()).child(name))
+                                                .child(div().flex_shrink_0().max_w(px(180.0)).truncate().text_color(if state == "Retry available" { Palette::warn() } else { Palette::muted() }).child(if state == "Retry available" { format!("Retry · {error_hint}") } else { state.to_string() }))
+                                        }))
+                                ))
+                            })
                             .when_some(pct_opt, |d, pct| {
                                 let clamped = pct.clamp(0.0, 100.0);
                                 let ratio = (clamped / 100.0).clamp(0.03, 1.0) as f32;
@@ -18399,7 +19027,107 @@ impl MediaShackApp {
                                         .child(format!("{:.0}%", clamped)),
                                 )
                             })
-                    })),
+                    }))
+                    .child({
+                        let bg_open = self.bg_tasks_popover_open;
+                        let p = &self.bg_task_policy;
+                        let managed_active = self
+                            .tasks_ui.tasks
+                            .iter()
+                            .filter(|t| matches!(t.state.as_str(), "running" | "queued"))
+                            .count();
+                        let active_cnt = managed_active
+                            + usize::from(self.poster_bg_loading_active)
+                            + usize::from(self.is_rescanning)
+                            + usize::from(self.loading_tab_id.is_some());
+                        let paused_cnt = self
+                            .tasks_ui.tasks
+                            .iter()
+                            .filter(|t| t.state == "paused")
+                            .count()
+                            + usize::from(p.previews_enabled && p.previews_paused)
+                            + usize::from(p.probing_enabled && p.probing_paused)
+                            + usize::from(p.analysis_enabled && p.analysis_paused)
+                            + usize::from(p.ocr_enabled && p.ocr_paused)
+                            + usize::from(p.scan_enabled && p.scan_paused);
+                        let disabled_cnt = usize::from(!p.previews_enabled)
+                            + usize::from(!p.probing_enabled)
+                            + usize::from(!p.analysis_enabled)
+                            + usize::from(!p.ocr_enabled)
+                            + usize::from(!p.scan_enabled);
+                        let summary = if active_cnt > 0 {
+                            if active_cnt == 1 && self.poster_bg_loading_active && self.poster_warm_total > 0 {
+                                format!("Previews {}/{}", self.poster_warm_done, self.poster_warm_total)
+                            } else {
+                                format!("{active_cnt} running")
+                            }
+                        } else if paused_cnt > 0 {
+                            "Paused".to_string()
+                        } else if disabled_cnt > 0 {
+                            format!("Idle · {disabled_cnt} off")
+                        } else {
+                            "Idle".to_string()
+                        };
+                        div()
+                            .id("btn-status-bg-tasks")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .h_full()
+                            .cursor_pointer()
+                            .border_l_1()
+                            .border_color(Palette::border())
+                            .bg(if bg_open {
+                                Palette::text().opacity(0.11)
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .hover(move |s| {
+                                s.bg(if bg_open {
+                                    Palette::text().opacity(0.16)
+                                } else {
+                                    Palette::text().opacity(0.08)
+                                })
+                            })
+                            .tooltip(shell_tooltip(
+                                "Manage all background and asynchronous tasks (pause, stop, or disable)",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lineage_popover_open = false;
+                                this.running_encodes_popover_open = false;
+                                this.bg_tasks_popover_open = !this.bg_tasks_popover_open;
+                                if this.bg_tasks_popover_open {
+                                    this.refresh_tasks_and_cache(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(if active_cnt > 0 {
+                                lucide_icon(IconName::RefreshCw, 11.0, Palette::accent_text())
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(if paused_cnt > 0 || disabled_cnt > 0 {
+                                        Palette::warn()
+                                    } else {
+                                        Palette::muted().opacity(0.55)
+                                    })
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .text_color(Palette::text())
+                                    .child("Background Tasks"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .child(format!("· {summary}")),
+                            )
+                    }),
             )
             .when_some(self.render_status_bar_lineage_center(vw, cx), |el, center| {
                 el.child(center)
@@ -18423,7 +19151,7 @@ impl MediaShackApp {
                                 .px(px(12.0))
                                 .h_full()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(Palette::surface_elevated()))
+                                .hover(|s| s.bg(Palette::text().opacity(0.08)))
                                 .text_color(if sandbox_on {
                                     Palette::accent_text()
                                 } else {
@@ -18471,7 +19199,7 @@ impl MediaShackApp {
                                 .px(px(12.0))
                                 .h_full()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(Palette::surface_elevated()))
+                                .hover(|s| s.bg(Palette::text().opacity(0.08)))
                                 .text_color(Palette::text())
                                 .tooltip(shell_tooltip("Inspect or locate FFmpeg and ffprobe"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -18507,7 +19235,16 @@ impl MediaShackApp {
                             } else {
                                 rgba(0x00000000)
                             })
-                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .hover({
+                                let is_open = self.palette_open;
+                                move |s| {
+                                    s.bg(if is_open {
+                                        Palette::accent().opacity(0.22)
+                                    } else {
+                                        Palette::text().opacity(0.08)
+                                    })
+                                }
+                            })
                             .text_color(if self.palette_open {
                                 Palette::accent_text()
                             } else {
@@ -18543,7 +19280,16 @@ impl MediaShackApp {
                             } else {
                                 rgba(0x00000000)
                             })
-                            .hover(|s| s.bg(Palette::surface_elevated()))
+                            .hover({
+                                let is_open = self.settings_open;
+                                move |s| {
+                                    s.bg(if is_open {
+                                        Palette::accent().opacity(0.22)
+                                    } else {
+                                        Palette::text().opacity(0.08)
+                                    })
+                                }
+                            })
                             .tooltip(shell_tooltip("Open Settings Tab (Theme, Updates, FFmpeg, Privacy)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_tab_mounted = true;
@@ -18577,7 +19323,12 @@ impl MediaShackApp {
         let ffmpeg_ver = self
             .meta
             .as_ref()
-            .and_then(|s| s.tools.capabilities.as_ref().map(|c| c.ffmpeg_version.clone()))
+            .and_then(|s| {
+                s.tools
+                    .capabilities
+                    .as_ref()
+                    .map(|c| c.ffmpeg_version.clone())
+            })
             .unwrap_or_else(|| "Not detected".to_string());
         let cached_tabs = self.tab_rows_cache.len();
         let cached_rows: usize = self.tab_rows_cache.values().map(|v| v.len()).sum();
@@ -18613,11 +19364,7 @@ impl MediaShackApp {
             })
             .unwrap_or("#5FA78E");
         #[cfg(target_os = "windows")]
-        let materials = [
-            ("opaque", "Opaque"),
-            ("blur", "Acrylic"),
-            ("mica", "Mica"),
-        ];
+        let materials = [("opaque", "Opaque"), ("blur", "Acrylic"), ("mica", "Mica")];
         #[cfg(not(target_os = "windows"))]
         let materials = [
             ("opaque", "Opaque"),
@@ -18628,7 +19375,11 @@ impl MediaShackApp {
         let llm_providers = [
             ("ollama", "Ollama", "http://localhost:11434"),
             ("lm_studio", "LM Studio", "http://localhost:1234/v1"),
-            ("openai_compat", "OpenAI-Compat", "https://api.openai.com/v1"),
+            (
+                "openai_compat",
+                "OpenAI-Compat",
+                "https://api.openai.com/v1",
+            ),
         ];
         let aliases = s.ocr_aliases.clone();
         let alias_count = aliases.len();
@@ -18638,11 +19389,10 @@ impl MediaShackApp {
             .clone()
             .unwrap_or_else(|| "Extended camera EXIF & container metadata inspection".to_string());
         let exiftool_ok = self.optional_tools.exiftool_path.is_some();
-        let par2_sub = self
-            .optional_tools
-            .par2_path
-            .clone()
-            .unwrap_or_else(|| "Parity recovery volumes for archival media integrity".to_string());
+        let par2_sub =
+            self.optional_tools.par2_path.clone().unwrap_or_else(|| {
+                "Parity recovery volumes for archival media integrity".to_string()
+            });
         let par2_ok = self.optional_tools.par2_path.is_some();
 
         div()
@@ -19813,7 +20563,7 @@ impl MediaShackApp {
                                                                 |row| {
                                                                     let u = dl_url_force.clone();
                                                                     let a = asset_name_force.clone();
-                                                                    row.child(crate::ui::palette::modal_btn(
+                                                                    row.child(modal_btn(
                                                                         "st-force-install-update",
                                                                         "Pause Encodes & Update",
                                                                         false,
@@ -19829,7 +20579,7 @@ impl MediaShackApp {
                                                                     ))
                                                                 },
                                                             )
-                                                            .child(crate::ui::palette::modal_btn(
+                                                            .child(modal_btn(
                                                                 "st-install-update",
                                                                 btn_label,
                                                                 true,
@@ -20240,7 +20990,7 @@ impl MediaShackApp {
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(6.0))
-                                     .child(crate::ui::palette::modal_btn(
+                                     .child(modal_btn(
                                          "st-loc-ffmpeg",
                                          "Locate FFmpeg…",
                                          false,
@@ -20273,7 +21023,7 @@ impl MediaShackApp {
                                              .detach();
                                          }),
                                      ))
-                                     .child(crate::ui::palette::modal_btn(
+                                     .child(modal_btn(
                                          "st-loc-ffprobe",
                                          "Locate ffprobe…",
                                          false,
@@ -20306,7 +21056,7 @@ impl MediaShackApp {
                                              .detach();
                                          }),
                                      ))
-                                     .child(crate::ui::palette::modal_btn(
+                                     .child(modal_btn(
                                          "st-use-sys-ffmpeg",
                                          "Use System / Auto",
                                          false,
@@ -21782,7 +22532,7 @@ impl MediaShackApp {
                                                     div()
                                                         .flex()
                                                         .gap(px(5.0))
-                                                        .child(crate::ui::palette::modal_btn(
+                                                        .child(modal_btn(
                                                             "st-ocr-approve-all",
                                                             "Approve All",
                                                             true,
@@ -21793,7 +22543,7 @@ impl MediaShackApp {
                                                                 cx.notify();
                                                             }),
                                                         ))
-                                                        .child(crate::ui::palette::modal_btn(
+                                                        .child(modal_btn(
                                                             "st-ocr-reject-all",
                                                             "Reject All",
                                                             false,
@@ -21844,7 +22594,7 @@ impl MediaShackApp {
                                                                 .items_center()
                                                                 .gap(px(4.0))
                                                                 .flex_shrink_0()
-                                                                .child(crate::ui::palette::modal_btn(
+                                                                .child(modal_btn(
                                                                     SharedString::from(format!("st-ocr-app-{di}")),
                                                                     "Approve",
                                                                     true,
@@ -21856,7 +22606,7 @@ impl MediaShackApp {
                                                                         cx.notify();
                                                                     }),
                                                                 ))
-                                                                .child(crate::ui::palette::modal_btn(
+                                                                .child(modal_btn(
                                                                     SharedString::from(format!("st-ocr-rej-{di}")),
                                                                     "Reject",
                                                                     false,
@@ -21933,8 +22683,84 @@ pub(crate) fn reorder_visible_swap(
     Some(out)
 }
 
+impl MediaShackApp {
+    fn sync_taskbar_progress(&mut self, window: &Window) {
+        use super::taskbar_progress::{set_window_taskbar_progress, TaskbarProgressState};
+        let next = if let Some(ref meta) = self.meta {
+            let mut active_pcts = Vec::new();
+            let mut paused_pcts = Vec::new();
+            for tab in &meta.queues {
+                if tab.tab_type != TabType::Encode {
+                    continue;
+                }
+                let Some(s) = meta.tab_job_summaries.get(&tab.id) else {
+                    continue;
+                };
+                let has_active = s.active_count > 0;
+                let has_remaining = s.queued_count > s.done_count;
+                let compute_pct = || -> u64 {
+                    if s.queued_count == 0 {
+                        return 0;
+                    }
+                    let tot_ok = if s.queued_bytes > 0 {
+                        ((s.done_bytes as f64 / s.queued_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        ((s.done_count as f64 / s.queued_count as f64) * 100.0).clamp(0.0, 100.0)
+                    };
+                    let mut sum = 0.0f64;
+                    let mut n = 0usize;
+                    for p in self.active_progresses.values().filter(|p| p.queue_id == tab.id) {
+                        if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
+                            sum += ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                            n += 1;
+                        }
+                    }
+                    if n == 0 {
+                        if let Some(p) = self.active_progress.as_ref().filter(|p| p.queue_id == tab.id) {
+                            if let Some(d) = p.duration_secs.filter(|d| *d > 0.0) {
+                                sum += ((p.out_time_secs / d) * 100.0).clamp(0.0, 100.0);
+                                n = 1;
+                            }
+                        }
+                    }
+                    let avg = if n > 0 { sum / n as f64 } else { 0.0 };
+                    let active_frac = (s.active_bytes as f64) * (avg / 100.0);
+                    let tot_act = if s.queued_bytes > 0 {
+                        ((active_frac / s.queued_bytes as f64) * 100.0)
+                            .clamp(0.0, (100.0 - tot_ok).max(0.0))
+                    } else {
+                        0.0
+                    };
+                    (tot_ok + tot_act).round().clamp(0.0, 100.0) as u64
+                };
+                if tab.is_running && !tab.is_paused && has_active {
+                    active_pcts.push(compute_pct());
+                } else if tab.is_paused && (has_active || has_remaining) {
+                    paused_pcts.push(compute_pct());
+                }
+            }
+            if !active_pcts.is_empty() {
+                let avg = active_pcts.iter().sum::<u64>() / active_pcts.len() as u64;
+                TaskbarProgressState::Normal(avg)
+            } else if !paused_pcts.is_empty() {
+                let avg = paused_pcts.iter().sum::<u64>() / paused_pcts.len() as u64;
+                TaskbarProgressState::Paused(avg)
+            } else {
+                TaskbarProgressState::None
+            }
+        } else {
+            TaskbarProgressState::None
+        };
+        if next != self.last_taskbar_progress {
+            self.last_taskbar_progress = next;
+            set_window_taskbar_progress(window, next);
+        }
+    }
+}
+
 impl Render for MediaShackApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_taskbar_progress(window);
         div()
             .relative()
             .flex()
@@ -22023,6 +22849,529 @@ impl Render for MediaShackApp {
             .when(self.running_encodes_popover_open && self.ui_settings.show_status_bar, |el| {
                 el.child(self.render_running_encodes_popover(cx))
             })
+            .when(self.bg_tasks_popover_open && self.ui_settings.show_status_bar, |el| {
+                el.child(self.render_bg_tasks_popover(cx))
+            })
+    }
+}
+
+impl MediaShackApp {
+    fn render_bg_tasks_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let policy = self.bg_task_policy.clone();
+        let managed: Vec<media_shack_core::tasks::TaskRecord> = self
+            .tasks_ui.tasks
+            .iter()
+            .filter(|t| matches!(t.state.as_str(), "queued" | "running" | "paused"))
+            .cloned()
+            .collect();
+        let active_cnt = managed
+            .iter()
+            .filter(|t| matches!(t.state.as_str(), "running" | "queued"))
+            .count()
+            + usize::from(self.poster_bg_loading_active)
+            + usize::from(self.is_rescanning);
+        let disabled_cnt = usize::from(!policy.previews_enabled)
+            + usize::from(!policy.probing_enabled)
+            + usize::from(!policy.analysis_enabled)
+            + usize::from(!policy.ocr_enabled)
+            + usize::from(!policy.scan_enabled);
+        let all_paused = (!policy.previews_enabled || policy.previews_paused)
+            && (!policy.probing_enabled || policy.probing_paused)
+            && (!policy.analysis_enabled || policy.analysis_paused)
+            && (!policy.ocr_enabled || policy.ocr_paused)
+            && (!policy.scan_enabled || policy.scan_paused)
+            && disabled_cnt < 5;
+        let summary = if active_cnt > 0 {
+            format!("{active_cnt} active")
+        } else if all_paused {
+            "Paused".to_string()
+        } else if disabled_cnt > 0 {
+            format!("Idle · {disabled_cnt} off")
+        } else {
+            "Idle".to_string()
+        };
+
+        let policy_rows: [(&'static str, &'static str, &'static str, bool, bool); 5] = [
+            ("previews", "Preview Thumbnails", "Background poster & preview caching", policy.previews_enabled, policy.previews_paused),
+            ("probing", "Media Probing", "Background ffprobe metadata inspection", policy.probing_enabled, policy.probing_paused),
+            ("analysis", "Visual Analysis", "Filmstrips, hashes & duplicate scan", policy.analysis_enabled, policy.analysis_paused),
+            ("ocr", "OCR Indexing", "Frame & subtitle text extraction", policy.ocr_enabled, policy.ocr_paused),
+            ("scan", "Folder Rescan", "Background folder & catalog scanning", policy.scan_enabled, policy.scan_paused),
+        ];
+
+        div()
+            .id("status-bg-tasks-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_end()
+            .pl(px(14.0))
+            .pb(px(34.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.bg_tasks_popover_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("status-bg-tasks-popover")
+                    .w(px(470.0))
+                    .max_w(relative(0.92))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border_strong())
+                    .shadow_2xl()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .bg(Palette::surface_elevated())
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child("Background Tasks"),
+                                    )
+                                    .child(div().text_color(Palette::muted()).child(summary)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("bg-pop-pause-all")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .text_xs()
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = this.bg_task_policy.clone();
+                                                let pause = !all_paused;
+                                                next.previews_paused = pause;
+                                                next.probing_paused = pause;
+                                                next.analysis_paused = pause;
+                                                next.ocr_paused = pause;
+                                                next.scan_paused = pause;
+                                                this.apply_bg_task_policy(next, cx);
+                                            }))
+                                            .child(if all_paused { "Resume All" } else { "Pause All" }),
+                                    )
+                                    .when(active_cnt > 0 || !managed.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("bg-pop-stop-all")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .bg(Palette::danger_soft())
+                                                .border_1()
+                                                .border_color(Palette::danger())
+                                                .text_xs()
+                                                .text_color(Palette::danger())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.poster_tab_preload_gen = this.poster_tab_preload_gen.wrapping_add(1);
+                                                    this.poster_bg_loading_active = false;
+                                                    this.poster_prewarm_active_qid = None;
+                                                    let _ = this.backend.tasks_cancel_all();
+                                                    this.refresh_tasks_and_cache(cx);
+                                                    cx.notify();
+                                                }))
+                                                .child("Stop All"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // Body
+                    .child(
+                        div()
+                            .id("bg-tasks-pop-body")
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .max_h(px(440.0))
+                            .overflow_y_scroll()
+                            // Active & Queued section
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child("ACTIVE & QUEUED"),
+                                    )
+                                    .child(if active_cnt == 0 && managed.is_empty() {
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .text_xs()
+                                            .text_color(Palette::muted())
+                                            .child("All background tasks are idle.")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .rounded(px(8.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .overflow_hidden()
+                                            .when(self.poster_bg_loading_active, |el| {
+                                                let done = self.poster_warm_done;
+                                                let total = self.poster_warm_total.max(1);
+                                                let pct = (done as f32 / total as f32).clamp(0.03, 1.0);
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(5.0))
+                                                        .px(px(10.0))
+                                                        .py(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(8.0))
+                                                                .text_xs()
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(Palette::text())
+                                                                        .child(format!("Preview Thumbnails · {done}/{total}")),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("bg-stop-previews-live")
+                                                                        .px(px(6.0))
+                                                                        .py(px(2.0))
+                                                                        .rounded(px(5.0))
+                                                                        .cursor_pointer()
+                                                                        .bg(Palette::danger_soft())
+                                                                        .border_1()
+                                                                        .border_color(Palette::danger())
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(Palette::danger())
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.poster_tab_preload_gen = this.poster_tab_preload_gen.wrapping_add(1);
+                                                                            this.poster_bg_loading_active = false;
+                                                                            this.poster_prewarm_active_qid = None;
+                                                                            cx.notify();
+                                                                        }))
+                                                                        .child("Stop"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .h(px(4.0))
+                                                                .w_full()
+                                                                .rounded_full()
+                                                                .bg(Palette::canvas())
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(relative(pct))
+                                                                        .rounded_full()
+                                                                        .bg(Palette::accent()),
+                                                                ),
+                                                        ),
+                                                )
+                                            })
+                                            .children(managed.into_iter().enumerate().map(|(idx, t)| {
+                                                let tid_p = t.id.clone();
+                                                let tid_c = t.id.clone();
+                                                let is_paused = t.state == "paused";
+                                                let ratio = ((t.progress_pct / 100.0).clamp(0.03, 1.0)) as f32;
+                                                let show_sep = idx > 0 || self.poster_bg_loading_active;
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(5.0))
+                                                    .px(px(10.0))
+                                                    .py(px(8.0))
+                                                    .when(show_sep, |d| d.border_t_1().border_color(Palette::border()))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.0))
+                                                            .text_xs()
+                                                            .child(
+                                                                div()
+                                                                    .text_color(Palette::text())
+                                                                    .truncate()
+                                                                    .child(format!("{} ({})", t.task_type, t.category)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.0))
+                                                                    .flex_shrink_0()
+                                                                    .child(div().text_color(Palette::muted()).child(format!("{:.0}%", t.progress_pct)))
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!("bg-t-pr-{idx}")))
+                                                                            .px(px(6.0))
+                                                                            .py(px(2.0))
+                                                                            .rounded(px(5.0))
+                                                                            .cursor_pointer()
+                                                                            .bg(Palette::surface())
+                                                                            .border_1()
+                                                                            .border_color(Palette::border())
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(Palette::text())
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                if is_paused {
+                                                                                    let _ = this.backend.tasks_resume(&tid_p);
+                                                                                } else {
+                                                                                    let _ = this.backend.tasks_pause(&tid_p);
+                                                                                }
+                                                                                this.refresh_tasks_and_cache(cx);
+                                                                                cx.notify();
+                                                                            }))
+                                                                            .child(if is_paused { "Resume" } else { "Pause" }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(format!("bg-t-st-{idx}")))
+                                                                            .px(px(6.0))
+                                                                            .py(px(2.0))
+                                                                            .rounded(px(5.0))
+                                                                            .cursor_pointer()
+                                                                            .bg(Palette::danger_soft())
+                                                                            .border_1()
+                                                                            .border_color(Palette::danger())
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(Palette::danger())
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                let _ = this.backend.tasks_cancel(&tid_c);
+                                                                                this.refresh_tasks_and_cache(cx);
+                                                                                cx.notify();
+                                                                            }))
+                                                                            .child("Stop"),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(4.0))
+                                                            .w_full()
+                                                            .rounded_full()
+                                                            .bg(Palette::canvas())
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(ratio))
+                                                                    .rounded_full()
+                                                                    .bg(Palette::accent()),
+                                                            ),
+                                                    )
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            )
+                            // Task Controls (single unified box with 1px internal dividers)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::muted())
+                                            .child("TASK CONTROLS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .rounded(px(8.0))
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .overflow_hidden()
+                                            .children(policy_rows.into_iter().enumerate().map(|(idx, (key, title, desc, enabled, paused))| {
+                                                let running_now = (key == "previews" && self.poster_bg_loading_active)
+                                                    || (key == "scan" && self.is_rescanning)
+                                                    || self.tasks_ui.tasks.iter().any(|t| {
+                                                        t.state == "running"
+                                                            && media_shack_core::tasks::policy_group_for_task(&t.task_type, &t.category) == key
+                                                    });
+                                                let (state_lbl, state_bg, state_fg) = if !enabled {
+                                                    ("Disabled", Palette::danger_soft(), Palette::danger())
+                                                } else if paused {
+                                                    ("Paused", Palette::warn_soft(), Palette::warn())
+                                                } else if running_now {
+                                                    ("Running", Palette::accent_soft(), Palette::accent_text())
+                                                } else {
+                                                    ("Idle", Palette::surface(), Palette::muted())
+                                                };
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .px(px(10.0))
+                                                    .py(px(8.0))
+                                                    .when(idx > 0, |d| d.border_t_1().border_color(Palette::border()))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .text_color(Palette::text())
+                                                                            .child(title),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .px(px(6.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded_full()
+                                                                            .bg(state_bg)
+                                                                            .text_size(px(10.0))
+                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                            .text_color(state_fg)
+                                                                            .child(state_lbl),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(Palette::muted())
+                                                                    .truncate()
+                                                                    .child(desc),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .flex_shrink_0()
+                                                            .when(enabled, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .id(SharedString::from(format!("bg-pol-pause-{key}")))
+                                                                        .px(px(7.0))
+                                                                        .py(px(2.5))
+                                                                        .rounded(px(5.0))
+                                                                        .cursor_pointer()
+                                                                        .bg(Palette::surface())
+                                                                        .border_1()
+                                                                        .border_color(Palette::border())
+                                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(Palette::text())
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            let mut next = this.bg_task_policy.clone();
+                                                                            match key {
+                                                                                "previews" => next.previews_paused = !next.previews_paused,
+                                                                                "probing" => next.probing_paused = !next.probing_paused,
+                                                                                "analysis" => next.analysis_paused = !next.analysis_paused,
+                                                                                "ocr" => next.ocr_paused = !next.ocr_paused,
+                                                                                "scan" => next.scan_paused = !next.scan_paused,
+                                                                                _ => {}
+                                                                            }
+                                                                            this.apply_bg_task_policy(next, cx);
+                                                                        }))
+                                                                        .child(if paused { "Resume" } else { "Pause" }),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!("bg-pol-en-{key}")))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        let mut next = this.bg_task_policy.clone();
+                                                                        match key {
+                                                                            "previews" => {
+                                                                                next.previews_enabled = !next.previews_enabled;
+                                                                                next.previews_paused = false;
+                                                                            }
+                                                                            "probing" => {
+                                                                                next.probing_enabled = !next.probing_enabled;
+                                                                                next.probing_paused = false;
+                                                                            }
+                                                                            "analysis" => {
+                                                                                next.analysis_enabled = !next.analysis_enabled;
+                                                                                next.analysis_paused = false;
+                                                                            }
+                                                                            "ocr" => {
+                                                                                next.ocr_enabled = !next.ocr_enabled;
+                                                                                next.ocr_paused = false;
+                                                                            }
+                                                                            "scan" => {
+                                                                                next.scan_enabled = !next.scan_enabled;
+                                                                                next.scan_paused = false;
+                                                                            }
+                                                                            _ => {}
+                                                                        }
+                                                                        this.apply_bg_task_policy(next, cx);
+                                                                    }))
+                                                                    .child(render_toggle_pill(enabled)),
+                                                            ),
+                                                    )
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -22066,7 +23415,8 @@ impl MediaShackApp {
                                 out.downloaded.join(", ")
                             ));
                         } else {
-                            app.settings_banner = Some("Requested resources are already installed.".to_string());
+                            app.settings_banner =
+                                Some("Requested resources are already installed.".to_string());
                         }
                         if let Ok(st) = app.backend.get_ocr_engine_status() {
                             app.ocr_engine = Some(st);
@@ -22102,7 +23452,7 @@ impl MediaShackApp {
             "Select ffprobe Executable"
         };
         let tool_name = if is_ffmpeg { "FFmpeg" } else { "ffprobe" };
-        crate::ui::palette::modal_btn(
+        modal_btn(
             id,
             label,
             false,
@@ -22169,7 +23519,7 @@ impl MediaShackApp {
             .and_then(|t| t.repair_hint.clone())
             .unwrap_or_default();
 
-        crate::ui::palette::modal_backdrop(
+        modal_backdrop(
             "tools-modal-backdrop",
             cx.listener(|this, _, _, cx| {
                 this.tools_modal_open = false;
@@ -22203,17 +23553,11 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .w(px(8.0))
-                                        .h(px(8.0))
-                                        .rounded_full()
-                                        .bg(if tools_ok {
-                                            Palette::ok()
-                                        } else {
-                                            Palette::danger()
-                                        }),
-                                )
+                                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(if tools_ok {
+                                    Palette::ok()
+                                } else {
+                                    Palette::danger()
+                                }))
                                 .child(
                                     div()
                                         .text_sm()
@@ -22355,46 +23699,40 @@ impl MediaShackApp {
                                                     .child(encoders),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(6.0))
-                                            .children(cap_flags.into_iter().map(|(label, ok)| {
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(if ok {
-                                                        Palette::ok()
-                                                    } else {
-                                                        Palette::border()
-                                                    })
-                                                    .bg(Palette::canvas())
-                                                    .text_size(px(11.0))
-                                                    .text_color(if ok {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .w(px(5.0))
-                                                            .h(px(5.0))
-                                                            .rounded_full()
-                                                            .bg(if ok {
-                                                                Palette::ok()
-                                                            } else {
-                                                                Palette::muted()
-                                                            }),
-                                                    )
-                                                    .child(label)
-                                            })),
-                                    ),
+                                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                                        cap_flags.into_iter().map(|(label, ok)| {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(if ok {
+                                                    Palette::ok()
+                                                } else {
+                                                    Palette::border()
+                                                })
+                                                .bg(Palette::canvas())
+                                                .text_size(px(11.0))
+                                                .text_color(if ok {
+                                                    Palette::text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .child(
+                                                    div().w(px(5.0)).h(px(5.0)).rounded_full().bg(
+                                                        if ok {
+                                                            Palette::ok()
+                                                        } else {
+                                                            Palette::muted()
+                                                        },
+                                                    ),
+                                                )
+                                                .child(label)
+                                        }),
+                                    )),
                             )
                             .when(!c.smoke_tests.is_empty(), |el2| {
                                 el2.child(
@@ -22478,12 +23816,7 @@ impl MediaShackApp {
                             )
                         })
                         .when_some(self.resource_download_error.clone(), |el, err| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::danger())
-                                    .child(err),
-                            )
+                            el.child(div().text_xs().text_color(Palette::danger()).child(err))
                         })
                         .overflow_y_scrollbar(),
                 )
@@ -22531,7 +23864,7 @@ impl MediaShackApp {
                             false,
                             cx,
                         ))
-                        .child(crate::ui::palette::modal_btn(
+                        .child(modal_btn(
                             "btn-tools-select-dir",
                             "Select tools folder…",
                             false,
@@ -22551,7 +23884,11 @@ impl MediaShackApp {
                                     };
                                     let dir = p.to_string_lossy().to_string();
                                     let _ = this.update(cx, |app, cx| {
-                                        match app.backend.locate_ffmpeg_tools(None, None, Some(&dir)) {
+                                        match app.backend.locate_ffmpeg_tools(
+                                            None,
+                                            None,
+                                            Some(&dir),
+                                        ) {
                                             Ok(_) => app.reload_meta_only(cx),
                                             Err(err) => app.set_error(err),
                                         }
@@ -22561,7 +23898,7 @@ impl MediaShackApp {
                                 .detach();
                             }),
                         ))
-                        .child(crate::ui::palette::modal_btn(
+                        .child(modal_btn(
                             "btn-tools-use-system",
                             "Use System / Auto",
                             false,
@@ -22573,7 +23910,7 @@ impl MediaShackApp {
                                 cx.notify();
                             }),
                         ))
-                        .child(crate::ui::palette::modal_btn(
+                        .child(modal_btn(
                             "btn-tools-recheck",
                             "Recheck",
                             false,
@@ -22583,7 +23920,7 @@ impl MediaShackApp {
                                 cx.notify();
                             }),
                         ))
-                        .child(crate::ui::palette::modal_btn(
+                        .child(modal_btn(
                             "btn-tools-done",
                             "Done",
                             true,
@@ -22595,56 +23932,6 @@ impl MediaShackApp {
                 ),
         )
     }
-}
-
-const CTRL_BAR_HEIGHT: f32 = 30.0;
-const CTRL_BAR_RADIUS: f32 = 8.0;
-const CTRL_BAR_INNER_HEIGHT: f32 = 24.0;
-const CTRL_BAR_INNER_RADIUS: f32 = 6.0;
-
-fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(CTRL_BAR_HEIGHT))
-        .rounded(px(CTRL_BAR_RADIUS))
-        .cursor_pointer()
-        .border_1()
-        .border_color(if active {
-            Palette::accent_border()
-        } else {
-            Palette::border()
-        })
-        .bg(if active {
-            Palette::accent_soft()
-        } else {
-            Palette::surface_elevated()
-        })
-        .text_xs()
-        .text_color(if active {
-            Palette::accent_text()
-        } else {
-            Palette::text()
-        })
-}
-
-fn toolbar_seg_group() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .h(px(CTRL_BAR_HEIGHT))
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(CTRL_BAR_RADIUS))
-        .bg(Palette::seg_track())
-        .border_1()
-        .border_color(Palette::border())
-}
-
-pub(super) fn lucide_icon(name: IconName, sz: f32, color: Rgba) -> Icon {
-    Icon::new(name).with_size(px(sz)).text_color(color)
 }
 
 pub(super) fn format_bytes_pub(bytes: u64) -> String {
@@ -22683,7 +23970,6 @@ fn mode_accent_color(mode: TabType) -> Rgba {
         TabType::Repair => rgb(0xFB7185),
     }
 }
-
 
 fn mode_full_label(mode: TabType) -> &'static str {
     match mode {
@@ -22758,7 +24044,9 @@ fn status_label(status: JobStatus) -> &'static str {
 fn status_bg(status: JobStatus) -> Rgba {
     match status {
         JobStatus::Completed => Palette::ok_soft(),
-        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => Palette::accent_soft(),
+        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
+            Palette::accent_soft()
+        }
         JobStatus::Failed | JobStatus::NeedsAttention => Palette::danger_soft(),
         JobStatus::BelowSavingsTarget | JobStatus::Canceled | JobStatus::Interrupted => {
             Palette::warn_soft()
@@ -22770,7 +24058,9 @@ fn status_bg(status: JobStatus) -> Rgba {
 fn status_fg(status: JobStatus) -> Rgba {
     match status {
         JobStatus::Completed => Palette::ok(),
-        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => Palette::accent_text(),
+        JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
+            Palette::accent_text()
+        }
         JobStatus::Failed | JobStatus::NeedsAttention => Palette::danger(),
         JobStatus::BelowSavingsTarget | JobStatus::Canceled | JobStatus::Interrupted => {
             Palette::warn()
@@ -22909,339 +24199,7 @@ fn render_dist_chart_card(
         }))
 }
 
-pub(super) fn render_toggle_pill(on: bool) -> impl IntoElement {
-    let thumb_color = if on && Palette::is_high_contrast() {
-        Palette::accent_fg()
-    } else {
-        rgb(0xFFFFFF)
-    };
-    div()
-        .w(px(36.0))
-        .h(px(20.0))
-        .px(px(1.5))
-        .rounded_full()
-        .border_1()
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .when(on, |s| {
-            s.justify_end()
-                .bg(Palette::accent())
-                .border_color(Palette::accent())
-                .shadow(vec![BoxShadow {
-                    color: Palette::accent_soft().into(),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(0.0),
-                    spread_radius: px(2.0),
-                    inset: false,
-                }])
-        })
-        .when(!on, |s| {
-            s.justify_start()
-                .bg(Palette::surface_elevated())
-                .border_color(Palette::border_strong())
-                .hover(|h| h.border_color(Palette::muted()))
-        })
-        .child(
-            div()
-                .w(px(15.0))
-                .h(px(15.0))
-                .rounded_full()
-                .bg(thumb_color),
-        )
-}
-
-/// Shared single-layer sidebar card matching Transcode's `Queue Setup` cards (`Palette::surface()`).
-pub(super) fn sidebar_card() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(10.0))
-        .p(px(12.0))
-        .rounded(px(10.0))
-        .bg(Palette::surface())
-        .border_1()
-        .border_color(Palette::border())
-}
-
-/// Shared 2-option sidebar segmented control matching Transcode's `Mode` / `Codec` / `Preset Tier` switches.
-pub(super) fn sidebar_seg_pair(
-    left_id: &'static str,
-    left_label: &str,
-    right_id: &'static str,
-    right_label: &str,
-    left_active: bool,
-    on_left: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_right: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Div {
-    div()
-        .flex()
-        .w_full()
-        .gap(px(3.0))
-        .p(px(2.0))
-        .rounded(px(7.0))
-        .bg(Palette::seg_track())
-        .border_1()
-        .border_color(Palette::border())
-        .child(
-            div()
-                .id(left_id)
-                .flex_1()
-                .min_w_0()
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .flex()
-                .justify_center()
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(if left_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .truncate()
-                .bg(if left_active {
-                    Palette::seg_active()
-                } else {
-                    rgba(0x00000000)
-                })
-                .text_color(if left_active {
-                    Palette::text()
-                } else {
-                    Palette::muted()
-                })
-                .when(!left_active, |d| {
-                    d.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                })
-                .on_click(on_left)
-                .child(left_label.to_string()),
-        )
-        .child(
-            div()
-                .id(right_id)
-                .flex_1()
-                .min_w_0()
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .flex()
-                .justify_center()
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(if !left_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .truncate()
-                .bg(if !left_active {
-                    Palette::seg_active()
-                } else {
-                    rgba(0x00000000)
-                })
-                .text_color(if !left_active {
-                    Palette::text()
-                } else {
-                    Palette::muted()
-                })
-                .when(left_active, |d| {
-                    d.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-                })
-                .on_click(on_right)
-                .child(right_label.to_string()),
-        )
-}
-
-/// Shared outer track for stacked multi-select rows inside a sidebar card.
-pub(super) fn sidebar_multi_select_stack() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .gap(px(4.0))
-        .p(px(4.0))
-        .rounded(px(9.0))
-        .bg(Palette::seg_track())
-        .border_1()
-        .border_color(Palette::border())
-}
-
-/// Shared multi-select row inside `sidebar_multi_select_stack()` with left check/plus icon and right tag.
-pub(super) fn sidebar_multi_select_row(
-    id: &'static str,
-    label: &str,
-    tag: &str,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(7.0))
-        .rounded(px(7.0))
-        .border_1()
-        .cursor_pointer()
-        .bg(if active {
-            Palette::accent_soft()
-        } else {
-            rgba(0x00000000)
-        })
-        .border_color(if active {
-            Palette::accent_border()
-        } else {
-            rgba(0x00000000)
-        })
-        .when(!active, |d| {
-            d.hover(|s| s.bg(Palette::hover_bg()))
-        })
-        .on_click(on_click)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .flex_1()
-                .min_w_0()
-                .child(lucide_icon(
-                    if active {
-                        IconName::Check
-                    } else {
-                        IconName::Plus
-                    },
-                    12.0,
-                    if active {
-                        Palette::accent_text()
-                    } else {
-                        Palette::muted()
-                    },
-                ))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            Palette::text()
-                        } else {
-                            Palette::muted()
-                        })
-                        .truncate()
-                        .child(label.to_string()),
-                ),
-        )
-        .when(!tag.is_empty(), |d| {
-            d.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if active {
-                        Palette::accent_text()
-                    } else {
-                        Palette::muted()
-                    })
-                    .child(tag.to_string()),
-            )
-        })
-}
-
-/// Shared outer track for side-by-side multi-select chips inside a sidebar card.
-pub(super) fn sidebar_multi_select_row_group() -> Div {
-    div()
-        .flex()
-        .w_full()
-        .gap(px(4.0))
-        .p(px(3.0))
-        .rounded(px(8.0))
-        .bg(Palette::seg_track())
-        .border_1()
-        .border_color(Palette::border())
-}
-
-/// Shared multi-select chip inside `sidebar_multi_select_row_group()`.
-pub(super) fn sidebar_multi_select_chip(
-    id: &'static str,
-    label: &str,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .border_1()
-        .cursor_pointer()
-        .bg(if active {
-            Palette::accent_soft()
-        } else {
-            rgba(0x00000000)
-        })
-        .border_color(if active {
-            Palette::accent_border()
-        } else {
-            rgba(0x00000000)
-        })
-        .when(!active, |d| {
-            d.hover(|s| s.bg(Palette::hover_bg()))
-        })
-        .on_click(on_click)
-        .child(lucide_icon(
-            if active {
-                IconName::Check
-            } else {
-                IconName::Plus
-            },
-            11.0,
-            if active {
-                Palette::accent_text()
-            } else {
-                Palette::muted()
-            },
-        ))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    Palette::text()
-                } else {
-                    Palette::muted()
-                })
-                .truncate()
-                .child(label.to_string()),
-        )
-}
-
-fn settings_tool_status_row(
-    title: &str,
-    sub: &str,
-    badge: &str,
-    ok: bool,
-) -> impl IntoElement {
+fn settings_tool_status_row(title: &str, sub: &str, badge: &str, ok: bool) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -23281,11 +24239,7 @@ fn settings_tool_status_row(
                     Palette::surface_elevated()
                 })
                 .text_xs()
-                .text_color(if ok {
-                    Palette::ok()
-                } else {
-                    Palette::muted()
-                })
+                .text_color(if ok { Palette::ok() } else { Palette::muted() })
                 .child(badge.to_string()),
         )
 }
@@ -23374,12 +24328,12 @@ fn collect_uncached_poster_candidates<'a>(
 fn warm_poster_batch_parallel(
     backend: &Backend,
     batch: Vec<(String, Option<f64>)>,
-) -> Vec<(String, Option<std::path::PathBuf>)> {
+) -> Vec<(String, Result<std::path::PathBuf, String>)> {
     if batch.len() <= 1 {
         return batch
             .into_iter()
             .map(|(src, dur)| {
-                let p = backend.warm_poster_for_source(&src, dur);
+                let p = backend.warm_poster_for_source_result(&src, dur);
                 (src, p)
             })
             .collect();
@@ -23389,7 +24343,7 @@ fn warm_poster_batch_parallel(
             .into_iter()
             .map(|(src, dur)| {
                 scope.spawn(move || {
-                    let p = backend.warm_poster_for_source(&src, dur);
+                    let p = backend.warm_poster_for_source_result(&src, dur);
                     (src, p)
                 })
             })
@@ -23493,7 +24447,10 @@ mod app_shell_tests {
             }
         }
         assert_eq!(attempts, 1, "only expired visible poster should be retried");
-        assert!(cached.contains_key("/tmp/a.mp4"), "recovered visible poster must be cached");
+        assert!(
+            cached.contains_key("/tmp/a.mp4"),
+            "recovered visible poster must be cached"
+        );
 
         // Next wake-up now targets remaining visible item B.
         let next_wake = earliest_visible_poster_retry_deadline(
@@ -23512,12 +24469,24 @@ mod app_shell_tests {
         let mut anchor: Option<String> = None;
 
         // Plain click selects j2 and sets anchor.
-        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j2",
+            false,
+            &ordered,
+        );
         assert_eq!(sel, HashSet::from(["j2".to_string()]));
         assert_eq!(anchor.as_deref(), Some("j2"));
 
         // Shift+Click forward to j5 selects j2..=j5.
-        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j5", true, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j5",
+            true,
+            &ordered,
+        );
         assert_eq!(
             sel,
             HashSet::from(["j2", "j3", "j4", "j5"].map(String::from))
@@ -23525,16 +24494,34 @@ mod app_shell_tests {
         assert_eq!(anchor.as_deref(), Some("j5"));
 
         // Shift+Click backward to j1 extends selection to j1..=j5.
-        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j1", true, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j1",
+            true,
+            &ordered,
+        );
         assert_eq!(
             sel,
             HashSet::from(["j1", "j2", "j3", "j4", "j5"].map(String::from))
         );
 
         // Uncheck j2, then Shift+Click checked j4 to deselect j2..=j4.
-        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j2", false, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j2",
+            false,
+            &ordered,
+        );
         assert!(!sel.contains("j2"));
-        super::MediaShackApp::apply_shift_range_selection(&mut sel, &mut anchor, "j4", true, &ordered);
+        super::MediaShackApp::apply_shift_range_selection(
+            &mut sel,
+            &mut anchor,
+            "j4",
+            true,
+            &ordered,
+        );
         assert_eq!(sel, HashSet::from(["j1".to_string(), "j5".to_string()]));
     }
 }

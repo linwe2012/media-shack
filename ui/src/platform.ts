@@ -1839,17 +1839,97 @@ export function startPlatform() {
   };
 
   async function refreshTasksView() {
-    const [tasks, budgets, cache] = await Promise.all([
+    const [tasks, budgets, cache, policy] = await Promise.all([
       invoke<TaskRecord[]>("tasks_list"),
       invoke<ResourceBudgets>("tasks_get_budgets"),
       invoke<CacheStats>("cache_get_stats"),
+      invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_get_policy").catch(() => undefined),
     ]);
     state.tasks = tasks;
     state.budgets = budgets;
-    setTasksView(tasks, budgets, cache);
+    setTasksView(tasks, budgets, cache, policy);
     const activeCount = tasks.filter((task) => task.state === "running" || task.state === "queued").length;
     window.dispatchEvent(new CustomEvent("ms-tasks-count-changed", { detail: { count: activeCount } }));
   }
+
+  void refreshTasksView().catch(() => {});
+
+  window.addEventListener("ms-bg-refresh-tasks", () => {
+    void refreshTasksView().catch(() => {});
+  });
+  window.addEventListener("ms-bg-policy-update", async (event) => {
+    const nextPolicy = (event as CustomEvent<{ policy: import("./tasks-view.svelte").BackgroundTaskPolicy }>).detail.policy;
+    try {
+      const saved = await invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_save_policy", { policy: nextPolicy });
+      const { setBackgroundPolicy } = await import("./tasks-view.svelte");
+      setBackgroundPolicy(saved);
+      if (saved.previews_enabled && !saved.previews_paused) {
+        window.dispatchEvent(new CustomEvent("ms-bg-previews-resumed"));
+      }
+      await refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  });
+  window.addEventListener("ms-bg-pause-all", async () => {
+    try {
+      const { tasksView, setBackgroundPolicy } = await import("./tasks-view.svelte");
+      const next = {
+        ...tasksView.policy,
+        previews_paused: true,
+        probing_paused: true,
+        analysis_paused: true,
+        ocr_paused: true,
+        scan_paused: true,
+      };
+      const saved = await invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
+      setBackgroundPolicy(saved);
+      await invoke("tasks_pause_all").catch(() => {});
+      await refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  });
+  window.addEventListener("ms-bg-resume-all", async () => {
+    try {
+      const { tasksView, setBackgroundPolicy } = await import("./tasks-view.svelte");
+      const next = {
+        ...tasksView.policy,
+        previews_paused: false,
+        probing_paused: false,
+        analysis_paused: false,
+        ocr_paused: false,
+        scan_paused: false,
+      };
+      const saved = await invoke<import("./tasks-view.svelte").BackgroundTaskPolicy>("tasks_save_policy", { policy: next });
+      setBackgroundPolicy(saved);
+      await invoke("tasks_resume_all").catch(() => {});
+      if (saved.previews_enabled) {
+        window.dispatchEvent(new CustomEvent("ms-bg-previews-resumed"));
+      }
+      await refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  });
+  window.addEventListener("ms-bg-stop-all", async () => {
+    try {
+      await invoke("stop_tab_poster_warm").catch(() => {});
+      await invoke("tasks_cancel_all").catch(() => {});
+      await refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  });
+  window.addEventListener("ms-bg-stop-category", async (event) => {
+    const { category } = (event as CustomEvent<{ category: string }>).detail;
+    try {
+      await invoke("tasks_stop_category", { category });
+      await refreshTasksView();
+    } catch (err) {
+      showToast(String(err), "warn");
+    }
+  });
 
   window.addEventListener("ms-tasks-save-budgets", async (event) => {
     const budgets = (event as CustomEvent<{ budgets: ResourceBudgets }>).detail.budgets;

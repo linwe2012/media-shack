@@ -32,6 +32,92 @@ impl Default for ResourceBudgets {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Central user policy for background/asynchronous task categories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTaskPolicy {
+    #[serde(default = "default_true")]
+    pub previews_enabled: bool,
+    #[serde(default)]
+    pub previews_paused: bool,
+    #[serde(default = "default_true")]
+    pub probing_enabled: bool,
+    #[serde(default)]
+    pub probing_paused: bool,
+    #[serde(default = "default_true")]
+    pub analysis_enabled: bool,
+    #[serde(default)]
+    pub analysis_paused: bool,
+    #[serde(default = "default_true")]
+    pub ocr_enabled: bool,
+    #[serde(default)]
+    pub ocr_paused: bool,
+    #[serde(default = "default_true")]
+    pub scan_enabled: bool,
+    #[serde(default)]
+    pub scan_paused: bool,
+}
+
+impl Default for BackgroundTaskPolicy {
+    fn default() -> Self {
+        Self {
+            previews_enabled: true,
+            previews_paused: false,
+            probing_enabled: true,
+            probing_paused: false,
+            analysis_enabled: true,
+            analysis_paused: false,
+            ocr_enabled: true,
+            ocr_paused: false,
+            scan_enabled: true,
+            scan_paused: false,
+        }
+    }
+}
+
+impl BackgroundTaskPolicy {
+    pub fn is_group_enabled(&self, group: &str) -> bool {
+        match group {
+            "previews" => self.previews_enabled,
+            "probing" => self.probing_enabled,
+            "analysis" => self.analysis_enabled,
+            "ocr" => self.ocr_enabled,
+            "scan" => self.scan_enabled,
+            _ => true,
+        }
+    }
+
+    pub fn is_group_paused(&self, group: &str) -> bool {
+        match group {
+            "previews" => self.previews_paused,
+            "probing" => self.probing_paused,
+            "analysis" => self.analysis_paused,
+            "ocr" => self.ocr_paused,
+            "scan" => self.scan_paused,
+            _ => false,
+        }
+    }
+}
+
+pub fn policy_group_for_task(task_type: &str, category: &str) -> &'static str {
+    let tt = task_type.to_ascii_lowercase();
+    let cat = category.to_ascii_lowercase();
+    if tt.contains("ocr") || cat.contains("ocr") {
+        "ocr"
+    } else if tt.contains("poster") || tt.contains("preview") || cat.contains("preview") {
+        "previews"
+    } else if tt.contains("probe") || cat.contains("probe") {
+        "probing"
+    } else if tt.contains("scan") || cat.contains("catalog") || cat.contains("scan") {
+        "scan"
+    } else {
+        "analysis"
+    }
+}
+
 fn default_attempt_generation() -> i64 {
     1
 }
@@ -86,6 +172,7 @@ pub struct TaskManager {
     pub active_hdd_volumes: Arc<Mutex<HashSet<String>>>,
     active_permits: Arc<Mutex<std::collections::HashMap<String, usize>>>,
     cached_budgets: Arc<RwLock<Option<ResourceBudgets>>>,
+    cached_policy: Arc<RwLock<Option<BackgroundTaskPolicy>>>,
     wake_cond: Arc<(Mutex<()>, Condvar)>,
 }
 
@@ -98,6 +185,7 @@ impl TaskManager {
             active_hdd_volumes: Arc::new(Mutex::new(HashSet::new())),
             active_permits: Arc::new(Mutex::new(std::collections::HashMap::new())),
             cached_budgets: Arc::new(RwLock::new(None)),
+            cached_policy: Arc::new(RwLock::new(None)),
             wake_cond: Arc::new((Mutex::new(()), Condvar::new())),
         }
     }
@@ -132,13 +220,103 @@ impl TaskManager {
         b.max_ffmpeg_processes = b.max_ffmpeg_processes.clamp(1, 8);
         b.cache_max_mb = b.cache_max_mb.clamp(128, 102400);
         self.db.set_setting("resource_budgets", &b)?;
-        self.db
-            .set_setting("analysis_cache_budget_bytes", &((b.cache_max_mb as u64) * 1024 * 1024))?;
+        self.db.set_setting(
+            "analysis_cache_budget_bytes",
+            &((b.cache_max_mb as u64) * 1024 * 1024),
+        )?;
         if let Ok(mut guard) = self.cached_budgets.write() {
             *guard = Some(b.clone());
         }
         self.notify_waiters();
         Ok(b)
+    }
+
+    pub fn get_background_policy(&self) -> Result<BackgroundTaskPolicy, String> {
+        if let Ok(guard) = self.cached_policy.read() {
+            if let Some(ref p) = *guard {
+                return Ok(p.clone());
+            }
+        }
+        let loaded = self
+            .db
+            .get_setting::<BackgroundTaskPolicy>("background_task_policy")?
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.cached_policy.write() {
+            *guard = Some(loaded.clone());
+        }
+        Ok(loaded)
+    }
+
+    pub fn save_background_policy(
+        &self,
+        policy: BackgroundTaskPolicy,
+    ) -> Result<BackgroundTaskPolicy, String> {
+        self.db.set_setting("background_task_policy", &policy)?;
+        if let Ok(mut guard) = self.cached_policy.write() {
+            *guard = Some(policy.clone());
+        }
+        if let Ok(tasks) = self.list_tasks() {
+            for t in tasks {
+                if !matches!(t.state.as_str(), "queued" | "running" | "paused") {
+                    continue;
+                }
+                let group = policy_group_for_task(&t.task_type, &t.category);
+                if !policy.is_group_enabled(group) {
+                    let _ = self.cancel_task(&t.id);
+                } else if policy.is_group_paused(group) && t.state != "paused" {
+                    let _ = self.pause_task(&t.id);
+                } else if !policy.is_group_paused(group) && t.state == "paused" {
+                    let _ = self.resume_task(&t.id);
+                }
+            }
+        }
+        self.notify_waiters();
+        Ok(policy)
+    }
+
+    pub fn cancel_tasks_for_group(&self, group: &str) -> Result<usize, String> {
+        let tasks = self.list_tasks()?;
+        let mut count = 0usize;
+        for t in tasks {
+            if matches!(t.state.as_str(), "queued" | "running" | "paused")
+                && policy_group_for_task(&t.task_type, &t.category) == group
+            {
+                if self.cancel_task(&t.id).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn pause_all_tasks(&self) -> Result<usize, String> {
+        let tasks = self.list_tasks()?;
+        let mut count = 0usize;
+        for t in tasks {
+            if matches!(t.state.as_str(), "queued" | "running") {
+                if self.pause_task(&t.id).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn resume_all_tasks(&self) -> Result<usize, String> {
+        let policy = self.get_background_policy().unwrap_or_default();
+        let tasks = self.list_tasks()?;
+        let mut count = 0usize;
+        for t in tasks {
+            if t.state == "paused" {
+                let group = policy_group_for_task(&t.task_type, &t.category);
+                if policy.is_group_enabled(group) && !policy.is_group_paused(group) {
+                    if self.resume_task(&t.id).is_ok() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        Ok(count)
     }
 
     pub fn enqueue_task(
@@ -150,6 +328,14 @@ impl TaskManager {
         resource_kind: &str,
         payload: serde_json::Value,
     ) -> Result<TaskRecord, String> {
+        let group = policy_group_for_task(task_type, category);
+        if let Ok(policy) = self.get_background_policy() {
+            if !policy.is_group_enabled(group) {
+                return Err(format!(
+                    "Background task category '{group}' is disabled in Background Tasks."
+                ));
+            }
+        }
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
         let targets_json = serde_json::to_string(&target_file_keys).map_err(|e| e.to_string())?;
@@ -208,7 +394,10 @@ impl TaskManager {
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 0 {
-                return Err("Task is not in a retryable state (failed, canceled, or interrupted).".to_string());
+                return Err(
+                    "Task is not in a retryable state (failed, canceled, or interrupted)."
+                        .to_string(),
+                );
             }
         }
         self.notify_waiters();
@@ -291,7 +480,15 @@ impl TaskManager {
                 completed_at = COALESCE(?6, completed_at)
              WHERE id = ?7
                AND state NOT IN ('completed', 'failed', 'canceled')",
-            params![state, progress_pct.clamp(0.0, 100.0), throughput_label, error_message, now, completed_at, task_id],
+            params![
+                state,
+                progress_pct.clamp(0.0, 100.0),
+                throughput_label,
+                error_message,
+                now,
+                completed_at,
+                task_id
+            ],
         )
         .map_err(|e| e.to_string())?;
         if is_terminal {
@@ -349,10 +546,16 @@ impl TaskManager {
         Ok(self.list_tasks_paged(0, 200)?.0)
     }
 
-    pub fn list_tasks_paged(&self, offset: usize, limit: usize) -> Result<(Vec<TaskRecord>, usize), String> {
+    pub fn list_tasks_paged(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<TaskRecord>, usize), String> {
         let conn = self.db.lock_conn()?;
         let total: usize = conn
-            .query_row("SELECT COUNT(*) FROM analysis_jobs", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM analysis_jobs", [], |r| {
+                r.get::<_, i64>(0)
+            })
             .map_err(|e| e.to_string())?
             .max(0) as usize;
         let lim = limit.clamp(1, 1000) as i64;
@@ -371,7 +574,9 @@ impl TaskManager {
         let rows = stmt
             .query_map(params![lim, offset as i64], Self::row_to_task)
             .map_err(|e| e.to_string())?;
-        let items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let items = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         Ok((items, total))
     }
 
@@ -516,10 +721,15 @@ impl TaskManager {
     ) {
         let (lock, cvar) = &*self.wake_cond;
         loop {
-            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            if cancel_flag
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+            {
                 return;
             }
-            let paused = pause_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false);
+            let paused = pause_flag
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false);
             let transcode_active = scheduler.has_active_encode();
             let throttle = self.should_throttle_for_transcode(transcode_active);
             if !paused && !throttle {
@@ -561,7 +771,10 @@ impl TaskManager {
     ) -> Option<ResourcePermitGuard> {
         let (lock, cvar) = &*self.wake_cond;
         loop {
-            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            if cancel_flag
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
+            {
                 return None;
             }
             let limit = self.budget_limit_for_kind(kind);
@@ -613,13 +826,23 @@ mod tests {
             .unwrap();
 
         tm.pause_task(&task.id).unwrap();
-        let paused = tm.list_tasks().unwrap().into_iter().find(|t| t.id == task.id).unwrap();
+        let paused = tm
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == task.id)
+            .unwrap();
         assert_eq!(paused.state, "paused");
         assert!((paused.progress_pct - 42.5).abs() < 0.01);
         assert_eq!(paused.throughput_label.as_deref(), Some("120 MB/s"));
 
         tm.resume_task(&task.id).unwrap();
-        let resumed = tm.list_tasks().unwrap().into_iter().find(|t| t.id == task.id).unwrap();
+        let resumed = tm
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == task.id)
+            .unwrap();
         assert_eq!(resumed.state, "running");
         assert!((resumed.progress_pct - 42.5).abs() < 0.01);
         assert_eq!(resumed.throughput_label.as_deref(), Some("120 MB/s"));
@@ -631,7 +854,14 @@ mod tests {
     fn stale_worker_progress_cannot_overwrite_terminal_canceled_state() {
         let (tm, dir) = temp_manager();
         let task = tm
-            .enqueue_task("duplicate_scan", "duplicates", vec![], 5, "cpu", serde_json::json!({}))
+            .enqueue_task(
+                "duplicate_scan",
+                "duplicates",
+                vec![],
+                5,
+                "cpu",
+                serde_json::json!({}),
+            )
             .unwrap();
         tm.update_task_progress(&task.id, "running", 60.0, Some("4 files/s"), None)
             .unwrap();
@@ -643,7 +873,12 @@ mod tests {
         tm.update_task_progress(&task.id, "completed", 100.0, None, None)
             .unwrap();
 
-        let rec = tm.list_tasks().unwrap().into_iter().find(|t| t.id == task.id).unwrap();
+        let rec = tm
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == task.id)
+            .unwrap();
         assert_eq!(rec.state, "canceled");
         assert!((rec.progress_pct - 60.0).abs() < 0.01);
 
@@ -659,7 +894,14 @@ mod tests {
         tm.update_task_progress(&running.id, "running", 30.0, None, None)
             .unwrap();
         let queued = tm
-            .enqueue_task("hash", "duplicates", vec![], 5, "cpu", serde_json::json!({}))
+            .enqueue_task(
+                "hash",
+                "duplicates",
+                vec![],
+                5,
+                "cpu",
+                serde_json::json!({}),
+            )
             .unwrap();
 
         let count = tm.reconcile_interrupted_tasks_on_launch().unwrap();
@@ -669,7 +911,11 @@ mod tests {
         for id in [&running.id, &queued.id] {
             let rec = tasks.iter().find(|t| &t.id == id).unwrap();
             assert_eq!(rec.state, "interrupted");
-            assert!(rec.error_message.as_deref().unwrap_or("").contains("Interrupted"));
+            assert!(rec
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Interrupted"));
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -692,15 +938,36 @@ mod tests {
         assert_eq!(attempt_b.attempt_generation, 2);
         assert_eq!(attempt_b.state, "queued");
         assert!(tm
-            .update_task_progress_for_attempt(&attempt_b.id, 2, "running", 12.0, Some("attempt B"), None)
+            .update_task_progress_for_attempt(
+                &attempt_b.id,
+                2,
+                "running",
+                12.0,
+                Some("attempt B"),
+                None
+            )
             .unwrap());
 
         // Stale delayed progress and completion from attempt A (generation 1) MUST be rejected
         assert!(!tm
-            .update_task_progress_for_attempt(&attempt_a.id, 1, "running", 95.0, Some("stale A"), None)
+            .update_task_progress_for_attempt(
+                &attempt_a.id,
+                1,
+                "running",
+                95.0,
+                Some("stale A"),
+                None
+            )
             .unwrap());
         assert!(!tm
-            .update_task_progress_for_attempt(&attempt_a.id, 1, "completed", 100.0, Some("stale A done"), None)
+            .update_task_progress_for_attempt(
+                &attempt_a.id,
+                1,
+                "completed",
+                100.0,
+                Some("stale A done"),
+                None
+            )
             .unwrap());
 
         let cur = tm.get_task(&attempt_a.id).unwrap().unwrap();
@@ -716,8 +983,15 @@ mod tests {
     fn list_tasks_paged_paginates_beyond_200_rows() {
         let (tm, dir) = temp_manager();
         for i in 0..215 {
-            tm.enqueue_task("scan", "catalog", vec![], 5, "cpu", serde_json::json!({ "i": i }))
-                .unwrap();
+            tm.enqueue_task(
+                "scan",
+                "catalog",
+                vec![],
+                5,
+                "cpu",
+                serde_json::json!({ "i": i }),
+            )
+            .unwrap();
         }
         let (page1, total1) = tm.list_tasks_paged(0, 100).unwrap();
         let (page2, total2) = tm.list_tasks_paged(100, 100).unwrap();
@@ -738,14 +1012,20 @@ mod tests {
         budgets.max_ffmpeg_processes = 1;
         tm.save_budgets(budgets).unwrap();
 
-        let p1 = tm.acquire_resource_permit("ffmpeg", None).expect("first permit");
+        let p1 = tm
+            .acquire_resource_permit("ffmpeg", None)
+            .expect("first permit");
         assert_eq!(tm.active_permit_count("ffmpeg"), 1);
 
         // Competing waiter cancels while waiting -> returns None and does not leak
         let cancel = Arc::new(AtomicBool::new(false));
         let tm_clone = tm.clone();
         let cancel_clone = cancel.clone();
-        let waiter = std::thread::spawn(move || tm_clone.acquire_resource_permit("ffmpeg", Some(&cancel_clone)).is_some());
+        let waiter = std::thread::spawn(move || {
+            tm_clone
+                .acquire_resource_permit("ffmpeg", Some(&cancel_clone))
+                .is_some()
+        });
         std::thread::sleep(std::time::Duration::from_millis(30));
         cancel.store(true, Ordering::Relaxed);
         assert!(!waiter.join().unwrap());
@@ -754,7 +1034,9 @@ mod tests {
         // Dropping p1 (e.g. error/finish) releases permit and wakes next waiter
         let tm_clone2 = tm.clone();
         let waiter2 = std::thread::spawn(move || {
-            let g = tm_clone2.acquire_resource_permit("ffmpeg", None).expect("second permit");
+            let g = tm_clone2
+                .acquire_resource_permit("ffmpeg", None)
+                .expect("second permit");
             assert_eq!(tm_clone2.active_permit_count("ffmpeg"), 1);
             drop(g);
         });
@@ -762,6 +1044,47 @@ mod tests {
         drop(p1);
         waiter2.join().unwrap();
         assert_eq!(tm.active_permit_count("ffmpeg"), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_policy_persists_blocks_disabled_and_propagates_pause_resume() {
+        let (tm, dir) = temp_manager();
+        let def = tm.get_background_policy().unwrap();
+        assert!(def.previews_enabled && !def.previews_paused);
+        assert!(def.analysis_enabled && !def.analysis_paused);
+
+        let t = tm
+            .enqueue_task(
+                "dedup_scan",
+                "visual",
+                vec![],
+                5,
+                "cpu",
+                serde_json::json!({}),
+            )
+            .expect("analysis enabled");
+        let _ = tm.mark_running(&t.id);
+
+        let mut p = def.clone();
+        p.analysis_paused = true;
+        tm.save_background_policy(p.clone()).unwrap();
+        assert_eq!(tm.get_task(&t.id).unwrap().unwrap().state, "paused");
+
+        p.analysis_paused = false;
+        tm.save_background_policy(p.clone()).unwrap();
+        assert_eq!(tm.get_task(&t.id).unwrap().unwrap().state, "running");
+
+        p.ocr_enabled = false;
+        tm.save_background_policy(p.clone()).unwrap();
+        assert!(tm
+            .enqueue_task("ocr_index", "ocr", vec![], 5, "cpu", serde_json::json!({}))
+            .is_err());
+
+        p.analysis_enabled = false;
+        tm.save_background_policy(p).unwrap();
+        assert_eq!(tm.get_task(&t.id).unwrap().unwrap().state, "canceled");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

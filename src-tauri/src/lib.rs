@@ -47,6 +47,35 @@ pub fn run() {
                     .flatten()
                     .map(|j| PathBuf::from(j.source_path))
                     .filter(|p| p.is_file())
+            } else if let Some(job_id) = decoded.strip_prefix("output/") {
+                // Direct video playback for the comparison window. While encoding, expose
+                // the scheduler-owned partial file; after completion, use the staged or
+                // published output. The job id keeps this protocol scoped to app records.
+                let jid = job_id.split('/').next().unwrap_or("");
+                let (partial, _, _) = state.scheduler.previews.active_encode_preview_sources(jid);
+                partial
+                    .map(|(path, _)| path)
+                    .or_else(|| {
+                        state
+                            .scheduler
+                            .db
+                            .get_job(jid)
+                            .ok()
+                            .flatten()
+                            .and_then(|j| {
+                                j.staged_path
+                                    .filter(|p| !p.is_empty())
+                                    .or_else(|| {
+                                        if j.destination_path.is_empty() {
+                                            None
+                                        } else {
+                                            Some(j.destination_path)
+                                        }
+                                    })
+                                    .map(PathBuf::from)
+                            })
+                    })
+                    .filter(|p| p.is_file())
             } else {
                 let preview_root = state.scheduler.previews.preview_dir.clone();
                 let candidate = preview_root.join(&decoded);
@@ -66,7 +95,11 @@ pub fn run() {
                             .extension()
                             .and_then(|e| e.to_str())
                             .map(|s| s.to_ascii_lowercase());
-                        let mime = match ext.as_deref() {
+                        let filename = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let mime = if filename.contains(".mkv.ffq-part") {
+                            "video/x-matroska"
+                        } else {
+                            match ext.as_deref() {
                             Some("mkv") => "video/x-matroska",
                             Some("mov") => "video/quicktime",
                             Some("webm") => "video/webm",
@@ -76,6 +109,7 @@ pub fn run() {
                             Some("webp") => "image/webp",
                             Some("gif") => "image/gif",
                             _ => "video/mp4",
+                            }
                         };
                         if let Some(range_hdr) = req.headers().get("range").and_then(|v| v.to_str().ok()) {
                             if let Some((start, raw_end)) = parse_byte_range(range_hdr, total_len) {
@@ -181,6 +215,7 @@ pub fn run() {
 
             app.manage(AppState {
                 scheduler,
+                comparison_decoder: media_shack_core::mpv_decoder::MpvFrameDecoder::new(),
                 task_manager,
                 active_scans: Arc::new(Mutex::new(HashMap::new())),
                 _instance_lock: Arc::new(Mutex::new(Some(instance_lock))),
@@ -298,6 +333,8 @@ pub fn run() {
             commands::start_live_preview,
             commands::stop_live_preview,
             commands::get_live_comparison_bundle,
+            commands::get_persistent_live_comparison_bundle,
+            commands::release_persistent_comparison_decoder,
             commands::seek_live_preview,
             commands::get_sample_comparison_pair,
             commands::get_job_comparison_availability,
@@ -354,6 +391,11 @@ pub fn run() {
             catalog_commands::tasks_set_priority,
             catalog_commands::tasks_get_budgets,
             catalog_commands::tasks_save_budgets,
+            catalog_commands::tasks_get_policy,
+            catalog_commands::tasks_save_policy,
+            catalog_commands::tasks_pause_all,
+            catalog_commands::tasks_resume_all,
+            catalog_commands::tasks_stop_category,
             catalog_commands::cache_get_stats,
             catalog_commands::cache_evict,
             catalog_commands::cache_clear,
@@ -408,6 +450,7 @@ pub fn run() {
             commands::get_job_poster_preview,
             commands::warm_tab_posters,
             commands::stop_tab_poster_warm,
+            commands::set_taskbar_progress,
             commands::tab_get_organize_overview,
             commands::tab_extract_watermarks,
             commands::tab_suggest_tags,
@@ -571,7 +614,10 @@ fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<t
         ],
     )?;
 
-    Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu])
+    Menu::with_items(
+        app,
+        &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu],
+    )
 }
 
 #[cfg(target_os = "macos")]

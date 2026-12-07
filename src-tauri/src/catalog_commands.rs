@@ -13,8 +13,8 @@ use crate::duplicates::{
     run_full_duplicate_scan_with_progress, DuplicateGroup, DuplicateProgressCb,
 };
 use crate::integrity::{
-    create_par2_parity_if_available, export_checksum_manifest_file,
-    list_integrity_history, verify_file_integrity, IntegrityCheckRecord,
+    create_par2_parity_if_available, export_checksum_manifest_file, list_integrity_history,
+    verify_file_integrity, IntegrityCheckRecord,
 };
 use crate::intelligence::{
     dismiss_tag_suggestion, download_face_models_with_progress,
@@ -25,10 +25,10 @@ use crate::intelligence::{
     list_face_observations, list_ocr_detections, merge_face_groups, purge_all_biometric_data,
     review_ocr_detections_batch, run_face_grouping_for_files, run_ocr_and_watermark_analysis,
     save_creator_alias, save_llm_config, semantic_media_search, set_face_engine_mode,
-    set_face_grouping_enabled, set_ocr_engine_mode, set_vision_engine_mode,
-    split_face_observation, suggest_tags_from_user_history, FaceEngineStatus, FaceGroupRecord,
-    FaceObservationRecord, LlmConfig, LlmOrganizationProposal, OcrDetectionRecord,
-    OcrEngineStatus, SemanticSearchHit, TagSuggestionRecord, VisionEngineStatus,
+    set_face_grouping_enabled, set_ocr_engine_mode, set_vision_engine_mode, split_face_observation,
+    suggest_tags_from_user_history, FaceEngineStatus, FaceGroupRecord, FaceObservationRecord,
+    LlmConfig, LlmOrganizationProposal, OcrDetectionRecord, OcrEngineStatus, SemanticSearchHit,
+    TagSuggestionRecord, VisionEngineStatus,
 };
 use crate::metadata_interop::{
     discover_exiftool, export_sidecars_for_file, import_sidecar_for_file, sync_os_tags_for_file,
@@ -157,12 +157,20 @@ pub fn catalog_scan_root(
             None,
         );
         let _ = app.emit("tasks_changed", ());
-        match scan_library_root(&db, &root_id, ffprobe_opt.as_deref(), target_level, &cancel, Some(&pause)) {
+        match scan_library_root(
+            &db,
+            &root_id,
+            ffprobe_opt.as_deref(),
+            target_level,
+            &cancel,
+            Some(&pause),
+        ) {
             Ok(rep) => {
                 let speed = if rep.elapsed_ms > 0 {
                     format!(
                         "{:.1} files/s ({} added, {} moved, {} offline)",
-                        (rep.discovered_files as f64) / ((rep.elapsed_ms as f64) / 1000.0).max(0.01),
+                        (rep.discovered_files as f64)
+                            / ((rep.elapsed_ms as f64) / 1000.0).max(0.01),
                         rep.added_files,
                         rep.moved_or_renamed_files,
                         rep.marked_offline
@@ -170,12 +178,30 @@ pub fn catalog_scan_root(
                 } else {
                     format!("{} files", rep.discovered_files)
                 };
-                let state_str = if rep.canceled { "canceled" } else { "completed" };
-                let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, state_str, 100.0, Some(&speed), None);
+                let state_str = if rep.canceled {
+                    "canceled"
+                } else {
+                    "completed"
+                };
+                let _ = tm.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    state_str,
+                    100.0,
+                    Some(&speed),
+                    None,
+                );
                 let _ = app.emit("catalog_changed", rep);
             }
             Err(e) => {
-                let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "failed", 0.0, None, Some(&e));
+                let _ = tm.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    "failed",
+                    0.0,
+                    None,
+                    Some(&e),
+                );
             }
         }
         let _ = app.emit("tasks_changed", ());
@@ -185,7 +211,9 @@ pub fn catalog_scan_root(
 }
 
 #[tauri::command]
-pub async fn catalog_refresh_volumes(state: State<'_, AppState>) -> Result<Vec<VolumeRecord>, String> {
+pub async fn catalog_refresh_volumes(
+    state: State<'_, AppState>,
+) -> Result<Vec<VolumeRecord>, String> {
     let db = state.scheduler.db.clone();
     tokio::task::spawn_blocking(move || refresh_catalog_volumes(&db))
         .await
@@ -193,7 +221,10 @@ pub async fn catalog_refresh_volumes(state: State<'_, AppState>) -> Result<Vec<V
 }
 
 #[tauri::command]
-pub async fn catalog_query(state: State<'_, AppState>, filter: CatalogFilter) -> Result<CatalogPage, String> {
+pub async fn catalog_query(
+    state: State<'_, AppState>,
+    filter: CatalogFilter,
+) -> Result<CatalogPage, String> {
     let db = state.scheduler.db.clone();
     tokio::task::spawn_blocking(move || query_catalog(&db, &filter))
         .await
@@ -201,7 +232,10 @@ pub async fn catalog_query(state: State<'_, AppState>, filter: CatalogFilter) ->
 }
 
 #[tauri::command]
-pub async fn catalog_get_asset_detail(state: State<'_, AppState>, file_key: String) -> Result<AssetDetail, String> {
+pub async fn catalog_get_asset_detail(
+    state: State<'_, AppState>,
+    file_key: String,
+) -> Result<AssetDetail, String> {
     let db = state.scheduler.db.clone();
     tokio::task::spawn_blocking(move || get_asset_detail(&db, &file_key))
         .await
@@ -236,7 +270,10 @@ pub fn catalog_update_asset_metadata(
 }
 
 #[tauri::command]
-pub fn catalog_backup_database(state: State<'_, AppState>, dest_path: String) -> Result<(), String> {
+pub fn catalog_backup_database(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<(), String> {
     state.scheduler.db.backup_database(Path::new(&dest_path))
 }
 
@@ -264,7 +301,11 @@ pub fn tags_create(
 }
 
 #[tauri::command]
-pub fn tags_add_alias(state: State<'_, AppState>, tag_id: String, alias: String) -> Result<(), String> {
+pub fn tags_add_alias(
+    state: State<'_, AppState>,
+    tag_id: String,
+    alias: String,
+) -> Result<(), String> {
     add_tag_alias(&state.scheduler.db, &tag_id, &alias)
 }
 
@@ -301,7 +342,12 @@ pub fn tags_remove_bulk(
     tag_ids: Vec<String>,
     mark_rejected: Option<bool>,
 ) -> Result<usize, String> {
-    remove_tags_bulk(&state.scheduler.db, &asset_ids, &tag_ids, mark_rejected.unwrap_or(false))
+    remove_tags_bulk(
+        &state.scheduler.db,
+        &asset_ids,
+        &tag_ids,
+        mark_rejected.unwrap_or(false),
+    )
 }
 
 #[tauri::command]
@@ -317,7 +363,13 @@ pub fn collections_save(
     description: Option<String>,
     filter: CatalogFilter,
 ) -> Result<CollectionRecord, String> {
-    save_collection(&state.scheduler.db, id.as_deref(), &name, description.as_deref(), &filter)
+    save_collection(
+        &state.scheduler.db,
+        id.as_deref(),
+        &name,
+        description.as_deref(),
+        &filter,
+    )
 }
 
 #[tauri::command]
@@ -390,12 +442,17 @@ pub async fn organize_execute_batch(
 }
 
 #[tauri::command]
-pub fn organize_list_history(state: State<'_, AppState>) -> Result<Vec<OperationHistoryRecord>, String> {
+pub fn organize_list_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<OperationHistoryRecord>, String> {
     list_operation_history(&state.scheduler.db)
 }
 
 #[tauri::command]
-pub async fn organize_undo(state: State<'_, AppState>, operation_id: String) -> Result<BatchOpExecResult, String> {
+pub async fn organize_undo(
+    state: State<'_, AppState>,
+    operation_id: String,
+) -> Result<BatchOpExecResult, String> {
     let sched = state.scheduler.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = sched.cleanup_lock.lock();
@@ -446,7 +503,14 @@ pub fn duplicates_run_scan(
     std::thread::spawn(move || {
         let _permit = tm.acquire_resource_permit("cpu", Some(&cancel));
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            let _ = tm.update_task_progress_for_attempt(&tid, tgen, "canceled", 0.0, Some("Canceled"), None);
+            let _ = tm.update_task_progress_for_attempt(
+                &tid,
+                tgen,
+                "canceled",
+                0.0,
+                Some("Canceled"),
+                None,
+            );
             let _ = app.emit(
                 "catalog_dup_progress",
                 serde_json::json!({
@@ -463,7 +527,14 @@ pub fn duplicates_run_scan(
             let _ = app.emit("tasks_changed", ());
             return;
         }
-        let _ = tm.update_task_progress_for_attempt(&tid, tgen, "running", 2.0, Some("Starting duplicate scan…"), None);
+        let _ = tm.update_task_progress_for_attempt(
+            &tid,
+            tgen,
+            "running",
+            2.0,
+            Some("Starting duplicate scan…"),
+            None,
+        );
         let _ = app.emit(
             "catalog_dup_progress",
             serde_json::json!({
@@ -482,49 +553,73 @@ pub fn duplicates_run_scan(
         let app_ev = app.clone();
         let tm_ev = tm.clone();
         let tid_ev = tid.clone();
-        let last_emit = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1)));
-        let cb: DuplicateProgressCb = std::sync::Arc::new(move |phase, pct, done, total, current_file| {
-            let mut should_emit = done == 0 || (total > 0 && done >= total);
-            if !should_emit {
-                if let Ok(mut last) = last_emit.lock() {
-                    if last.elapsed() >= std::time::Duration::from_millis(160) {
-                        *last = std::time::Instant::now();
-                        should_emit = true;
+        let last_emit = std::sync::Arc::new(std::sync::Mutex::new(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        ));
+        let cb: DuplicateProgressCb =
+            std::sync::Arc::new(move |phase, pct, done, total, current_file| {
+                let mut should_emit = done == 0 || (total > 0 && done >= total);
+                if !should_emit {
+                    if let Ok(mut last) = last_emit.lock() {
+                        if last.elapsed() >= std::time::Duration::from_millis(160) {
+                            *last = std::time::Instant::now();
+                            should_emit = true;
+                        }
                     }
                 }
-            }
-            if !should_emit {
-                return;
-            }
-            let lbl = if total > 0 {
-                format!("{phase}: {done}/{total}")
-            } else {
-                phase.to_string()
-            };
-            if tm_ev
-                .update_task_progress_for_attempt(&tid_ev, tgen, "running", pct, Some(&lbl), None)
-                .unwrap_or(false)
-            {
-                let _ = app_ev.emit(
-                    "catalog_dup_progress",
-                    serde_json::json!({
-                        "task_id": tid_ev,
-                        "state": "running",
-                        "pct": pct,
-                        "phase": phase,
-                        "done": done,
-                        "total": total,
-                        "current_file": current_file,
-                        "label": lbl
-                    }),
-                );
-                let _ = app_ev.emit("tasks_changed", ());
-            }
-        });
+                if !should_emit {
+                    return;
+                }
+                let lbl = if total > 0 {
+                    format!("{phase}: {done}/{total}")
+                } else {
+                    phase.to_string()
+                };
+                if tm_ev
+                    .update_task_progress_for_attempt(
+                        &tid_ev,
+                        tgen,
+                        "running",
+                        pct,
+                        Some(&lbl),
+                        None,
+                    )
+                    .unwrap_or(false)
+                {
+                    let _ = app_ev.emit(
+                        "catalog_dup_progress",
+                        serde_json::json!({
+                            "task_id": tid_ev,
+                            "state": "running",
+                            "pct": pct,
+                            "phase": phase,
+                            "done": done,
+                            "total": total,
+                            "current_file": current_file,
+                            "label": lbl
+                        }),
+                    );
+                    let _ = app_ev.emit("tasks_changed", ());
+                }
+            });
 
-        match run_full_duplicate_scan_with_progress(&db, ffmpeg_opt.as_deref(), sha, perc, &cancel, Some(&cb)) {
+        match run_full_duplicate_scan_with_progress(
+            &db,
+            ffmpeg_opt.as_deref(),
+            sha,
+            perc,
+            &cancel,
+            Some(&cb),
+        ) {
             Ok(sum) if sum.canceled || cancel.load(std::sync::atomic::Ordering::Relaxed) => {
-                let _ = tm.update_task_progress_for_attempt(&tid, tgen, "canceled", 0.0, Some("Canceled by user"), None);
+                let _ = tm.update_task_progress_for_attempt(
+                    &tid,
+                    tgen,
+                    "canceled",
+                    0.0,
+                    Some("Canceled by user"),
+                    None,
+                );
                 let _ = app.emit(
                     "catalog_dup_progress",
                     serde_json::json!({
@@ -567,7 +662,14 @@ pub fn duplicates_run_scan(
                     )
                 };
                 if tm
-                    .update_task_progress_for_attempt(&tid, tgen, "completed", 100.0, Some(&label), None)
+                    .update_task_progress_for_attempt(
+                        &tid,
+                        tgen,
+                        "completed",
+                        100.0,
+                        Some(&label),
+                        None,
+                    )
                     .unwrap_or(false)
                 {
                     let _ = app.emit(
@@ -707,7 +809,12 @@ pub fn metadata_write_embedded(
     creator: Option<String>,
 ) -> Result<String, String> {
     let (ffmpeg_opt, _) = tool_paths(&state);
-    let et_setting: Option<String> = state.scheduler.db.get_setting("exiftool_path").ok().flatten();
+    let et_setting: Option<String> = state
+        .scheduler
+        .db
+        .get_setting("exiftool_path")
+        .ok()
+        .flatten();
     let et = discover_exiftool(et_setting.as_deref());
     write_embedded_metadata_lossless(
         &state.scheduler.db,
@@ -744,7 +851,9 @@ pub fn metadata_import_sidecar(
 }
 
 #[tauri::command]
-pub fn metadata_check_tools(state: State<'_, AppState>) -> Result<crate::tools::OptionalToolsInfo, String> {
+pub fn metadata_check_tools(
+    state: State<'_, AppState>,
+) -> Result<crate::tools::OptionalToolsInfo, String> {
     Ok(crate::tools::discover_optional_tools(&state.scheduler.db))
 }
 
@@ -780,16 +889,40 @@ pub async fn integrity_verify_files(
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = tm.update_task_progress(&tid, "canceled", (i as f64 / total as f64) * 100.0, None, None);
+                let _ = tm.update_task_progress(
+                    &tid,
+                    "canceled",
+                    (i as f64 / total as f64) * 100.0,
+                    None,
+                    None,
+                );
                 let _ = app.emit("tasks_changed", ());
                 return Ok(out);
             }
-            if let Ok(rec) = verify_file_integrity(&db, ffmpeg_opt.as_deref(), ffprobe_opt.as_deref(), fk, full_decode) {
+            if let Ok(rec) = verify_file_integrity(
+                &db,
+                ffmpeg_opt.as_deref(),
+                ffprobe_opt.as_deref(),
+                fk,
+                full_decode,
+            ) {
                 out.push(rec);
             }
-            let _ = tm.update_task_progress(&tid, "running", ((i + 1) as f64 / total as f64) * 100.0, Some(&format!("{}/{} verified", i + 1, total)), None);
+            let _ = tm.update_task_progress(
+                &tid,
+                "running",
+                ((i + 1) as f64 / total as f64) * 100.0,
+                Some(&format!("{}/{} verified", i + 1, total)),
+                None,
+            );
         }
-        let _ = tm.update_task_progress(&tid, "completed", 100.0, Some(&format!("{} verified", out.len())), None);
+        let _ = tm.update_task_progress(
+            &tid,
+            "completed",
+            100.0,
+            Some(&format!("{} verified", out.len())),
+            None,
+        );
         let _ = app.emit("tasks_changed", ());
         Ok(out)
     })
@@ -821,7 +954,10 @@ pub fn integrity_list_history(
 }
 
 #[tauri::command]
-pub fn integrity_create_par2(target_path: String, redundancy_pct: Option<u32>) -> Result<String, String> {
+pub fn integrity_create_par2(
+    target_path: String,
+    redundancy_pct: Option<u32>,
+) -> Result<String, String> {
     create_par2_parity_if_available(Path::new(&target_path), redundancy_pct.unwrap_or(10))
 }
 
@@ -834,7 +970,13 @@ pub fn repair_diagnose(
     let (ffmpeg_opt, ffprobe_opt) = tool_paths(&state);
     let ff = ffmpeg_opt.ok_or_else(|| "FFmpeg not configured.".to_string())?;
     let fp = ffprobe_opt.ok_or_else(|| "FFprobe not configured.".to_string())?;
-    diagnose_media_file(&state.scheduler.db, &ff, &fp, Path::new(&path), file_key.as_deref())
+    diagnose_media_file(
+        &state.scheduler.db,
+        &ff,
+        &fp,
+        Path::new(&path),
+        file_key.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -862,7 +1004,13 @@ pub async fn repair_execute(
     let tid = task.id.clone();
 
     tokio::task::spawn_blocking(move || {
-        let _ = tm.update_task_progress(&tid, "running", 15.0, Some("Diagnosing & recovering…"), None);
+        let _ = tm.update_task_progress(
+            &tid,
+            "running",
+            15.0,
+            Some("Diagnosing & recovering…"),
+            None,
+        );
         let _ = app.emit("tasks_changed", ());
         let res = repair_damaged_video(
             &db,
@@ -875,7 +1023,8 @@ pub async fn repair_execute(
         );
         match &res {
             Ok(r) => {
-                let _ = tm.update_task_progress(&tid, "completed", 100.0, Some(&r.strategy_used), None);
+                let _ =
+                    tm.update_task_progress(&tid, "completed", 100.0, Some(&r.strategy_used), None);
             }
             Err(e) => {
                 let _ = tm.update_task_progress(&tid, "failed", 0.0, None, Some(e));
@@ -930,7 +1079,12 @@ pub fn transcode_enqueue_from_catalog(
             .destination_root
             .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| src_p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+            .unwrap_or_else(|| {
+                src_p
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf()
+            });
         let rel = PathBuf::from(&entry.filename);
         let dest = resolve_destination_path_with_config(
             src_p,
@@ -1059,6 +1213,46 @@ pub fn tasks_save_budgets(
 }
 
 #[tauri::command]
+pub fn tasks_get_policy(
+    state: State<'_, AppState>,
+) -> Result<crate::tasks::BackgroundTaskPolicy, String> {
+    state.task_manager.get_background_policy()
+}
+
+#[tauri::command]
+pub fn tasks_save_policy(
+    state: State<'_, AppState>,
+    policy: crate::tasks::BackgroundTaskPolicy,
+) -> Result<crate::tasks::BackgroundTaskPolicy, String> {
+    if !policy.previews_enabled {
+        let _ = crate::commands::stop_tab_poster_warm();
+    }
+    state.task_manager.save_background_policy(policy)
+}
+
+#[tauri::command]
+pub fn tasks_pause_all(state: State<'_, AppState>) -> Result<usize, String> {
+    state.task_manager.pause_all_tasks()
+}
+
+#[tauri::command]
+pub fn tasks_resume_all(state: State<'_, AppState>) -> Result<usize, String> {
+    state.task_manager.resume_all_tasks()
+}
+
+#[tauri::command]
+pub fn tasks_stop_category(
+    state: State<'_, AppState>,
+    category: String,
+) -> Result<usize, String> {
+    if category == "previews" {
+        let _ = crate::commands::stop_tab_poster_warm();
+        return Ok(1);
+    }
+    state.task_manager.cancel_tasks_for_group(&category)
+}
+
+#[tauri::command]
 pub fn cache_get_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
     get_cache_stats(&state.scheduler.db)
 }
@@ -1099,11 +1293,10 @@ pub async fn cache_clear_category(
 ) -> Result<crate::cache::CacheClearResult, String> {
     let db = state.scheduler.db.clone();
     let sched = state.scheduler.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        crate::cache::clear_cache_category(&db, &category_id)
-    })
-    .await
-    .map_err(|e| format!("cache_clear_category task failed: {e}"))??;
+    let res =
+        tokio::task::spawn_blocking(move || crate::cache::clear_cache_category(&db, &category_id))
+            .await
+            .map_err(|e| format!("cache_clear_category task failed: {e}"))??;
     sched.emit_snapshot_changed();
     Ok(res)
 }
@@ -1153,16 +1346,34 @@ pub async fn ocr_analyze_files(
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = tm.update_task_progress(&tid, "canceled", (i as f64 / total as f64) * 100.0, None, None);
+                let _ = tm.update_task_progress(
+                    &tid,
+                    "canceled",
+                    (i as f64 / total as f64) * 100.0,
+                    None,
+                    None,
+                );
                 let _ = app.emit("tasks_changed", ());
                 return Ok(all);
             }
             if let Ok(mut dets) = run_ocr_and_watermark_analysis(&db, &ff, fk) {
                 all.append(&mut dets);
             }
-            let _ = tm.update_task_progress(&tid, "running", ((i + 1) as f64 / total as f64) * 100.0, Some(&format!("{}/{} OCR", i + 1, total)), None);
+            let _ = tm.update_task_progress(
+                &tid,
+                "running",
+                ((i + 1) as f64 / total as f64) * 100.0,
+                Some(&format!("{}/{} OCR", i + 1, total)),
+                None,
+            );
         }
-        let _ = tm.update_task_progress(&tid, "completed", 100.0, Some(&format!("{} detections", all.len())), None);
+        let _ = tm.update_task_progress(
+            &tid,
+            "completed",
+            100.0,
+            Some(&format!("{} detections", all.len())),
+            None,
+        );
         let _ = app.emit("tasks_changed", ());
         Ok(all)
     })
@@ -1194,7 +1405,9 @@ pub fn ocr_review_batch(
 }
 
 #[tauri::command]
-pub fn ocr_list_creator_aliases(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
+pub fn ocr_list_creator_aliases(
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, String>, String> {
     get_creator_aliases(&state.scheduler.db)
 }
 
@@ -1334,16 +1547,34 @@ pub async fn semantic_index_files(
         for (i, fk) in file_keys.iter().enumerate() {
             tm.wait_for_budget_or_pause(&sched, Some(&pause), Some(&cancel));
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = tm.update_task_progress(&tid, "canceled", (i as f64 / total as f64) * 100.0, None, None);
+                let _ = tm.update_task_progress(
+                    &tid,
+                    "canceled",
+                    (i as f64 / total as f64) * 100.0,
+                    None,
+                    None,
+                );
                 let _ = app.emit("tasks_changed", ());
                 return Ok(count);
             }
             if let Ok(n) = index_semantic_embeddings(&db, &ff, fk) {
                 count += n;
             }
-            let _ = tm.update_task_progress(&tid, "running", ((i + 1) as f64 / total as f64) * 100.0, Some(&format!("{}/{} indexed", i + 1, total)), None);
+            let _ = tm.update_task_progress(
+                &tid,
+                "running",
+                ((i + 1) as f64 / total as f64) * 100.0,
+                Some(&format!("{}/{} indexed", i + 1, total)),
+                None,
+            );
         }
-        let _ = tm.update_task_progress(&tid, "completed", 100.0, Some(&format!("{count} vectors")), None);
+        let _ = tm.update_task_progress(
+            &tid,
+            "completed",
+            100.0,
+            Some(&format!("{count} vectors")),
+            None,
+        );
         let _ = app.emit("tasks_changed", ());
         Ok(count)
     })
@@ -1358,7 +1589,12 @@ pub fn semantic_search(
     filter: Option<CatalogFilter>,
     limit: Option<usize>,
 ) -> Result<Vec<SemanticSearchHit>, String> {
-    semantic_media_search(&state.scheduler.db, &query, filter.as_ref(), limit.unwrap_or(50))
+    semantic_media_search(
+        &state.scheduler.db,
+        &query,
+        filter.as_ref(),
+        limit.unwrap_or(50),
+    )
 }
 
 #[tauri::command]
@@ -1430,12 +1666,24 @@ pub async fn faces_run_grouping(
     let tid = task.id.clone();
 
     tokio::task::spawn_blocking(move || {
-        let _ = tm.update_task_progress(&tid, "running", 15.0, Some("Detecting & grouping faces…"), None);
+        let _ = tm.update_task_progress(
+            &tid,
+            "running",
+            15.0,
+            Some("Detecting & grouping faces…"),
+            None,
+        );
         let _ = app.emit("tasks_changed", ());
         let res = run_face_grouping_for_files(&db, &ff, &file_keys);
         match &res {
             Ok(n) => {
-                let _ = tm.update_task_progress(&tid, "completed", 100.0, Some(&format!("{n} observations")), None);
+                let _ = tm.update_task_progress(
+                    &tid,
+                    "completed",
+                    100.0,
+                    Some(&format!("{n} observations")),
+                    None,
+                );
             }
             Err(e) => {
                 let _ = tm.update_task_progress(&tid, "failed", 0.0, None, Some(e));

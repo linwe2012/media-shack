@@ -20,13 +20,63 @@ export interface ResourceBudgets {
   throttle_analysis_while_transcoding: boolean;
 }
 
+export interface BackgroundTaskPolicy {
+  previews_enabled: boolean;
+  previews_paused: boolean;
+  probing_enabled: boolean;
+  probing_paused: boolean;
+  analysis_enabled: boolean;
+  analysis_paused: boolean;
+  ocr_enabled: boolean;
+  ocr_paused: boolean;
+  scan_enabled: boolean;
+  scan_paused: boolean;
+}
+
+export function defaultBackgroundPolicy(): BackgroundTaskPolicy {
+  return {
+    previews_enabled: true,
+    previews_paused: false,
+    probing_enabled: true,
+    probing_paused: false,
+    analysis_enabled: true,
+    analysis_paused: false,
+    ocr_enabled: true,
+    ocr_paused: false,
+    scan_enabled: true,
+    scan_paused: false,
+  };
+}
+
 export interface CacheStats { total_bytes: number; budget_bytes: number; file_count: number; }
-export interface TasksViewState { tasks: TaskRecord[]; budgets: ResourceBudgets | null; cache: CacheStats | null; }
+export interface TasksViewState {
+  tasks: TaskRecord[];
+  budgets: ResourceBudgets | null;
+  cache: CacheStats | null;
+  policy: BackgroundTaskPolicy;
+}
 
-export const tasksView = $state<TasksViewState>({ tasks: [], budgets: null, cache: null });
+export const tasksView = $state<TasksViewState>({
+  tasks: [],
+  budgets: null,
+  cache: null,
+  policy: defaultBackgroundPolicy(),
+});
 
-export function setTasksView(tasks: TaskRecord[], budgets: ResourceBudgets, cache: CacheStats): void {
+export function setTasksView(
+  tasks: TaskRecord[],
+  budgets: ResourceBudgets,
+  cache: CacheStats,
+  policy?: BackgroundTaskPolicy,
+): void {
   tasksView.tasks = tasks;
   tasksView.budgets = budgets;
   tasksView.cache = cache;
+  if (policy) {
+    tasksView.policy = policy;
+  }
+}
+
+export function setBackgroundPolicy(policy: BackgroundTaskPolicy): void {
+  tasksView.policy = policy;
 }

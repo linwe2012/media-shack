@@ -11,8 +11,12 @@
   import ForwardReady from './explore/ForwardReady.svelte';
   import JobDetails from './setup/JobDetails.svelte';
   import QueueSetup from './setup/QueueSetup.svelte';
+  import AddMediaButtons from './components/AddMediaButtons.svelte';
+  import EmptyMediaActions from './components/EmptyMediaActions.svelte';
   import { chromeState } from './chrome/chrome.svelte';
   import { settingsView } from './settings-view.svelte';
+  import { tasksView } from './tasks-view.svelte';
+  import type { BackgroundTaskPolicy } from './tasks-view.svelte';
   import { MODES, WORKSPACE_MODES } from './chrome/modes';
 
   const actions = $derived(chromeState.actions);
@@ -23,6 +27,75 @@
   let encColsMenuOpen = $state(false);
   let lineagePopoverOpen = $state(false);
   let runningEncodesPopoverOpen = $state(false);
+  let bgTasksPopoverOpen = $state(false);
+
+  const bgManagedTasks = $derived(
+    tasksView.tasks.filter((t) => ['queued', 'running', 'paused'].includes(t.state)),
+  );
+  const bgActiveCount = $derived(
+    (chromeState.probeProgress ? 1 : 0)
+    + (chromeState.posterWarm ? 1 : 0)
+    + (chromeState.previewTask ? 1 : 0)
+    + chromeState.footerTasks.length
+    + (chromeState.footer.bgLoadingText ? 1 : 0)
+    + bgManagedTasks.filter((t) => t.state === 'running' || t.state === 'queued').length,
+  );
+  const bgPausedCount = $derived(
+    bgManagedTasks.filter((t) => t.state === 'paused').length
+    + (tasksView.policy.previews_enabled && tasksView.policy.previews_paused ? 1 : 0)
+    + (tasksView.policy.probing_enabled && tasksView.policy.probing_paused ? 1 : 0)
+    + (tasksView.policy.analysis_enabled && tasksView.policy.analysis_paused ? 1 : 0)
+    + (tasksView.policy.ocr_enabled && tasksView.policy.ocr_paused ? 1 : 0)
+    + (tasksView.policy.scan_enabled && tasksView.policy.scan_paused ? 1 : 0),
+  );
+  const bgDisabledCount = $derived(
+    (!tasksView.policy.previews_enabled ? 1 : 0)
+    + (!tasksView.policy.probing_enabled ? 1 : 0)
+    + (!tasksView.policy.analysis_enabled ? 1 : 0)
+    + (!tasksView.policy.ocr_enabled ? 1 : 0)
+    + (!tasksView.policy.scan_enabled ? 1 : 0),
+  );
+  const bgAllPaused = $derived(
+    (!tasksView.policy.previews_enabled || tasksView.policy.previews_paused)
+    && (!tasksView.policy.probing_enabled || tasksView.policy.probing_paused)
+    && (!tasksView.policy.analysis_enabled || tasksView.policy.analysis_paused)
+    && (!tasksView.policy.ocr_enabled || tasksView.policy.ocr_paused)
+    && (!tasksView.policy.scan_enabled || tasksView.policy.scan_paused)
+    && bgDisabledCount < 5,
+  );
+  const bgSummaryLabel = $derived.by(() => {
+    if (bgActiveCount > 0) {
+      if (bgActiveCount === 1 && chromeState.posterWarm) {
+        return `Previews ${chromeState.posterWarm.done}/${chromeState.posterWarm.total}`;
+      }
+      if (bgActiveCount === 1 && chromeState.probeProgress) {
+        return `${chromeState.probeProgress.label} ${chromeState.probeProgress.percent}%`;
+      }
+      return `${bgActiveCount} running`;
+    }
+    if (bgPausedCount > 0) return 'Paused';
+    if (bgDisabledCount > 0) return `Idle · ${bgDisabledCount} off`;
+    return 'Idle';
+  });
+
+  function updateBgPolicy(patch: Partial<BackgroundTaskPolicy>): void {
+    const next: BackgroundTaskPolicy = { ...tasksView.policy, ...patch };
+    window.dispatchEvent(new CustomEvent('ms-bg-policy-update', { detail: { policy: next } }));
+  }
+
+  const BG_POLICY_ITEMS: Array<{
+    key: 'previews' | 'probing' | 'analysis' | 'ocr' | 'scan';
+    label: string;
+    desc: string;
+    enabledKey: keyof BackgroundTaskPolicy;
+    pausedKey: keyof BackgroundTaskPolicy;
+  }> = [
+    { key: 'previews', label: 'Preview Thumbnails', desc: 'Background poster & preview caching', enabledKey: 'previews_enabled', pausedKey: 'previews_paused' },
+    { key: 'probing', label: 'Media Probing', desc: 'Background ffprobe metadata inspection', enabledKey: 'probing_enabled', pausedKey: 'probing_paused' },
+    { key: 'analysis', label: 'Visual Analysis', desc: 'Filmstrips, hashes & duplicate scan', enabledKey: 'analysis_enabled', pausedKey: 'analysis_paused' },
+    { key: 'ocr', label: 'OCR Indexing', desc: 'Frame & subtitle text extraction', enabledKey: 'ocr_enabled', pausedKey: 'ocr_paused' },
+    { key: 'scan', label: 'Folder Rescan', desc: 'Background folder & catalog scanning', enabledKey: 'scan_enabled', pausedKey: 'scan_paused' },
+  ];
 
   $effect(() => {
     if (!chromeState.lineage || !settingsView.showStatusBar) {
@@ -54,6 +127,7 @@
     if (encColsMenuOpen) encColsMenuOpen = false;
     if (lineagePopoverOpen) lineagePopoverOpen = false;
     if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
+    if (bgTasksPopoverOpen) bgTasksPopoverOpen = false;
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
@@ -62,6 +136,7 @@
       if (encColsMenuOpen) encColsMenuOpen = false;
       if (lineagePopoverOpen) lineagePopoverOpen = false;
       if (runningEncodesPopoverOpen) runningEncodesPopoverOpen = false;
+      if (bgTasksPopoverOpen) bgTasksPopoverOpen = false;
     }
   }}
 />
@@ -136,16 +211,7 @@
 
           <div class="divider-v"></div>
 
-          <div class="btn-segmented-group">
-            <button id="btn-add-files" class="btn btn-secondary" type="button">
-              <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>
-              <span>Files</span>
-            </button>
-            <button id="btn-add-folder" class="btn btn-secondary" type="button">
-              <svg width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
-              <span>Folder</span>
-            </button>
-          </div>
+          <AddMediaButtons filesId="btn-add-files" folderId="btn-add-folder" />
         </div>
 
         <div class="action-bar-right">
@@ -291,10 +357,7 @@
                 {/if}
               </div>
 
-              <div class="empty-actions">
-                <button id="btn-empty-folder" class="btn btn-primary" type="button">Browse Folder…</button>
-                <button id="btn-empty-files" class="btn btn-secondary" type="button">Add Files…</button>
-              </div>
+              <EmptyMediaActions folderId="btn-empty-folder" filesId="btn-empty-files" />
             </div>
           </div>
 
@@ -990,39 +1053,171 @@
             <span id="lbl-power-status" class="status-bar-primary status-bar-hidable-status truncate">{chromeState.footer.powerStatus}</span>
           </span>
         {/if}
-        {#if chromeState.probeProgress}
-          <span id="footer-probe-progress" class="footer-progress-pill tabular-nums" title={`${chromeState.probeProgress.label} ${chromeState.probeProgress.file}`.trim()}>
-            <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
-              <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
-            </svg>
-            <span>{chromeState.probeProgress.label}</span>
-            <span class="footer-progress-track"><span class="footer-progress-fill" style:width={`${Math.max(3, chromeState.probeProgress.percent)}%`}></span></span>
-            <span class="muted">{chromeState.probeProgress.percent}%</span>
-          </span>
-        {/if}
-        {#each chromeState.footerTasks as task (task.id)}
-          <span
-            class={task.tone === "accent" ? "footer-loading-pill tabular-nums" : "footer-progress-pill tabular-nums"}
-            title={task.detail ? `${task.label} · ${task.detail}` : task.label}
+        <span class="status-bar-sep" aria-hidden="true"></span>
+        <div class="status-bar-encode-wrap" style="height:100%;">
+          <button
+            id="btn-status-bg-tasks"
+            type="button"
+            class="status-bar-btn status-bar-bg-tasks-btn tabular-nums"
+            class:active={bgTasksPopoverOpen}
+            aria-expanded={bgTasksPopoverOpen}
+            aria-haspopup="dialog"
+            title="Manage all background and asynchronous tasks (pause, stop, or disable)"
+            onclick={(e) => {
+              e.stopPropagation();
+              runningEncodesPopoverOpen = false;
+              lineagePopoverOpen = false;
+              bgTasksPopoverOpen = !bgTasksPopoverOpen;
+              if (bgTasksPopoverOpen) {
+                window.dispatchEvent(new CustomEvent('ms-bg-refresh-tasks'));
+              }
+            }}
           >
-            <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
-              <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
-            </svg>
-            <span class="truncate" style="max-width:220px;">{task.label}</span>
-            {#if task.percent !== null}
-              <span class="footer-progress-track"><span class="footer-progress-fill" style:width={`${Math.max(3, Math.min(100, task.percent))}%`}></span></span>
-              <span class="muted">{Math.round(task.percent)}%</span>
+            {#if bgActiveCount > 0}
+              <svg class="ms-spinner" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+            {:else}
+              <span class="status-bar-dot" class:is-idle={bgPausedCount === 0 && bgDisabledCount === 0} class:warn={bgPausedCount > 0 || bgDisabledCount > 0} aria-hidden="true"></span>
             {/if}
-          </span>
-        {/each}
-        {#if chromeState.footer.bgLoadingText}
-          <span id="footer-bg-loading" class="footer-loading-pill tabular-nums" title="Loading remaining items from SQLite cache in background">
-            <svg class="ms-spinner" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
-              <path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" />
-            </svg>
-            <span>{chromeState.footer.bgLoadingText}</span>
-          </span>
-        {/if}
+            <span>Background Tasks</span>
+            <span class="muted">· {bgSummaryLabel}</span>
+          </button>
+          {#if bgTasksPopoverOpen}
+            <div
+              id="status-bg-tasks-popover"
+              class="status-bg-tasks-popover"
+              role="dialog"
+              aria-label="Background tasks manager"
+              tabindex="-1"
+              onclick={(e) => e.stopPropagation()}
+              onkeydown={(e) => { if (e.key === 'Escape') bgTasksPopoverOpen = false; }}
+            >
+              <div class="status-lineage-pop-head">
+                <div class="status-lineage-pop-title">
+                  <strong>Background Tasks</strong>
+                  <span class="muted tabular-nums">{bgSummaryLabel}</span>
+                </div>
+                <div class="status-lineage-pop-actions">
+                  {#if bgAllPaused}
+                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-resume-all'))}>Resume All</button>
+                  {:else}
+                    <button type="button" class="btn btn-sm btn-secondary" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-pause-all'))}>Pause All</button>
+                  {/if}
+                  {#if bgActiveCount > 0 || bgManagedTasks.length > 0}
+                    <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-stop-all'))}>Stop All</button>
+                  {/if}
+                </div>
+              </div>
+              <div class="bg-tasks-body">
+                <div class="bg-tasks-section">
+                  <div class="bg-tasks-sec-head">Active &amp; Queued</div>
+                  {#if bgActiveCount === 0 && bgManagedTasks.length === 0}
+                    <div class="bg-tasks-empty muted">All background tasks are idle.</div>
+                  {:else}
+                    <div class="bg-tasks-active-list">
+                      {#if chromeState.posterWarm}
+                        {@const pwPct = Math.max(3, Math.min(100, Math.round((chromeState.posterWarm.done / Math.max(1, chromeState.posterWarm.total)) * 100)))}
+                        <div class="bg-task-item">
+                          <div class="bg-task-item-top">
+                            <span class="bg-task-item-name truncate">Preview Thumbnails · {chromeState.posterWarm.current_file || `${chromeState.posterWarm.done}/${chromeState.posterWarm.total}`}</span>
+                            <span class="bg-task-item-actions tabular-nums">
+                              <span class="muted">{chromeState.posterWarm.done}/{chromeState.posterWarm.total}</span>
+                              <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ previews_paused: !tasksView.policy.previews_paused })}>{tasksView.policy.previews_paused ? 'Resume' : 'Pause'}</button>
+                              <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-stop-category', { detail: { category: 'previews' } }))}>Stop</button>
+                            </span>
+                          </div>
+                          <div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${pwPct}%`}></div></div>
+                        </div>
+                      {/if}
+                      {#if chromeState.previewTask}
+                        <div class="bg-task-item">
+                          <div class="bg-task-item-top">
+                            <span class="bg-task-item-name truncate">Loading Preview · {chromeState.previewTask.file_name}</span>
+                            <span class="bg-task-item-actions"><span class="bg-state-pill is-running">Running</span></span>
+                          </div>
+                        </div>
+                      {/if}
+                      {#if chromeState.probeProgress}
+                        <div class="bg-task-item">
+                          <div class="bg-task-item-top">
+                            <span class="bg-task-item-name truncate">{chromeState.probeProgress.label}{chromeState.probeProgress.file ? ` · ${chromeState.probeProgress.file}` : ''}</span>
+                            <span class="bg-task-item-actions tabular-nums"><span class="muted">{chromeState.probeProgress.percent}%</span></span>
+                          </div>
+                          <div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${Math.max(3, chromeState.probeProgress.percent)}%`}></div></div>
+                        </div>
+                      {/if}
+                      {#each chromeState.footerTasks as ftask (ftask.id)}
+                        <div class="bg-task-item">
+                          <div class="bg-task-item-top">
+                            <span class="bg-task-item-name truncate">{ftask.label}{ftask.detail ? ` · ${ftask.detail}` : ''}</span>
+                            {#if ftask.percent !== null}<span class="bg-task-item-actions tabular-nums"><span class="muted">{Math.round(ftask.percent)}%</span></span>{/if}
+                          </div>
+                          {#if ftask.percent !== null}<div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${Math.max(3, Math.min(100, ftask.percent))}%`}></div></div>{/if}
+                        </div>
+                      {/each}
+                      {#if chromeState.footer.bgLoadingText}
+                        <div class="bg-task-item">
+                          <div class="bg-task-item-top">
+                            <span class="bg-task-item-name truncate">{chromeState.footer.bgLoadingText}</span>
+                            <span class="bg-task-item-actions"><span class="bg-state-pill is-running">Loading</span></span>
+                          </div>
+                        </div>
+                      {/if}
+                      {#each bgManagedTasks as task (task.id)}
+                        <div class="bg-task-item">
+                          <div class="bg-task-item-top">
+                            <span class="bg-task-item-name truncate">{task.task_type} <span class="muted">({task.category})</span></span>
+                            <span class="bg-task-item-actions tabular-nums">
+                              <span class="muted">{Math.round(task.progress_pct)}%</span>
+                              {#if task.state === 'paused'}
+                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => window.dispatchEvent(new CustomEvent('ms-task-resume', { detail: { taskId: task.id } }))}>Resume</button>
+                              {:else}
+                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => window.dispatchEvent(new CustomEvent('ms-task-pause', { detail: { taskId: task.id } }))}>Pause</button>
+                              {/if}
+                              <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-task-cancel', { detail: { taskId: task.id } }))}>Stop</button>
+                            </span>
+                          </div>
+                          <div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${Math.max(3, Math.min(100, task.progress_pct))}%`}></div></div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+                <div class="bg-tasks-section">
+                  <div class="bg-tasks-sec-head">Task Controls</div>
+                  <div class="bg-policy-box">
+                    {#each BG_POLICY_ITEMS as item (item.key)}
+                      {@const enabled = Boolean(tasksView.policy[item.enabledKey])}
+                      {@const paused = Boolean(tasksView.policy[item.pausedKey])}
+                      {@const isRunningNow = (item.key === 'previews' && Boolean(chromeState.posterWarm || chromeState.previewTask)) || (item.key === 'probing' && Boolean(chromeState.probeProgress)) || bgManagedTasks.some((t) => t.state === 'running' && (item.key === 'ocr' ? t.category.includes('ocr') || t.task_type.includes('ocr') : item.key === 'scan' ? t.category.includes('catalog') || t.task_type.includes('scan') : item.key === 'analysis'))}
+                      <div class="bg-policy-row">
+                        <div class="bg-policy-info min-w-0">
+                          <div class="bg-policy-title-row">
+                            <span class="bg-policy-title">{item.label}</span>
+                            <span class="bg-state-pill" class:is-running={enabled && !paused && isRunningNow} class:is-paused={enabled && paused} class:is-disabled={!enabled}>{!enabled ? 'Disabled' : paused ? 'Paused' : isRunningNow ? 'Running' : 'Idle'}</span>
+                          </div>
+                          <div class="bg-policy-desc truncate">{item.desc}</div>
+                        </div>
+                        <div class="bg-policy-controls">
+                          {#if enabled}
+                            <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ [item.pausedKey]: !paused })}>{paused ? 'Resume' : 'Pause'}</button>
+                          {/if}
+                          <input
+                            type="checkbox"
+                            class="switch-chk"
+                            checked={enabled}
+                            aria-label={`Enable ${item.label}`}
+                            title={enabled ? `Disable ${item.label} to prevent it from running` : `Enable ${item.label}`}
+                            onchange={(e) => updateBgPolicy({ [item.enabledKey]: e.currentTarget.checked, [item.pausedKey]: false })}
+                          />
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              </div>
+            </div>
+          {/if}
+        </div>
       </div>
       {#if chromeState.lineage}
         <div class="status-bar-center">
@@ -1060,24 +1255,11 @@
                     <span class="muted tabular-nums">{chromeState.lineage.sources.length} {chromeState.lineage.sources.length === 1 ? 'source' : 'sources'} · {chromeState.lineage.totalBytesLabel}</span>
                   </div>
                   <div class="status-lineage-pop-actions">
-                    <div class="btn-segmented-group">
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-secondary"
-                        onclick={() => { lineagePopoverOpen = false; chromeState.lineage?.addFiles(); }}
-                      >
-                        <svg width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>
-                        <span>Files</span>
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-secondary"
-                        onclick={() => { lineagePopoverOpen = false; chromeState.lineage?.addFolder(); }}
-                      >
-                        <svg width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v12a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9a2.25 2.25 0 0 0-2.25-2.25h-5.379a1.5 1.5 0 0 1-1.06-.44Z"/></svg>
-                        <span>Folder</span>
-                      </button>
-                    </div>
+                    <AddMediaButtons
+                      compact={true}
+                      onAddFiles={() => { lineagePopoverOpen = false; chromeState.lineage?.addFiles(); }}
+                      onAddFolder={() => { lineagePopoverOpen = false; chromeState.lineage?.addFolder(); }}
+                    />
                     <button
                       type="button"
                       class="btn btn-sm btn-primary"

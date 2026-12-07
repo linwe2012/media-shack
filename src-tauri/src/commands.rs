@@ -79,11 +79,11 @@ pub fn enqueue_background_probes(
             std::thread::sleep(std::time::Duration::from_millis(initial_delay_ms));
         }
 
-        let mut fp_opt = sched
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+        let mut fp_opt = sched.tool_status.lock().ok().and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffprobe_path))
+        });
         if fp_opt.as_ref().map(|p| !p.is_file()).unwrap_or(true) {
             let refreshed = sched.refresh_tools(false);
             fp_opt = refreshed
@@ -213,10 +213,8 @@ pub fn enqueue_background_probes(
                         if let Ok(mut set) = active_probe_set().lock() {
                             set.remove(jid);
                         }
-                        let _ = app_ref.emit(
-                            "job_stats_updated",
-                            serde_json::json!({ "job": job }),
-                        );
+                        let _ =
+                            app_ref.emit("job_stats_updated", serde_json::json!({ "job": job }));
                     });
                 }
             });
@@ -243,7 +241,11 @@ fn heal_stale_ffprobe_errors(sched: &Scheduler, jobs: &mut [JobRecord]) {
         .tool_status
         .lock()
         .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| Path::new(&c.ffprobe_path).is_file()))
+        .and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| Path::new(&c.ffprobe_path).is_file())
+        })
         .unwrap_or(false);
     if !tools_ready {
         return;
@@ -255,7 +257,9 @@ fn heal_stale_ffprobe_errors(sched: &Scheduler, jobs: &mut [JobRecord]) {
             && matches!(j.error_stage.as_deref(), Some("probe" | "preflight"))
             && j.error_message
                 .as_deref()
-                .map(|m| m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured"))
+                .map(|m| {
+                    m.contains("Failed to run ffprobe") || m.contains("ffprobe not configured")
+                })
                 .unwrap_or(false)
         {
             j.status = JobStatus::Listed;
@@ -276,10 +280,18 @@ pub fn resume_pending_probes_on_startup(app: tauri::AppHandle, sched: Arc<Schedu
 }
 
 #[tauri::command]
-pub fn resume_pending_probes(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+pub fn resume_pending_probes(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
     let mut all_jobs = state.scheduler.db.list_all_jobs()?;
     heal_stale_ffprobe_errors(&state.scheduler, &mut all_jobs);
-    Ok(enqueue_background_probes(app, state.scheduler.clone(), all_jobs, 0))
+    Ok(enqueue_background_probes(
+        app,
+        state.scheduler.clone(),
+        all_jobs,
+        0,
+    ))
 }
 
 #[tauri::command]
@@ -318,10 +330,8 @@ pub fn reload_ffprobe_data(
         }
         j.probe = None;
         j.plan = None;
-        if matches!(
-            j.error_stage.as_deref(),
-            Some("probe" | "preflight")
-        ) || matches!(j.status, JobStatus::NeedsAttention | JobStatus::Failed)
+        if matches!(j.error_stage.as_deref(), Some("probe" | "preflight"))
+            || matches!(j.status, JobStatus::NeedsAttention | JobStatus::Failed)
         {
             j.error_stage = None;
             j.error_message = None;
@@ -346,6 +356,7 @@ pub fn reload_ffprobe_data(
 
 pub struct AppState {
     pub scheduler: Arc<Scheduler>,
+    pub comparison_decoder: media_shack_core::mpv_decoder::MpvFrameDecoder,
     pub task_manager: Arc<crate::tasks::TaskManager>,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub _instance_lock: Arc<Mutex<Option<crate::platform::InstanceLock>>>,
@@ -367,10 +378,8 @@ pub fn save_ui_filters(
     section: String,
     value: serde_json::Value,
 ) -> Result<(), String> {
-    let mut all: serde_json::Map<String, serde_json::Value> = state
-        .scheduler
-        .db
-        .get_workspace_json("ws_ui_filters")?;
+    let mut all: serde_json::Map<String, serde_json::Value> =
+        state.scheduler.db.get_workspace_json("ws_ui_filters")?;
     all.insert(section, value);
     state
         .scheduler
@@ -410,12 +419,7 @@ pub async fn get_resource_catalog(
     state: State<'_, AppState>,
 ) -> Result<media_shack_core::resources::ResourceCatalogStatus, String> {
     let db = state.scheduler.db.clone();
-    let cached_tools = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .map(|g| g.clone());
+    let cached_tools = state.scheduler.tool_status.lock().ok().map(|g| g.clone());
     tokio::task::spawn_blocking(move || {
         media_shack_core::resources::get_resource_catalog_status(&db, cached_tools.as_ref())
     })
@@ -575,18 +579,17 @@ pub async fn create_mock_organize_stress_tab(
         let mut exact_group_idx: usize = 0;
         let mut visual_group_idx: usize = 0;
 
-        let make_job = |
-            pos: usize,
-            rel_path: String,
-            codec: &str,
-            w: u32,
-            h: u32,
-            dur_secs: f64,
-            bit_rate: u64,
-            input_bytes: u64,
-            head_hash: String,
-            full_blake3: String,
-        | -> JobRecord {
+        let make_job = |pos: usize,
+                        rel_path: String,
+                        codec: &str,
+                        w: u32,
+                        h: u32,
+                        dur_secs: f64,
+                        bit_rate: u64,
+                        input_bytes: u64,
+                        head_hash: String,
+                        full_blake3: String|
+         -> JobRecord {
             let source_path = format!("mock://stress-50k/{}", rel_path);
             let probe = ProbeResult {
                 format: FormatInfo {
@@ -703,7 +706,18 @@ pub async fn create_mock_organize_stress_tab(
                 let folder = folders[(base_folder_idx + copy_idx) % folders.len()];
                 let suffix = copy_suffixes[copy_idx % copy_suffixes.len()];
                 let rel = format!("{}/CLIP_{:06}{}.mp4", folder, exact_group_idx, suffix);
-                jobs.push(make_job(pos, rel, codec, w, h, dur, br, bytes, hh.clone(), b3.clone()));
+                jobs.push(make_job(
+                    pos,
+                    rel,
+                    codec,
+                    w,
+                    h,
+                    dur,
+                    br,
+                    bytes,
+                    hh.clone(),
+                    b3.clone(),
+                ));
                 pos += 1;
             }
             exact_group_idx += 1;
@@ -725,10 +739,27 @@ pub async fn create_mock_organize_stress_tab(
                 let br = base_br + (next_u64() % 2_000_000);
                 let bytes = ((br as f64 * dur) / 8.0).max(4_000_000.0) as u64;
                 let folder = folders[(base_folder_idx + var_idx) % folders.len()];
-                let tag = if var_idx == 0 { "master" } else if var_idx == 1 { "1080p_reencode" } else { "720p_export" };
+                let tag = if var_idx == 0 {
+                    "master"
+                } else if var_idx == 1 {
+                    "1080p_reencode"
+                } else {
+                    "720p_export"
+                };
                 let rel = format!("{}/SCENE_{:06}_{}.mp4", folder, visual_group_idx, tag);
                 let b3 = format!("mock-b3-vis-{:06}-{}", visual_group_idx, var_idx);
-                jobs.push(make_job(pos, rel, codec, w, h, dur, br, bytes, vis_key.clone(), b3));
+                jobs.push(make_job(
+                    pos,
+                    rel,
+                    codec,
+                    w,
+                    h,
+                    dur,
+                    br,
+                    bytes,
+                    vis_key.clone(),
+                    b3,
+                ));
                 pos += 1;
             }
             visual_group_idx += 1;
@@ -809,13 +840,27 @@ pub fn delete_queue_tab(state: State<'_, AppState>, queue_id: String) -> Result<
         return Err("Stop or cancel active job before closing this queue tab.".to_string());
     }
     state.scheduler.db.delete_queue(&queue_id)?;
-    if let Ok(mut meta_map) = state.scheduler.db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta") {
+    if let Ok(mut meta_map) = state
+        .scheduler
+        .db
+        .get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
+    {
         meta_map.remove(&queue_id);
-        let _ = state.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        let _ = state
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_meta", &meta_map);
     }
-    if let Ok(mut dedupe_map) = state.scheduler.db.get_workspace_json::<HashMap<String, Vec<TabDedupeGroup>>>("ws_tab_dedupe_groups") {
+    if let Ok(mut dedupe_map) = state
+        .scheduler
+        .db
+        .get_workspace_json::<HashMap<String, Vec<TabDedupeGroup>>>("ws_tab_dedupe_groups")
+    {
         dedupe_map.remove(&queue_id);
-        let _ = state.scheduler.db.set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
+        let _ = state
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_dedupe_groups", &dedupe_map);
     }
     state.scheduler.emit_snapshot_changed();
     Ok(())
@@ -823,7 +868,10 @@ pub fn delete_queue_tab(state: State<'_, AppState>, queue_id: String) -> Result<
 
 #[tauri::command]
 pub fn select_queue_tab(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
-    state.scheduler.db.set_setting("active_queue_id", &queue_id)?;
+    state
+        .scheduler
+        .db
+        .set_setting("active_queue_id", &queue_id)?;
     state.scheduler.emit_snapshot_changed();
     Ok(())
 }
@@ -872,10 +920,21 @@ pub fn update_repair_session(
         status: if input_changed {
             "idle".to_string()
         } else {
-            existing.as_ref().map(|e| e.status.clone()).unwrap_or_else(|| "idle".to_string())
+            existing
+                .as_ref()
+                .map(|e| e.status.clone())
+                .unwrap_or_else(|| "idle".to_string())
         },
-        diagnosis: if input_changed { None } else { existing.as_ref().and_then(|e| e.diagnosis.clone()) },
-        report: if input_changed { None } else { existing.as_ref().and_then(|e| e.report.clone()) },
+        diagnosis: if input_changed {
+            None
+        } else {
+            existing.as_ref().and_then(|e| e.diagnosis.clone())
+        },
+        report: if input_changed {
+            None
+        } else {
+            existing.as_ref().and_then(|e| e.report.clone())
+        },
         progress: None,
         error: None,
         preview_sheet_filename: if input_changed {
@@ -1053,7 +1112,10 @@ pub fn export_repair_report(
     let report = rec
         .report
         .ok_or_else(|| "Run repair before exporting a full recovery report.".to_string())?;
-    crate::recovery::validate_report_destination(Path::new(&report.input_path), Path::new(&dest_path))?;
+    crate::recovery::validate_report_destination(
+        Path::new(&report.input_path),
+        Path::new(&dest_path),
+    )?;
     let content = if format == "json" {
         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
     } else {
@@ -1222,11 +1284,11 @@ pub async fn apply_queue_settings_to_waiting(
             .get_queue(&queue_id)?
             .ok_or_else(|| "Queue not found".to_string())?;
         apply_output_regex_to_stem("check", &q.output_config)?;
-        let ffprobe_opt = sched
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+        let ffprobe_opt = sched.tool_status.lock().ok().and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffprobe_path))
+        });
         let all_jobs = sched.db.list_all_jobs()?;
         let mut reserved: HashSet<String> = all_jobs
             .iter()
@@ -1245,7 +1307,14 @@ pub async fn apply_queue_settings_to_waiting(
                     continue;
                 }
             }
-            apply_queue_config_to_job(&q, &mut job, &mut reserved, ffprobe_opt.as_ref(), false, false)?;
+            apply_queue_config_to_job(
+                &q,
+                &mut job,
+                &mut reserved,
+                ffprobe_opt.as_ref(),
+                false,
+                false,
+            )?;
             sched.previews.mark_sample_stale_if_matching(&job.id);
             job.updated_at = Utc::now().timestamp();
             sched.db.upsert_job(&job)?;
@@ -1290,15 +1359,14 @@ pub fn save_profile_from_queue(
         .get_queue(&queue_id)?
         .ok_or_else(|| "Queue not found".to_string())?;
     let now = Utc::now().timestamp();
-    let existing = existing_profile_id
-        .and_then(|pid| {
-            state
-                .scheduler
-                .db
-                .list_profiles()
-                .ok()
-                .and_then(|list| list.into_iter().find(|p| p.id == pid))
-        });
+    let existing = existing_profile_id.and_then(|pid| {
+        state
+            .scheduler
+            .db
+            .list_profiles()
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.id == pid))
+    });
 
     let profile = Profile {
         id: existing
@@ -1399,12 +1467,11 @@ pub async fn start_import_scan(
         .get_queue(&queue_id)?
         .ok_or_else(|| "Queue not found".to_string())?;
     let existing_jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
-    let ffprobe_path = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let ffprobe_path = state.scheduler.tool_status.lock().ok().and_then(|t| {
+        t.capabilities
+            .as_ref()
+            .map(|c| PathBuf::from(&c.ffprobe_path))
+    });
     let rec = recursive.unwrap_or(queue.recursive_import);
     let fast_defer = defer_probe.unwrap_or(queue.tab_type != TabType::Encode);
     let scan_cancel = Arc::new(AtomicBool::new(false));
@@ -1516,33 +1583,34 @@ pub fn commit_staged_import(
             .map(|pr| build_track_plan(&src_path, pr, &recipe, &CompatOverrides::default()))
             .or(it.plan);
 
-        let (status, status_reason, error_stage, error_message) = if let Some(err) = it.unreadable_error {
-            (
-                JobStatus::NeedsAttention,
-                None,
-                Some("probe".to_string()),
-                Some(err),
-            )
-        } else if let Some(ref pl) = recomputed_plan {
-            if pl.is_ready {
-                (JobStatus::Listed, None, None, None)
-            } else {
+        let (status, status_reason, error_stage, error_message) =
+            if let Some(err) = it.unreadable_error {
                 (
                     JobStatus::NeedsAttention,
                     None,
-                    Some("planning".to_string()),
-                    pl.issues.first().map(|i| i.summary.clone()),
+                    Some("probe".to_string()),
+                    Some(err),
                 )
-            }
-        } else {
-            // Deferred probe: stays in Video List (Listed) while stats compute asynchronously
-            (
-                JobStatus::Listed,
-                Some("Computing media stats…".to_string()),
-                None,
-                None,
-            )
-        };
+            } else if let Some(ref pl) = recomputed_plan {
+                if pl.is_ready {
+                    (JobStatus::Listed, None, None, None)
+                } else {
+                    (
+                        JobStatus::NeedsAttention,
+                        None,
+                        Some("planning".to_string()),
+                        pl.issues.first().map(|i| i.summary.clone()),
+                    )
+                }
+            } else {
+                // Deferred probe: stays in Video List (Listed) while stats compute asynchronously
+                (
+                    JobStatus::Listed,
+                    Some("Computing media stats…".to_string()),
+                    None,
+                    None,
+                )
+            };
 
         let job = JobRecord {
             id: Uuid::new_v4().to_string(),
@@ -1592,8 +1660,11 @@ pub fn commit_staged_import(
     }
 
     if !added.is_empty() {
-        let mut meta_map: HashMap<String, TabWorkspaceMeta> =
-            state.scheduler.db.get_workspace_json("ws_tab_meta").unwrap_or_default();
+        let mut meta_map: HashMap<String, TabWorkspaceMeta> = state
+            .scheduler
+            .db
+            .get_workspace_json("ws_tab_meta")
+            .unwrap_or_default();
         let entry = meta_map.entry(queue_id.clone()).or_default();
         if entry.resource_source.is_none() {
             let inferred_src = added
@@ -1607,7 +1678,10 @@ pub fn commit_staged_import(
                     })
                 });
             entry.resource_source = inferred_src;
-            let _ = state.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+            let _ = state
+                .scheduler
+                .db
+                .set_workspace_json("ws_tab_meta", &meta_map);
         }
     }
 
@@ -1635,7 +1709,10 @@ pub fn reorder_jobs(
     queue_id: String,
     ordered_job_ids: Vec<String>,
 ) -> Result<(), String> {
-    state.scheduler.db.reorder_jobs(&queue_id, &ordered_job_ids)?;
+    state
+        .scheduler
+        .db
+        .reorder_jobs(&queue_id, &ordered_job_ids)?;
     state.scheduler.emit_snapshot_changed();
     Ok(())
 }
@@ -1656,7 +1733,6 @@ pub fn remove_pending_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> 
     Ok(())
 }
 
-
 #[tauri::command]
 pub fn start_queue(
     state: State<'_, AppState>,
@@ -1672,7 +1748,6 @@ pub fn start_queue(
     )
 }
 
-
 /// Enqueue only the explicitly checked items from the tab's Video List using the tab's active Queue Setup.
 /// Unselected items stay untouched in the Video List (`JobStatus::Listed`).
 #[tauri::command]
@@ -1685,12 +1760,11 @@ pub fn enqueue_jobs(
 ) -> Result<StartQueueResponse, String> {
     let _ = start_now; // Queue is always an ongoing process; adding items starts processing automatically.
     let _guard = state.scheduler.cleanup_lock.lock();
-    let ffprobe_opt = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let ffprobe_opt = state.scheduler.tool_status.lock().ok().and_then(|t| {
+        t.capabilities
+            .as_ref()
+            .map(|c| PathBuf::from(&c.ffprobe_path))
+    });
     let (resp, updated_ids) = enqueue_jobs_in_db(
         &state.scheduler.db,
         ffprobe_opt.as_ref(),
@@ -1755,7 +1829,10 @@ pub fn pause_after_current(state: State<'_, AppState>, queue_id: String) -> Resu
 }
 
 #[tauri::command]
-pub fn cancel_current_file(state: State<'_, AppState>, job_id: Option<String>) -> Result<(), String> {
+pub fn cancel_current_file(
+    state: State<'_, AppState>,
+    job_id: Option<String>,
+) -> Result<(), String> {
     if let Some(id) = job_id.as_deref() {
         crate::queue_ops::stop_job_in_scheduler(&state.scheduler, id)
     } else {
@@ -1780,7 +1857,10 @@ pub fn get_parallel_encode_limit(state: State<'_, AppState>) -> usize {
 }
 
 #[tauri::command]
-pub fn set_parallel_encode_limit(state: State<'_, AppState>, limit: usize) -> Result<usize, String> {
+pub fn set_parallel_encode_limit(
+    state: State<'_, AppState>,
+    limit: usize,
+) -> Result<usize, String> {
     state.scheduler.set_parallel_encode_limit(limit)
 }
 
@@ -1873,7 +1953,6 @@ pub async fn get_cleanup_candidates(
         .map_err(|e| format!("get_cleanup_candidates task failed: {e}"))?
 }
 
-
 #[tauri::command]
 pub async fn replace_original_with_completed_output(
     state: State<'_, AppState>,
@@ -1901,11 +1980,11 @@ pub async fn trash_selected_originals(
     let allow_perm = allow_permanent_delete.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
         let _guard = sched.cleanup_lock.lock();
-        let ffmpeg_opt = sched
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)));
+        let ffmpeg_opt = sched.tool_status.lock().ok().and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffmpeg_path))
+        });
 
         let total = job_ids.len();
         let mut results = Vec::with_capacity(total);
@@ -1934,19 +2013,31 @@ pub async fn trash_selected_originals(
             );
 
             let src_p = Path::new(&job.source_path);
-            match crate::cleanup::is_file_protected(&sched.db, Some(src_p), job.source_fingerprint.as_ref()) {
+            match crate::cleanup::is_file_protected(
+                &sched.db,
+                Some(src_p),
+                job.source_fingerprint.as_ref(),
+            ) {
                 Ok(true) => {
                     failed += 1;
                     results.push((
                         jid,
-                        Err("Protected source ★ — original is locked against cleanup across tabs.".to_string()),
+                        Err(
+                            "Protected source ★ — original is locked against cleanup across tabs."
+                                .to_string(),
+                        ),
                     ));
                     continue;
                 }
                 Ok(false) => {}
                 Err(e) => {
                     failed += 1;
-                    results.push((jid, Err(format!("Cannot verify protection state ({e}); kept safely."))));
+                    results.push((
+                        jid,
+                        Err(format!(
+                            "Cannot verify protection state ({e}); kept safely."
+                        )),
+                    ));
                     continue;
                 }
             }
@@ -2039,12 +2130,11 @@ pub async fn get_comparison_frame(
     full_resolution: bool,
     job_id: Option<String>,
 ) -> Result<Response, String> {
-    let ffmpeg_opt = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)));
+    let ffmpeg_opt = state.scheduler.tool_status.lock().ok().and_then(|t| {
+        t.capabilities
+            .as_ref()
+            .map(|c| PathBuf::from(&c.ffmpeg_path))
+    });
     let db = state.scheduler.db.clone();
     let previews = state.scheduler.previews.clone();
 
@@ -2066,13 +2156,38 @@ pub async fn get_comparison_frame(
         let cache_storyboards = crate::cache::get_cache_preferences(&db).storyboards;
         let cache_target = if !full_resolution && cache_storyboards {
             matched_job.map(|job| {
+                let meta = std::fs::metadata(target).ok();
+                let current_size = meta.as_ref().map(|m| m.len()).unwrap_or(job.input_bytes);
+                let current_mtime_ns = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or_else(|| {
+                        job.source_fingerprint
+                            .as_ref()
+                            .map(|fp| fp.mtime_ns as u128)
+                            .unwrap_or(0)
+                    });
+                let size_bytes = current_size.to_le_bytes();
+                let mtime_ns = current_mtime_ns.to_le_bytes();
+                let head_hash = job
+                    .source_fingerprint
+                    .as_ref()
+                    .map(|fp| fp.head_hash.as_str())
+                    .unwrap_or("");
                 let mut h = blake3::Hasher::new();
                 h.update(media_path.as_bytes());
-                h.update(&job.input_bytes.to_le_bytes());
+                h.update(&size_bytes);
+                h.update(&mtime_ns);
+                h.update(head_hash.as_bytes());
                 let ts_cs = (timestamp_secs * 100.0).round() as i64;
                 h.update(&ts_cs.to_le_bytes());
                 let key = h.finalize().to_hex().to_string();
-                (key.clone(), job.id.clone(), storyboards_dir.join(format!("{key}.jpg")))
+                (
+                    key.clone(),
+                    job.id.clone(),
+                    storyboards_dir.join(format!("{key}.jpg")),
+                )
             })
         } else {
             None
@@ -2148,7 +2263,11 @@ pub fn start_live_preview(
         .tool_status
         .lock()
         .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+        .and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffmpeg_path))
+        })
         .ok_or_else(|| "ffmpeg is not configured".to_string())?;
     let cur_t = state
         .scheduler
@@ -2192,10 +2311,78 @@ pub fn get_live_comparison_bundle(
     include_delta: Option<bool>,
     delta_gain: Option<f64>,
 ) -> Result<LiveComparisonBundle, String> {
-    Ok(state.scheduler.previews.get_live_comparison_bundle(
-        include_delta.unwrap_or(false),
-        delta_gain.unwrap_or(4.0),
-    ))
+    Ok(state
+        .scheduler
+        .previews
+        .get_live_comparison_bundle(include_delta.unwrap_or(false), delta_gain.unwrap_or(4.0)))
+}
+
+#[tauri::command]
+pub fn get_persistent_live_comparison_bundle(
+    state: State<'_, AppState>,
+    job_id: String,
+    timestamp_secs: Option<f64>,
+    delta_gain: Option<f64>,
+) -> Result<LiveComparisonBundle, String> {
+    let job = state
+        .scheduler
+        .db
+        .get_job(&job_id)?
+        .ok_or_else(|| format!("Job not found: {job_id}"))?;
+    let (partial, _, current_time) = state
+        .scheduler
+        .previews
+        .active_encode_preview_sources(&job_id);
+    let (partial_path, _) =
+        partial.ok_or_else(|| "Waiting for the encoder to create its output file".to_string())?;
+    let target = timestamp_secs.unwrap_or_else(|| (current_time - 0.25).max(0.0));
+    let (encoded, matched_ts) =
+        state
+            .comparison_decoder
+            .decode_frame_at(&partial_path, target, 640)?;
+    let (original, _) =
+        state
+            .comparison_decoder
+            .decode_frame_at(Path::new(&job.source_path), matched_ts, 640)?;
+    let encoded_jpeg = rgba_frame_to_jpeg(encoded)?;
+    let original_jpeg = rgba_frame_to_jpeg(original)?;
+    let (delta_data_url, mae_pct, psnr_db) = if let Some(gain) = delta_gain {
+        let (delta, mae, psnr) =
+            crate::preview::compute_frame_delta_jpeg(&original_jpeg, &encoded_jpeg, gain)?;
+        (
+            Some(crate::preview::jpeg_data_url(&delta)),
+            Some(mae),
+            Some(psnr),
+        )
+    } else {
+        (None, None, None)
+    };
+    Ok(LiveComparisonBundle {
+        info: Some(LivePreviewInfo {
+            job_id,
+            active: true,
+            mode: "libmpv_direct".to_string(),
+            media_time_secs: matched_ts,
+            encoded_secs: current_time.max(matched_ts),
+            seek_target_secs: timestamp_secs,
+            waiting_first_frame: false,
+            frame_seq: 0,
+            worker_pid: None,
+            limitation: None,
+        }),
+        matched_ts_secs: Some(matched_ts),
+        enc_data_url: Some(crate::preview::jpeg_data_url(&encoded_jpeg)),
+        orig_data_url: Some(crate::preview::jpeg_data_url(&original_jpeg)),
+        delta_data_url,
+        mae_pct,
+        psnr_db,
+    })
+}
+
+#[tauri::command]
+pub fn release_persistent_comparison_decoder(state: State<'_, AppState>) -> Result<(), String> {
+    state.comparison_decoder.release();
+    Ok(())
 }
 
 #[tauri::command]
@@ -2211,7 +2398,11 @@ pub fn seek_live_preview(
         .tool_status
         .lock()
         .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+        .and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffmpeg_path))
+        })
         .ok_or_else(|| "ffmpeg is not configured".to_string())?;
     state.scheduler.previews.seek_live_preview(
         ffmpeg_path,
@@ -2220,6 +2411,49 @@ pub fn seek_live_preview(
         include_delta.unwrap_or(false),
         delta_gain.unwrap_or(4.0),
     )
+}
+
+fn rgba_frame_to_jpeg(frame: image::RgbaImage) -> Result<Vec<u8>, String> {
+    let mut encoded = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 88)
+        .encode_image(&image::DynamicImage::ImageRgba8(frame))
+        .map_err(|e| format!("Unable to encode comparison frame: {e}"))?;
+    Ok(encoded)
+}
+
+fn decode_pair_with_mpv(
+    decoder: &media_shack_core::mpv_decoder::MpvFrameDecoder,
+    source: &Path,
+    encoded: &Path,
+    orig_ts: f64,
+    enc_ts: f64,
+    full_resolution: bool,
+    include_delta: bool,
+    delta_gain: f64,
+) -> Result<FrameComparisonPair, String> {
+    let max_width = if full_resolution { 1280 } else { 640 };
+    let orig = decoder.decode_frame_at(source, orig_ts, max_width)?;
+    let enc = decoder.decode_frame_at(encoded, enc_ts, max_width)?;
+    let orig_jpeg = rgba_frame_to_jpeg(orig.0)?;
+    let enc_jpeg = rgba_frame_to_jpeg(enc.0)?;
+    let (delta_data_url, mae_pct, psnr_db) = if include_delta {
+        let (delta, mae, psnr) =
+            crate::preview::compute_frame_delta_jpeg(&orig_jpeg, &enc_jpeg, delta_gain)?;
+        (
+            Some(crate::preview::jpeg_data_url(&delta)),
+            Some(mae),
+            Some(psnr),
+        )
+    } else {
+        (None, None, None)
+    };
+    Ok(FrameComparisonPair {
+        orig_data_url: crate::preview::jpeg_data_url(&orig_jpeg),
+        enc_data_url: crate::preview::jpeg_data_url(&enc_jpeg),
+        delta_data_url,
+        mae_pct,
+        psnr_db,
+    })
 }
 
 #[tauri::command]
@@ -2233,14 +2467,6 @@ pub fn get_sample_comparison_pair(
     include_delta: bool,
     delta_gain: Option<f64>,
 ) -> Result<FrameComparisonPair, String> {
-    let ffmpeg_path = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
-        .ok_or_else(|| "ffmpeg is not configured".to_string())?;
-
     let jobs = state.scheduler.db.list_all_jobs()?;
     let preview_canon = state
         .scheduler
@@ -2267,6 +2493,33 @@ pub fn get_sample_comparison_pair(
 
     let src_canon = validate_path(&source_path)?;
     let enc_canon = validate_path(&encoded_path)?;
+
+    if let Ok(pair) = decode_pair_with_mpv(
+        &state.comparison_decoder,
+        &src_canon,
+        &enc_canon,
+        orig_ts,
+        enc_ts,
+        full_resolution,
+        include_delta,
+        delta_gain.unwrap_or(4.0),
+    ) {
+        return Ok(pair);
+    }
+
+    let ffmpeg_path = state
+        .scheduler
+        .tool_status
+        .lock()
+        .ok()
+        .and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffmpeg_path))
+        })
+        .ok_or_else(|| {
+            "ffmpeg is not configured and libmpv could not decode this comparison".to_string()
+        })?;
 
     let orig_bytes = state.scheduler.previews.decode_comparison_frame(
         &ffmpeg_path,
@@ -2445,8 +2698,10 @@ pub fn set_job_decision(
         .db
         .get_job(&job_id)?
         .ok_or_else(|| "Resource item not found".to_string())?;
-    let mut dec_map: HashMap<String, String> =
-        state.scheduler.db.get_workspace_json_strict("ws_job_decisions")?;
+    let mut dec_map: HashMap<String, String> = state
+        .scheduler
+        .db
+        .get_workspace_json_strict("ws_job_decisions")?;
     if decision == "unreviewed" {
         dec_map.remove(&job_id);
     } else {
@@ -2463,7 +2718,10 @@ pub fn set_job_decision(
         decision == "protected",
         Some(&job_id),
     )?;
-    let _ = state.scheduler.db.invalidate_reviewed_plans_for_queue(&job.queue_id);
+    let _ = state
+        .scheduler
+        .db
+        .invalidate_reviewed_plans_for_queue(&job.queue_id);
     state.scheduler.emit_snapshot_changed();
     Ok(())
 }
@@ -2485,8 +2743,10 @@ pub fn forward_resources_to_tab(
         .ok_or_else(|| "Source tab not found".to_string())?;
     let dec_map: HashMap<String, String> =
         state.scheduler.db.get_workspace_json("ws_job_decisions")?;
-    let repair_map: HashMap<String, TabRepairItemState> =
-        state.scheduler.db.get_workspace_json("ws_tab_repair_items")?;
+    let repair_map: HashMap<String, TabRepairItemState> = state
+        .scheduler
+        .db
+        .get_workspace_json("ws_tab_repair_items")?;
 
     let dest_tab = if let Some(tid) = target_queue_id {
         state
@@ -2567,12 +2827,11 @@ pub fn forward_resources_to_tab(
     let mut next_pos = state.scheduler.db.next_job_position(&dest_tab.id)?;
     let batch_id = Uuid::new_v4().to_string();
     let now = Utc::now().timestamp();
-    let ffprobe_opt = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let ffprobe_opt = state.scheduler.tool_status.lock().ok().and_then(|t| {
+        t.capabilities
+            .as_ref()
+            .map(|c| PathBuf::from(&c.ffprobe_path))
+    });
 
     for jid in job_ids {
         let Some(src_job) = state.scheduler.db.get_job(&jid)? else {
@@ -2581,7 +2840,9 @@ pub fn forward_resources_to_tab(
         let resolved_src_str = if use_output_file {
             if let Some(rep) = repair_map.get(&jid).and_then(|r| r.output_path.as_ref()) {
                 rep.clone()
-            } else if src_job.status == JobStatus::Completed && Path::new(&src_job.destination_path).exists() {
+            } else if src_job.status == JobStatus::Completed
+                && Path::new(&src_job.destination_path).exists()
+            {
                 src_job.destination_path.clone()
             } else {
                 src_job.source_path.clone()
@@ -2623,7 +2884,9 @@ pub fn forward_resources_to_tab(
         let input_bytes = std::fs::metadata(&src_path)
             .map(|m| m.len())
             .unwrap_or(src_job.input_bytes);
-        let fp = capture_file_identity(&src_path).ok().or(src_job.source_fingerprint.clone());
+        let fp = capture_file_identity(&src_path)
+            .ok()
+            .or(src_job.source_fingerprint.clone());
 
         let dest_root = dest_tab
             .destination_root
@@ -2786,7 +3049,11 @@ pub async fn run_tab_dedupe_scan(
                 .and_then(|n| n.to_str())
                 .unwrap_or(&j.source_rel_path);
             if idx == 0 || idx + 1 == total_jobs || (idx + 1) % emit_step == 0 {
-                let frac = if total_jobs > 0 { (idx + 1) as f64 / total_jobs as f64 } else { 1.0 };
+                let frac = if total_jobs > 0 {
+                    (idx + 1) as f64 / total_jobs as f64
+                } else {
+                    1.0
+                };
                 let _ = app.emit(
                     "tab_dedupe_progress",
                     serde_json::json!({
@@ -2800,7 +3067,11 @@ pub async fn run_tab_dedupe_scan(
                 );
             }
             if j.source_path.starts_with("mock://") {
-                if let Some(b3) = j.source_fingerprint.as_ref().and_then(|fp| fp.full_blake3.clone()) {
+                if let Some(b3) = j
+                    .source_fingerprint
+                    .as_ref()
+                    .and_then(|fp| fp.full_blake3.clone())
+                {
                     by_hash.entry(b3).or_default().push(j.clone());
                 }
                 continue;
@@ -2818,7 +3089,9 @@ pub async fn run_tab_dedupe_scan(
             let mut b3_val: Option<String> = None;
             if use_hash_cache {
                 if let Ok(Some((b3, sha_opt, perc_opt))) =
-                    sched.db.get_cached_file_hash(&j.source_path, size_b, mtime_ns)
+                    sched
+                        .db
+                        .get_cached_file_hash(&j.source_path, size_b, mtime_ns)
                 {
                     if !also_sha256 || sha_opt.is_some() {
                         b3_val = Some(b3);
@@ -2835,7 +3108,8 @@ pub async fn run_tab_dedupe_scan(
 
             let final_b3 = if let Some(b) = b3_val {
                 b
-            } else if let Ok((b3, sha_opt)) = crate::duplicates::compute_file_hashes(p, also_sha256) {
+            } else if let Ok((b3, sha_opt)) = crate::duplicates::compute_file_hashes(p, also_sha256)
+            {
                 if use_hash_cache {
                     let _ = sched.db.upsert_cached_file_hash(
                         &j.source_path,
@@ -2888,7 +3162,10 @@ pub async fn run_tab_dedupe_scan(
                 if !grouped_ids.contains(&j.id) && j.source_path.starts_with("mock://") {
                     if let Some(hh) = j.source_fingerprint.as_ref().map(|f| f.head_hash.as_str()) {
                         if hh.starts_with("mock-vis-") {
-                            mock_vis_groups.entry(hh.to_string()).or_default().push(j.clone());
+                            mock_vis_groups
+                                .entry(hh.to_string())
+                                .or_default()
+                                .push(j.clone());
                         }
                     }
                 }
@@ -2909,7 +3186,9 @@ pub async fn run_tab_dedupe_scan(
                         .cmp(&area(a))
                         .then_with(|| b.input_bytes.cmp(&a.input_bytes))
                 });
-                let sim = 91.5 + ((vis_key.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) % 68) as f64) * 0.1;
+                let sim = 91.5
+                    + ((vis_key.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) % 68) as f64)
+                        * 0.1;
                 let items = cluster
                     .iter()
                     .map(|j| make_tab_dedupe_item(j, "review"))
@@ -2959,7 +3238,11 @@ pub async fn run_tab_dedupe_scan(
                         use_hash_cache,
                         &cancel_flag,
                         move |done, total, fname| {
-                            let frac = if total > 0 { done as f64 / total as f64 } else { 1.0 };
+                            let frac = if total > 0 {
+                                done as f64 / total as f64
+                            } else {
+                                1.0
+                            };
                             let _ = app_prog.emit(
                                 "tab_dedupe_progress",
                                 serde_json::json!({
@@ -2986,8 +3269,13 @@ pub async fn run_tab_dedupe_scan(
                                 let area = |j: &JobRecord| -> u64 {
                                     j.probe
                                         .as_ref()
-                                        .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video"))
-                                        .map(|v| v.width.unwrap_or(0) as u64 * v.height.unwrap_or(0) as u64)
+                                        .and_then(|p| {
+                                            p.streams.iter().find(|s| s.codec_type == "video")
+                                        })
+                                        .map(|v| {
+                                            v.width.unwrap_or(0) as u64
+                                                * v.height.unwrap_or(0) as u64
+                                        })
                                         .unwrap_or(0)
                                 };
                                 area(b)
@@ -3021,7 +3309,11 @@ pub async fn run_tab_dedupe_scan(
                         .and_then(|n| n.to_str())
                         .unwrap_or(&j.source_rel_path);
                     if ridx == 0 || ridx + 1 == img_total || (ridx + 1) % img_step == 0 {
-                        let frac = if img_total > 0 { (ridx + 1) as f64 / img_total as f64 } else { 1.0 };
+                        let frac = if img_total > 0 {
+                            (ridx + 1) as f64 / img_total as f64
+                        } else {
+                            1.0
+                        };
                         let _ = app.emit(
                             "tab_dedupe_progress",
                             serde_json::json!({
@@ -3045,7 +3337,11 @@ pub async fn run_tab_dedupe_scan(
                                 if let Ok(pj) = serde_json::to_string(&hashes) {
                                     let existing_b3 = sched
                                         .db
-                                        .get_cached_file_hash(&j.source_path, fp.size_bytes, fp.mtime_ns)
+                                        .get_cached_file_hash(
+                                            &j.source_path,
+                                            fp.size_bytes,
+                                            fp.mtime_ns,
+                                        )
                                         .ok()
                                         .flatten()
                                         .map(|(b3, _, _)| b3)
@@ -3285,7 +3581,9 @@ pub fn run_tab_repair_diagnosis(
             }
         }
         cur.updated_at = Utc::now().timestamp();
-        let _ = sched.db.set_workspace_json("ws_tab_repair_items", &repair_map);
+        let _ = sched
+            .db
+            .set_workspace_json("ws_tab_repair_items", &repair_map);
         sched.emit_snapshot_changed();
     });
     Ok(())
@@ -3429,7 +3727,10 @@ pub fn export_tab_repair_report(
         .report
         .as_ref()
         .ok_or_else(|| "Run repair before exporting a recovery report.".to_string())?;
-    crate::recovery::validate_report_destination(Path::new(&report.input_path), Path::new(&dest_path))?;
+    crate::recovery::validate_report_destination(
+        Path::new(&report.input_path),
+        Path::new(&dest_path),
+    )?;
     let content = if format == "json" {
         serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
     } else {
@@ -3469,15 +3770,14 @@ pub fn read_local_media_preview(
         .canonicalize()
         .ok();
     let in_thumb = thumb_root.map(|r| canon.starts_with(r)).unwrap_or(false);
-    let in_faces = face_crops_root.map(|r| canon.starts_with(r)).unwrap_or(false);
+    let in_faces = face_crops_root
+        .map(|r| canon.starts_with(r))
+        .unwrap_or(false);
     let allowed = in_thumb
         || in_faces
-        || state
-            .scheduler
-            .db
-            .list_all_jobs()?
-            .iter()
-            .any(|j| Path::new(&j.source_path) == target || Path::new(&j.destination_path) == target);
+        || state.scheduler.db.list_all_jobs()?.iter().any(|j| {
+            Path::new(&j.source_path) == target || Path::new(&j.destination_path) == target
+        });
     if !allowed {
         return Err("Unauthorized media preview path.".to_string());
     }
@@ -3501,9 +3801,19 @@ pub async fn tab_extract_watermarks(
 ) -> Result<usize, String> {
     let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
     let (ff, fp_opt) = {
-        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
-        let caps = ts.capabilities.as_ref().ok_or_else(|| "FFmpeg not configured.".to_string())?;
-        (PathBuf::from(&caps.ffmpeg_path), Some(PathBuf::from(&caps.ffprobe_path)))
+        let ts = state
+            .scheduler
+            .tool_status
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let caps = ts
+            .capabilities
+            .as_ref()
+            .ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        (
+            PathBuf::from(&caps.ffmpeg_path),
+            Some(PathBuf::from(&caps.ffprobe_path)),
+        )
     };
     let db = state.scheduler.db.clone();
     let qid_emit = queue_id.clone();
@@ -3556,8 +3866,12 @@ pub async fn tab_extract_watermarks(
             let mut seen_lower: HashSet<String> = HashSet::new();
             let p = Path::new(&j.source_path);
             if p.exists() {
-                if let Ok((fk, aid)) = crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref()) {
-                    if let Ok(recs) = crate::intelligence::run_ocr_and_watermark_analysis(&db, &ff, &fk) {
+                if let Ok((fk, aid)) =
+                    crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref())
+                {
+                    if let Ok(recs) =
+                        crate::intelligence::run_ocr_and_watermark_analysis(&db, &ff, &fk)
+                    {
                         hits += recs.len();
                         for r in &recs {
                             let t = if !r.normalized_text.trim().is_empty() {
@@ -3570,7 +3884,9 @@ pub async fn tab_extract_watermarks(
                             }
                         }
                     }
-                    if let Ok(vtags) = crate::intelligence::extract_visual_tags_for_file(&db, &ff, &fk, 5) {
+                    if let Ok(vtags) =
+                        crate::intelligence::extract_visual_tags_for_file(&db, &ff, &fk, 5)
+                    {
                         hits += vtags;
                     }
                     for t in crate::intelligence::list_extracted_tags_for_asset(&db, &aid, 8) {
@@ -3644,36 +3960,49 @@ pub async fn tab_suggest_tags(
 ) -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
     let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
     let (ff_opt, fp_opt) = {
-        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
+        let ts = state
+            .scheduler
+            .tool_status
+            .lock()
+            .map_err(|e| e.to_string())?;
         ts.capabilities
             .as_ref()
-            .map(|c| (Some(PathBuf::from(&c.ffmpeg_path)), Some(PathBuf::from(&c.ffprobe_path))))
+            .map(|c| {
+                (
+                    Some(PathBuf::from(&c.ffmpeg_path)),
+                    Some(PathBuf::from(&c.ffprobe_path)),
+                )
+            })
             .unwrap_or((None, None))
     };
     let db = state.scheduler.db.clone();
     let auto_idx = auto_index_visual.unwrap_or(true);
-    tokio::task::spawn_blocking(move || -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
-        let mut fkeys = Vec::new();
-        for j in jobs.into_iter().take(120) {
-            let p = Path::new(&j.source_path);
-            if !p.exists() {
-                continue;
+    tokio::task::spawn_blocking(
+        move || -> Result<Vec<crate::intelligence::TagSuggestionRecord>, String> {
+            let mut fkeys = Vec::new();
+            for j in jobs.into_iter().take(120) {
+                let p = Path::new(&j.source_path);
+                if !p.exists() {
+                    continue;
+                }
+                if let Ok((fk, _)) =
+                    crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref())
+                {
+                    fkeys.push(fk);
+                }
             }
-            if let Ok((fk, _)) = crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref()) {
-                fkeys.push(fk);
+            if fkeys.is_empty() {
+                return Ok(Vec::new());
             }
-        }
-        if fkeys.is_empty() {
-            return Ok(Vec::new());
-        }
-        crate::intelligence::suggest_tags_from_user_history(
-            &db,
-            ff_opt.as_deref(),
-            &fkeys,
-            auto_idx,
-            5,
-        )
-    })
+            crate::intelligence::suggest_tags_from_user_history(
+                &db,
+                ff_opt.as_deref(),
+                &fkeys,
+                auto_idx,
+                5,
+            )
+        },
+    )
     .await
     .map_err(|e| format!("tab_suggest_tags task failed: {e}"))?
 }
@@ -3684,28 +4013,41 @@ pub fn tab_tag_resources(
     job_ids: Vec<String>,
     tag_names: Vec<String>,
 ) -> Result<usize, String> {
-    let fp_opt = state
-        .scheduler
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let fp_opt = state.scheduler.tool_status.lock().ok().and_then(|t| {
+        t.capabilities
+            .as_ref()
+            .map(|c| PathBuf::from(&c.ffprobe_path))
+    });
     let mut asset_ids = Vec::new();
     for jid in job_ids {
         if let Some(job) = state.scheduler.db.get_job(&jid)? {
             let p = Path::new(&job.source_path);
             if p.exists() {
-                if let Ok((_, aid)) = crate::catalog::ensure_path_in_catalog(&state.scheduler.db, p, fp_opt.as_deref()) {
+                if let Ok((_, aid)) = crate::catalog::ensure_path_in_catalog(
+                    &state.scheduler.db,
+                    p,
+                    fp_opt.as_deref(),
+                ) {
                     asset_ids.push(aid);
                 }
             }
         }
     }
-    let clean_tags: Vec<String> = tag_names.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let clean_tags: Vec<String> = tag_names
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     if asset_ids.is_empty() || clean_tags.is_empty() {
         return Ok(0);
     }
-    let n = crate::organize::assign_tags_bulk(&state.scheduler.db, &asset_ids, &clean_tags, "manual", 1.0)?;
+    let n = crate::organize::assign_tags_bulk(
+        &state.scheduler.db,
+        &asset_ids,
+        &clean_tags,
+        "manual",
+        1.0,
+    )?;
     state.scheduler.emit_snapshot_changed();
     Ok(n)
 }
@@ -3728,9 +4070,19 @@ pub async fn tab_run_face_grouping(
 ) -> Result<usize, String> {
     let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
     let (ff, fp_opt) = {
-        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
-        let caps = ts.capabilities.as_ref().ok_or_else(|| "FFmpeg not configured.".to_string())?;
-        (PathBuf::from(&caps.ffmpeg_path), Some(PathBuf::from(&caps.ffprobe_path)))
+        let ts = state
+            .scheduler
+            .tool_status
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let caps = ts
+            .capabilities
+            .as_ref()
+            .ok_or_else(|| "FFmpeg not configured.".to_string())?;
+        (
+            PathBuf::from(&caps.ffmpeg_path),
+            Some(PathBuf::from(&caps.ffprobe_path)),
+        )
     };
     let db = state.scheduler.db.clone();
     // Enable local face grouping explicitly when user launches it inside Organize -> People
@@ -3741,7 +4093,9 @@ pub async fn tab_run_face_grouping(
         for j in jobs {
             let p = Path::new(&j.source_path);
             if p.exists() {
-                if let Ok((fk, _)) = crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref()) {
+                if let Ok((fk, _)) =
+                    crate::catalog::ensure_path_in_catalog(&db, p, fp_opt.as_deref())
+                {
                     fkeys.push(fk);
                 }
             }
@@ -3774,10 +4128,19 @@ pub fn tab_label_face_and_tag(
     let jobs = state.scheduler.db.list_jobs_for_queue(&queue_id)?;
     let matched_job_ids: Vec<String> = jobs
         .into_iter()
-        .filter(|j| obs_paths.contains(&j.source_path) || obs_paths.contains(&crate::catalog::normalize_display_path(Path::new(&j.source_path))))
+        .filter(|j| {
+            obs_paths.contains(&j.source_path)
+                || obs_paths.contains(&crate::catalog::normalize_display_path(Path::new(
+                    &j.source_path,
+                )))
+        })
         .map(|j| j.id)
         .collect();
-    let tag = if clean.contains(':') { clean } else { format!("person:{clean}") };
+    let tag = if clean.contains(':') {
+        clean
+    } else {
+        format!("person:{clean}")
+    };
     let tagged = tab_tag_resources(state, matched_job_ids, vec![tag])?;
     Ok(tagged)
 }
@@ -3816,9 +4179,9 @@ pub async fn tab_move_by_tag(
     let sched = state.scheduler.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = sched.cleanup_lock.lock();
-        let pid = plan_id
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "A reviewed preview plan is required before moving or copying files.".to_string())?;
+        let pid = plan_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            "A reviewed preview plan is required before moving or copying files.".to_string()
+        })?;
         let res = crate::organize::execute_tab_move_by_tag_plan(&sched.db, &pid)?;
         if res.moved_count > 0 || res.retained_count > 0 {
             sched.emit_snapshot_changed();
@@ -4147,7 +4510,8 @@ pub async fn batch_resolve_staged_publish(
             let computed_target: Option<String> = match job_opt {
                 Some(job) => {
                     reserved.remove(&job.destination_path.to_ascii_lowercase());
-                    if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some() {
+                    if custom_tmpl.is_some() || custom_regex_find.is_some() || target_dir.is_some()
+                    {
                         let src_p = Path::new(&job.source_path);
                         let dest_root = target_dir
                             .as_deref()
@@ -4418,8 +4782,13 @@ pub fn set_window_material(
         match mode.as_str() {
             "opaque" => Ok("opaque".to_string()),
             "blur" => {
-                apply_vibrancy(&window, NSVisualEffectMaterial::UnderWindowBackground, None, None)
-                    .map_err(|e| format!("Failed applying macOS blur: {e}"))?;
+                apply_vibrancy(
+                    &window,
+                    NSVisualEffectMaterial::UnderWindowBackground,
+                    None,
+                    None,
+                )
+                .map_err(|e| format!("Failed applying macOS blur: {e}"))?;
                 Ok("blur".to_string())
             }
             "liquid_glass" => {
@@ -4439,8 +4808,13 @@ pub fn set_window_material(
                         }
                     }
                 }
-                apply_vibrancy(&window, NSVisualEffectMaterial::UnderWindowBackground, None, None)
-                    .map_err(|e| format!("Failed applying macOS blur fallback: {e}"))?;
+                apply_vibrancy(
+                    &window,
+                    NSVisualEffectMaterial::UnderWindowBackground,
+                    None,
+                    None,
+                )
+                .map_err(|e| format!("Failed applying macOS blur fallback: {e}"))?;
                 Ok("blur".to_string())
             }
             other => Err(format!("Unsupported window material: {other}")),
@@ -4506,7 +4880,11 @@ fn decode_tauri_icon(bytes: &[u8]) -> Option<tauri::image::Image<'static>> {
     let decoded = image::load_from_memory(bytes).ok()?;
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
-    Some(tauri::image::Image::new_owned(rgba.into_raw(), width, height))
+    Some(tauri::image::Image::new_owned(
+        rgba.into_raw(),
+        width,
+        height,
+    ))
 }
 
 #[tauri::command]
@@ -4522,27 +4900,25 @@ pub fn set_app_icon_theme(window: tauri::WebviewWindow, theme: String) -> Result
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
 
-        let _ = window.run_on_main_thread(move || {
-            unsafe {
-                let ns_data: *mut AnyObject = msg_send![
-                    class!(NSData),
-                    dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void,
-                    length: bytes.len()
-                ];
-                if ns_data.is_null() {
-                    return;
-                }
-                let alloc_img: *mut AnyObject = msg_send![class!(NSImage), alloc];
-                let ns_image: *mut AnyObject = msg_send![alloc_img, initWithData: ns_data];
-                if ns_image.is_null() {
-                    return;
-                }
-                let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                if !ns_app.is_null() {
-                    let _: () = msg_send![ns_app, setApplicationIconImage: ns_image];
-                }
-                let _: () = msg_send![ns_image, release];
+        let _ = window.run_on_main_thread(move || unsafe {
+            let ns_data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void,
+                length: bytes.len()
+            ];
+            if ns_data.is_null() {
+                return;
             }
+            let alloc_img: *mut AnyObject = msg_send![class!(NSImage), alloc];
+            let ns_image: *mut AnyObject = msg_send![alloc_img, initWithData: ns_data];
+            if ns_image.is_null() {
+                return;
+            }
+            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if !ns_app.is_null() {
+                let _: () = msg_send![ns_app, setApplicationIconImage: ns_image];
+            }
+            let _: () = msg_send![ns_image, release];
         });
         Ok(())
     }
@@ -4586,14 +4962,8 @@ pub async fn get_tab_jobs_page(
     let off = offset.unwrap_or(0);
     let lim = limit.unwrap_or(100).clamp(1, 1000);
     tokio::task::spawn_blocking(move || {
-        let (items, total_count, total_bytes) = db.list_jobs_for_queue_page(
-            &queue_id,
-            &sort_col,
-            desc,
-            search.as_deref(),
-            off,
-            lim,
-        )?;
+        let (items, total_count, total_bytes) =
+            db.list_jobs_for_queue_page(&queue_id, &sort_col, desc, search.as_deref(), off, lim)?;
         Ok(TabJobsPage {
             queue_id,
             total_count,
@@ -4752,7 +5122,8 @@ pub async fn rescan_tab_folders(
             });
         }
 
-        let mut existing_by_path: HashMap<String, JobRecord> = HashMap::with_capacity(existing_jobs.len());
+        let mut existing_by_path: HashMap<String, JobRecord> =
+            HashMap::with_capacity(existing_jobs.len());
         let mut existing_by_dir: HashMap<String, Vec<String>> = HashMap::new();
         let mut reserved_dests: HashSet<String> = HashSet::new();
         for j in existing_jobs {
@@ -4821,10 +5192,7 @@ pub async fn rescan_tab_folders(
                     Ok(m) => m,
                     Err(_) => continue,
                 };
-                let dir_mtime_ns = dir_meta
-                    .modified()
-                    .map(system_time_to_nanos)
-                    .unwrap_or(0);
+                let dir_mtime_ns = dir_meta.modified().map(system_time_to_nanos).unwrap_or(0);
                 next_dir_mtimes.insert(dir_str.clone(), dir_mtime_ns);
                 dirs_checked += 1;
 
@@ -4862,7 +5230,10 @@ pub async fn rescan_tab_folders(
                         };
                         if ft.is_dir() && !ft.is_symlink() {
                             let name = entry.file_name().to_string_lossy().to_string();
-                            if !name.starts_with('.') && name != "node_modules" && name != "$RECYCLE.BIN" {
+                            if !name.starts_with('.')
+                                && name != "node_modules"
+                                && name != "$RECYCLE.BIN"
+                            {
                                 stack.push(entry.path());
                             }
                         }
@@ -4879,7 +5250,10 @@ pub async fn rescan_tab_folders(
                     let path = entry.path();
                     if ft.is_dir() && !ft.is_symlink() {
                         let name = entry.file_name().to_string_lossy().to_string();
-                        if !name.starts_with('.') && name != "node_modules" && name != "$RECYCLE.BIN" {
+                        if !name.starts_with('.')
+                            && name != "node_modules"
+                            && name != "$RECYCLE.BIN"
+                        {
                             stack.push(path);
                         }
                         continue;
@@ -4902,7 +5276,9 @@ pub async fn rescan_tab_folders(
                             .as_ref()
                             .map(|fp| fp.mtime_ns)
                             .unwrap_or(0);
-                        if existing.input_bytes == file_size && (prev_mtime == 0 || prev_mtime == file_mtime_ns) {
+                        if existing.input_bytes == file_size
+                            && (prev_mtime == 0 || prev_mtime == file_mtime_ns)
+                        {
                             unchanged_count += 1;
                         } else {
                             let mut updated = existing.clone();
@@ -4930,9 +5306,10 @@ pub async fn rescan_tab_folders(
                             &mut reserved_dests,
                         )
                         .unwrap_or_else(|_| dest_root.join(&rel));
-                        let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root))
-                            .ok()
-                            .map(|v| v.volume_id);
+                        let dest_vol_id =
+                            disk_space_for_path(final_dest.parent().unwrap_or(&dest_root))
+                                .ok()
+                                .map(|v| v.volume_id);
                         let pos = next_pos;
                         next_pos += 1;
                         to_upsert.push(JobRecord {
@@ -5049,6 +5426,11 @@ pub async fn rescan_tab_folders(
     .await
     .map_err(|e| format!("rescan_tab_folders task failed: {e}"))??;
 
+    if report.added_count > 0 || report.updated_count > 0 {
+        if let Ok(queue_jobs) = state.scheduler.db.list_jobs_for_queue(&queue_id) {
+            enqueue_background_probes(app.clone(), state.scheduler.clone(), queue_jobs, 0);
+        }
+    }
     if report.added_count > 0 || report.updated_count > 0 || report.removed_count > 0 {
         let _ = app.emit("snapshot_changed", ());
     }
@@ -5082,7 +5464,10 @@ pub async fn remove_tab_source(
             };
             let is_busy = matches!(
                 j.status,
-                JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                JobStatus::Probing
+                    | JobStatus::Encoding
+                    | JobStatus::Verifying
+                    | JobStatus::Publishing
             );
             if matches_target && !is_busy {
                 to_remove_ids.push(j.id.clone());
@@ -5107,7 +5492,9 @@ pub async fn remove_tab_source(
                 let _ = db.replace_tab_dir_mtimes(&qid, &kept);
             }
         }
-        if let Ok(mut meta_map) = db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta") {
+        if let Ok(mut meta_map) =
+            db.get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
+        {
             if let Some(m) = meta_map.get_mut(&qid) {
                 if m.resource_source.as_deref().map(str::trim) == Some(target.as_str()) {
                     m.resource_source = remaining_roots.into_iter().next();
@@ -5187,7 +5574,8 @@ pub async fn get_tab_dedupe_page(
     let off = offset.unwrap_or(0);
     let lim = limit.unwrap_or(50).clamp(1, 500);
     tokio::task::spawn_blocking(move || {
-        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = db.get_workspace_json("ws_tab_dedupe_groups")?;
+        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> =
+            db.get_workspace_json("ws_tab_dedupe_groups")?;
         let groups = all_map.remove(&queue_id).unwrap_or_default();
         let total_groups = groups.len();
         let mut total_items = 0usize;
@@ -5232,7 +5620,8 @@ pub async fn get_tab_dedupe_recommended_ids(
 ) -> Result<(Vec<String>, u64), String> {
     let db = state.scheduler.db.clone();
     tokio::task::spawn_blocking(move || {
-        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = db.get_workspace_json("ws_tab_dedupe_groups")?;
+        let mut all_map: HashMap<String, Vec<TabDedupeGroup>> =
+            db.get_workspace_json("ws_tab_dedupe_groups")?;
         let groups = all_map.remove(&queue_id).unwrap_or_default();
         let mut ids = Vec::new();
         let mut total_bytes = 0u64;
@@ -5259,7 +5648,6 @@ pub struct InlinePreviewResult {
     pub cached: bool,
 }
 
-
 fn prune_inline_preview_cache(cache_dir: &Path, keep_file: &Path, max_total_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return;
@@ -5277,7 +5665,11 @@ fn prune_inline_preview_cache(cache_dir: &Path, keep_file: &Path, max_total_byte
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         if name.ends_with(".tmp.mp4") {
-            if now.duration_since(modified).map(|d| d.as_secs() > 600).unwrap_or(false) {
+            if now
+                .duration_since(modified)
+                .map(|d| d.as_secs() > 600)
+                .unwrap_or(false)
+            {
                 let _ = std::fs::remove_file(&path);
             }
             continue;
@@ -5423,7 +5815,11 @@ pub async fn prepare_inline_video_preview(
         return Err("Source media file does not exist on disk.".to_string());
     }
     let ffmpeg_path = {
-        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
+        let ts = state
+            .scheduler
+            .tool_status
+            .lock()
+            .map_err(|e| e.to_string())?;
         ts.capabilities
             .as_ref()
             .map(|c| PathBuf::from(&c.ffmpeg_path))
@@ -5512,7 +5908,11 @@ pub async fn prepare_inline_video_preview(
             );
         }
         // Keep inline preview cache compact (250 MiB LRU cap, or prune all older previews if caching is disabled)
-        let cap_bytes = if cache_inline_enabled { 250 * 1024 * 1024 } else { 0 };
+        let cap_bytes = if cache_inline_enabled {
+            250 * 1024 * 1024
+        } else {
+            0
+        };
         prune_inline_preview_cache(&cache_dir, &final_path, cap_bytes);
 
         Ok(InlinePreviewResult {
@@ -5528,8 +5928,8 @@ pub async fn prepare_inline_video_preview(
 static ACTIVE_POSTER_WARM_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use crate::preview::{
-    ensure_smart_poster_cached, is_image_source_path, poster_cache_target, prune_poster_cache,
-    try_get_cached_poster_for_path, POSTER_PREEMPTED_ERR,
+    ensure_smart_poster_cached, is_image_source_path, prune_poster_cache,
+    try_get_cached_poster_offline, POSTER_PREEMPTED_ERR,
 };
 
 static PRIORITY_POSTER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5550,13 +5950,36 @@ pub struct PosterWarmProgress {
     pub total: usize,
     pub current_file: String,
     pub active: bool,
+    pub completed_job_id: Option<String>,
+    pub error_job_id: Option<String>,
+    pub error_message: Option<String>,
+    /// Every queued preview job, so the footer can show the complete background batch.
+    pub job_files: Vec<(String, String)>,
 }
 
-fn try_get_cached_poster(preview_dir: &Path, job: &JobRecord) -> Option<InlinePreviewResult> {
+fn job_mtime_secs(job: &JobRecord) -> Option<u64> {
+    job.source_fingerprint
+        .as_ref()
+        .filter(|fp| fp.mtime_ns > 0)
+        .map(|fp| (fp.mtime_ns / 1_000_000_000) as u64)
+}
+
+fn try_get_cached_poster(
+    db: &crate::db::Database,
+    preview_dir: &Path,
+    job: &JobRecord,
+) -> Option<InlinePreviewResult> {
     if job.source_path.starts_with("mock://") {
         return None;
     }
-    let info = try_get_cached_poster_for_path(preview_dir, Path::new(&job.source_path))?;
+    let info = try_get_cached_poster_offline(
+        db,
+        preview_dir,
+        Some(&job.id),
+        Path::new(&job.source_path),
+        Some(job.input_bytes),
+        job_mtime_secs(job),
+    )?;
     Some(InlinePreviewResult {
         rel_path: info.rel_path,
         size_bytes: info.size_bytes,
@@ -5574,24 +5997,26 @@ pub(crate) fn resolve_job_poster_path(
         return None;
     }
     let source_path = PathBuf::from(&job.source_path);
-    if !source_path.is_file() {
-        return None;
-    }
     if is_image_source_path(&source_path) {
-        return Some(source_path);
+        return source_path.is_file().then_some(source_path);
     }
-    let (_, final_path, _, _) = poster_cache_target(preview_dir, &source_path).ok()?;
-    let existing = std::fs::metadata(&final_path).ok()?;
-    if existing.is_file() && existing.len() >= 256 {
-        return Some(final_path);
-    }
-    None
+    try_get_cached_poster_offline(
+        db,
+        preview_dir,
+        Some(&job.id),
+        &source_path,
+        Some(job.input_bytes),
+        job_mtime_secs(&job),
+    )
+    .map(|info| info.abs_path)
 }
 
 fn ensure_job_poster_cached(
+    db: &crate::db::Database,
     ffmpeg_path: &Path,
     preview_dir: &Path,
     job: &JobRecord,
+    register_in_db: bool,
     prune_cache: bool,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<InlinePreviewResult, String> {
@@ -5607,6 +6032,26 @@ fn ensure_job_poster_cached(
         prune_cache,
         should_cancel,
     )?;
+    if register_in_db {
+        crate::cache::register_cache_entry(
+            db,
+            &info.cache_key,
+            "posters",
+            &info.abs_path,
+            Some("source"),
+            Some(&job.source_path),
+            info.size_bytes,
+        );
+        crate::cache::register_cache_entry(
+            db,
+            &info.cache_key,
+            "posters",
+            &info.abs_path,
+            Some("job"),
+            Some(&job.id),
+            info.size_bytes,
+        );
+    }
     Ok(InlinePreviewResult {
         rel_path: info.rel_path,
         size_bytes: info.size_bytes,
@@ -5623,22 +6068,25 @@ pub async fn get_job_poster_preview(
     job_id: String,
 ) -> Result<InlinePreviewResult, String> {
     let my_gen = PRIORITY_POSTER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let job = state
-        .scheduler
-        .db
+    let db = state.scheduler.db.clone();
+    let job = db
         .get_job(&job_id)?
         .ok_or_else(|| "Video job not found.".to_string())?;
     let preview_dir = state.scheduler.previews.preview_dir.clone();
-    let cache_posters_enabled = crate::cache::get_cache_preferences(&state.scheduler.db).posters;
+    let cache_posters_enabled = crate::cache::get_cache_preferences(&db).posters;
 
     if cache_posters_enabled {
-        if let Some(cached) = try_get_cached_poster(&preview_dir, &job) {
+        if let Some(cached) = try_get_cached_poster(&db, &preview_dir, &job) {
             return Ok(cached);
         }
     }
 
     let ffmpeg_path = {
-        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
+        let ts = state
+            .scheduler
+            .tool_status
+            .lock()
+            .map_err(|e| e.to_string())?;
         ts.capabilities
             .as_ref()
             .map(|c| PathBuf::from(&c.ffmpeg_path))
@@ -5686,7 +6134,15 @@ pub async fn get_job_poster_preview(
         );
 
         let should_cancel = || PRIORITY_POSTER_GEN.load(Ordering::Relaxed) != my_gen;
-        let res = ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, cache_posters_enabled, &should_cancel);
+        let res = ensure_job_poster_cached(
+            &db,
+            &ffmpeg_path,
+            &preview_dir,
+            &job,
+            cache_posters_enabled,
+            cache_posters_enabled,
+            &should_cancel,
+        );
         if !cache_posters_enabled {
             if let Ok(ref ok_res) = res {
                 let cache_dir = preview_dir.join("posters");
@@ -5719,8 +6175,17 @@ pub fn warm_tab_posters(
     if !crate::cache::get_cache_preferences(&state.scheduler.db).posters {
         return Ok(0);
     }
+    if let Ok(policy) = state.task_manager.get_background_policy() {
+        if !policy.previews_enabled || policy.previews_paused {
+            return Ok(0);
+        }
+    }
     let ffmpeg_opt = {
-        let ts = state.scheduler.tool_status.lock().map_err(|e| e.to_string())?;
+        let ts = state
+            .scheduler
+            .tool_status
+            .lock()
+            .map_err(|e| e.to_string())?;
         ts.capabilities
             .as_ref()
             .map(|c| PathBuf::from(&c.ffmpeg_path))
@@ -5746,7 +6211,18 @@ pub fn warm_tab_posters(
     }
 
     let gen = ACTIVE_POSTER_WARM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let job_files: Vec<(String, String)> = candidates
+        .iter()
+        .map(|job| {
+            let name = Path::new(&job.source_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| job.source_rel_path.clone());
+            (job.id.clone(), name)
+        })
+        .collect();
     let sched = state.scheduler.clone();
+    let tm = state.task_manager.clone();
     let preview_dir = sched.previews.preview_dir.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -5767,6 +6243,10 @@ pub fn warm_tab_posters(
                             total: self.total,
                             current_file: String::new(),
                             active: false,
+                            completed_job_id: None,
+                            error_job_id: None,
+                            error_message: None,
+                            job_files: Vec::new(),
                         },
                     );
                 }
@@ -5802,15 +6282,25 @@ pub fn warm_tab_posters(
             if ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen {
                 break;
             }
-            // Yield whenever a clicked preview or an active encode needs disk/CPU
-            while PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) > 0 || is_encode_active() {
+            // Respect central BackgroundTaskPolicy for preview warming (disable/pause)
+            loop {
                 if ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(120));
+                let policy = tm.get_background_policy().unwrap_or_default();
+                if !policy.previews_enabled {
+                    return;
+                }
+                if !policy.previews_paused
+                    && PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) == 0
+                    && !is_encode_active()
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(160));
             }
 
-            if try_get_cached_poster(&preview_dir, &job).is_some() {
+            if try_get_cached_poster(&sched.db, &preview_dir, &job).is_some() {
                 done_count += 1;
                 continue;
             }
@@ -5827,20 +6317,46 @@ pub fn warm_tab_posters(
                     queue_id: queue_id.clone(),
                     done: done_count,
                     total: count,
-                    current_file: fname,
+                    current_file: fname.clone(),
                     active: true,
+                    completed_job_id: None,
+                    error_job_id: None,
+                    error_message: None,
+                    job_files: job_files.clone(),
                 },
             );
 
-            let should_prune = extracted_count > 0 && extracted_count % 40 == 0;
+            let should_prune = extracted_count > 0 && extracted_count.is_multiple_of(40);
             let should_cancel = || {
                 ACTIVE_POSTER_WARM_GEN.load(Ordering::Relaxed) != gen
                     || PRIORITY_POSTER_ACTIVE.load(Ordering::Relaxed) > 0
                     || is_encode_active()
             };
-            match ensure_job_poster_cached(&ffmpeg_path, &preview_dir, &job, should_prune, &should_cancel) {
+            match ensure_job_poster_cached(
+                &sched.db,
+                &ffmpeg_path,
+                &preview_dir,
+                &job,
+                true,
+                should_prune,
+                &should_cancel,
+            ) {
                 Ok(res) => {
                     done_count += 1;
+                    let _ = app.emit(
+                        "poster_warm_progress",
+                        PosterWarmProgress {
+                            queue_id: queue_id.clone(),
+                            done: done_count,
+                            total: count,
+                            current_file: fname,
+                            active: true,
+                            completed_job_id: Some(job.id.clone()),
+                            error_job_id: None,
+                            error_message: None,
+                            job_files: job_files.clone(),
+                        },
+                    );
                     if !res.cached {
                         extracted_count += 1;
                         std::thread::sleep(std::time::Duration::from_millis(45));
@@ -5854,8 +6370,22 @@ pub fn warm_tab_posters(
                     pending.push_front(job);
                     std::thread::sleep(std::time::Duration::from_millis(120));
                 }
-                Err(_) => {
+                Err(err) => {
                     done_count += 1;
+                    let _ = app.emit(
+                        "poster_warm_progress",
+                        PosterWarmProgress {
+                            queue_id: queue_id.clone(),
+                            done: done_count,
+                            total: count,
+                            current_file: fname,
+                            active: true,
+                            completed_job_id: None,
+                            error_job_id: Some(job.id.clone()),
+                            error_message: Some(err),
+                            job_files: job_files.clone(),
+                        },
+                    );
                 }
             }
         }
@@ -5879,5 +6409,25 @@ pub async fn check_tab_drive_status(
     .map_err(|e| format!("Drive status check task failed: {e}"))?
 }
 
-
-
+/// Update the native OS taskbar / dock icon progress bar (Windows `ITaskbarList3`, macOS Dock).
+#[tauri::command]
+pub fn set_taskbar_progress(
+    window: tauri::WebviewWindow,
+    status: String,
+    progress: Option<u64>,
+) -> Result<(), String> {
+    use tauri::window::{ProgressBarState, ProgressBarStatus};
+    let (pb_status, pb_progress) = match status.as_str() {
+        "normal" => (ProgressBarStatus::Normal, Some(progress.unwrap_or(0).min(100))),
+        "paused" => (ProgressBarStatus::Paused, Some(progress.unwrap_or(0).min(100))),
+        "error" => (ProgressBarStatus::Error, Some(progress.unwrap_or(0).min(100))),
+        "indeterminate" => (ProgressBarStatus::Indeterminate, None),
+        _ => (ProgressBarStatus::None, None),
+    };
+    window
+        .set_progress_bar(ProgressBarState {
+            status: Some(pb_status),
+            progress: pb_progress,
+        })
+        .map_err(|e| e.to_string())
+}

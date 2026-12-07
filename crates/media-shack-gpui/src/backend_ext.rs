@@ -26,11 +26,11 @@ use media_shack_core::integrity::{
     verify_file_integrity, IntegrityCheckRecord,
 };
 use media_shack_core::intelligence::{
-    dismiss_tag_suggestion, download_face_models, download_vision_model,
-    exclude_face_observation, generate_llm_organization_proposal, get_creator_aliases,
-    get_face_engine_status, get_llm_config, get_vision_engine_status, index_semantic_embeddings,
-    is_face_grouping_enabled, label_face_group, list_face_groups, list_face_observations,
-    list_ocr_detections, merge_face_groups, purge_all_biometric_data, review_ocr_detections_batch,
+    dismiss_tag_suggestion, download_face_models, download_vision_model, exclude_face_observation,
+    generate_llm_organization_proposal, get_creator_aliases, get_face_engine_status,
+    get_llm_config, get_vision_engine_status, index_semantic_embeddings, is_face_grouping_enabled,
+    label_face_group, list_face_groups, list_face_observations, list_ocr_detections,
+    merge_face_groups, purge_all_biometric_data, review_ocr_detections_batch,
     run_face_grouping_for_files, run_ocr_and_watermark_analysis, save_creator_alias,
     save_llm_config, semantic_media_search, set_face_engine_mode, set_face_grouping_enabled,
     set_vision_engine_mode, split_face_observation, suggest_tags_from_user_history,
@@ -52,14 +52,16 @@ use media_shack_core::organize::{
 use media_shack_core::planner::{
     build_track_plan, probe_file, resolve_destination_path_with_config,
 };
-use media_shack_core::platform::{capture_file_identity, disk_space_for_path, reveal_in_file_manager};
+use media_shack_core::platform::{
+    capture_file_identity, disk_space_for_path, reveal_in_file_manager,
+};
 use media_shack_core::preview::compute_frame_delta_jpeg;
 use media_shack_core::queue_ops::{
-    batch_resolve_staged_publish_in_scheduler, build_staged_output_info, check_queue_preflight_in_db,
-    dequeue_jobs_in_db, enqueue_jobs_in_db, execute_single_job_resolution,
-    replace_original_with_completed_output_in_db, retry_job_with_preset_in_scheduler,
-    retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler, revert_jobs_to_original_in_scheduler,
-    start_all_ready_queues_in_scheduler,
+    batch_resolve_staged_publish_in_scheduler, build_staged_output_info,
+    check_queue_preflight_in_db, dequeue_jobs_in_db, enqueue_jobs_in_db,
+    execute_single_job_resolution, replace_original_with_completed_output_in_db,
+    retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
+    revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
     trash_selected_originals_in_scheduler, update_pending_job_in_scheduler, BatchResolveResult,
     PendingJobPatch, StartQueueResponse,
 };
@@ -116,7 +118,11 @@ pub struct OrganizeOpProgress {
 }
 
 impl OrganizeOpProgress {
-    pub fn initial(kind: OrganizeOpKind, label: impl Into<String>, phase: impl Into<String>) -> Self {
+    pub fn initial(
+        kind: OrganizeOpKind,
+        label: impl Into<String>,
+        phase: impl Into<String>,
+    ) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -378,7 +384,11 @@ impl Backend {
         update_pending_job_in_scheduler(&self.scheduler, job_id, patch)
     }
 
-    pub fn save_named_preset(&self, name: &str, recipe: &EncodeRecipe) -> Result<NamedPreset, String> {
+    pub fn save_named_preset(
+        &self,
+        name: &str,
+        recipe: &EncodeRecipe,
+    ) -> Result<NamedPreset, String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Preset name cannot be empty.".to_string());
@@ -514,7 +524,10 @@ impl Backend {
         )
     }
 
-    pub fn replace_original_with_completed_output(&self, job_id: &str) -> Result<JobRecord, String> {
+    pub fn replace_original_with_completed_output(
+        &self,
+        job_id: &str,
+    ) -> Result<JobRecord, String> {
         let _guard = self.scheduler.cleanup_lock.lock();
         let job = replace_original_with_completed_output_in_db(&self.scheduler.db, job_id)?;
         self.scheduler.emit_snapshot_changed();
@@ -529,10 +542,7 @@ impl Backend {
         trash_selected_originals_in_scheduler(&self.scheduler, job_ids, allow_permanent_delete)
     }
 
-    pub fn revert_jobs_to_original(
-        &self,
-        job_ids: &[String],
-    ) -> Result<BatchJobOutcomes, String> {
+    pub fn revert_jobs_to_original(&self, job_ids: &[String]) -> Result<BatchJobOutcomes, String> {
         revert_jobs_to_original_in_scheduler(&self.scheduler, job_ids)
     }
 
@@ -704,11 +714,11 @@ impl Backend {
             .ok()
             .and_then(|m| m.get(job_id).map(|p| p.out_time_secs))
             .or_else(|| {
-                self.scheduler
-                    .active_progress
-                    .lock()
-                    .ok()
-                    .and_then(|ap| ap.as_ref().filter(|p| p.job_id == job_id).map(|p| p.out_time_secs))
+                self.scheduler.active_progress.lock().ok().and_then(|ap| {
+                    ap.as_ref()
+                        .filter(|p| p.job_id == job_id)
+                        .map(|p| p.out_time_secs)
+                })
             })
             .unwrap_or(0.0)
     }
@@ -779,7 +789,10 @@ impl Backend {
         if stopped_gpui {
             self.frame_grabber.release();
         }
-        self.scheduler.previews.stop_live_preview_if_session(session_id) || stopped_gpui
+        self.scheduler
+            .previews
+            .stop_live_preview_if_session(session_id)
+            || stopped_gpui
     }
 
     pub fn stop_live_preview(&self) {
@@ -881,8 +894,9 @@ impl Backend {
 
             let (delta_image, mae_pct, psnr_db) = match (include_delta, orig_bgra_opt.as_ref()) {
                 (true, Some(orig_bgra)) => {
-                    let (d_img, mae, psnr) =
-                        crate::mpv_player::compute_frame_delta_bgra(orig_bgra, &enc_bgra, delta_gain);
+                    let (d_img, mae, psnr) = crate::mpv_player::compute_frame_delta_bgra(
+                        orig_bgra, &enc_bgra, delta_gain,
+                    );
                     (Some(d_img), Some(mae), Some(psnr))
                 }
                 _ => (None, None, None),
@@ -983,9 +997,18 @@ impl Backend {
         Ok(DecodedComparisonFrames {
             info: b.info,
             matched_ts_secs: b.matched_ts_secs,
-            orig_image: b.orig_data_url.as_deref().and_then(decode_data_url_to_render_image),
-            enc_image: b.enc_data_url.as_deref().and_then(decode_data_url_to_render_image),
-            delta_image: b.delta_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            orig_image: b
+                .orig_data_url
+                .as_deref()
+                .and_then(decode_data_url_to_render_image),
+            enc_image: b
+                .enc_data_url
+                .as_deref()
+                .and_then(decode_data_url_to_render_image),
+            delta_image: b
+                .delta_data_url
+                .as_deref()
+                .and_then(decode_data_url_to_render_image),
             mae_pct: b.mae_pct,
             psnr_db: b.psnr_db,
         })
@@ -1008,9 +1031,18 @@ impl Backend {
         DecodedComparisonFrames {
             info: b.info,
             matched_ts_secs: b.matched_ts_secs,
-            orig_image: b.orig_data_url.as_deref().and_then(decode_data_url_to_render_image),
-            enc_image: b.enc_data_url.as_deref().and_then(decode_data_url_to_render_image),
-            delta_image: b.delta_data_url.as_deref().and_then(decode_data_url_to_render_image),
+            orig_image: b
+                .orig_data_url
+                .as_deref()
+                .and_then(decode_data_url_to_render_image),
+            enc_image: b
+                .enc_data_url
+                .as_deref()
+                .and_then(decode_data_url_to_render_image),
+            delta_image: b
+                .delta_data_url
+                .as_deref()
+                .and_then(decode_data_url_to_render_image),
             mae_pct: b.mae_pct,
             psnr_db: b.psnr_db,
         }
@@ -1209,7 +1241,9 @@ impl Backend {
         entry.repair_video_only = video_only;
         entry.repair_deep_scan = deep_scan;
         entry.repair_timeout_secs = timeout_secs.max(30);
-        self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map)?;
+        self.scheduler
+            .db
+            .set_workspace_json("ws_tab_meta", &meta_map)?;
         self.scheduler.emit_snapshot_changed();
         Ok(())
     }
@@ -1272,9 +1306,9 @@ impl Backend {
         job_ids: &[String],
     ) -> Result<usize, String> {
         let ts = self.scheduler.refresh_tools(false);
-        let caps = ts
-            .capabilities
-            .ok_or_else(|| "FFmpeg and ffprobe are required before running recovery.".to_string())?;
+        let caps = ts.capabilities.ok_or_else(|| {
+            "FFmpeg and ffprobe are required before running recovery.".to_string()
+        })?;
         let ffmpeg = PathBuf::from(&caps.ffmpeg_path);
         let ffprobe = PathBuf::from(&caps.ffprobe_path);
         let meta_map: HashMap<String, TabWorkspaceMeta> =
@@ -1398,9 +1432,9 @@ impl Backend {
         timeout_secs: u64,
     ) -> Result<recovery::RecoveryReport, String> {
         let ts = self.scheduler.refresh_tools(false);
-        let caps = ts
-            .capabilities
-            .ok_or_else(|| "FFmpeg and ffprobe are required before running recovery.".to_string())?;
+        let caps = ts.capabilities.ok_or_else(|| {
+            "FFmpeg and ffprobe are required before running recovery.".to_string()
+        })?;
         let ffmpeg = PathBuf::from(&caps.ffmpeg_path);
         let ffprobe = PathBuf::from(&caps.ffprobe_path);
         let in_p = PathBuf::from(input_path);
@@ -1491,17 +1525,40 @@ impl Backend {
                     sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                     return;
                 }
-                match verify_file_integrity(&db, ff_opt.as_deref(), fp_opt.as_deref(), fk, full_decode) {
+                match verify_file_integrity(
+                    &db,
+                    ff_opt.as_deref(),
+                    fp_opt.as_deref(),
+                    fk,
+                    full_decode,
+                ) {
                     Ok(rec) if rec.status == "valid" => ok_cnt += 1,
                     _ => fail_cnt += 1,
                 }
                 let pct = ((idx + 1) as f64 / total as f64) * 100.0;
-                let label = format!("{}/{total} verified ({ok_cnt} ok, {fail_cnt} flagged)", idx + 1);
-                let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "running", pct, Some(&label), None);
+                let label = format!(
+                    "{}/{total} verified ({ok_cnt} ok, {fail_cnt} flagged)",
+                    idx + 1
+                );
+                let _ = tm.update_task_progress_for_attempt(
+                    &tid,
+                    attempt_gen,
+                    "running",
+                    pct,
+                    Some(&label),
+                    None,
+                );
                 sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
             }
             let summary = format!("Verified {total} file(s): {ok_cnt} valid, {fail_cnt} flagged");
-            let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "completed", 100.0, Some(&summary), None);
+            let _ = tm.update_task_progress_for_attempt(
+                &tid,
+                attempt_gen,
+                "completed",
+                100.0,
+                Some(&summary),
+                None,
+            );
             sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
             sched.emit_snapshot_changed();
         });
@@ -1517,11 +1574,18 @@ impl Backend {
         export_checksum_manifest_file(&self.scheduler.db, Path::new(dest_path), format, file_keys)
     }
 
-    pub fn list_integrity_history(&self, limit: usize) -> Result<Vec<IntegrityCheckRecord>, String> {
+    pub fn list_integrity_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<IntegrityCheckRecord>, String> {
         list_integrity_history(&self.scheduler.db, limit)
     }
 
-    pub fn create_par2_parity(&self, target_path: &str, redundancy_pct: u32) -> Result<String, String> {
+    pub fn create_par2_parity(
+        &self,
+        target_path: &str,
+        redundancy_pct: u32,
+    ) -> Result<String, String> {
         create_par2_parity_if_available(Path::new(target_path), redundancy_pct)
     }
 
@@ -1558,7 +1622,8 @@ impl Backend {
         cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
         pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Vec<TabDedupeGroup>, String> {
-        let cancel = cancel_flag.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let cancel =
+            cancel_flag.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let threshold_pct = match min_similarity_pct {
             Some(pct) => set_perceptual_match_threshold(&self.scheduler.db, pct)?,
             None => get_perceptual_match_threshold(&self.scheduler.db).unwrap_or(88.0),
@@ -1581,10 +1646,7 @@ impl Backend {
         );
 
         for (idx, j) in jobs.iter().enumerate() {
-            if media_shack_core::duplicates::wait_while_paused(
-                &cancel,
-                pause_flag.as_deref(),
-            ) {
+            if media_shack_core::duplicates::wait_while_paused(&cancel, pause_flag.as_deref()) {
                 break;
             }
             let fname = Path::new(&j.source_path)
@@ -1607,7 +1669,11 @@ impl Backend {
             );
             let p = Path::new(&j.source_path);
             if j.source_path.starts_with("mock://") {
-                if let Some(b3) = j.source_fingerprint.as_ref().and_then(|fp| fp.full_blake3.clone()) {
+                if let Some(b3) = j
+                    .source_fingerprint
+                    .as_ref()
+                    .and_then(|fp| fp.full_blake3.clone())
+                {
                     by_hash.entry(b3).or_default().push(j.clone());
                 }
                 continue;
@@ -1622,7 +1688,9 @@ impl Backend {
                 .unwrap_or((j.input_bytes, 0));
             let mut b3_val: Option<String> = None;
             if let Ok(Some((b3, sha_opt, perc_opt))) =
-                self.scheduler.db.get_cached_file_hash(&j.source_path, size_b, mtime_ns)
+                self.scheduler
+                    .db
+                    .get_cached_file_hash(&j.source_path, size_b, mtime_ns)
             {
                 if !also_sha256 || sha_opt.is_some() {
                     b3_val = Some(b3);
@@ -1691,14 +1759,17 @@ impl Backend {
                 {
                     continue;
                 }
-                if media_shack_core::catalog::classify_media_type(Path::new(&j.source_path)) == "image" {
+                if media_shack_core::catalog::classify_media_type(Path::new(&j.source_path))
+                    == "image"
+                {
                     image_candidates.push(j);
                 } else {
                     video_candidates.push(j);
                 }
             }
 
-            let use_hash_cache = media_shack_core::cache::get_cache_preferences(&self.scheduler.db).file_hashes;
+            let use_hash_cache =
+                media_shack_core::cache::get_cache_preferences(&self.scheduler.db).file_hashes;
 
             // 1. Videos: powered by similario_core (3D-DCT 1000-bit hashes + letterbox cropdetect + sub-clip detection)
             if video_candidates.len() >= 2 {
@@ -1708,32 +1779,34 @@ impl Backend {
                         .map(|j| PathBuf::from(&j.source_path))
                         .collect();
                     let prog_ref = progress.clone();
-                    if let Ok(sim_groups) = media_shack_core::duplicates::find_similar_videos_with_similario_controlled(
-                        &self.scheduler.db,
-                        ff,
-                        ffprobe_opt.as_deref(),
-                        &video_paths,
-                        threshold_pct,
-                        use_hash_cache,
-                        &cancel,
-                        pause_flag.as_ref(),
-                        move |done, total, fname| {
-                            let pct = 50.0
-                                + if total > 0 {
-                                    (done as f64 / total as f64) * 42.0
-                                } else {
-                                    42.0
-                                };
-                            update_org_progress(
-                                &prog_ref,
-                                "Perceptual 3D-DCT (similario)",
-                                done,
-                                total,
-                                Some(pct),
-                                fname.to_string(),
-                            );
-                        },
-                    ) {
+                    if let Ok(sim_groups) =
+                        media_shack_core::duplicates::find_similar_videos_with_similario_controlled(
+                            &self.scheduler.db,
+                            ff,
+                            ffprobe_opt.as_deref(),
+                            &video_paths,
+                            threshold_pct,
+                            use_hash_cache,
+                            &cancel,
+                            pause_flag.as_ref(),
+                            move |done, total, fname| {
+                                let pct = 50.0
+                                    + if total > 0 {
+                                        (done as f64 / total as f64) * 42.0
+                                    } else {
+                                        42.0
+                                    };
+                                update_org_progress(
+                                    &prog_ref,
+                                    "Perceptual 3D-DCT (similario)",
+                                    done,
+                                    total,
+                                    Some(pct),
+                                    fname.to_string(),
+                                );
+                            },
+                        )
+                    {
                         for grp in sim_groups {
                             let mut cluster: Vec<JobRecord> = grp
                                 .indices
@@ -1747,8 +1820,13 @@ impl Backend {
                                 let area = |j: &JobRecord| -> u64 {
                                     j.probe
                                         .as_ref()
-                                        .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video"))
-                                        .map(|v| v.width.unwrap_or(0) as u64 * v.height.unwrap_or(0) as u64)
+                                        .and_then(|p| {
+                                            p.streams.iter().find(|s| s.codec_type == "video")
+                                        })
+                                        .map(|v| {
+                                            v.width.unwrap_or(0) as u64
+                                                * v.height.unwrap_or(0) as u64
+                                        })
                                         .unwrap_or(0)
                                 };
                                 area(b)
@@ -1807,7 +1885,11 @@ impl Backend {
                                     let existing_b3 = self
                                         .scheduler
                                         .db
-                                        .get_cached_file_hash(&j.source_path, fp.size_bytes, fp.mtime_ns)
+                                        .get_cached_file_hash(
+                                            &j.source_path,
+                                            fp.size_bytes,
+                                            fp.mtime_ns,
+                                        )
                                         .ok()
                                         .flatten()
                                         .map(|(b3, _, _)| b3)
@@ -1877,7 +1959,14 @@ impl Backend {
             return Ok(out_groups);
         }
 
-        update_org_progress(&progress, "Saving results", total_jobs, total_jobs, Some(99.0), String::new());
+        update_org_progress(
+            &progress,
+            "Saving results",
+            total_jobs,
+            total_jobs,
+            Some(99.0),
+            String::new(),
+        );
         let mut all_map: HashMap<String, Vec<TabDedupeGroup>> = self
             .scheduler
             .db
@@ -1959,11 +2048,14 @@ impl Backend {
                 fname.clone(),
             );
             let mut video_tags: Vec<LiveExtractedTag> = Vec::new();
-            let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut seen_lower: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut from_cache = false;
             let p = Path::new(&j.source_path);
             if p.is_file() {
-                if let Ok((fk, aid)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
+                if let Ok((fk, aid)) =
+                    ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref())
+                {
                     from_cache = media_shack_core::intelligence::is_file_ai_extraction_cached(
                         &self.scheduler.db,
                         &fk,
@@ -2104,7 +2196,14 @@ impl Backend {
             } else {
                 65.0
             };
-            update_org_progress(&progress, "Preparing files", idx + 1, total, Some(pct), fname);
+            update_org_progress(
+                &progress,
+                "Preparing files",
+                idx + 1,
+                total,
+                Some(pct),
+                fname,
+            );
             let p = Path::new(&j.source_path);
             if !p.is_file() {
                 continue;
@@ -2133,7 +2232,11 @@ impl Backend {
         )
     }
 
-    pub fn tab_tag_resources(&self, job_ids: &[String], tag_names: &[String]) -> Result<usize, String> {
+    pub fn tab_tag_resources(
+        &self,
+        job_ids: &[String],
+        tag_names: &[String],
+    ) -> Result<usize, String> {
         self.tab_tag_resources_with_source(job_ids, tag_names, "manual")
     }
 
@@ -2207,10 +2310,19 @@ impl Backend {
             } else {
                 45.0
             };
-            update_org_progress(&progress, "Preparing files", idx + 1, total, Some(pct), fname);
+            update_org_progress(
+                &progress,
+                "Preparing files",
+                idx + 1,
+                total,
+                Some(pct),
+                fname,
+            );
             let p = Path::new(&j.source_path);
             if p.is_file() {
-                if let Ok((fk, _)) = ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref()) {
+                if let Ok((fk, _)) =
+                    ensure_path_in_catalog(&self.scheduler.db, p, fp_opt.as_deref())
+                {
                     fkeys.push(fk);
                 }
             }
@@ -2370,19 +2482,44 @@ impl Backend {
                 None,
             );
             sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
-            match scan_library_root(&db, &rid, ffprobe_opt.as_deref(), None, &cancel, Some(&pause)) {
+            match scan_library_root(
+                &db,
+                &rid,
+                ffprobe_opt.as_deref(),
+                None,
+                &cancel,
+                Some(&pause),
+            ) {
                 Ok(rep) => {
                     let summary = format!(
                         "{} files ({} added, {} moved)",
                         rep.discovered_files, rep.added_files, rep.moved_or_renamed_files
                     );
-                    let st = if rep.canceled { "canceled" } else { "completed" };
-                    let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, st, 100.0, Some(&summary), None);
+                    let st = if rep.canceled {
+                        "canceled"
+                    } else {
+                        "completed"
+                    };
+                    let _ = tm.update_task_progress_for_attempt(
+                        &tid,
+                        attempt_gen,
+                        st,
+                        100.0,
+                        Some(&summary),
+                        None,
+                    );
                     sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                     sched.emit_snapshot_changed();
                 }
                 Err(e) => {
-                    let _ = tm.update_task_progress_for_attempt(&tid, attempt_gen, "failed", 0.0, None, Some(&e));
+                    let _ = tm.update_task_progress_for_attempt(
+                        &tid,
+                        attempt_gen,
+                        "failed",
+                        0.0,
+                        None,
+                        Some(&e),
+                    );
                     sched.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
                 }
             }
@@ -2414,7 +2551,14 @@ impl Backend {
         creator: Option<&str>,
         recorded_at: Option<&str>,
     ) -> Result<(), String> {
-        update_asset_metadata_fields(&self.scheduler.db, asset_id, title, description, creator, recorded_at)
+        update_asset_metadata_fields(
+            &self.scheduler.db,
+            asset_id,
+            title,
+            description,
+            creator,
+            recorded_at,
+        )
     }
 
     pub fn list_tags(&self) -> Result<Vec<TagRecord>, String> {
@@ -2480,7 +2624,11 @@ impl Backend {
         )
     }
 
-    pub fn organize_execute_batch(&self, plan_id: &str, summary: &str) -> Result<BatchOpExecResult, String> {
+    pub fn organize_execute_batch(
+        &self,
+        plan_id: &str,
+        summary: &str,
+    ) -> Result<BatchOpExecResult, String> {
         execute_batch_plan_by_id(&self.scheduler.db, plan_id, summary)
     }
 
@@ -2533,8 +2681,12 @@ impl Backend {
         let pause = pause_override.unwrap_or(tm_pause);
         let attempt_gen = task.attempt_generation;
         let tid = task.id.clone();
-        self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
-        let Some(_permit) = self.task_manager.acquire_resource_permit("cpu", Some(&cancel)) else {
+        self.scheduler
+            .emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        let Some(_permit) = self
+            .task_manager
+            .acquire_resource_permit("cpu", Some(&cancel))
+        else {
             let _ = self.task_manager.update_task_progress_for_attempt(
                 &tid,
                 attempt_gen,
@@ -2543,7 +2695,8 @@ impl Backend {
                 Some("Canceled before start"),
                 None,
             );
-            self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+            self.scheduler
+                .emit_event("task_updated", serde_json::json!({ "task_id": tid }));
             return Err("Duplicate scan canceled.".to_string());
         };
         let _ = self.task_manager.update_task_progress_for_attempt(
@@ -2554,18 +2707,21 @@ impl Backend {
             Some("Scanning catalog for duplicates…"),
             None,
         );
-        self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        self.scheduler
+            .emit_event("task_updated", serde_json::json!({ "task_id": tid }));
         let prog_cb: Option<DuplicateProgressCb> = progress.as_ref().map(|p| {
             let p_cl = p.clone();
-            Arc::new(move |phase: &str, pct: f64, done: usize, total: usize, cur: &str| {
-                if let Ok(mut g) = p_cl.lock() {
-                    g.phase = phase.to_string();
-                    g.done = done;
-                    g.total = total;
-                    g.pct = Some(pct.clamp(0.0, 100.0));
-                    g.current_file = cur.to_string();
-                }
-            }) as DuplicateProgressCb
+            Arc::new(
+                move |phase: &str, pct: f64, done: usize, total: usize, cur: &str| {
+                    if let Ok(mut g) = p_cl.lock() {
+                        g.phase = phase.to_string();
+                        g.done = done;
+                        g.total = total;
+                        g.pct = Some(pct.clamp(0.0, 100.0));
+                        g.current_file = cur.to_string();
+                    }
+                },
+            ) as DuplicateProgressCb
         });
         let res = media_shack_core::duplicates::run_full_duplicate_scan_with_progress_controlled(
             &self.scheduler.db,
@@ -2579,7 +2735,10 @@ impl Backend {
         match &res {
             Ok(sum) => {
                 let (state, label) = if sum.canceled {
-                    ("canceled", "Stopped by user (partial cache saved)".to_string())
+                    (
+                        "canceled",
+                        "Stopped by user (partial cache saved)".to_string(),
+                    )
                 } else {
                     (
                         "completed",
@@ -2609,7 +2768,8 @@ impl Backend {
                 );
             }
         }
-        self.scheduler.emit_event("task_updated", serde_json::json!({ "task_id": tid }));
+        self.scheduler
+            .emit_event("task_updated", serde_json::json!({ "task_id": tid }));
         res
     }
 
@@ -2698,7 +2858,12 @@ impl Backend {
                 .destination_root
                 .as_deref()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| src_p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+                .unwrap_or_else(|| {
+                    src_p
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                });
             let rel = PathBuf::from(&entry.filename);
             let dest = resolve_destination_path_with_config(
                 src_p,
@@ -2715,7 +2880,8 @@ impl Backend {
             let (probe, plan, status, err_msg) = match ffprobe_opt.as_deref() {
                 Some(fp) => match probe_file(fp, src_p) {
                     Ok(pr) => {
-                        let pl = build_track_plan(src_p, &pr, &q.recipe, &CompatOverrides::default());
+                        let pl =
+                            build_track_plan(src_p, &pr, &q.recipe, &CompatOverrides::default());
                         let st = if pl.is_ready {
                             JobStatus::Listed
                         } else {
@@ -2782,7 +2948,10 @@ impl Backend {
     }
 
     // OCR, Vision, Semantic, Faces, Black/Frozen, LLM
-    pub fn ocr_list_detections(&self, review_status: Option<&str>) -> Result<Vec<OcrDetectionRecord>, String> {
+    pub fn ocr_list_detections(
+        &self,
+        review_status: Option<&str>,
+    ) -> Result<Vec<OcrDetectionRecord>, String> {
         list_ocr_detections(&self.scheduler.db, review_status)
     }
 
@@ -2863,7 +3032,10 @@ impl Backend {
         list_face_groups(&self.scheduler.db)
     }
 
-    pub fn faces_list_observations(&self, group_id: &str) -> Result<Vec<FaceObservationRecord>, String> {
+    pub fn faces_list_observations(
+        &self,
+        group_id: &str,
+    ) -> Result<Vec<FaceObservationRecord>, String> {
         list_face_observations(&self.scheduler.db, group_id)
     }
 
@@ -2936,6 +3108,29 @@ impl Backend {
 
     pub fn tasks_save_budgets(&self, budgets: ResourceBudgets) -> Result<ResourceBudgets, String> {
         self.task_manager.save_budgets(budgets)
+    }
+
+    pub fn tasks_get_policy(&self) -> Result<media_shack_core::tasks::BackgroundTaskPolicy, String> {
+        self.task_manager.get_background_policy()
+    }
+
+    pub fn tasks_save_policy(
+        &self,
+        policy: media_shack_core::tasks::BackgroundTaskPolicy,
+    ) -> Result<media_shack_core::tasks::BackgroundTaskPolicy, String> {
+        self.task_manager.save_background_policy(policy)
+    }
+
+    pub fn tasks_pause_all(&self) -> Result<usize, String> {
+        self.task_manager.pause_all_tasks()
+    }
+
+    pub fn tasks_resume_all(&self) -> Result<usize, String> {
+        self.task_manager.resume_all_tasks()
+    }
+
+    pub fn tasks_stop_category(&self, category: &str) -> Result<usize, String> {
+        self.task_manager.cancel_tasks_for_group(category)
     }
 
     pub fn cache_get_stats(&self) -> Result<CacheStats, String> {
@@ -3028,12 +3223,7 @@ impl Backend {
     }
 
     pub fn get_resource_catalog(&self) -> media_shack_core::resources::ResourceCatalogStatus {
-        let cached = self
-            .scheduler
-            .tool_status
-            .lock()
-            .ok()
-            .map(|g| g.clone());
+        let cached = self.scheduler.tool_status.lock().ok().map(|g| g.clone());
         media_shack_core::resources::get_resource_catalog_status(
             &self.scheduler.db,
             cached.as_ref(),
@@ -3238,6 +3428,7 @@ mod tests {
                 argv: Vec::new(),
                 printable_command: String::new(),
                 target_pix_fmt: None,
+                target_dimensions: None,
                 preserve_rotation: false,
                 muxer: "mp4".to_string(),
             }),
@@ -3284,8 +3475,8 @@ mod tests {
 
         // Modify destination after completion -> GPUI revert path must refuse to delete it
         std::fs::write(&dst, b"user-replaced-output-file!!").expect("modify dst");
-        let res_modified = revert_jobs_to_original_in_scheduler(&sched, &[job.id.clone()])
-            .expect("revert call");
+        let res_modified =
+            revert_jobs_to_original_in_scheduler(&sched, &[job.id.clone()]).expect("revert call");
         assert_eq!(res_modified.len(), 1);
         assert!(
             res_modified[0].1.is_err(),
@@ -3299,7 +3490,11 @@ mod tests {
         db.upsert_job(&job).expect("update fp");
         let res_ok = revert_jobs_to_original_in_scheduler(&sched, &[job.id.clone()])
             .expect("revert call ok");
-        assert!(res_ok[0].1.is_ok(), "Verified revert should succeed: {:?}", res_ok);
+        assert!(
+            res_ok[0].1.is_ok(),
+            "Verified revert should succeed: {:?}",
+            res_ok
+        );
         assert!(!dst.exists(), "Verified output should be deleted on revert");
         assert!(src.is_file(), "Original source must remain intact");
     }
@@ -3353,7 +3548,10 @@ mod tests {
         backend.scheduler.db.upsert_queue(&q).expect("queue");
         assert!(!backend.faces_get_enabled().expect("get enabled"));
         let err = backend.tab_run_face_grouping(&q.id).unwrap_err();
-        assert!(err.contains("disabled"), "expected disabled error, got: {err}");
+        assert!(
+            err.contains("disabled"),
+            "expected disabled error, got: {err}"
+        );
         assert!(
             !backend.faces_get_enabled().expect("still disabled"),
             "tab_run_face_grouping must never silently enable biometric consent"
@@ -3391,6 +3589,7 @@ mod tests {
             video_height: None,
             duration_secs: None,
             bitrate_bps: None,
+            created_at: 0,
         };
         let rows = vec![
             make_row("mock://demo-library/a.mp4"),
@@ -3483,9 +3682,17 @@ mod tests {
             .iter()
             .filter(|j| j.status == JobStatus::Listed)
             .collect();
-        assert_eq!(ready_items.len(), 1, "Only the 1 selected video should be in the Encode Queue");
+        assert_eq!(
+            ready_items.len(),
+            1,
+            "Only the 1 selected video should be in the Encode Queue"
+        );
         assert_eq!(ready_items[0].id, selected_id);
-        assert_eq!(listed_items.len(), 2, "The 2 unselected videos must remain Listed");
+        assert_eq!(
+            listed_items.len(),
+            2,
+            "The 2 unselected videos must remain Listed"
+        );
 
         // 3. Startup DB repair demotes legacy polluted rows (status='ready' & dest==src in TemplateFolder)
         //    back to Listed without touching the genuinely queued selected video.
@@ -3562,7 +3769,10 @@ mod tests {
         let paused_q = backend.scheduler.db.get_queue(&q.id).unwrap().unwrap();
         assert!(!paused_q.is_running);
         assert!(paused_q.is_paused);
-        assert_eq!(paused_q.waiting_reason.as_deref(), Some("Paused for update"));
+        assert_eq!(
+            paused_q.waiting_reason.as_deref(),
+            Some("Paused for update")
+        );
 
         backend.release_instance_lock();
         let _ = std::fs::remove_dir_all(&base);

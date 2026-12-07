@@ -12,7 +12,9 @@ import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
 import EncodeQueueRows from './EncodeQueueRows.svelte';
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
+import { tasksView } from './tasks-view.svelte';
 import QueuePageRows from './QueuePageRows.svelte';
+import { renderEmptyMediaActionsHtml } from './components/mediaActionsHtml';
 import type { QueuePageRow, QueuePageViewState, QueuePageVisibleCols } from './queue-page-types';
 
 export function startApp() {
@@ -573,7 +575,15 @@ export function startApp() {
       const idx = offset + i;
       const raw = page.items[i];
       const prev = buf.jobsById.get(raw.id) as LightweightJobRecord | undefined;
-      const it = prev && !prev._lightweight ? prev : hydrateJobListRow(raw);
+      const fresh = hydrateJobListRow(raw);
+      const keepFullPrev = Boolean(
+        prev && !prev._lightweight
+          && (prev.probe || !fresh.probe)
+          && prev.status === fresh.status
+          && prev.status_reason === fresh.status_reason
+          && prev.error_message === fresh.error_message
+      );
+      const it = keepFullPrev ? prev! : fresh;
       if (idx < buf.totalCount) {
         if (buf.jobsSlots[idx] === undefined) {
           buf.jobsLoadedCount++;
@@ -604,7 +614,15 @@ export function startApp() {
       const idx = offset + i;
       const raw = page.items[i];
       const prev = buf.jobsById.get(raw.id) as LightweightJobRecord | undefined;
-      const it = prev && !prev._lightweight ? prev : hydrateJobListRow(raw);
+      const fresh = hydrateJobListRow(raw);
+      const keepFullPrev = Boolean(
+        prev && !prev._lightweight
+          && (prev.probe || !fresh.probe)
+          && prev.status === fresh.status
+          && prev.status_reason === fresh.status_reason
+          && prev.error_message === fresh.error_message
+      );
+      const it = keepFullPrev ? prev! : fresh;
       if (idx < buf.totalCount) {
         if (buf.largestSlots[idx] === undefined) {
           buf.largestLoadedCount++;
@@ -874,9 +892,10 @@ export function startApp() {
     if (buf && !buf.cancelled && buf.totalCount === totalCount && buf.totalBytes === totalBytes) {
       for (let i = 0; i < snapJobs.length; i++) {
         const j = snapJobs[i];
-        const existing = buf.jobsById.get(j.id);
+        const existing = buf.jobsById.get(j.id) as LightweightJobRecord | undefined;
         if (existing) {
           Object.assign(existing, j);
+          delete existing._lightweight;
         } else {
           if (i < buf.totalCount && buf.jobsSlots[i] === undefined) {
             buf.jobsSlots[i] = j;
@@ -1083,6 +1102,9 @@ export function startApp() {
     return raw === "bitrate" || raw === "duration" || raw === "off" ? raw : "size";
   })();
   let posterRev = 0;
+  const posterRevByJob = new Map<string, number>();
+  const posterErrorByJob = new Map<string, string>();
+  let explorePosterRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let encodeRowsViewMode: "list" | "gallery" | null = null;
   let encodeRowsShowPreview: boolean | null = null;
   let encodeRowsColsSig: string | null = null;
@@ -1101,7 +1123,28 @@ export function startApp() {
     return cols;
   }
   function jobPosterUrl(jobId: string): string {
-    return `preview://localhost/poster/${encodeURIComponent(jobId)}?v=${posterRev}`;
+    const rev = posterRevByJob.get(jobId) ?? posterRev;
+    return `${previewProtoBase()}/poster/${encodeURIComponent(jobId)}?v=${rev}`;
+  }
+  function bumpJobPoster(jobId: string): void {
+    if (!jobId) return;
+    posterErrorByJob.delete(jobId);
+    const nextRev = Math.max(posterRev, posterRevByJob.get(jobId) ?? 0) + 1;
+    posterRevByJob.set(jobId, nextRev);
+    encodeRowsCache = null;
+    encodeRowsController?.updateRow(jobId, { posterUrl: jobPosterUrl(jobId), posterError: null });
+    const q = activeQueue();
+    if (q && activeMode(q) === "explore" && exploreViewMode !== "stats") {
+      if (!explorePosterRefreshTimer) {
+        explorePosterRefreshTimer = setTimeout(() => {
+          explorePosterRefreshTimer = null;
+          const aq = activeQueue();
+          if (aq && activeMode(aq) === "explore" && exploreViewMode !== "stats") {
+            renderExploreView(aq, activeQueueJobs());
+          }
+        }, 140);
+      }
+    }
   }
   function computeMetricBar(bytes: number, br: number, mbps: number, dur: number, maxBytes: number, maxBr: number, maxDur: number): { percent: number; label: string } {
     if (metricBarMode === "off") return { percent: 0, label: "" };
@@ -1119,7 +1162,8 @@ export function startApp() {
     const pct = Math.max(4, Math.min(100, Math.round((100 * bytes) / maxBytes)));
     return { percent: pct, label: `${pct}% of largest` };
   }
-  let queuePageFilter: "all" | "active" | "completed" | "undecided" | "failed" = "all";
+  let queuePageFilter: "all" | "active" | "completed" | "undecided" | "failed" | "multi_codec" = "all";
+  let multiCodecIncludeDecided = true;
   let queuePageSameVideoPath: string | null = null;
   let queuePageHighlightedJobId: string | null = null;
   let queuePageHighlightTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1199,7 +1243,10 @@ export function startApp() {
   let suppressSortClickUntil = 0;
 
   function isUiInteractionBusy() {
-    return isTableHeaderInteracting || isColResizing || isChartInteracting || isWorkspacePointerDown;
+    if (isChartInteracting && !queryHtml(document, ".stats-graph-wrap:hover")) {
+      isChartInteracting = false;
+    }
+    return isColResizing || isChartInteracting || isWorkspacePointerDown;
   }
 
   function activeEncodeSubView(q: QueueTab | null) {
@@ -1223,6 +1270,17 @@ export function startApp() {
   const storyboardCache = new Map<string, string[]>();
   const storyboardErrorByJob = new Map<string, string>();
   const storyboardInflight = new Set<string>();
+  let currentStoryboardInspectionKey: string | null = null;
+  function storyboardCacheKey(job: JobRecord): string {
+    const fp = job.source_fingerprint;
+    return [job.id, job.source_path, job.input_bytes, fp?.size_bytes ?? "", fp?.mtime_ns ?? "", fp?.head_hash ?? ""].join("\u001f");
+  }
+  function clearStoryboardUiCache(key: string): void {
+    const urls = storyboardCache.get(key) ?? [];
+    for (const url of urls) if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+    storyboardCache.delete(key);
+    storyboardErrorByJob.delete(key);
+  }
   const repairLiveProgress = new Map<string, RecoveryProgress>(); // job_id -> progress obj
 
 
@@ -1422,7 +1480,7 @@ export function startApp() {
   }
 
   function jobVideoInfo(j: JobRecord) {
-    const isPendingStats = !j.probe && !j.error_message && (
+    const isPendingStats = !j.probe && !j.error_message && !j.source_path?.startsWith("mock://") && (
       j.status_reason === "Computing media stats…" ||
       ["listed", "ready", "queued", "probing"].includes(j.status)
     );
@@ -1607,9 +1665,21 @@ export function startApp() {
       if (selectedJobId && !findJobById(selectedJobId, activeQForSel)) {
         selectedJobId = null;
       }
-      if (!didStartupProbeResume && (snapshot.jobs || []).some((j) => !j.probe && !j.error_message)) {
-        didStartupProbeResume = true;
-        invoke("resume_pending_probes").catch(() => {});
+      const activeQForProbe = activeQueue();
+      const hasPendingStatsJob = jobs.some((j) =>
+        !j.probe && !j.error_message && !j.source_path?.startsWith("mock://") && (
+          j.status_reason === "Computing media stats…" ||
+          ["listed", "ready", "queued", "probing"].includes(j.status)
+        )
+      );
+      if (hasPendingStatsJob && activeQForProbe && !statsProgressByQueue.has(activeQForProbe.id)) {
+        const nowMs = Date.now();
+        const lastAt = lastAutoProbeResumeAtByQueue.get(activeQForProbe.id) ?? 0;
+        if (!didStartupProbeResume || nowMs - lastAt > 8000) {
+          didStartupProbeResume = true;
+          lastAutoProbeResumeAtByQueue.set(activeQForProbe.id, nowMs);
+          invoke("resume_pending_probes").catch(() => {});
+        }
       }
       if (!filtersHydratedFromDb && isRecord(snapshot.ui_filters)) {
         filtersHydratedFromDb = true;
@@ -1696,6 +1766,96 @@ export function startApp() {
     renderFooter();
   }
 
+  let lastTaskbarProgressSig = "none:";
+
+  function syncTaskbarProgress(): void {
+    const current = snapshot;
+    let status: "none" | "normal" | "paused" | "indeterminate" = "none";
+    let progress: number | null = null;
+
+    if (current) {
+      const activePcts: number[] = [];
+      const pausedPcts: number[] = [];
+      for (const q of current.queues) {
+        if (activeMode(q) !== "encode") continue;
+        const summary = current.tab_job_summaries?.[q.id];
+        const hasActive = summary ? summary.active_count > 0 : false;
+        const hasQueued = summary ? (summary.queued_count ?? 0) > (summary.done_count ?? 0) : false;
+        if (q.is_running && !q.is_paused && hasActive) {
+          const qJobs = current.jobs.filter((j) => j.queue_id === q.id);
+          const prog = current.active_progress?.queue_id === q.id ? current.active_progress : null;
+          activePcts.push(computeTabTotalProgressPct(q, qJobs, prog));
+        } else if (q.is_paused && (hasActive || hasQueued)) {
+          const qJobs = current.jobs.filter((j) => j.queue_id === q.id);
+          const prog = current.active_progress?.queue_id === q.id ? current.active_progress : null;
+          pausedPcts.push(computeTabTotalProgressPct(q, qJobs, prog));
+        }
+      }
+      if (activePcts.length > 0) {
+        status = "normal";
+        progress = Math.round(activePcts.reduce((a, b) => a + b, 0) / activePcts.length);
+      } else if (pausedPcts.length > 0) {
+        status = "paused";
+        progress = Math.round(pausedPcts.reduce((a, b) => a + b, 0) / pausedPcts.length);
+      } else if (chromeState.probeProgress) {
+        status = "normal";
+        progress = Math.round(chromeState.probeProgress.percent);
+      } else if (chromeState.importScan) {
+        status = chromeState.importScan.percent > 0 ? "normal" : "indeterminate";
+        progress = chromeState.importScan.percent > 0 ? Math.round(chromeState.importScan.percent) : null;
+      }
+    }
+
+    const clamped = progress !== null ? Math.max(0, Math.min(100, progress)) : null;
+    const sig = `${status}:${clamped ?? ""}`;
+    if (sig === lastTaskbarProgressSig) return;
+    lastTaskbarProgressSig = sig;
+    void invoke("set_taskbar_progress", { status, progress: clamped }).catch(() => {});
+  }
+
+  function computeTabTotalProgressPct(q: QueueTab, qJobs: JobRecord[], fallbackProg: JobProgressEvent | null): number {
+    const summary = snapshot?.tab_job_summaries?.[q.id];
+    const isActiveFull = q.id === snapshot?.active_queue_id && !snapshot?.jobs_paged;
+    if (isActiveFull && qJobs.length > 0) {
+      const dual = computeDualProgressMetrics(q, qJobs, fallbackProg);
+      if (dual) return dual.totPct;
+    }
+    if (summary && (summary.queued_count ?? 0) > 0) {
+      const queuedCount = summary.queued_count ?? 0;
+      const queuedBytes = summary.queued_bytes ?? 0;
+      const doneCount = summary.done_count ?? 0;
+      const doneBytes = summary.done_bytes ?? 0;
+      const activeBytes = summary.active_bytes ?? 0;
+      const totOkPct = queuedBytes > 0
+        ? Math.min(100, (doneBytes / queuedBytes) * 100)
+        : (queuedCount > 0 ? (doneCount / queuedCount) * 100 : 0);
+      let activeFracBytes = 0;
+      if (activeBytes > 0) {
+        const progs: JobProgressEvent[] = [];
+        if (Array.isArray(snapshot?.active_progresses)) {
+          for (const p of snapshot.active_progresses) {
+            if (p.queue_id === q.id) progs.push(p);
+          }
+        }
+        if (fallbackProg && fallbackProg.queue_id === q.id && !progs.some((p) => p.job_id === fallbackProg.job_id)) {
+          progs.push(fallbackProg);
+        }
+        const pctList = progs
+          .map((p) => (p.duration_secs && p.duration_secs > 0 ? Math.min(100, (p.out_time_secs / p.duration_secs) * 100) : null))
+          .filter((v): v is number => v !== null);
+        const avgPct = pctList.length > 0
+          ? pctList.reduce((a, b) => a + b, 0) / pctList.length
+          : 0;
+        activeFracBytes = activeBytes * (avgPct / 100);
+      }
+      const totActivePct = queuedBytes > 0
+        ? Math.min(Math.max(0, 100 - totOkPct), (activeFracBytes / queuedBytes) * 100)
+        : 0;
+      return Math.min(100, totOkPct + totActivePct);
+    }
+    return computeDualProgressMetrics(q, qJobs, fallbackProg)?.totPct ?? 0;
+  }
+
   function renderTabs() {
     const current = snapshot;
     if (!current) return;
@@ -1746,7 +1906,7 @@ export function startApp() {
         highlightIcon: mode === "encode" && (encBusy || hasEncoding),
         busy,
         count,
-        progress: encBusy ? (computeDualProgressMetrics(q, qJobs, progress)?.totPct ?? 0) : null,
+        progress: encBusy ? computeTabTotalProgressPct(q, qJobs, progress) : null,
         select: () => {
           if (currentPlatformView !== "transcode") {
             window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "transcode" } }));
@@ -1990,6 +2150,7 @@ export function startApp() {
   }
 
   const statsProgressByQueue = new Map<string, StatsProgress>(); // queueId -> { done, total, current_file }
+  const lastAutoProbeResumeAtByQueue = new Map<string, number>();
   function renderStatsProgressBanner(q: QueueTab | null, jobs: JobRecord[]) {
     if (!q || jobs.length === 0) {
       chromeState.probeProgress = null;
@@ -1997,7 +2158,7 @@ export function startApp() {
     }
 
     const pending = jobs.reduce((count, job) => {
-      const stillProbing = !job.probe && !job.error_message && (
+      const stillProbing = !job.probe && !job.error_message && !job.source_path?.startsWith("mock://") && (
         job.status_reason === "Computing media stats…" ||
         ["listed", "ready", "queued", "probing"].includes(job.status)
       );
@@ -2246,6 +2407,7 @@ export function startApp() {
   let lastWarmedPosterTabSig = "";
   let activePreviewTask: { active: boolean; job_id: string; file_name: string } | null = null;
   let activePosterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean } | null = null;
+  const posterWarmErrors = new Map<string, string>();
 
   function findJobById(jobId: string | null, q: QueueTab | null = activeQueue(), fallbackJobs?: JobRecord[]): JobRecord | null {
     if (jobId) {
@@ -2274,7 +2436,7 @@ export function startApp() {
       || encodeViewMode === "gallery"
       || exploreViewMode === "gallery"
       || (q != null && activeMode(q) === "explore");
-    if (!needsPosters) {
+    if (!needsPosters || !tasksView.policy.previews_enabled || tasksView.policy.previews_paused) {
       lastWarmedPosterTabSig = "";
       return;
     }
@@ -2284,6 +2446,12 @@ export function startApp() {
     lastWarmedPosterTabSig = sig;
     void invoke("warm_tab_posters", { queueId: q.id }).catch(() => {});
   }
+
+  window.addEventListener("ms-bg-previews-resumed", () => {
+    lastWarmedPosterTabSig = "";
+    const q = activeQueue();
+    if (q) triggerBackgroundPosterWarm(q, activeQueueJobs());
+  });
 
   type OfflineMountInfo = { mount_point: string; affected_count: number; is_network_like: boolean };
   type TabDriveStatus = { offline_mounts: OfflineMountInfo[]; total_checked: number; offline_count: number; all_offline: boolean };
@@ -3031,7 +3199,7 @@ export function startApp() {
           dir: saved.sort.dir === "asc" ? "asc" : "desc",
         };
       }
-      queuePageFilter = isOneOf(saved.queuePageFilter, ["all", "active", "completed", "undecided", "failed"]) ? saved.queuePageFilter : "all";
+      queuePageFilter = isOneOf(saved.queuePageFilter, ["all", "active", "completed", "undecided", "failed", "multi_codec"]) ? saved.queuePageFilter : "all";
       exploreFilterMode = isOneOf(saved.exploreFilterMode, ["all", "unreviewed", "compress", "protected", "repair"]) ? saved.exploreFilterMode : "all";
       sortMode = isOneOf(saved.sortMode, ["manual", "largest", "bitrate"]) ? saved.sortMode : "manual";
     }
@@ -4527,11 +4695,29 @@ export function startApp() {
     });
   }
 
+  let exploreStatsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
   function patchSingleEncodeRowStats(updatedJob) {
     if (!updatedJob || !snapshot) return;
     const idx = (snapshot.jobs || []).findIndex((j) => j.id === updatedJob.id);
     if (idx >= 0) snapshot.jobs[idx] = updatedJob;
-    else snapshot.jobs.push(updatedJob);
+    else if (!snapshot.jobs_paged || updatedJob.queue_id !== snapshot.active_queue_id) snapshot.jobs.push(updatedJob);
+    const buf = bgBuffersByQueue.get(updatedJob.queue_id);
+    if (buf) {
+      const existingBufJob = buf.jobsById.get(updatedJob.id) as LightweightJobRecord | undefined;
+      if (existingBufJob) {
+        Object.assign(existingBufJob, updatedJob);
+        delete existingBufJob._lightweight;
+      } else {
+        buf.jobsById.set(updatedJob.id, updatedJob);
+      }
+      for (let i = 0; i < buf.jobsSlots.length; i++) {
+        if (buf.jobsSlots[i]?.id === updatedJob.id) { buf.jobsSlots[i] = updatedJob; break; }
+      }
+      for (let i = 0; i < buf.largestSlots.length; i++) {
+        if (buf.largestSlots[i]?.id === updatedJob.id) { buf.largestSlots[i] = updatedJob; break; }
+      }
+    }
     encodeRowsCache = null;
     if (encodeJobsById.has(updatedJob.id)) encodeJobsById.set(updatedJob.id, updatedJob);
     const aIdx = renderedEncodeAllJobs.findIndex((j) => j.id === updatedJob.id);
@@ -4582,6 +4768,10 @@ export function startApp() {
       progress,
     });
 
+    if (selectedJobId === updatedJob.id) {
+      renderSidebar();
+    }
+
     const alreadyHevc = qJobs.filter((j) => !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec));
     const skipBtn = $("btn-triage-skip-hevc");
     if (skipBtn) {
@@ -4590,6 +4780,16 @@ export function startApp() {
     }
     if (activeMode(q) === "encode" && activeEncodeSubView(q) === "list") {
       Object.assign(chromeState.actions, updateEncodeStartControl(q, qJobs));
+    } else if (activeMode(q) === "explore") {
+      if (!exploreStatsRefreshTimer) {
+        exploreStatsRefreshTimer = setTimeout(() => {
+          exploreStatsRefreshTimer = null;
+          const aq = activeQueue();
+          if (aq && activeMode(aq) === "explore") {
+            renderExploreView(aq, activeQueueJobs());
+          }
+        }, 160);
+      }
     }
   }
 
@@ -5477,13 +5677,32 @@ export function startApp() {
     let maxBytes = 1;
     let maxBr = 1;
     let maxDur = 1;
+    const variantsBySource = new Map<string, JobRecord[]>();
+    const globalQueueOrder = allJobs
+      .filter(isQueuedJob)
+      .slice()
+      .sort((a, b) => (a.position || 0) - (b.position || 0) || (a.created_at || 0) - (b.created_at || 0) || a.id.localeCompare(b.id));
+    const runOrderByJobId = new Map(globalQueueOrder.map((candidate, index) => [candidate.id, index + 1] as const));
     for (const j of allJobs) {
       maxBytes = Math.max(maxBytes, j.input_bytes || 0);
       const vi = jobVideoInfo(j);
       maxBr = Math.max(maxBr, vi.br || 0);
       maxDur = Math.max(maxDur, vi.dur || 0);
+      if (j.source_path && isQueuedJob(j)) {
+        const variants = variantsBySource.get(j.source_path) || [];
+        variants.push(j);
+        variantsBySource.set(j.source_path, variants);
+      }
+    }
+    for (const variants of variantsBySource.values()) {
+      variants.sort((a, b) => (a.position || 0) - (b.position || 0) || (a.created_at || 0) - (b.created_at || 0) || a.id.localeCompare(b.id));
     }
     return orderedJobs.map((job) => {
+      const videoVariants = variantsBySource.get(job.source_path) || [];
+      const variantIndex = videoVariants.findIndex((candidate) => candidate.id === job.id);
+      const variantPrefix = videoVariants.length > 1 && variantIndex >= 0
+        ? `#${runOrderByJobId.get(job.id) ?? "—"} · Variant ${variantIndex + 1}/${videoVariants.length} · `
+        : "";
       const info = jobVideoInfo(job);
       const metric = computeMetricBar(job.input_bytes || 0, info.br || 0, info.mbps || 0, info.dur || 0, maxBytes, maxBr, maxDur);
       const progressEvent = findActiveJobProgress(job.id);
@@ -5501,12 +5720,12 @@ export function startApp() {
       const isChecked = checkedJobIds.has(job.id);
       const isSelectable = isEncodeSelectableJob(job);
       const isSelectedStatus = job.status === "listed" || (job.status === "canceled" && job.status_reason === "Not selected");
-      let status = statusLabel(job.status);
+      let status = `${variantPrefix}${statusLabel(job.status)}`;
       let statusClass = "";
-      if (progressEvent) status = "Encoding";
+      if (progressEvent) status = `${variantPrefix}Encoding`;
       else if (job.status === "completed" && knownOut > 0) {
         const timeStr = fmtEncodeTime(job);
-        status = `Done ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`;
+        status = `${variantPrefix}Done ${fmtRatio(job.input_bytes, knownOut)} · ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`;
         statusClass = "ok";
       } else if (["verifying", "publishing", "ready", "queued"].includes(job.status)) {
         statusClass = "active";
@@ -5567,39 +5786,7 @@ export function startApp() {
         actions.push({ id: "remove", label: "×", title: "Remove from file list (keeps file on disk)", className: "btn btn-ghost btn-sm row-remove-x" });
       }
 
-      let error: EncodeQueueRow['error'] = null;
-      const showReasonRow = (
-        ["failed", "needs_attention", "interrupted", "below_savings_target"].includes(job.status)
-        || (job.status === "canceled" && job.status_reason !== "Not selected")
-      ) && Boolean(job.error_message || job.status_reason || job.diagnostics);
-      if (showReasonRow) {
-        const recoverable = isPublishRecoverableJob(job);
-        const sameCount = recoverable ? allJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
-        const isFailureOrAttention = ["failed", "needs_attention"].includes(job.status);
-        const issueDetails = isFailureOrAttention ? job.plan?.issues?.[0]?.details : undefined;
-        const baseMsg = (isFailureOrAttention ? job.error_message : (job.status_reason || job.error_message))
-          || (job.status === "canceled" ? "Canceled" : job.status === "below_savings_target" ? "Skipped below savings target" : job.status === "interrupted" ? "Interrupted before completion" : "FFmpeg encode failed");
-        const message = issueDetails && !baseMsg.includes(issueDetails)
-          ? `${baseMsg} — ${issueDetails}`
-          : baseMsg;
-        const gatedMsg = `${baseMsg} ${issueDetails || ""}`.toLowerCase();
-        const hasGatedIssue = isFailureOrAttention && (Boolean(job.plan?.issues?.some((issue) => issue.kind === "unsupported_video_feature")) || gatedMsg.includes("gated video format"));
-        error = {
-          message,
-          isFailed: job.status === "failed",
-          recoverable,
-          canMkv: isFailureOrAttention && Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)),
-          canRemux: isFailureOrAttention && (Boolean(job.plan?.issues?.some((issue) => issue.can_remux)) || hasGatedIssue),
-          canDeinterlace: hasGatedIssue && gatedMsg.includes("interlaced"),
-          canConvertPixFmt: hasGatedIssue && (gatedMsg.includes("pixel format") || gatedMsg.includes("unknown pixel")),
-          canEncodeHdr: hasGatedIssue && (gatedMsg.includes("hdr") || gatedMsg.includes("wide-gamut")),
-          canRetryTolerant: job.status === "failed" && !recoverable && !job.recipe?.tolerant_decode,
-          showRepairFixes: isFailureOrAttention,
-          sameCount,
-          diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
-          command: job.plan?.printable_command || null,
-        };
-      }
+      const error: EncodeQueueRow['error'] = null;
 
       let details: EncodeQueueRow['details'] = null;
       if (expandedJobIds.has(job.id)) {
@@ -5642,13 +5829,13 @@ export function startApp() {
       return {
         id: job.id, name: jobFileName(job), sourcePath: job.source_path,
         relativePath: job.source_rel_path || job.source_path,
-        posterUrl: jobPosterUrl(job.id), metricPercent: metric.percent, metricLabel: metric.label,
+        posterUrl: jobPosterUrl(job.id), posterError: posterErrorByJob.get(job.id) ?? null, metricPercent: metric.percent, metricLabel: metric.label,
         shared: sharedQueueName(job) || "",
         codec: info.codec, modernCodec: isModernCodec(info.codec), resolution: info.res,
         iconKind: ["encoding", "verifying", "publishing"].includes(job.status) ? "running" : job.status === "completed" ? "done" : ["failed", "needs_attention"].includes(job.status) ? "failed" : ["interrupted", "canceled"].includes(job.status) ? "paused" : "waiting",
         duration: info.dur > 0 ? fmtDuration(info.dur) : "—", size: fmtBytes(job.input_bytes),
         bitrate: info.mbps > 0 ? `${info.mbps} Mbps` : "—",
-        recipe: (() => { const rec = job.recipe || q?.recipe; if (!rec) return "—"; return rec.family === "remux" ? `Remux · ${(rec.container || "mp4").toUpperCase()}` : `${(rec.codec || "hevc").toUpperCase()} CRF ${rec.crf ?? 24} · ${(rec.container || "mp4").toUpperCase()}`; })(),
+        recipe: (() => { const rec = job.recipe || q?.recipe; if (!rec) return "—"; return rec.family === "remux" ? `Remux · ${(rec.container || "mp4").toUpperCase()}` : `${(rec.codec || "hevc").toUpperCase()} CRF ${rec.crf ?? 24}${rec.max_height ? ` · ≤${rec.max_height}p` : ""} · ${(rec.container || "mp4").toUpperCase()}`; })(),
         checked: isChecked, selectable: isSelectable, selected: job.id === selectedJobId,
         expanded: expandedJobIds.has(job.id), visible: visibleIds.has(job.id),
         progress: progressEvent ? { percent, summary: progressParts.join(" · ") } : null,
@@ -5705,6 +5892,10 @@ export function startApp() {
         target: rowsEl,
         props: {
           ...surfaceState,
+          onRetryPoster: (id) => {
+            posterErrorByJob.delete(id);
+            void getJobPosterForJob(id).then(() => bumpJobPoster(id)).catch(() => {});
+          },
           onClearFilters: () => {
             resetAllEncodeFilters();
             const aq = activeQueue();
@@ -6861,7 +7052,7 @@ export function startApp() {
         busy: isBusy, canMoveUp: Boolean(waiting && waiting.position > 0), canMoveDown: Boolean(waiting && waiting.position < waiting.total - 1),
         name: jobFileName(job), sourcePath: job.source_path, queueName: q.name,
         mediaSummary: `${info.codec} · ${info.res} · ${info.dur > 0 ? fmtDuration(info.dur) : "—"}`,
-        target: (job.recipe.family === "remux" ? `Remux · ${job.recipe.container.toUpperCase()}` : `${job.recipe.codec.toUpperCase()} CRF ${job.recipe.crf} · ${job.recipe.container.toUpperCase()}`) + (job.recipe.tolerant_decode ? " · Tolerant" : ""),
+        target: (job.recipe.family === "remux" ? `Remux · ${job.recipe.container.toUpperCase()}` : `${job.recipe.codec.toUpperCase()} CRF ${job.recipe.crf}${job.recipe.max_height ? ` · ≤${job.recipe.max_height}p` : ""} · ${job.recipe.container.toUpperCase()}`) + (job.recipe.tolerant_decode ? " · Tolerant" : ""),
         destinationPath: job.destination_path, destinationName: job.destination_path.split(/[/\\]/).pop() || "",
         sourceSize: fmtBytes(job.input_bytes), status, statusClass,
         jobStatus: job.status,
@@ -6915,7 +7106,8 @@ export function startApp() {
 
     const allQueued = (tabJobs || [])
       .filter(isQueuedJob)
-      .sort((a, b) => (a.position || 0) - (b.position || 0));
+      .sort((a, b) => (a.position || 0) - (b.position || 0) || (a.created_at || 0) - (b.created_at || 0) || a.id.localeCompare(b.id));
+    const runOrderByJobId = new Map(allQueued.map((job, index) => [job.id, index + 1] as const));
 
     if (queuePageSameVideoPath && !allQueued.some((j) => (j.source_path || "").trim() === queuePageSameVideoPath)) {
       queuePageSameVideoPath = null;
@@ -6952,6 +7144,29 @@ export function startApp() {
       ["failed", "interrupted", "below_savings_target", "needs_attention", "canceled"].includes(j.status)
     );
 
+    const multiCodecGroupMap = new Map<string, JobRecord[]>();
+    for (const j of scopedQueued) {
+      const sp = (j.source_path || "").trim();
+      if (!sp) continue;
+      let arr = multiCodecGroupMap.get(sp);
+      if (!arr) {
+        arr = [];
+        multiCodecGroupMap.set(sp, arr);
+      }
+      arr.push(j);
+    }
+    const allMultiCodecGroups = Array.from(multiCodecGroupMap.entries())
+      .filter(([, jobs]) => jobs.length >= 2)
+      .map(([sourcePath, jobs]) => ({
+        sourcePath,
+        jobs,
+        decided: replacedSourcePaths.has(sourcePath),
+      }));
+    const visibleMultiCodecGroups = multiCodecIncludeDecided
+      ? allMultiCodecGroups
+      : allMultiCodecGroups.filter((g) => !g.decided);
+    const isMultiCodecView = queuePageFilter === "multi_codec";
+
     const visible = queuePageFilter === "active"
       ? activeList
       : queuePageFilter === "completed"
@@ -6960,7 +7175,9 @@ export function startApp() {
           ? undecidedList
           : queuePageFilter === "failed"
             ? failedList
-            : scopedQueued;
+            : isMultiCodecView
+              ? []
+              : scopedQueued;
 
     const removableVisible = visible.filter((j) =>
       !["probing", "encoding", "verifying", "publishing"].includes(j.status)
@@ -7010,7 +7227,9 @@ export function startApp() {
             <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "undecided" ? "active" : ""}" data-qp-flt="undecided" title="Has both original and encoded video awaiting your keep/replace decision">Undecided <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
+            <button type="button" class="qp-filter-tab ${isMultiCodecView ? "active" : ""}" data-qp-flt="multi_codec" title="Compare multiple encoding schemas for the same file and pick one to replace">Multiple Codec <span class="qp-filter-cnt tabular-nums">${visibleMultiCodecGroups.length}</span></button>
           </div>
+          ${isMultiCodecView ? `<label class="qp-mc-toggle" title="Show or hide files that have already been replaced"><input type="checkbox" id="qp-mc-include-decided" class="switch-chk" ${multiCodecIncludeDecided ? "checked" : ""} /><span>Include decided</span></label>` : ""}
           ${queuePageSameVideoPath ? `<button type="button" id="qp-clear-same-video" class="qp-same-video-chip" title="Showing only encodes of ${escapeHtml(sameVideoName)} — click to show all"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span class="truncate">${escapeHtml(sameVideoName)}</span><span class="tabular-nums">(${scopedQueued.length})</span><span class="qp-same-video-chip-x" aria-hidden="true">×</span></button>` : ""}
         </div>
         <div class="queue-page-header-right">
@@ -7078,6 +7297,65 @@ export function startApp() {
         </div>
       ` : ""}
 
+      ${isMultiCodecView ? (visibleMultiCodecGroups.length === 0 ? `
+        <div class="queue-empty-box">
+          <strong>${allMultiCodecGroups.length === 0 ? "No files with multiple codecs yet" : "All multiple-codec files are decided"}</strong>
+          <p class="muted" style="font-size:12px;margin:6px 0 12px;">${allMultiCodecGroups.length === 0 ? "Re-queue a video with a different encoding setup to compare its outputs side-by-side here." : "Turn on \"Include decided\" above to view files you have already replaced."}</p>
+          ${allMultiCodecGroups.length > 0 && !multiCodecIncludeDecided ? `<button type="button" id="qp-mc-show-decided" class="btn btn-sm btn-secondary">Include decided (${allMultiCodecGroups.length})</button>` : ""}
+        </div>
+      ` : `<div id="qp-mc-list" class="mc-groups-list">${visibleMultiCodecGroups.map((group) => {
+        const first = group.jobs[0];
+        const info = jobVideoInfo(first);
+        const srcMetaParts = [info.codec, info.res !== "—" ? info.res : "", fmtBytes(first.input_bytes)].filter(Boolean);
+        const rowsHtml = group.jobs.map((job) => {
+          const rec = job.recipe || q.recipe;
+          const recipeBase = rec.family === "remux"
+            ? `Remux · ${(rec.container || "mp4").toUpperCase()}`
+            : `${(rec.codec || "hevc").toUpperCase()} CRF ${rec.crf ?? 24} · ${rec.variant || "balanced"} · ${rec.effort || "default"}${rec.max_height ? ` · ≤${rec.max_height}p` : ""} · ${(rec.container || "mp4").toUpperCase()}`;
+          const recipeLabel = rec.preset_name ? `${recipeBase} · ${rec.preset_name}` : recipeBase;
+          const destName = (job.destination_path || "").split(/[\\/]/).pop() || "";
+          const outBytes = knownJobOutputBytes(job);
+          const isLarger = isJobOutputLargerThanOriginal(job);
+          const timeStr = fmtEncodeTime(job);
+          const isThisReplaced = job.status === "completed" && (job.cleanup_outcome === "trashed" || job.output_mode === "replace_original" || job.destination_path === job.source_path);
+          const canReplace = job.status === "completed" && !isThisReplaced && Boolean(job.destination_path) && job.destination_path !== job.source_path;
+          const outHtml = job.status === "completed" && outBytes > 0
+            ? `<div class="mc-format-out tabular-nums ${isLarger ? "is-warn" : "is-ok"}">Done · ${escapeHtml(fmtRatio(job.input_bytes, outBytes))}</div><div class="mc-format-sub tabular-nums">Out ${escapeHtml(fmtBytes(outBytes))}${timeStr ? ` · ${escapeHtml(timeStr)}` : ""}</div>`
+            : `<span class="badge ${statusBadgeClass(job.status)}">${escapeHtml(statusLabel(job.status))}</span>`;
+          const replaceBtnHtml = job.status !== "completed"
+            ? ""
+            : isThisReplaced
+              ? `<button type="button" class="btn btn-sm btn-replace-done" disabled title="This version replaced the original">Replaced</button>`
+              : canReplace
+                ? `<button type="button" class="btn btn-sm ${isLarger ? "btn-replace-warn" : group.decided ? "btn-secondary" : "btn-replace-active"}" data-mc-act="replace" data-mc-job="${escapeHtml(job.id)}" title="${isLarger ? "Output is larger than the original file — click to confirm replacing original" : group.decided ? "Replace with this version instead" : "Replace original file with this output (moves original to Trash)"}">${group.decided ? "Use This" : "Replace"}</button>`
+                : "";
+          const showBtnHtml = job.status === "completed" && job.destination_path
+            ? `<button type="button" class="btn btn-sm btn-secondary" data-mc-act="show" data-mc-job="${escapeHtml(job.id)}" title="Open output in Finder">Show</button>`
+            : "";
+          return `
+            <div class="mc-format-row ${job.id === selectedJobId ? "selected" : ""}" data-mc-select="${escapeHtml(job.id)}">
+              <div class="mc-format-col">
+                <div class="mc-format-recipe truncate"><span class="mc-format-order tabular-nums">#${runOrderByJobId.get(job.id) ?? "—"}</span> ${escapeHtml(recipeLabel)}</div>
+                ${destName ? `<div class="mc-format-sub truncate" title="${escapeHtml(destName)}">→ ${escapeHtml(destName)}</div>` : ""}
+              </div>
+              <div class="mc-format-col">${outHtml}</div>
+              <div class="mc-format-actions">${showBtnHtml}${replaceBtnHtml}</div>
+            </div>
+          `;
+        }).join("");
+        return `
+          <div class="mc-group-box">
+            <div class="mc-group-head">
+              <div class="mc-group-title-wrap">
+                <span class="mc-group-title truncate" title="${escapeHtml(first.source_path)}">${escapeHtml(jobFileName(first))}</span>
+                <span class="mc-group-meta tabular-nums">${escapeHtml(srcMetaParts.join(" · "))}</span>
+              </div>
+              ${group.decided ? `<span class="badge badge-ok">Decided</span>` : ""}
+            </div>
+            ${rowsHtml}
+          </div>
+        `;
+      }).join("")}</div>`) : `
       ${visible.length === 0 ? `
         <div class="queue-empty-box">
           <strong>${allQueued.length === 0 ? "This tab's Queue is empty" : "No queued items match this filter"}</strong>
@@ -7085,7 +7363,7 @@ export function startApp() {
           ${allQueued.length === 0 ? `<button type="button" id="qp-empty-back" class="btn btn-sm btn-primary">Browse Videos in This Tab</button>` : ""}
         </div>
       ` : ""}
-      ${visible.length > 0 ? `<div id="qp-table-wrap" class="transcode-table-wrap"></div>` : ""}
+      ${visible.length > 0 ? `<div id="qp-table-wrap" class="transcode-table-wrap"></div>` : ""}`}
     `;
 
     const tableWrapSlot = queryHtmlAs<HTMLDivElement>(el, "#qp-table-wrap");
@@ -7141,11 +7419,51 @@ export function startApp() {
     queryHtmlAll(el, "[data-qp-flt]").forEach((b) => {
       b.onclick = () => {
         const nextFilter = b.getAttribute("data-qp-flt");
-        if (!isOneOf(nextFilter, ["all", "active", "completed", "undecided", "failed"])) return;
+        if (!isOneOf(nextFilter, ["all", "active", "completed", "undecided", "failed", "multi_codec"])) return;
         queuePageFilter = nextFilter;
         renderTabQueueView(q, tabJobs);
       };
     });
+    queryHtml(el, "#qp-mc-include-decided")?.addEventListener("change", (ev) => {
+      multiCodecIncludeDecided = controlChecked(ev);
+      renderTabQueueView(q, tabJobs);
+    });
+    queryHtml(el, "#qp-mc-show-decided")?.addEventListener("click", () => {
+      multiCodecIncludeDecided = true;
+      renderTabQueueView(q, tabJobs);
+    });
+    const mcListEl = queryHtml(el, "#qp-mc-list");
+    if (mcListEl) {
+      const byId = new Map<string, JobRecord>(allQueued.map((j) => [j.id, j]));
+      mcListEl.addEventListener("click", (ev) => {
+        const target = asElement(ev.target);
+        const actBtn = target?.closest<HTMLButtonElement>("[data-mc-act]");
+        if (actBtn) {
+          ev.stopPropagation();
+          const act = actBtn.getAttribute("data-mc-act");
+          const jid = actBtn.getAttribute("data-mc-job") || "";
+          const job = byId.get(jid);
+          if (!job) return;
+          if (act === "show") {
+            void invoke("reveal_output", { path: job.destination_path });
+          } else if (act === "replace") {
+            void replaceOriginalWithCompletedJob(job);
+          }
+          return;
+        }
+        const rowEl = target?.closest<HTMLElement>("[data-mc-select]");
+        if (rowEl) {
+          const jid = rowEl.getAttribute("data-mc-select");
+          if (jid) {
+            selectedJobId = jid;
+            sidebarMode = "job";
+            sidebarOpen = true;
+            renderSidebar();
+            renderTabQueueView(q, tabJobs);
+          }
+        }
+      });
+    }
     queryHtml(el, "#qp-clear-same-video")?.addEventListener("click", () => {
       queuePageSameVideoPath = null;
       renderTabQueueView(q, tabJobs);
@@ -7591,13 +7909,27 @@ export function startApp() {
     return `${previewProtoBase()}/${encoded}`;
   }
 
+  function recordJobPosterError(jobId: string, errMsg: string): void {
+    if (!jobId || !errMsg || errMsg.includes("__POSTER_PREEMPTED__")) return;
+    posterErrorByJob.set(jobId, errMsg);
+    encodeRowsCache = null;
+    encodeRowsController?.updateRow(jobId, { posterError: errMsg });
+  }
+
   async function getJobPosterForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {
-    const res = await invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("get_job_poster_preview", { jobId });
-    return {
-      url: previewCacheStreamUrl(res.rel_path),
-      sizeBytes: res.size_bytes,
-      cached: res.cached,
-    };
+    try {
+      const res = await invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("get_job_poster_preview", { jobId });
+      posterErrorByJob.delete(jobId);
+      encodeRowsController?.updateRow(jobId, { posterError: null });
+      return {
+        url: previewCacheStreamUrl(res.rel_path),
+        sizeBytes: res.size_bytes,
+        cached: res.cached,
+      };
+    } catch (err) {
+      recordJobPosterError(jobId, String(err));
+      throw err;
+    }
   }
 
   async function prepareInlinePreviewForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {
@@ -8034,10 +8366,7 @@ export function startApp() {
         <div class="queue-empty-box">
           <strong>No files attached to "${escapeHtml(q.name)}" yet</strong>
           <p class="muted" style="font-size:12px;margin:6px 0 12px;">Attach videos or a folder to analyze largest files, duplicates, watermarks, faces, and tag sorting in this tab — or browse global tools on the left.</p>
-          <div class="inline-row" style="justify-content:center;gap:8px;">
-            <button type="button" id="org-empty-folder" class="btn btn-sm btn-primary">Browse Folder…</button>
-            <button type="button" id="org-empty-files" class="btn btn-sm btn-secondary">Add Files…</button>
-          </div>
+          ${renderEmptyMediaActionsHtml('org-empty-folder', 'org-empty-files')}
         </div>
       `;
       queryHtml(tabPane, "#org-empty-folder")?.addEventListener("click", () => $("btn-add-folder")?.click());
@@ -9183,12 +9512,24 @@ export function startApp() {
     const sp = $("side-panel");
     sp.classList.toggle("collapsed", !sidebarOpen);
     $("btn-toggle-inspector").setAttribute("aria-expanded", String(sidebarOpen));
-    if (!sidebarOpen) return;
+    if (!sidebarOpen) {
+      if (currentStoryboardInspectionKey) clearStoryboardUiCache(currentStoryboardInspectionKey);
+      currentStoryboardInspectionKey = null;
+      return;
+    }
 
     const q = activeQueue();
-    if (!q) return;
+    if (!q) {
+      if (currentStoryboardInspectionKey) clearStoryboardUiCache(currentStoryboardInspectionKey);
+      currentStoryboardInspectionKey = null;
+      return;
+    }
     const mode = activeMode(q);
     const jobs = activeQueueJobs();
+    if (sidebarMode !== "job" || mode !== "explore" || !selectedJobId) {
+      if (currentStoryboardInspectionKey) clearStoryboardUiCache(currentStoryboardInspectionKey);
+      currentStoryboardInspectionKey = null;
+    }
 
     const labels = {
       encode: ["Queue Setup", "Preview"],
@@ -9931,8 +10272,14 @@ export function startApp() {
     const dec = jobDecision(j);
     const info = jobVideoInfo(j);
     const stamps = [0.10, 0.25, 0.40, 0.60, 0.75, 0.90];
-    const cachedUrls = storyboardCache.get(j.id);
-    const sbErr = storyboardErrorByJob.get(j.id);
+    const storyboardKey = storyboardCacheKey(j);
+    if (currentStoryboardInspectionKey !== storyboardKey) {
+      if (currentStoryboardInspectionKey) clearStoryboardUiCache(currentStoryboardInspectionKey);
+      clearStoryboardUiCache(storyboardKey);
+      currentStoryboardInspectionKey = storyboardKey;
+    }
+    const cachedUrls = storyboardCache.get(storyboardKey);
+    const sbErr = storyboardErrorByJob.get(storyboardKey);
 
     el.innerHTML = `
       <div class="setup-card">
@@ -9946,7 +10293,7 @@ export function startApp() {
         <div class="storyboard-grid">
           ${stamps.map((pct, i) => `
             <div class="storyboard-cell">
-              ${cachedUrls && cachedUrls[i] ? `<img src="${cachedUrls[i]}" alt="Frame ${Math.round(pct * 100)}%" />` : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#71717A;font-size:10px;">${sbErr ? "Unavailable" : "Loading…"}</div>`}
+              ${cachedUrls && cachedUrls[i] ? `<img src="${cachedUrls[i]}" alt="Frame ${Math.round(pct * 100)}%" />` : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#71717A;font-size:10px;">${sbErr || cachedUrls ? "Unavailable" : "Loading…"}</div>`}
               <span class="storyboard-ts">${Math.round(pct * 100)}%</span>
             </div>
           `).join("")}
@@ -9977,8 +10324,7 @@ export function startApp() {
     `;
 
     queryHtml(el, "#ins-sb-retry")?.addEventListener("click", () => {
-      storyboardErrorByJob.delete(j.id);
-      storyboardCache.delete(j.id);
+      clearStoryboardUiCache(storyboardKey);
       renderSidebar();
     });
     queryHtml(el, "#ins-preview-15").onclick = () => openSamplePreviewModal(j);
@@ -9991,13 +10337,13 @@ export function startApp() {
       };
     });
 
-    if (!cachedUrls && !sbErr && !storyboardInflight.has(j.id)) {
-      loadRealStoryboardFrames(j, info.dur, stamps);
+    if (!cachedUrls && !sbErr && !storyboardInflight.has(storyboardKey)) {
+      loadRealStoryboardFrames(j, info.dur, stamps, storyboardKey);
     }
   }
 
-  async function loadRealStoryboardFrames(job, durSecs, stamps) {
-    storyboardInflight.add(job.id);
+  async function loadRealStoryboardFrames(job, durSecs, stamps, cacheKey) {
+    storyboardInflight.add(cacheKey);
     const dur = Math.max(2, durSecs || 12);
     const urls = [];
     let firstErr = null;
@@ -10014,22 +10360,26 @@ export function startApp() {
           });
           urls.push(URL.createObjectURL(new Blob([toByteArray(bytes)], { type: "image/jpeg" })));
         } catch (err) {
+          if (!firstErr) firstErr = String(err || "Unable to decode frame");
           if (i === 0) {
-            firstErr = String(err || "Unable to decode frame");
             break;
           }
           urls.push("");
         }
       }
-      if (urls.some(Boolean)) {
-        storyboardErrorByJob.delete(job.id);
-        storyboardCache.set(job.id, urls);
-      } else if (firstErr) {
-        storyboardErrorByJob.set(job.id, firstErr);
+      const latestJob = findJobById(job.id);
+      if (latestJob && currentStoryboardInspectionKey === cacheKey && storyboardCacheKey(latestJob) === cacheKey) {
+        if (urls.some(Boolean)) {
+          storyboardCache.set(cacheKey, urls);
+          if (firstErr) storyboardErrorByJob.set(cacheKey, firstErr);
+          else storyboardErrorByJob.delete(cacheKey);
+        } else if (firstErr) {
+          storyboardErrorByJob.set(cacheKey, firstErr);
+        }
       }
-      if (selectedJobId === job.id) renderSidebar();
+      if (selectedJobId === job.id && currentStoryboardInspectionKey === cacheKey && latestJob && storyboardCacheKey(latestJob) === cacheKey) renderSidebar();
     } finally {
-      storyboardInflight.delete(job.id);
+      storyboardInflight.delete(cacheKey);
     }
   }
 
@@ -10118,26 +10468,8 @@ export function startApp() {
 
   function syncFooterTasks() {
     syncRunningEncodes();
+    syncTaskbarProgress();
     const tasks: typeof chromeState.footerTasks = [];
-    if (activePreviewTask?.active) {
-      tasks.push({
-        id: "preview-selected",
-        label: activePreviewTask.file_name ? `Loading preview · ${activePreviewTask.file_name}` : "Loading preview…",
-        detail: activePreviewTask.file_name,
-        percent: null,
-        tone: "accent",
-      });
-    }
-    if (activePosterWarm?.active && activePosterWarm.total > 0) {
-      const pct = Math.min(99, Math.round((activePosterWarm.done / activePosterWarm.total) * 100));
-      tasks.push({
-        id: "poster-warm",
-        label: `Caching previews ${activePosterWarm.done.toLocaleString()}/${activePosterWarm.total.toLocaleString()}`,
-        detail: activePosterWarm.current_file,
-        percent: pct,
-        tone: "neutral",
-      });
-    }
     for (const [qid, st] of importScanByQueue.entries()) {
       const p = st.progress;
       const done = p ? (p.probed || p.discovered || 0) : 0;
@@ -12229,15 +12561,35 @@ export function startApp() {
     const p = e.payload;
     if (!p) return;
     activePreviewTask = p.active ? p : null;
+    chromeState.previewTask = activePreviewTask;
     syncFooterTasks();
+    if (!p.active && p.job_id) {
+      bumpJobPoster(p.job_id);
+    }
   });
-  event.listen<{ queue_id: string; done: number; total: number; current_file: string; active: boolean }>("poster_warm_progress", (e) => {
+  window.addEventListener("ms-retry-poster", (ev) => {
+    const jobId = (ev as CustomEvent<{ jobId?: string }>).detail?.jobId;
+    if (!jobId) return;
+    posterErrorByJob.delete(jobId);
+    void getJobPosterForJob(jobId).then(() => bumpJobPoster(jobId)).catch(() => {});
+  });
+  event.listen<{ queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null }>("poster_warm_progress", (e) => {
     const p = e.payload;
     if (!p) return;
+    if (p.completed_job_id) posterWarmErrors.delete(p.completed_job_id);
+    if (p.error_job_id && p.error_message) posterWarmErrors.set(p.error_job_id, p.error_message);
+    chromeState.posterWarm = p.active && p.done < p.total ? { ...p, error_jobs: Array.from(posterWarmErrors.entries()) } : null;
     activePosterWarm = p.active && p.done < p.total ? p : null;
     syncFooterTasks();
     const q = activeQueue();
-    if (q && q.id === p.queue_id && (!p.active || p.done >= p.total || p.done % 8 === 0)) {
+    if (!q || q.id !== p.queue_id) return;
+    if (p.completed_job_id) {
+      bumpJobPoster(p.completed_job_id);
+    }
+    if (p.error_job_id && p.error_message) {
+      recordJobPosterError(p.error_job_id, p.error_message);
+    }
+    if (!p.active || p.done >= p.total) {
       posterRev += 1;
       encodeRowsCache = null;
       if (activeMode(q) === "encode" && activeEncodeSubView(q) === "list") {
@@ -12274,6 +12626,9 @@ export function startApp() {
       lastWarmedPosterTabSig = "";
       activePosterWarm = null;
       activePreviewTask = null;
+      posterWarmErrors.clear();
+      chromeState.posterWarm = null;
+      chromeState.previewTask = null;
       void invoke("stop_tab_poster_warm").catch(() => {});
     } else {
       triggerBackgroundPosterWarm(activeQueue(), activeQueueJobs());
@@ -12284,9 +12639,29 @@ export function startApp() {
   event.listen<StatsProgress>("probe_stats_progress", (e) => {
     const p = e.payload;
     if (!p || !p.queue_id) return;
-    if (p.done >= p.total) statsProgressByQueue.delete(p.queue_id);
-    else statsProgressByQueue.set(p.queue_id, p);
-    if (activeQueue()?.id === p.queue_id) renderLineageBar();
+    const finished = p.done >= p.total;
+    if (finished) {
+      statsProgressByQueue.delete(p.queue_id);
+      const staleBuf = bgBuffersByQueue.get(p.queue_id);
+      if (staleBuf) {
+        const hasUnprobed = Array.from(staleBuf.jobsById.values()).some(
+          (j) => !j.probe && !j.error_message && !j.source_path?.startsWith("mock://")
+        );
+        if (hasUnprobed) {
+          staleBuf.cancelled = true;
+          bgBuffersByQueue.delete(p.queue_id);
+        }
+      }
+    } else {
+      statsProgressByQueue.set(p.queue_id, p);
+    }
+    if (activeQueue()?.id === p.queue_id) {
+      renderLineageBar();
+      if (finished) {
+        scheduleRefreshSnapshot(80);
+      }
+    }
+    syncFooterTasks();
   });
   event.listen<{ queue_id: string; root_path: string | null; dirs_checked: number; percent: number; current_dir: string; active: boolean }>("rescan_progress", (e) => {
     const p = e.payload;
@@ -12490,7 +12865,8 @@ export function startApp() {
     const q = snapshot.queues.find((queue) => queue.id === prog.queue_id);
     if (!q) return;
     const jobs = snapshot.jobs.filter((job) => job.queue_id === q.id);
-    tab.progress = computeDualProgressMetrics(q, jobs, prog).totPct;
+    tab.progress = computeTabTotalProgressPct(q, jobs, prog);
+    syncTaskbarProgress();
   }
 
   event.listen<JobProgressEvent>("job_progress", (e) => {
@@ -12688,6 +13064,14 @@ export function startApp() {
         flushDeferredRender();
         flushDeferredStatsRedraw();
       }, 30);
+    });
+    window.addEventListener("blur", () => {
+      isWorkspacePointerDown = false;
+      isTableHeaderInteracting = false;
+      isColResizing = false;
+      isChartInteracting = false;
+      flushDeferredRender();
+      flushDeferredStatsRedraw();
     });
   }
 
