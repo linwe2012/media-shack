@@ -480,15 +480,15 @@
 <table bind:this={tableElement} use:delegateRowEvents class="transcode-table tc-fixed encode-queue-surface" class:tc-compact-table={compact} class:tc-virtual-table={virtualTotalPx > 0}>
   <thead>
     <tr>
-      <th class="col-chk" style="width:28px;" onclick={(event) => {
+      <th class="col-chk" onclick={(event) => {
         if (event.target instanceof Element && event.target.closest('input')) return;
         if (masterInput && !masterInput.disabled) props.onToggleAll(!masterInput.checked);
       }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'} aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
       {#if visibleCols.rowNum}
-        <th class="col-rownum muted tabular-nums" style="width:32px;">#</th>
+        <th class="col-rownum muted tabular-nums">#</th>
       {/if}
       {#if showPreviewCol && visibleCols.preview}
-        <th class="col-preview" style="width:78px;">Preview</th>
+        <th class="col-preview">Preview</th>
       {/if}
       {#each columns.filter(([key]) => (compact || key !== 'target') && isColVisible(key)) as [key, label] (key)}
         <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} aria-sort={sortColumn === key ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
@@ -503,7 +503,7 @@
           {#if !compact}<span class="col-resize-handle" data-resize-col={key} title="Drag to resize · Double-click to reset widths"></span>{/if}
         </th>
       {/each}
-      {#if compact}<th>Actions</th>{:else}<th style="width:124px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
+      {#if compact}<th>Actions</th>{:else}<th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset widths"></span></th>{/if}
     </tr>
   </thead>
   {#if virtualTopPx > 0}
@@ -619,16 +619,18 @@
               </button>
             {/each}
           {:else}
-            <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;">
-              {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
-                <button type="button" class={action.className} title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>
-                  {#if action.id === 'reveal-source'}
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
-                  {:else}{action.label}{/if}
-                </button>
-              {/each}
+            <div class="inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;min-width:0;">
+              <div class="row-actions-slot inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;flex:1;min-width:0;overflow:hidden;">
+                {#each row.actions.filter((a) => a.id !== 'remove') as action (action.id)}
+                  <button type="button" class={action.className} style="flex-shrink:0;" title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} data-row-action={action.id}>
+                    {#if action.id === 'reveal-source'}
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                    {:else}{action.label}{/if}
+                  </button>
+                {/each}
+              </div>
               {#if row.overflowActions && row.overflowActions.length > 0}
-                <div class="qp-row-menu-wrap">
+                <div class="qp-row-menu-wrap" style="flex-shrink:0;">
                   <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} aria-label={`More actions for ${row.name}`} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
                   {#if openMenuRowId === row.id}
                     <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
@@ -640,7 +642,7 @@
                 </div>
               {/if}
               {#each row.actions.filter((a) => a.id === 'remove') as action (action.id)}
-                <button type="button" class={action.className} title={action.title} aria-label={action.title} data-row-action={action.id}>{action.label}</button>
+                <button type="button" class={action.className} style="flex-shrink:0;" title={action.title} aria-label={action.title} data-row-action={action.id}>{action.label}</button>
               {/each}
             </div>
           {/if}

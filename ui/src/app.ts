@@ -345,6 +345,9 @@ export function startApp() {
     if (key && key.endsWith(":encode:list")) {
       return $("queue-rows") || document.querySelector<HTMLElement>(".ws-main");
     }
+    if (key && key.endsWith(":encode:queue")) {
+      return $("qp-table-wrap") || document.querySelector<HTMLElement>(".ws-main");
+    }
     return document.querySelector<HTMLElement>(".ws-main");
   }
 
@@ -355,7 +358,7 @@ export function startApp() {
       wsMain.addEventListener(
         "scroll",
         () => {
-          if (!isRestoringScroll && lastScrollKey && !lastScrollKey.endsWith(":encode:list")) {
+          if (!isRestoringScroll && lastScrollKey && !lastScrollKey.endsWith(":encode:list") && !lastScrollKey.endsWith(":encode:queue")) {
             scrollPosBySubtab.set(lastScrollKey, wsMain.scrollTop);
           }
           scheduleVirtualWindowRender(false);
@@ -382,6 +385,19 @@ export function startApp() {
         });
         ro.observe(queueRowsEl);
       }
+    }
+    const qpWrapEl = $("qp-table-wrap");
+    if (qpWrapEl && !qpWrapEl.dataset.scrollTracked) {
+      qpWrapEl.dataset.scrollTracked = "1";
+      qpWrapEl.addEventListener(
+        "scroll",
+        () => {
+          if (!isRestoringScroll && lastScrollKey && lastScrollKey.endsWith(":encode:queue")) {
+            scrollPosBySubtab.set(lastScrollKey, qpWrapEl.scrollTop);
+          }
+        },
+        { passive: true }
+      );
     }
   }
 
@@ -1136,8 +1152,8 @@ export function startApp() {
     return cols;
   }
 
-  const ENCODE_COL_DEFAULTS = { chk: 28, rowNum: 32, preview: 78, file: 260, codec: 68, res: 84, duration: 64, size: 74, bitrate: 78, status: 96, actions: 124 };
-  const QUEUE_COL_DEFAULTS = { chk: 28, rank: 34, video: 230, recipe: 140, source: 68, compression: 148, status: 92, actions: 172 };
+  const ENCODE_COL_DEFAULTS = { chk: 32, rowNum: 38, preview: 84, file: 280, codec: 90, res: 112, duration: 100, size: 86, bitrate: 98, status: 184, actions: 300 };
+  const QUEUE_COL_DEFAULTS = { chk: 32, rank: 58, video: 260, recipe: 176, source: 88, compression: 216, status: 136, actions: 256 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -1158,8 +1174,8 @@ export function startApp() {
   const saveColWidths = <T extends Record<string, number>>(key: string, widths: T) => {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
-  let encodeColWidths = loadColWidths("ms_encode_col_widths_v7", ENCODE_COL_DEFAULTS);
-  let queueColWidths = loadColWidths("ms_queue_col_widths_v7", QUEUE_COL_DEFAULTS);
+  let encodeColWidths = loadColWidths("ms_encode_col_widths_v8", ENCODE_COL_DEFAULTS);
+  let queueColWidths = loadColWidths("ms_queue_col_widths_v8", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
   let isChartInteracting = false;
@@ -4262,7 +4278,7 @@ export function startApp() {
     }, 650);
   }
 
-  function initResizableTable(tbl, colKeys, widthsMap, defaultsMap, storageKey, onUpdate, freeScroll = false) {
+  function initResizableTable(tbl, colKeys, widthsMap, defaultsMap, storageKey, onUpdate, freeScroll = true) {
     if (!tbl) return;
     tbl.querySelectorAll(":scope > colgroup").forEach((existing) => existing.remove());
     const colgroup = document.createElement("colgroup");
@@ -4276,150 +4292,66 @@ export function startApp() {
     const MIN_COL_WIDTHS: Record<string, number> = {
       chk: 28,
       rowNum: 32,
-      preview: 78,
-      rank: 34,
-      file: 150,
+      preview: 76,
+      rank: 42,
+      file: 140,
       video: 140,
       recipe: 100,
       codec: 64,
-      res: 78,
-      duration: 58,
+      res: 80,
+      duration: 64,
       size: 68,
-      source: 62,
+      source: 64,
       bitrate: 72,
-      compression: 110,
-      status: 84,
+      compression: 120,
+      status: 88,
       actions: 116,
     };
 
-    function applyFittedWidths(lockedKey?: string) {
-      const wrap = tbl.parentElement;
-      const avail = wrap ? Math.floor(wrap.clientWidth) : 0;
-      const raw: Record<string, number> = {};
-      let totalRaw = 0;
-      for (const k of colKeys) {
-        raw[k] = k === "chk" ? (defaultsMap[k] || 28) : k === "rowNum" ? (defaultsMap[k] || 32) : k === "preview" ? (defaultsMap[k] || 78) : Math.max(MIN_COL_WIDTHS[k] ?? 48, Number(widthsMap[k] || defaultsMap[k] || 96));
-        totalRaw += raw[k];
-      }
-      if (freeScroll) {
-        const expandKey = colKeys.includes("video") ? "video" : colKeys.includes("file") ? "file" : null;
-        if (avail > totalRaw && expandKey && lockedKey !== expandKey) {
-          tbl.style.width = "100%";
-          colKeys.forEach((k) => {
-            const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
-            if (!col) return;
-            const w = k === expandKey ? raw[k] + (avail - totalRaw) : raw[k];
-            col.style.width = `${w}px`;
-          });
-        } else {
-          tbl.style.width = `${totalRaw}px`;
-          colKeys.forEach((k) => {
-            const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
-            if (col) col.style.width = `${raw[k]}px`;
-          });
-        }
-        return;
-      }
-      if (avail <= 240) {
-        tbl.style.width = `${totalRaw}px`;
-        colKeys.forEach((k) => {
-          const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
-          if (col) col.style.width = `${raw[k]}px`;
-        });
-        return;
-      }
+    const expandKey = colKeys.includes("video") ? "video" : colKeys.includes("file") ? "file" : null;
+    const renderedWidths: Record<string, number> = {};
+    let hasManualResize = false;
 
-      // Keep compact metadata columns at their tight default widths so checkbox, #, Source, Codec,
-      // Resolution, Duration, Size, Bitrate, Status, and Actions never bloat; let File/Video/Recipe/Compression flex.
-      const fixedKeys = new Set<string>(["chk", "rowNum", "rank", "preview", "codec", "res", "duration", "size", "source", "bitrate", "status", "actions"]);
-      if (lockedKey && !fixedKeys.has(lockedKey)) fixedKeys.add(lockedKey);
-      let fixedSum = 0;
-      for (const k of fixedKeys) {
-        if (k in raw) fixedSum += raw[k];
-      }
-      const flexKeys = colKeys.filter((k) => !fixedKeys.has(k));
-      const minW: Record<string, number> = {};
-      let minFlexSum = 0;
-      for (const k of flexKeys) {
-        minW[k] = Math.min(raw[k], MIN_COL_WIDTHS[k] ?? 56);
-        minFlexSum += minW[k];
-      }
+    const readBaseWidth = (key: string): number => {
+      const fallback = defaultsMap[key] ?? 110;
+      const raw = Number(widthsMap[key] || fallback);
+      return Math.max(MIN_COL_WIDTHS[key] ?? 48, Math.round(raw));
+    };
 
-      const minTotal = fixedSum + minFlexSum;
-      if (avail < minTotal) {
-        tbl.style.width = `${minTotal}px`;
-        colKeys.forEach((k) => {
-          const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
-          if (col) col.style.width = `${fixedKeys.has(k) ? raw[k] : minW[k]}px`;
-        });
-        return;
-      }
-
-      tbl.style.width = "100%";
-      const targetFlex = Math.max(0, avail - fixedSum);
-      const fitted: Record<string, number> = {};
-      for (const k of fixedKeys) {
-        if (k in raw) fitted[k] = raw[k];
-      }
-
-      if (avail >= totalRaw) {
-        const flexRawSum = flexKeys.reduce((acc, k) => acc + raw[k], 0);
-        const scale = flexRawSum > 0 ? targetFlex / flexRawSum : 1;
-        let assigned = fixedSum;
-        flexKeys.forEach((k, idx) => {
-          if (idx === flexKeys.length - 1) {
-            fitted[k] = Math.max(raw[k], avail - assigned);
-          } else {
-            fitted[k] = Math.max(raw[k], Math.round(raw[k] * scale));
-            assigned += fitted[k];
-          }
-        });
-      } else {
-        const remaining = new Set<string>(flexKeys);
-        let budget = targetFlex;
-        let changed = true;
-        while (changed && remaining.size > 0) {
-          changed = false;
-          let remRawSum = 0;
-          for (const k of remaining) remRawSum += raw[k];
-          const scale = remRawSum > 0 ? budget / remRawSum : 1;
-          for (const k of Array.from(remaining)) {
-            if (raw[k] * scale <= minW[k]) {
-              fitted[k] = minW[k];
-              budget -= minW[k];
-              remaining.delete(k);
-              changed = true;
-            }
-          }
-        }
-        const remList = Array.from(remaining);
-        let remRawSum = 0;
-        for (const k of remList) remRawSum += raw[k];
-        const scale = remRawSum > 0 ? budget / remRawSum : 1;
-        let assignedRem = 0;
-        remList.forEach((k, idx) => {
-          if (idx === remList.length - 1) {
-            fitted[k] = Math.max(minW[k], budget - assignedRem);
-          } else {
-            fitted[k] = Math.max(minW[k], Math.round(raw[k] * scale));
-            assignedRem += fitted[k];
-          }
-        });
-      }
-
+    function syncColElements() {
+      let total = 0;
       colKeys.forEach((k) => {
+        const w = renderedWidths[k] ?? readBaseWidth(k);
+        renderedWidths[k] = w;
+        total += w;
         const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
-        if (col && k in fitted) col.style.width = `${fitted[k]}px`;
+        if (col) col.style.width = `${w}px`;
       });
+      tbl.style.width = `${total}px`;
+      tbl.style.minWidth = `${total}px`;
     }
 
-    applyFittedWidths();
+    function applyInitialOrAutoFit() {
+      const wrap = tbl.parentElement;
+      const avail = wrap ? Math.floor(wrap.clientWidth) : 0;
+      let totalRaw = 0;
+      for (const k of colKeys) {
+        renderedWidths[k] = readBaseWidth(k);
+        totalRaw += renderedWidths[k];
+      }
+      if (freeScroll && avail > totalRaw && expandKey) {
+        renderedWidths[expandKey] += avail - totalRaw;
+      }
+      syncColElements();
+    }
+
+    applyInitialOrAutoFit();
     const prevRo = (tbl as HTMLTableElement & { __msResizeObserver?: ResizeObserver }).__msResizeObserver;
     if (prevRo) prevRo.disconnect();
     if (typeof ResizeObserver !== "undefined" && tbl.parentElement) {
       const ro = new ResizeObserver(() => {
         if (!tbl.isConnected) { ro.disconnect(); return; }
-        if (!isColResizing) applyFittedWidths();
+        if (!isColResizing && !hasManualResize) applyInitialOrAutoFit();
       });
       ro.observe(tbl.parentElement);
       (tbl as HTMLTableElement & { __msResizeObserver?: ResizeObserver }).__msResizeObserver = ro;
@@ -4441,11 +4373,12 @@ export function startApp() {
       handle.ondblclick = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        hasManualResize = false;
         const next = { ...defaultsMap };
         Object.assign(widthsMap, next);
         onUpdate(next);
         saveColWidths(storageKey, next);
-        applyFittedWidths();
+        applyInitialOrAutoFit();
       };
 
       handle.onmousedown = (ev) => {
@@ -4457,8 +4390,9 @@ export function startApp() {
         const th = handle.closest("th");
         if (!col || !th || !key) return;
         const startX = ev.clientX;
-        const startWidth = th.getBoundingClientRect().width || Number(widthsMap[key] || defaultsMap[key] || 120);
+        const startWidth = renderedWidths[key] || Math.round(th.getBoundingClientRect().width) || readBaseWidth(key);
         const minColW = MIN_COL_WIDTHS[key] ?? 48;
+        hasManualResize = true;
         isColResizing = true;
         isTableHeaderInteracting = true;
         handle.classList.add("active");
@@ -4467,7 +4401,8 @@ export function startApp() {
         const onMove = (mv: MouseEvent) => {
           const nextW = Math.max(minColW, Math.min(820, Math.round(startWidth + (mv.clientX - startX))));
           widthsMap[key] = nextW;
-          applyFittedWidths(key);
+          renderedWidths[key] = nextW;
+          syncColElements();
         };
         const onUp = () => {
           window.removeEventListener("mousemove", onMove);
@@ -5762,7 +5697,7 @@ export function startApp() {
       encodeRowsIsVirtual = false;
       encodeRowsController.update(surfaceState);
       const table = encodeRowsController.getTable();
-      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v7", (next) => { encodeColWidths = next; });
+      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v8", (next) => { encodeColWidths = next; }, true);
     } else {
       if (cacheMatches && !encodeRowsIsVirtual) encodeRowsController.updateVisibility(visibleIds, surfaceState);
       else encodeRowsController.update(surfaceState);
@@ -7101,7 +7036,7 @@ export function startApp() {
     queryHtml(el, "#qp-reset-col-widths")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       queueColWidths = { ...QUEUE_COL_DEFAULTS };
-      saveColWidths("ms_queue_col_widths_v7", queueColWidths);
+      saveColWidths("ms_queue_col_widths_v8", queueColWidths);
       queuePageRowsColsSig = null;
       closeAllQpMenus();
       renderTabQueueView(q, tabJobs);
@@ -7438,13 +7373,13 @@ export function startApp() {
       queuePageRowsQueueId = q.id;
       queuePageRowsColsSig = qpColsSig;
       const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
-      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v7", (next) => { queueColWidths = next; });
+      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
     } else {
       queuePageRowsController.update(tableState);
       if (queuePageRowsColsSig !== qpColsSig) {
         queuePageRowsColsSig = qpColsSig;
         const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
-        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v7", (next) => { queueColWidths = next; });
+        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
       }
     }
   }
@@ -10747,9 +10682,8 @@ export function startApp() {
         tbody.appendChild(tr);
       }
       wrap.appendChild(tbl);
-    initResizableTable(tbl, ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"], queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v1", (next) => {
-      queueColWidths = next;
-    });
+    const revColDefs = { chk: 32, file: 260, recipe: 150, compression: 180, status: 160 };
+    initResizableTable(tbl, ["chk", "file", "recipe", "compression", "status"], { ...revColDefs }, revColDefs, "ms_review_orig_cols_v1", () => {}, true);
 
       const actionLabel = nonTrashCount > 0
         ? `Delete ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)}; ${nonTrashCount} perm)`

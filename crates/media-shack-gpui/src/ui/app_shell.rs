@@ -9446,8 +9446,9 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .w(px(56.0))
+                                .w(px(64.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(Palette::text()))
@@ -9473,8 +9474,9 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .w(px(78.0))
+                                .w(px(84.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(Palette::text()))
@@ -9500,8 +9502,9 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(3.0))
-                                .w(px(54.0))
+                                .w(px(66.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(Palette::text()))
@@ -9526,8 +9529,9 @@ impl MediaShackApp {
                         el.child(
                             div()
                                 .id("hdr-size")
-                                .w(px(66.0))
+                                .w(px(70.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .justify_end()
@@ -9554,8 +9558,9 @@ impl MediaShackApp {
                         el.child(
                             div()
                                 .id("hdr-br")
-                                .w(px(72.0))
+                                .w(px(78.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .justify_end()
@@ -9586,9 +9591,10 @@ impl MediaShackApp {
                                 .w(if active_mode == TabType::Explore {
                                     px(236.0)
                                 } else {
-                                    px(80.0)
+                                    px(106.0)
                                 })
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
                                 .child(if active_mode == TabType::Explore {
                                     "Triage Actions"
@@ -9974,11 +9980,11 @@ impl MediaShackApp {
                                                     ),
                                             ),
                                     )
-                                    // Colored Codec Pill Badge (exact 56px width matching header)
+                                    // Colored Codec Pill Badge (exact 64px width matching header)
                                     .when(show_codec, |el| {
                                         el.child(
                                             div()
-                                                .w(px(56.0))
+                                                .w(px(64.0))
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .flex()
@@ -10000,8 +10006,9 @@ impl MediaShackApp {
                                     .when(show_res, |el| {
                                         el.child(
                                             div()
-                                                .w(px(78.0))
+                                                .w(px(84.0))
                                                 .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_size(cell_fs)
                                                 .text_color(Palette::muted())
@@ -10011,8 +10018,9 @@ impl MediaShackApp {
                                     .when(show_dur, |el| {
                                         el.child(
                                             div()
-                                                .w(px(54.0))
+                                                .w(px(66.0))
                                                 .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_size(cell_fs)
                                                 .text_color(Palette::muted())
@@ -10022,8 +10030,9 @@ impl MediaShackApp {
                                     .when(show_size, |el| {
                                         el.child(
                                             div()
-                                                .w(px(66.0))
+                                                .w(px(70.0))
                                                 .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .flex()
                                                 .justify_end()
                                                 .whitespace_nowrap()
@@ -10036,8 +10045,9 @@ impl MediaShackApp {
                                     .when(show_bitrate, |el| {
                                         el.child(
                                             div()
-                                                .w(px(72.0))
+                                                .w(px(78.0))
                                                 .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .flex()
                                                 .justify_end()
                                                 .whitespace_nowrap()
@@ -10052,9 +10062,10 @@ impl MediaShackApp {
                                             .w(if active_mode == TabType::Explore {
                                                 px(236.0)
                                             } else {
-                                                px(80.0)
+                                                px(106.0)
                                             })
                                             .flex_shrink_0()
+                                            .overflow_hidden()
                                             .flex()
                                             .items_center()
                                             .justify_start()

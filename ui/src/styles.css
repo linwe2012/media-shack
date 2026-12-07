@@ -2311,6 +2311,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .queue-controls-bar {
@@ -3057,26 +3059,37 @@ body {
   pointer-events: none;
 }
 
-.ws-main:has(#mode-view-encode:not(.hidden) #tab-encode-list-view:not(.hidden)) {
+.ws-main:has(#mode-view-encode:not(.hidden) #tab-encode-list-view:not(.hidden)),
+.ws-main:has(#mode-view-encode:not(.hidden) #tab-encode-queue-view:not(.hidden)) {
   overflow: hidden;
 }
 
-#mode-view-encode:not(.hidden):has(#tab-encode-list-view:not(.hidden)) {
+#mode-view-encode:not(.hidden):has(#tab-encode-list-view:not(.hidden)),
+#mode-view-encode:not(.hidden):has(#tab-encode-queue-view:not(.hidden)) {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
 }
 
-#tab-encode-list-view:not(.hidden) {
+#tab-encode-list-view:not(.hidden),
+#tab-encode-queue-view:not(.hidden) {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
 }
 
-#queue-rows.transcode-table-wrap {
+#queue-rows.transcode-table-wrap,
+#qp-table-wrap.transcode-table-wrap {
   display: block;
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   overflow: auto;
   position: relative;
 }
@@ -4226,6 +4239,8 @@ input[type="radio"] {
 
 .transcode-table-wrap {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
   overflow-y: visible;
   background: transparent;
@@ -4234,10 +4249,16 @@ input[type="radio"] {
 
 .transcode-table {
   width: 100%;
+  max-width: none;
   border-collapse: separate;
   border-spacing: 0;
   background: transparent;
   font-size: 12px;
+}
+
+.transcode-table th,
+.transcode-table td {
+  box-sizing: border-box;
 }
 
 .transcode-table.tc-fixed {
@@ -4258,7 +4279,7 @@ input[type="radio"] {
   padding-inline: 3px;
   text-align: center;
   text-overflow: clip;
-  overflow: visible;
+  overflow: hidden;
 }
 
 .transcode-table.tc-fixed thead th.col-rank,
@@ -4272,13 +4293,19 @@ input[type="radio"] {
 #qp-table-wrap.transcode-table-wrap {
   width: 100%;
   max-width: 100%;
-  overflow-x: auto;
-  overflow-y: visible;
+  min-width: 0;
+  overflow: auto;
+}
+
+#qp-telemetry-wrap {
+  flex-shrink: 0;
+  max-height: 45vh;
+  overflow-y: auto;
 }
 
 .transcode-table.tc-fixed tbody tr.tc-row > td.col-actions {
   overflow: hidden;
-  padding-inline: 6px;
+  padding-inline: 8px;
 }
 
 .btn.btn-replace-active {
@@ -4422,11 +4449,8 @@ input[type="radio"] {
   vertical-align: middle;
 }
 
-.transcode-table.tc-fixed tbody tr.tc-row > td[data-col="codec"],
-.transcode-table.tc-fixed tbody tr.tc-row > td[data-col="codec"] .badge {
-  overflow: visible;
-  text-overflow: clip;
-  max-width: none;
+.transcode-table.tc-fixed tbody tr.tc-row > td[data-col="codec"] {
+  overflow: hidden;
 }
 
 .transcode-table thead {
@@ -5090,26 +5114,25 @@ input[type="radio"] {
 .col-resize-handle {
   position: absolute;
   right: 0;
-  top: 6px;
-  bottom: 6px;
-  width: 7px;
+  top: 5px;
+  bottom: 5px;
+  width: 8px;
   cursor: col-resize;
   z-index: 4;
-  border-right: 1px solid transparent;
+  border-right: 2px solid transparent;
   transition: border-color 140ms ease;
 }
 
 .col-th:hover .col-resize-handle {
-  border-right-color: color-mix(in srgb, var(--text) 16%, transparent);
+  border-right-color: color-mix(in srgb, var(--text) 18%, transparent);
 }
 
 .col-resize-handle:hover {
-  border-right-color: color-mix(in srgb, var(--text) 34%, transparent);
+  border-right-color: color-mix(in srgb, var(--text) 42%, transparent);
 }
 
 .col-resize-handle.active {
-  border-right-width: 2px;
-  border-right-color: color-mix(in srgb, var(--text) 52%, transparent);
+  border-right-color: var(--accent-solid);
 }
 
 .col-th-inner {
@@ -5138,10 +5161,15 @@ input[type="radio"] {
   color: inherit;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 100%;
   transition: color 120ms ease, background 120ms ease;
+}
+
+.col-sort-btn > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .col-sort-btn:hover {
@@ -5156,6 +5184,7 @@ input[type="radio"] {
 .col-sort-icon {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   opacity: 0;
   transition: opacity 120ms ease;
   font-size: 10px;
@@ -5172,6 +5201,7 @@ input[type="radio"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 18px;
   height: 18px;
   border-radius: 5px;
@@ -5932,6 +5962,8 @@ body.os-windows .window-controls-slot:empty {
   gap: 6px;
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .org-side-group-label {

@@ -134,17 +134,17 @@
 
 <table bind:this={table} class="transcode-table tc-fixed qp-table">
   <thead><tr>
-    <th class="col-chk" style="width:28px;" onclick={(event) => {
+    <th class="col-chk" onclick={(event) => {
       if (event.target instanceof Element && event.target.closest('input')) return;
       if (master && !master.disabled) props.onToggleAll(!master.checked);
     }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
-    {#if visibleCols.rank}<th class="col-th col-rank" style="width:34px;">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.rank}<th class="col-th col-rank">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>{/if}
     <th class="col-th">Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
     {#if visibleCols.recipe}<th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    {#if visibleCols.source}<th class="col-th" style="width:68px;text-align:right;">Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.source}<th class="col-th" style="text-align:right;">Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.compression}<th class="col-th">Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    {#if visibleCols.status}<th class="col-th" style="width:92px;">Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    <th class="col-th" style="width:172px;text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
+    {#if visibleCols.status}<th class="col-th">Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    <th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
   </tr></thead>
   {#each rows as row (row.id)}
     {@const progress = progressById.get(row.id) ?? row.progress}
