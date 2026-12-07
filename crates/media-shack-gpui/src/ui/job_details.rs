@@ -1,12 +1,18 @@
-use super::app_shell::{format_bytes_pub, format_duration_pub, lucide_icon, MediaShackApp};
+use super::app_shell::{format_bytes_pub, format_duration_pub, MediaShackApp};
 use crate::db::JobRowSummary;
 use crate::models::{CleanupOutcome, JobRecord, JobStatus, TrackAction};
+use crate::ui::components::{detail_pill_btn, lucide_icon};
 use crate::ui::palette::PendingCleanupConsent;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::path::PathBuf;
+
+fn storyboard_revision_key(job: &JobRecord) -> String {
+    let fp = job.source_fingerprint.as_ref();
+    format!("{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}", job.source_path, job.input_bytes, fp.map(|f| f.size_bytes).unwrap_or(0), fp.map(|f| f.mtime_ns).unwrap_or(0), fp.map(|f| f.head_hash.as_str()).unwrap_or(""))
+}
 
 impl MediaShackApp {
     pub(super) fn ensure_detail_job_loaded(&mut self, job_id: &str, cx: &mut Context<Self>) {
@@ -17,6 +23,7 @@ impl MediaShackApp {
         self.detail_job_record = self.backend.get_job(job_id).ok().flatten();
         if let Some(ref job) = self.detail_job_record {
             let sp = job.source_path.clone();
+            let key = storyboard_revision_key(job);
             let dur = job
                 .probe
                 .as_ref()
@@ -26,22 +33,27 @@ impl MediaShackApp {
                 && self
                     .storyboard_frames
                     .as_ref()
-                    .map(|(p, _)| p != &sp)
+                    .map(|(p, _)| p != &key)
                     .unwrap_or(true)
             {
-                self.load_storyboard_for_job(&sp, dur, cx);
+                self.load_storyboard_for_job(job_id, &sp, &key, dur, cx);
             }
         }
     }
 
     pub(super) fn load_storyboard_for_job(
         &mut self,
+        job_id: &str,
         source_path: &str,
+        revision_key: &str,
         duration_secs: f64,
         cx: &mut Context<Self>,
     ) {
         let sp = source_path.to_string();
+        let key = revision_key.to_string();
+        let jid = job_id.to_string();
         self.storyboard_loading = true;
+        self.storyboard_error = None;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let sp_bg = sp.clone();
@@ -50,9 +62,16 @@ impl MediaShackApp {
                 .spawn(async move { backend.extract_storyboard_frames(&sp_bg, duration_secs) })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                let still_current = app.detail_job_id.as_deref() == Some(jid.as_str())
+                    && app.detail_job_record.as_ref().map(storyboard_revision_key).as_deref() == Some(key.as_str());
+                if !still_current { return; }
                 app.storyboard_loading = false;
-                if let Ok(frames) = res {
-                    app.storyboard_frames = Some((sp, frames));
+                match res {
+                    Ok(frames) => {
+                        app.storyboard_frames = Some((key, frames));
+                        app.storyboard_error = None;
+                    }
+                    Err(err) => app.storyboard_error = Some(err),
                 }
                 cx.notify();
             });
@@ -67,7 +86,10 @@ impl MediaShackApp {
         consent_confirmed: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        match self.backend.enqueue_jobs(queue_id, job_ids, consent_confirmed) {
+        match self
+            .backend
+            .enqueue_jobs(queue_id, job_ids, consent_confirmed)
+        {
             Ok(resp) => {
                 if resp.requires_cleanup_consent {
                     self.pending_cleanup_consent = Some(PendingCleanupConsent {
@@ -76,7 +98,10 @@ impl MediaShackApp {
                         job_ids: job_ids.to_vec(),
                     });
                 } else {
-                    self.set_status(format!("Queued {} job(s) and started encoding.", job_ids.len()));
+                    self.set_status(format!(
+                        "Queued {} job(s) and started encoding.",
+                        job_ids.len()
+                    ));
                     self.reload_meta_only(cx);
                     self.ensure_tab_rows_loaded(queue_id, true, cx);
                 }
@@ -198,7 +223,10 @@ impl MediaShackApp {
         let is_completed = row.status == JobStatus::Completed;
         let can_replace = is_completed
             && full_job
-                .map(|j| j.source_path != j.destination_path && std::path::Path::new(&j.source_path).is_file())
+                .map(|j| {
+                    j.source_path != j.destination_path
+                        && std::path::Path::new(&j.source_path).is_file()
+                })
                 .unwrap_or(false);
         let can_revert = is_completed
             && full_job
@@ -208,6 +236,20 @@ impl MediaShackApp {
                         && std::path::Path::new(&j.source_path).is_file()
                 })
                 .unwrap_or(false);
+        let orig_replaced = full_job.is_some_and(|j| {
+            j.status == JobStatus::Completed
+                && (j.cleanup_outcome == CleanupOutcome::Trashed
+                    || j.destination_path == j.source_path)
+        });
+        let can_reveal_original =
+            !source_path.is_empty() && !source_path.starts_with("mock://") && !orig_replaced;
+        let output_reveal_path: Option<String> = full_job.and_then(|j| {
+            if j.status == JobStatus::Completed && !j.destination_path.is_empty() {
+                Some(j.destination_path.clone())
+            } else {
+                j.staged_path.clone().filter(|p| !p.is_empty())
+            }
+        });
 
         cards.push(
             div()
@@ -253,46 +295,60 @@ impl MediaShackApp {
                                 "Enqueue & Start",
                                 true,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.run_enqueue_with_consent(&qid, std::slice::from_ref(&jid), None, cx);
+                                    this.run_enqueue_with_consent(
+                                        &qid,
+                                        std::slice::from_ref(&jid),
+                                        None,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        })
+                        .when(!matches!(row.status, JobStatus::Listed), |d| {
+                            let jid = job_id.clone();
+                            let qid = self.active_queue_id();
+                            d.child(detail_pill_btn(
+                                "jd-requeue",
+                                IconName::Copy,
+                                "Re-queue Copy",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.run_enqueue_with_consent(
+                                        &qid,
+                                        std::slice::from_ref(&jid),
+                                        None,
+                                        cx,
+                                    );
                                 }),
                             ))
                         })
                         .when(
-                            !matches!(row.status, JobStatus::Listed),
+                            matches!(row.status, JobStatus::Ready | JobStatus::Queued),
                             |d| {
                                 let jid = job_id.clone();
-                                let qid = self.active_queue_id();
                                 d.child(detail_pill_btn(
-                                    "jd-requeue",
-                                    IconName::Copy,
-                                    "Re-queue Copy",
+                                    "jd-dequeue",
+                                    IconName::RotateCcw,
+                                    "Dequeue",
                                     false,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.run_enqueue_with_consent(&qid, std::slice::from_ref(&jid), None, cx);
+                                        let _ =
+                                            this.backend.dequeue_jobs(std::slice::from_ref(&jid));
+                                        this.detail_job_id = None;
+                                        this.reload_meta_only(cx);
+                                        let qid = this.active_queue_id();
+                                        this.ensure_tab_rows_loaded(&qid, true, cx);
                                     }),
                                 ))
                             },
                         )
-                        .when(matches!(row.status, JobStatus::Ready | JobStatus::Queued), |d| {
-                            let jid = job_id.clone();
-                            d.child(detail_pill_btn(
-                                "jd-dequeue",
-                                IconName::RotateCcw,
-                                "Dequeue",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    let _ = this.backend.dequeue_jobs(std::slice::from_ref(&jid));
-                                    this.detail_job_id = None;
-                                    this.reload_meta_only(cx);
-                                    let qid = this.active_queue_id();
-                                    this.ensure_tab_rows_loaded(&qid, true, cx);
-                                }),
-                            ))
-                        })
                         .when(
                             matches!(
                                 row.status,
-                                JobStatus::Failed | JobStatus::Interrupted | JobStatus::Canceled | JobStatus::NeedsAttention
+                                JobStatus::Failed
+                                    | JobStatus::Interrupted
+                                    | JobStatus::Canceled
+                                    | JobStatus::NeedsAttention
                             ),
                             |d| {
                                 let jid = job_id.clone();
@@ -371,6 +427,7 @@ impl MediaShackApp {
                             let jid_s = job_id.clone();
                             let jid_c = job_id.clone();
                             let sp_rev = source_path.clone();
+                            let out_rev = output_reveal_path.clone();
                             let jid_pr = job_id.clone();
                             d.child(detail_pill_btn(
                                 "jd-sample",
@@ -398,18 +455,34 @@ impl MediaShackApp {
                                     this.open_preview_compare_for_job(&jid_c, cx);
                                 }),
                             ))
-                            .child(detail_pill_btn(
-                                "jd-reveal",
-                                IconName::ExternalLink,
-                                "Reveal File",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = this.backend.reveal_output(&sp_rev) {
-                                        this.set_error(err);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
+                            .when(can_reveal_original, |d2| {
+                                d2.child(detail_pill_btn(
+                                    "jd-reveal-original",
+                                    IconName::FolderOpen,
+                                    "Reveal Original",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this.backend.reveal_output(&sp_rev) {
+                                            this.set_error(err);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .when_some(out_rev, |d2, out_path| {
+                                d2.child(detail_pill_btn(
+                                    "jd-reveal-output",
+                                    IconName::ExternalLink,
+                                    "Reveal Output",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Err(err) = this.backend.reveal_output(&out_path) {
+                                            this.set_error(err);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .child(detail_pill_btn(
                                 "jd-reprobe",
                                 IconName::RotateCcw,
@@ -439,7 +512,12 @@ impl MediaShackApp {
                                 "Publish Staged",
                                 true,
                                 cx.listener(move |this, _, _, cx| {
-                                    match this.backend.resolve_staged_publish(&jid_pub, "publish_no_replace", None, false) {
+                                    match this.backend.resolve_staged_publish(
+                                        &jid_pub,
+                                        "publish_no_replace",
+                                        None,
+                                        false,
+                                    ) {
                                         Ok(_) => {
                                             this.detail_job_id = None;
                                             this.set_status("Published staged output.");
@@ -457,10 +535,17 @@ impl MediaShackApp {
                                 false,
                                 cx.listener(move |this, _, _, cx| {
                                     this.release_inline_preview_handles();
-                                    match this.backend.resolve_staged_publish(&jid_rep, "fault_tolerant_replace", None, false) {
+                                    match this.backend.resolve_staged_publish(
+                                        &jid_rep,
+                                        "fault_tolerant_replace",
+                                        None,
+                                        false,
+                                    ) {
                                         Ok(_) => {
                                             this.detail_job_id = None;
-                                            this.set_status("Replaced original via fault-tolerant staging.");
+                                            this.set_status(
+                                                "Replaced original via fault-tolerant staging.",
+                                            );
                                             this.reload_meta_only(cx);
                                         }
                                         Err(e) => this.set_error(e),
@@ -474,10 +559,17 @@ impl MediaShackApp {
                                 "Keep Both",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
-                                    match this.backend.resolve_staged_publish(&jid_kb, "keep_both", None, false) {
+                                    match this.backend.resolve_staged_publish(
+                                        &jid_kb,
+                                        "keep_both",
+                                        None,
+                                        false,
+                                    ) {
                                         Ok(_) => {
                                             this.detail_job_id = None;
-                                            this.set_status("Published encoded copy alongside original.");
+                                            this.set_status(
+                                                "Published encoded copy alongside original.",
+                                            );
                                             this.reload_meta_only(cx);
                                         }
                                         Err(e) => this.set_error(e),
@@ -491,7 +583,12 @@ impl MediaShackApp {
                                 "Discard Staged",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
-                                    match this.backend.resolve_staged_publish(&jid_ds, "discard_staged", None, false) {
+                                    match this.backend.resolve_staged_publish(
+                                        &jid_ds,
+                                        "discard_staged",
+                                        None,
+                                        false,
+                                    ) {
                                         Ok(_) => {
                                             this.detail_job_id = None;
                                             this.set_status("Discarded staged output.");
@@ -507,18 +604,28 @@ impl MediaShackApp {
                             if can_replace {
                                 let jid = job_id.clone();
                                 let src_name = full_job
-                                    .and_then(|j| std::path::Path::new(&j.source_path).file_name().and_then(|s| s.to_str()))
+                                    .and_then(|j| {
+                                        std::path::Path::new(&j.source_path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                    })
                                     .unwrap_or(&row.source_rel_path)
                                     .to_string();
                                 let dest_name = full_job
-                                    .and_then(|j| std::path::Path::new(&j.destination_path).file_name().and_then(|s| s.to_str()))
+                                    .and_then(|j| {
+                                        std::path::Path::new(&j.destination_path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                    })
                                     .unwrap_or("encoded output")
                                     .to_string();
-                                let in_bytes = full_job.map(|j| j.input_bytes).unwrap_or(row.input_bytes);
+                                let in_bytes =
+                                    full_job.map(|j| j.input_bytes).unwrap_or(row.input_bytes);
                                 let out_bytes = full_job
                                     .and_then(|j| j.output_bytes.or(j.staged_bytes))
                                     .unwrap_or(0);
-                                let is_larger = out_bytes > 0 && in_bytes > 0 && out_bytes > in_bytes;
+                                let is_larger =
+                                    out_bytes > 0 && in_bytes > 0 && out_bytes > in_bytes;
                                 if is_larger {
                                     d.child(
                                         div()
@@ -537,7 +644,11 @@ impl MediaShackApp {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(Palette::warn())
-                                            .child(lucide_icon(IconName::TriangleAlert, 12.0, Palette::warn()))
+                                            .child(lucide_icon(
+                                                IconName::TriangleAlert,
+                                                12.0,
+                                                Palette::warn(),
+                                            ))
                                             .child("Replace Original")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.request_replace_original_for_job(
@@ -586,7 +697,11 @@ impl MediaShackApp {
                                         .opacity(0.58)
                                         .text_xs()
                                         .text_color(Palette::muted())
-                                        .child(lucide_icon(IconName::ShieldCheck, 12.0, Palette::muted()))
+                                        .child(lucide_icon(
+                                            IconName::ShieldCheck,
+                                            12.0,
+                                            Palette::muted(),
+                                        ))
                                         .child("Replaced"),
                                 )
                             }
@@ -600,14 +715,22 @@ impl MediaShackApp {
                                 false,
                                 cx.listener(move |this, _, _, cx| {
                                     this.release_inline_preview_handles();
-                                    match this.backend.revert_jobs_to_original(std::slice::from_ref(&jid)) {
+                                    match this
+                                        .backend
+                                        .revert_jobs_to_original(std::slice::from_ref(&jid))
+                                    {
                                         Ok(res) => {
-                                            let msg = res.first().and_then(|(_, r)| r.as_ref().err()).cloned();
+                                            let msg = res
+                                                .first()
+                                                .and_then(|(_, r)| r.as_ref().err())
+                                                .cloned();
                                             if let Some(err) = msg {
                                                 this.set_error(err);
                                             } else {
                                                 this.detail_job_id = None;
-                                                this.set_status("Reverted job to original source file.");
+                                                this.set_status(
+                                                    "Reverted job to original source file.",
+                                                );
                                                 this.reload_meta_only(cx);
                                             }
                                         }
@@ -635,34 +758,31 @@ impl MediaShackApp {
                                     .child(format!("Dest: {}", j.destination_path)),
                             )
                             .when_some(j.output_bytes, |d2, ob| {
-                                d2.child(
-                                    div()
-                                        .text_color(Palette::ok())
-                                        .child(format!(
-                                            "Output: {} ({} → {})",
-                                            format_bytes_pub(ob),
-                                            format_bytes_pub(j.input_bytes),
-                                            if j.input_bytes > 0 {
-                                                format!(
-                                                    "{:.1}% saved",
-                                                    (1.0 - (ob as f64 / j.input_bytes as f64)) * 100.0
-                                                )
-                                            } else {
-                                                "—".to_string()
-                                            }
-                                        )),
-                                )
-                            })
+                                d2.child(div().text_color(Palette::ok()).child(format!(
+                                    "Output: {} ({} → {})",
+                                    format_bytes_pub(ob),
+                                    format_bytes_pub(j.input_bytes),
+                                    if j.input_bytes > 0 {
+                                        format!(
+                                            "{:.1}% saved",
+                                            (1.0 - (ob as f64 / j.input_bytes as f64)) * 100.0
+                                        )
+                                    } else {
+                                        "—".to_string()
+                                    }
+                                )))
+                            }),
                     )
                 })
                 .into_any_element(),
         );
 
         // 2. Real 6-Frame Storyboard Card
+        let story_key = full_job.map(storyboard_revision_key).unwrap_or_else(|| source_path.clone());
         let cached_frames = self
             .storyboard_frames
             .as_ref()
-            .filter(|(p, _)| p == &source_path)
+            .filter(|(p, _)| p == &story_key)
             .map(|(_, f)| f.clone());
         cards.push(
             div()
@@ -691,7 +811,35 @@ impl MediaShackApp {
                                 .child("6-Frame Storyboard Inspection"),
                         )
                         .when(self.storyboard_loading, |d| {
-                            d.child(div().text_xs().text_color(Palette::muted()).child("Extracting…"))
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("Extracting…"),
+                            )
+                        })
+                        .when_some(self.storyboard_error.clone(), |d, err| {
+                            let jid = job_id.clone();
+                            let source = source_path.clone();
+                            let key = story_key.clone();
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_xs()
+                                    .text_color(Palette::danger())
+                                    .child(err)
+                                    .child(detail_pill_btn(
+                                        "jd-storyboard-retry",
+                                        IconName::RotateCcw,
+                                        "Retry Frames",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.load_storyboard_for_job(&jid, &source, &key, dur_secs, cx);
+                                        }),
+                                    )),
+                            )
                         }),
                 )
                 .child(
@@ -701,8 +849,9 @@ impl MediaShackApp {
                         .gap(px(6.0))
                         .children((0..6usize).map(|i| {
                             let ts = dur_secs * ((i as f64) + 0.5) / 6.0;
-                            let thumb: Option<(f64, PathBuf)> =
-                                cached_frames.as_ref().and_then(|v| v.get(i).cloned());
+                            let thumb: Option<(f64, PathBuf)> = cached_frames
+                                .as_ref()
+                                .and_then(|v| v.get(i).filter(|(_, p)| p.is_file()).cloned());
                             let seek_t = thumb.as_ref().map(|(t, _)| *t).unwrap_or(ts);
                             let path_opt = thumb.map(|(_, p)| p);
                             div()
@@ -730,7 +879,12 @@ impl MediaShackApp {
                                     }
                                 }))
                                 .when_some(path_opt.as_ref(), |d, p| {
-                                    d.child(img(p.clone()).w_full().h_full().object_fit(ObjectFit::Cover))
+                                    d.child(
+                                        img(p.clone())
+                                            .w_full()
+                                            .h_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    )
                                 })
                                 .child(
                                     div()
@@ -776,7 +930,11 @@ impl MediaShackApp {
                                     .gap(px(6.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::text())
-                                    .child(lucide_icon(IconName::Layers, 12.5, Palette::accent_text()))
+                                    .child(lucide_icon(
+                                        IconName::Layers,
+                                        12.5,
+                                        Palette::accent_text(),
+                                    ))
                                     .child(format!("Stream Plan ({})", plan.muxer)),
                             )
                             .child(
@@ -794,21 +952,35 @@ impl MediaShackApp {
                                     .border_color(Palette::border())
                                     .text_color(Palette::accent_text())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(cmd_text.clone()));
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            cmd_text.clone(),
+                                        ));
                                         this.set_status("Copied FFmpeg command to clipboard.");
                                         cx.notify();
                                     }))
-                                    .child(lucide_icon(IconName::Copy, 10.5, Palette::accent_text()))
+                                    .child(lucide_icon(
+                                        IconName::Copy,
+                                        10.5,
+                                        Palette::accent_text(),
+                                    ))
                                     .child("Copy Command"),
                             ),
                     )
                     .children(plan.tracks.iter().map(|tr| {
                         let (act_lbl, act_bg, act_fg) = match tr.action {
-                            TrackAction::EncodeVideo => ("Encode", Palette::accent_soft(), Palette::accent_text()),
+                            TrackAction::EncodeVideo => {
+                                ("Encode", Palette::accent_soft(), Palette::accent_text())
+                            }
                             TrackAction::Copy => ("Copy", Palette::ok_soft(), Palette::ok()),
-                            TrackAction::TranscodeAudioAac => ("AAC Fallback", Palette::warn_soft(), Palette::warn()),
-                            TrackAction::ConvertSubMovText => ("mov_text", Palette::warn_soft(), Palette::warn()),
-                            TrackAction::Omit => ("Drop", Palette::danger_soft(), Palette::danger()),
+                            TrackAction::TranscodeAudioAac => {
+                                ("AAC Fallback", Palette::warn_soft(), Palette::warn())
+                            }
+                            TrackAction::ConvertSubMovText => {
+                                ("mov_text", Palette::warn_soft(), Palette::warn())
+                            }
+                            TrackAction::Omit => {
+                                ("Drop", Palette::danger_soft(), Palette::danger())
+                            }
                         };
                         div()
                             .flex()
@@ -819,10 +991,7 @@ impl MediaShackApp {
                             .rounded(px(6.0))
                             .bg(Palette::canvas())
                             .text_xs()
-                            .child(
-                                div()
-                                    .text_color(Palette::text())
-                                    .child(format!(
+                            .child(div().text_color(Palette::text()).child(format!(
                                         "#{} {} ({}){}",
                                         tr.stream_index,
                                         tr.codec_type,
@@ -831,8 +1000,7 @@ impl MediaShackApp {
                                             .as_deref()
                                             .map(|l| format!(" · {l}"))
                                             .unwrap_or_default()
-                                    )),
-                            )
+                                    )))
                             .child(
                                 div()
                                     .px(px(6.0))
@@ -912,7 +1080,11 @@ impl MediaShackApp {
                                         .child(lucide_icon(IconName::Terminal, 12.5, accent_col))
                                         .child(format!(
                                             "{}{}",
-                                            if is_failure { "Diagnostics" } else { "Status & Diagnostics" },
+                                            if is_failure {
+                                                "Diagnostics"
+                                            } else {
+                                                "Status & Diagnostics"
+                                            },
                                             j.error_stage
                                                 .as_deref()
                                                 .map(|s| format!(" ({s})"))
@@ -934,8 +1106,12 @@ impl MediaShackApp {
                                         .border_color(Palette::border())
                                         .text_color(Palette::text())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(log_copy.clone()));
-                                            this.set_status("Copied job diagnostics log to clipboard.");
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                log_copy.clone(),
+                                            ));
+                                            this.set_status(
+                                                "Copied job diagnostics log to clipboard.",
+                                            );
                                             cx.notify();
                                         }))
                                         .child(lucide_icon(IconName::Copy, 10.5, Palette::muted()))
@@ -963,52 +1139,4 @@ impl MediaShackApp {
 
         cards
     }
-}
-
-fn detail_pill_btn(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    primary: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .bg(if primary {
-            Palette::accent_soft()
-        } else {
-            Palette::surface()
-        })
-        .border_1()
-        .border_color(if primary {
-            Palette::accent_border()
-        } else {
-            Palette::border()
-        })
-        .text_color(if primary {
-            Palette::accent_text()
-        } else {
-            Palette::text()
-        })
-        .hover(|s| s.bg(Palette::hover_bg()))
-        .on_click(on_click)
-        .child(lucide_icon(
-            icon,
-            11.0,
-            if primary {
-                Palette::accent_text()
-            } else {
-                Palette::muted()
-            },
-        ))
-        .child(label)
 }

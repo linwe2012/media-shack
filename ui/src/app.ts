@@ -6960,7 +6960,6 @@ export function startApp() {
         if (canOpenDelta) {
           overflowActions.push({ id: "live", label: "Live Delta (Compare Output)", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
         }
-        actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         const siblingSrc = (job.source_path || "").trim();
         const replacedSibling = siblingSrc ? replacedBySource.get(siblingSrc) : undefined;
@@ -6991,8 +6990,11 @@ export function startApp() {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
           actions.push({ id: "replace-orig", label: "Replaced", title: isReplacedOrig ? "Original file has already been replaced" : "Original file already moved to Trash", className: "btn btn-sm btn-replace-done", disabled: true });
         }
-        if (job.source_path && !job.source_path.startsWith("mock://")) {
-          overflowActions.push({ id: "reveal-source", label: "Open Source in Finder", title: "Open source file in Finder", className: "btn btn-sm btn-ghost" });
+        if (job.source_path && !job.source_path.startsWith("mock://") && job.cleanup_outcome !== "trashed" && job.destination_path !== job.source_path) {
+          overflowActions.push({ id: "reveal-source", label: "Reveal Original", title: "Reveal original source file in file manager", className: "btn btn-sm btn-ghost" });
+        }
+        if (job.destination_path && !job.source_path?.startsWith("mock://")) {
+          overflowActions.push({ id: "show", label: "Reveal Output", title: "Reveal encoded output file in file manager", className: "btn btn-sm btn-ghost" });
         }
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
         overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
@@ -7010,10 +7012,13 @@ export function startApp() {
           }
         }
         if (job.source_path && !job.source_path.startsWith("mock://")) {
-          actions.push({ id: "reveal-source", label: "Open in Finder", title: "Open in Finder", className: "btn btn-ghost btn-sm row-finder-btn" });
+          overflowActions.push({ id: "reveal-source", label: "Reveal Original", title: "Reveal original source file in file manager", className: "btn btn-sm btn-ghost" });
+        }
+        if (job.staged_path && !job.source_path?.startsWith("mock://")) {
+          overflowActions.push({ id: "open-staged", label: "Reveal Output", title: "Reveal staged output file in file manager", className: "btn btn-sm btn-ghost" });
         }
         if (!isBusy) {
-          if (actions.filter((a) => a.id !== "reveal-source").length >= 1) {
+          if (actions.length >= 1) {
             overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
           } else {
             actions.push({ id: "remove", label: "Remove", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
@@ -7330,7 +7335,7 @@ export function startApp() {
                 ? `<button type="button" class="btn btn-sm ${isLarger ? "btn-replace-warn" : group.decided ? "btn-secondary" : "btn-replace-active"}" data-mc-act="replace" data-mc-job="${escapeHtml(job.id)}" title="${isLarger ? "Output is larger than the original file — click to confirm replacing original" : group.decided ? "Replace with this version instead" : "Replace original file with this output (moves original to Trash)"}">${group.decided ? "Use This" : "Replace"}</button>`
                 : "";
           const showBtnHtml = job.status === "completed" && job.destination_path
-            ? `<button type="button" class="btn btn-sm btn-secondary" data-mc-act="show" data-mc-job="${escapeHtml(job.id)}" title="Open output in Finder">Show</button>`
+            ? `<button type="button" class="btn btn-sm btn-secondary" data-mc-act="show" data-mc-job="${escapeHtml(job.id)}" title="Reveal encoded output in file manager">Show Output</button>`
             : "";
           return `
             <div class="mc-format-row ${job.id === selectedJobId ? "selected" : ""}" data-mc-select="${escapeHtml(job.id)}">
@@ -9664,6 +9669,12 @@ export function startApp() {
     }
     const info = jobVideoInfo(job);
     const outputBytes = knownJobOutputBytes(job);
+    const isMock = String(job.source_path || "").startsWith("mock://");
+    const origReplaced = job.status === "completed" && (
+      job.cleanup_outcome === "trashed" || job.destination_path === job.source_path
+    );
+    const canRevealOriginal = !isMock && Boolean(job.source_path) && !origReplaced;
+    const canRevealOutput = !isMock && Boolean((job.status === "completed" && job.destination_path) || job.staged_path);
     chromeState.jobDetails = {
       job,
       name: jobFileName(job),
@@ -9674,7 +9685,7 @@ export function startApp() {
       outputBytes,
       ratio: fmtRatio(job.input_bytes, outputBytes),
       isImage: isImagePath(job.source_path),
-      isMock: String(job.source_path || "").startsWith("mock://"),
+      isMock,
       mediaUrl: jobMediaStreamUrl(job.id),
       inQueueView: activeEncodeSubView(activeQueue()) === "queue",
       openLiveDelta: () => openLivePreviewModal(job.id),
@@ -9685,6 +9696,20 @@ export function startApp() {
       forward: () => openForwardModal([job.id], job.status === "needs_attention" ? "repair" : "explore", "selected file", job.status === "completed"),
       resolve: () => { void openResolveStagedModal(job.id); },
       reveal: () => { void invoke("reveal_staged_file", { jobId: job.id }).catch((error) => showToast(String(error), "warn")); },
+      canRevealOriginal,
+      canRevealOutput,
+      revealOriginal: () => {
+        if (job.source_path) {
+          void invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn"));
+        }
+      },
+      revealOutput: () => {
+        if (job.status === "completed" && job.destination_path) {
+          void invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn"));
+        } else if (job.staged_path) {
+          void invoke("reveal_staged_file", { jobId: job.id }).catch((error) => showToast(String(error), "warn"));
+        }
+      },
       chooseOutput: async () => {
         const picked = await dialog.save({ defaultPath: job.destination_path });
         if (picked) {

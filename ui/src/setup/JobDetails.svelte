@@ -145,6 +145,16 @@
     window.dispatchEvent(new CustomEvent('ms-settings-preview-muted', { detail: { enabled: !previewMuted } }));
   }
 
+  async function copyFilename() {
+    if (!detail?.name) return;
+    try {
+      await navigator.clipboard.writeText(detail.name);
+      showToast('Copied filename to clipboard.', 'ok');
+    } catch (error) {
+      showToast(`Could not copy filename: ${String(error)}`, 'warn');
+    }
+  }
+
   async function fetchFinishedInlineDelta(avail: JobComparisonAvailability, ts: number, reqVer: number) {
     if (!avail.encoded_path || !avail.original_available) return;
     cmpLoading = true;
@@ -188,13 +198,17 @@
     const inQ = Boolean(detail?.inQueueView);
     const key = jid ? `${jid}:${jStatus}:${inQ ? 'q' : 'l'}:${showPreview ? '1' : '0'}` : null;
     if (key === lastPreviewKey) return;
+    const prevJobId = lastPreviewKey ? lastPreviewKey.split(':')[0] : null;
+    const sameJob = Boolean(jid && prevJobId === jid && showPreview);
     lastPreviewKey = key;
 
-    mediaError = false;
-    videoReady = false;
-    posterUrl = null;
-    posterLoading = false;
-    posterError = null;
+    if (!sameJob) {
+      mediaError = false;
+      videoReady = false;
+      posterUrl = null;
+      posterLoading = false;
+      posterError = null;
+    }
     cmpAvail = null;
     cmpFrames = null;
     cmpError = '';
@@ -215,22 +229,36 @@
     // keep the lightweight video/poster view until the user explicitly opens Original · Encoded · Delta.
     previewTabMode = pinned ?? 'video';
 
-    posterLoading = true;
-    detail
-      .getPoster()
-      .then((res) => {
-        if (job?.id !== reqJobId || !settingsView.showInlinePreview) return;
-        posterLoading = false;
-        posterUrl = res.url;
-      })
-      .catch((err) => {
-        if (job?.id !== reqJobId) return;
-        const msg = String(err);
-        posterLoading = false;
-        if (!msg.includes('__POSTER_PREEMPTED__')) {
-          posterError = msg;
-        }
-      });
+    if (!sameJob || !posterUrl) {
+      const fetchPoster = (attempt: number) => {
+        posterLoading = true;
+        posterError = null;
+        detail
+          .getPoster()
+          .then((res) => {
+            if (job?.id !== reqJobId || !settingsView.showInlinePreview) return;
+            posterLoading = false;
+            posterUrl = res.url;
+          })
+          .catch((err) => {
+            if (job?.id !== reqJobId) return;
+            const msg = String(err);
+            if (msg.includes('__POSTER_PREEMPTED__') && attempt < 2) {
+              setTimeout(() => {
+                if (job?.id === reqJobId && settingsView.showInlinePreview && !posterUrl) {
+                  fetchPoster(attempt + 1);
+                }
+              }, 180);
+              return;
+            }
+            posterLoading = false;
+            if (!msg.includes('__POSTER_PREEMPTED__')) {
+              posterError = msg;
+            }
+          });
+      };
+      fetchPoster(0);
+    }
 
     if (inQ || jStatus === 'encoding' || jStatus === 'completed' || Boolean(job.staged_path)) {
       window.__TAURI__.core
@@ -556,11 +584,21 @@
               </div>
               <button type="button" class="btn btn-sm btn-secondary" style:align-self="flex-start" onclick={detail.openExternal}>Open in Default Player</button>
             </div>
+          {:else if !mediaError && posterError && !posterUrl}
+            <div class="inline-player-notice" role="status" title={posterError}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+              <span>Poster preview unavailable: {posterError}</span>
+            </div>
           {/if}
         {/if}
       {/if}
 
-      <div style="font-size:12.5px;font-weight:600;word-break:break-all;">{detail.name}</div>
+      <div class="inline-row" style="justify-content:space-between;gap:8px;">
+        <div style="min-width:0;flex:1;font-size:12.5px;font-weight:600;word-break:break-all;">{detail.name}</div>
+        <button type="button" class="btn btn-sm btn-secondary" title="Copy filename" aria-label="Copy filename" onclick={copyFilename}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg> Copy
+        </button>
+      </div>
       <div class="muted tabular-nums" style:font-size="11px">
         {formatBytes(job.input_bytes)} · {formatDuration(detail.duration)} · {detail.codec}{detail.bitrateMbps > 0 ? ` ${detail.bitrateMbps} Mbps` : ''}
       </div>
@@ -574,6 +612,32 @@
       </div>
     </div>
 
+    {#if !detail.isMock && (detail.canRevealOriginal || detail.canRevealOutput)}
+      <div class="setup-card">
+        <div class="setup-card-head">
+          <span class="setup-kicker">Job Actions &amp; Verification</span>
+          {#if job.encode_elapsed_secs && job.encode_elapsed_secs > 0}
+            <span class="muted tabular-nums" style:font-size="11px">Encoded in {job.encode_elapsed_secs.toFixed(1)}s</span>
+          {/if}
+        </div>
+        <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+          {#if detail.canRevealOriginal}
+            <button type="button" id="jd-reveal-original" class="btn btn-sm btn-secondary" title="Reveal original source file in file manager" onclick={detail.revealOriginal}>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              Reveal Original
+            </button>
+          {/if}
+          {#if detail.canRevealOutput}
+            <button type="button" id="jd-reveal-output" class="btn btn-sm btn-secondary" title="Reveal encoded output file in file manager" onclick={detail.revealOutput}>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+              Reveal Output
+            </button>
+          {/if}
+          <button type="button" id="jd-reload-probe" class="btn btn-sm btn-secondary" title="Reload ffprobe metadata for this video" onclick={detail.reloadProbe}>Reload Probe</button>
+        </div>
+      </div>
+    {/if}
+
     {#if detail.recoverable}
       <div class="setup-card" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.07);">
         <span class="setup-kicker">{job.error_stage === 'confirm_replace' ? 'Ready to Compare & Finalize' : 'Staged Output Preserved'}</span>
@@ -583,7 +647,7 @@
         {/if}
         <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
           <button type="button" id="jd-resolve-staged" class="btn btn-sm btn-primary" style:flex="1" onclick={detail.resolve}>Resolve / Save…</button>
-          <button type="button" id="jd-reveal-staged" class="btn btn-sm btn-secondary" onclick={detail.reveal}>Show File</button>
+          <button type="button" id="jd-reveal-staged" class="btn btn-sm btn-secondary" onclick={detail.reveal}>Reveal Staged</button>
         </div>
       </div>
     {/if}

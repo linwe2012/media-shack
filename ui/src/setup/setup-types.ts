@@ -54,6 +54,10 @@ export interface JobDetailsView {
   forward: () => void;
   resolve: () => void;
   reveal: () => void;
+  canRevealOriginal: boolean;
+  canRevealOutput: boolean;
+  revealOriginal: () => void;
+  revealOutput: () => void;
   chooseOutput: () => Promise<void>;
   updatePendingJob: (patch: { recipe?: Record<string, any>; destination_path?: string }) => Promise<void>;
 }
