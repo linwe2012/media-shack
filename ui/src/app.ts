@@ -6932,7 +6932,7 @@ export function startApp() {
           <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
             ${sameIssueExpandable.length > 0 ? `<button type="button" id="qp-sel-same-err" class="btn btn-sm btn-secondary">Select +${sameIssueExpandable.length} Same Error</button>` : ""}
             ${checkedRecoverable.length > 0 ? `<button type="button" id="qp-batch-resolve" class="btn btn-sm btn-primary">Batch Resolve (${checkedRecoverable.length})…</button>` : ""}
-            ${checkedRetryable.length > 0 ? `<button type="button" id="qp-retry-checked" class="btn btn-sm ${checkedRecoverable.length > 0 ? "btn-secondary" : "btn-primary"}" title="Retry checked failed/interrupted items">Retry Failed (${checkedRetryable.length})</button>` : ""}`
+            ${checkedRetryable.length > 0 ? `<button type="button" id="qp-retry-checked" class="btn btn-sm ${checkedRecoverable.length > 0 ? "btn-secondary" : "btn-primary"}" title="Retry checked failed/interrupted items">Retry Failed (${checkedRetryable.length})</button>` : ""}
             ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-secondary" title="Restart checked items using the current Queue Setup">Restart (${checkedRequeueable.length})</button>` : ""}
             <button type="button" id="qp-remove-checked" class="btn btn-sm btn-danger-outline">Remove ${checkedRemovable.length} from Queue</button>
             <button type="button" id="qp-clear-checked" class="btn btn-sm btn-ghost">Clear</button>
