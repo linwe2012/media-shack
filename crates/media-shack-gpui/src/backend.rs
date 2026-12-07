@@ -220,11 +220,11 @@ impl Backend {
         crate::catalog::start_catalog_reconciler(
             database,
             Arc::new(move || {
-                sched_for_reconcile
-                    .tool_status
-                    .lock()
-                    .ok()
-                    .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+                sched_for_reconcile.tool_status.lock().ok().and_then(|t| {
+                    t.capabilities
+                        .as_ref()
+                        .map(|c| PathBuf::from(&c.ffprobe_path))
+                })
             }),
         );
 
@@ -434,7 +434,12 @@ impl Backend {
             TabType::Repair => format!("Repair {}", queues.len() + 1),
             TabType::Encode => format!("Queue {}", queues.len() + 1),
         });
-        let q = new_default_tab(Uuid::new_v4().to_string(), tab_name, next_order, resolved_type);
+        let q = new_default_tab(
+            Uuid::new_v4().to_string(),
+            tab_name,
+            next_order,
+            resolved_type,
+        );
         self.scheduler.db.upsert_queue(&q)?;
         self.scheduler.db.set_setting("active_queue_id", &q.id)?;
         self.scheduler.emit_snapshot_changed();
@@ -445,7 +450,9 @@ impl Backend {
         // Persist active_queue_id without broadcasting SnapshotChanged: callers update
         // `meta.active_queue_id` locally and load rows via `ensure_tab_rows_loaded`, so
         // broadcasting would trigger a redundant 100k-row summary scan and forced reload.
-        self.scheduler.db.set_setting("active_queue_id", &queue_id)?;
+        self.scheduler
+            .db
+            .set_setting("active_queue_id", &queue_id)?;
         Ok(())
     }
 
@@ -470,7 +477,10 @@ impl Backend {
             .get_workspace_json::<HashMap<String, TabWorkspaceMeta>>("ws_tab_meta")
         {
             meta_map.remove(queue_id);
-            let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+            let _ = self
+                .scheduler
+                .db
+                .set_workspace_json("ws_tab_meta", &meta_map);
         }
         if let Ok(mut dedupe_map) = self
             .scheduler
@@ -487,7 +497,11 @@ impl Backend {
         Ok(())
     }
 
-    pub fn set_queue_tab_type(&self, queue_id: &str, tab_type: TabType) -> Result<QueueTab, String> {
+    pub fn set_queue_tab_type(
+        &self,
+        queue_id: &str,
+        tab_type: TabType,
+    ) -> Result<QueueTab, String> {
         let mut q = self
             .scheduler
             .db
@@ -630,14 +644,16 @@ impl Backend {
                             .unwrap_or_else(|| Path::new("."))
                             .to_path_buf()
                     });
-                if let Ok(new_dest) = media_shack_core::planner::resolve_destination_path_with_config(
-                    src,
-                    Path::new(&job.source_rel_path),
-                    &dest_root,
-                    &job.recipe,
-                    &q.output_config,
-                    &mut reserved,
-                ) {
+                if let Ok(new_dest) =
+                    media_shack_core::planner::resolve_destination_path_with_config(
+                        src,
+                        Path::new(&job.source_rel_path),
+                        &dest_root,
+                        &job.recipe,
+                        &q.output_config,
+                        &mut reserved,
+                    )
+                {
                     job.destination_path = new_dest.to_string_lossy().to_string();
                 }
                 self.scheduler.db.upsert_job(&job)?;
@@ -688,7 +704,10 @@ impl Backend {
         if entry.resource_source.is_none() {
             entry.resource_source = Some(format!("Forwarded from {}", from_q.name));
         }
-        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_meta", &meta_map);
 
         let existing = self.scheduler.db.list_jobs_for_queue(&dest_tab.id)?;
         let dest_recipe_json = serde_json::to_string(&dest_tab.recipe).unwrap_or_default();
@@ -756,7 +775,12 @@ impl Backend {
         queue_id: &str,
         consent_confirmed: Option<bool>,
     ) -> Result<crate::queue_ops::StartQueueResponse, String> {
-        crate::queue_ops::start_queue_in_scheduler(&self.scheduler, queue_id, consent_confirmed, None)
+        crate::queue_ops::start_queue_in_scheduler(
+            &self.scheduler,
+            queue_id,
+            consent_confirmed,
+            None,
+        )
     }
 
     pub fn check_close_status(&self) -> Result<bool, String> {
@@ -780,8 +804,13 @@ impl Backend {
             .iter()
             .any(|j| matches!(j.status, JobStatus::Encoding | JobStatus::Verifying));
         if has_active {
-            q.pause_after_current = true;
-            q.waiting_reason = Some("Pausing after current file".to_string());
+            if q.pause_after_current {
+                q.pause_after_current = false;
+                q.waiting_reason = None;
+            } else {
+                q.pause_after_current = true;
+                q.waiting_reason = Some("Pausing after current file".to_string());
+            }
         } else {
             q.is_paused = true;
             q.pause_after_current = false;
@@ -854,7 +883,11 @@ impl Backend {
     /// Creates a synthetic mock tab (up to 250,000 videos, default 100,000) in the isolated
     /// database to benchmark native GPUI virtualized scrolling, filtering, and sorting with
     /// zero real user files.
-    pub fn create_mock_stress_tab(&self, count: usize, select_tab: bool) -> Result<QueueTab, String> {
+    pub fn create_mock_stress_tab(
+        &self,
+        count: usize,
+        select_tab: bool,
+    ) -> Result<QueueTab, String> {
         let total = count.clamp(100, 250_000);
         let queues = self.scheduler.db.list_queues()?;
         let next_order = queues.iter().map(|q| q.tab_order).max().unwrap_or(-1) + 1;
@@ -916,19 +949,7 @@ impl Backend {
                 _ => JobStatus::Listed,
             };
             jobs.push(build_mock_job(
-                &q.id,
-                &batch_id,
-                pos,
-                &rel,
-                codec,
-                w,
-                h,
-                dur,
-                br,
-                bytes,
-                status,
-                &q.recipe,
-                now,
+                &q.id, &batch_id, pos, &rel, codec, w, h, dur, br, bytes, status, &q.recipe, now,
             ));
         }
 
@@ -947,7 +968,10 @@ impl Backend {
                 ..TabWorkspaceMeta::default()
             },
         );
-        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_meta", &meta_map);
         if select_tab {
             self.scheduler.db.set_setting("active_queue_id", &q.id)?;
         }
@@ -1168,12 +1192,11 @@ impl Backend {
             }
         }
 
-        let ffprobe_path = self
-            .scheduler
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+        let ffprobe_path = self.scheduler.tool_status.lock().ok().and_then(|t| {
+            t.capabilities
+                .as_ref()
+                .map(|c| PathBuf::from(&c.ffprobe_path))
+        });
 
         let base_pos = self.scheduler.db.next_job_position(queue_id)?;
         let now = Utc::now().timestamp();
@@ -1233,25 +1256,23 @@ impl Backend {
                             .to_path_buf()
                     });
                 let mut local_reserved = std::collections::HashSet::new();
-                let computed_dest = media_shack_core::planner::resolve_destination_path_with_config(
-                    path,
-                    Path::new(&rel),
-                    &dest_root,
-                    &queue.recipe,
-                    &queue.output_config,
-                    &mut local_reserved,
-                )
-                .unwrap_or_else(|_| {
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("video");
-                    dest_root.join(format!(
-                        "{stem}.{}.{}",
-                        queue.recipe.filename_tag(),
-                        queue.recipe.container.ext()
-                    ))
-                });
+                let computed_dest =
+                    media_shack_core::planner::resolve_destination_path_with_config(
+                        path,
+                        Path::new(&rel),
+                        &dest_root,
+                        &queue.recipe,
+                        &queue.output_config,
+                        &mut local_reserved,
+                    )
+                    .unwrap_or_else(|_| {
+                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+                        dest_root.join(format!(
+                            "{stem}.{}.{}",
+                            queue.recipe.filename_tag(),
+                            queue.recipe.container.ext()
+                        ))
+                    });
                 let job = JobRecord {
                     id: Uuid::new_v4().to_string(),
                     queue_id: queue_id.to_string(),
@@ -1331,7 +1352,10 @@ impl Backend {
             self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
         }
         if !dir_mtimes.is_empty() {
-            let _ = self.scheduler.db.upsert_dir_scan_cache(queue_id, &dir_mtimes);
+            let _ = self
+                .scheduler
+                .db
+                .upsert_dir_scan_cache(queue_id, &dir_mtimes);
         }
 
         let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
@@ -1350,7 +1374,10 @@ impl Backend {
         {
             entry.resource_source = Some(source_label.clone());
         }
-        let _ = self.scheduler.db.set_workspace_json("ws_tab_meta", &meta_map);
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_tab_meta", &meta_map);
         self.scheduler.emit_snapshot_changed();
 
         Ok(ImportRealReport {
@@ -1393,7 +1420,10 @@ impl Backend {
             };
             let is_busy = matches!(
                 j.status,
-                JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                JobStatus::Probing
+                    | JobStatus::Encoding
+                    | JobStatus::Verifying
+                    | JobStatus::Publishing
             );
             if matches_target && !is_busy {
                 to_remove_ids.push(j.id.clone());
@@ -1448,14 +1478,12 @@ impl Backend {
             .db
             .get_workspace_json("ws_tab_meta")
             .unwrap_or_default();
-        let source_str = target_source
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                meta_map
-                    .get(queue_id)
-                    .and_then(|m| m.resource_source.clone())
-                    .unwrap_or_default()
-            });
+        let source_str = target_source.map(str::to_string).unwrap_or_else(|| {
+            meta_map
+                .get(queue_id)
+                .and_then(|m| m.resource_source.clone())
+                .unwrap_or_default()
+        });
 
         // Real folder delta scan path
         let real_root = if !source_str.is_empty() && !source_str.starts_with("mock://") {
@@ -1516,7 +1544,9 @@ impl Backend {
                         continue;
                     }
                     if meta.is_dir() {
-                        if queue.recursive_import && !crate::scanner::is_app_staging_or_partial(&path) {
+                        if queue.recursive_import
+                            && !crate::scanner::is_app_staging_or_partial(&path)
+                        {
                             stack.push(path);
                         }
                     } else if meta.is_file() && crate::planner::is_video_hint_ext(&path) {
@@ -1549,12 +1579,11 @@ impl Backend {
             }
 
             // Probe & insert newly added / modified files in parallel
-            let ffprobe_path = self
-                .scheduler
-                .tool_status
-                .lock()
-                .ok()
-                .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+            let ffprobe_path = self.scheduler.tool_status.lock().ok().and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffprobe_path))
+            });
             let probed_counter = std::sync::atomic::AtomicUsize::new(0);
             let probed_entries: Vec<(&PathBuf, u64, Option<ProbeResult>, Option<TrackPlan>)> = {
                 use rayon::prelude::*;
@@ -1604,25 +1633,23 @@ impl Backend {
                             .to_path_buf()
                     });
                 let mut local_reserved = std::collections::HashSet::new();
-                let computed_dest = media_shack_core::planner::resolve_destination_path_with_config(
-                    path,
-                    Path::new(&rel),
-                    &dest_root,
-                    &queue.recipe,
-                    &queue.output_config,
-                    &mut local_reserved,
-                )
-                .unwrap_or_else(|_| {
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("video");
-                    dest_root.join(format!(
-                        "{stem}.{}.{}",
-                        queue.recipe.filename_tag(),
-                        queue.recipe.container.ext()
-                    ))
-                });
+                let computed_dest =
+                    media_shack_core::planner::resolve_destination_path_with_config(
+                        path,
+                        Path::new(&rel),
+                        &dest_root,
+                        &queue.recipe,
+                        &queue.output_config,
+                        &mut local_reserved,
+                    )
+                    .unwrap_or_else(|_| {
+                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+                        dest_root.join(format!(
+                            "{stem}.{}.{}",
+                            queue.recipe.filename_tag(),
+                            queue.recipe.container.ext()
+                        ))
+                    });
                 new_jobs.push(JobRecord {
                     id: job_id,
                     queue_id: queue_id.to_string(),
@@ -1669,7 +1696,10 @@ impl Backend {
             if !new_jobs.is_empty() {
                 self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
             }
-            let _ = self.scheduler.db.upsert_dir_scan_cache(queue_id, &updated_dirs);
+            let _ = self
+                .scheduler
+                .db
+                .upsert_dir_scan_cache(queue_id, &updated_dirs);
             self.scheduler.emit_snapshot_changed();
 
             let added_count = new_or_mod_files.len().saturating_sub(modified_count);
@@ -1696,7 +1726,14 @@ impl Backend {
         let now = Utc::now().timestamp();
         let batch_id = Uuid::new_v4().to_string();
         let delta_specs = [
-            ("h264", 3840u32, 2160u32, 248.0, 44_200_000u64, 1_370_200_000u64),
+            (
+                "h264",
+                3840u32,
+                2160u32,
+                248.0,
+                44_200_000u64,
+                1_370_200_000u64,
+            ),
             ("prores", 2560, 1440, 95.0, 92_000_000, 1_092_500_000),
             ("hevc", 1920, 1080, 412.0, 8_400_000, 432_600_000),
         ];
@@ -1742,7 +1779,9 @@ impl Backend {
         timestamp_secs: f64,
     ) -> Result<PathBuf, String> {
         if source_path.starts_with("mock://") {
-            return Err("Synthetic mock video (virtual filesystem — no disk media to play).".to_string());
+            return Err(
+                "Synthetic mock video (virtual filesystem — no disk media to play).".to_string(),
+            );
         }
         let src = Path::new(source_path);
         if !src.is_file() {
@@ -1761,16 +1800,36 @@ impl Backend {
             .tool_status
             .lock()
             .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffmpeg_path))
+            })
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
 
         let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
         let cache_dir = crate::cache::posters_dir(&self.scheduler.db);
         let _ = std::fs::create_dir_all(&cache_dir);
+        let source_meta =
+            std::fs::metadata(src).map_err(|e| format!("Cannot inspect preview source: {e}"))?;
+        let source_mtime = source_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let ds = (timestamp_secs.max(0.0) * 10.0).round() as u64;
         let ds_str = ds.to_string();
-        let cache_key = crate::cache::cache_key_hex(&["gpui_frame", source_path, &ds_str]);
+        let bytes_str = source_meta.len().to_string();
+        let mtime_str = source_mtime.to_string();
+        let cache_key = crate::cache::cache_key_hex(&[
+            "gpui_frame_v2",
+            source_path,
+            &bytes_str,
+            &mtime_str,
+            &ds_str,
+        ]);
         let out_path = if cache_posters {
             cache_dir.join(format!("gpui_{cache_key}.jpg"))
         } else {
@@ -1778,7 +1837,9 @@ impl Backend {
         };
         if cache_posters
             && out_path.is_file()
-            && std::fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false)
+            && std::fs::metadata(&out_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
         {
             let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
             crate::cache::register_cache_entry(
@@ -1786,8 +1847,8 @@ impl Backend {
                 &cache_key,
                 "posters",
                 &out_path,
-                None,
-                None,
+                Some("source"),
+                Some(source_path),
                 bytes,
             );
             return Ok(out_path);
@@ -1829,8 +1890,8 @@ impl Backend {
                 &cache_key,
                 "posters",
                 &out_path,
-                None,
-                None,
+                Some("source"),
+                Some(source_path),
                 bytes,
             );
         }
@@ -1838,7 +1899,7 @@ impl Backend {
     }
 
     /// Look up an already-cached poster thumbnail on disk using the shared `media-shack-core`
-    /// poster cache key (`poster_480w_v2`) without spawning ffmpeg.
+    /// poster cache key (`poster_480w_v2`) without spawning ffmpeg. Works offline when drives are dismounted.
     pub fn cached_poster_path(&self, source_path: &str) -> Option<PathBuf> {
         if source_path.is_empty() || source_path.starts_with("mock://") {
             return None;
@@ -1847,32 +1908,44 @@ impl Backend {
         if media_shack_core::preview::is_image_source_path(src) && src.is_file() {
             return Some(src.to_path_buf());
         }
-        media_shack_core::preview::try_get_cached_poster_for_path(
+        media_shack_core::preview::try_get_cached_poster_offline(
+            &self.scheduler.db,
             &self.scheduler.previews.preview_dir,
+            None,
             src,
+            None,
+            None,
         )
         .map(|info| info.abs_path)
     }
 
     /// Return cached poster or extract a smart multi-point non-black poster frame into the
-    /// shared poster cache (`previews/posters/poster_<hash>.jpg`), identical to Tauri UI.
-    pub fn warm_poster_for_source(&self, source_path: &str, duration_secs: Option<f64>) -> Option<PathBuf> {
+    /// shared poster cache (`previews/posters/poster_<hash>.jpg`), returning the concrete error on failure.
+    pub fn warm_poster_for_source_result(
+        &self,
+        source_path: &str,
+        duration_secs: Option<f64>,
+    ) -> Result<PathBuf, String> {
         if source_path.is_empty() || source_path.starts_with("mock://") {
-            return None;
+            return Err("Mock media has no poster image.".to_string());
         }
         let src = Path::new(source_path);
         if media_shack_core::preview::is_image_source_path(src) && src.is_file() {
-            return Some(src.to_path_buf());
+            return Ok(src.to_path_buf());
         }
         if let Some(p) = self.cached_poster_path(source_path) {
-            return Some(p);
+            return Ok(p);
         }
         let ffmpeg_bin = self
             .scheduler
             .tool_status
             .lock()
             .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffmpeg_path))
+            })
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("ffmpeg"));
         let cache_posters = crate::cache::get_cache_preferences(&self.scheduler.db).posters;
@@ -1883,22 +1956,31 @@ impl Backend {
             duration_secs,
             cache_posters,
             &|| false,
-        )
-        .ok()?;
+        )?;
         if cache_posters {
             crate::cache::register_cache_entry(
                 &self.scheduler.db,
                 &info.cache_key,
                 "posters",
                 &info.abs_path,
-                None,
-                None,
+                Some("source"),
+                Some(source_path),
                 info.size_bytes,
             );
         }
-        Some(info.abs_path)
+        Ok(info.abs_path)
     }
 
+    /// Return cached poster or extract a smart multi-point non-black poster frame into the
+    /// shared poster cache (`previews/posters/poster_<hash>.jpg`), identical to Tauri UI.
+    pub fn warm_poster_for_source(
+        &self,
+        source_path: &str,
+        duration_secs: Option<f64>,
+    ) -> Option<PathBuf> {
+        self.warm_poster_for_source_result(source_path, duration_secs)
+            .ok()
+    }
 
     pub fn open_in_default_player(&self, source_path: &str) -> Result<(), String> {
         if source_path.starts_with("mock://") {
@@ -1920,9 +2002,14 @@ impl Backend {
             .tool_status
             .lock()
             .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffprobe_path))
+            })
             .ok_or_else(|| "ffprobe is not configured.".to_string())?;
-        let probe = media_shack_core::planner::probe_file(&ffprobe_bin, Path::new(&job.source_path))?;
+        let probe =
+            media_shack_core::planner::probe_file(&ffprobe_bin, Path::new(&job.source_path))?;
         job.probe = Some(probe);
         job.error_stage = None;
         job.error_message = None;
@@ -1941,7 +2028,11 @@ impl Backend {
             .tool_status
             .lock()
             .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+            .and_then(|t| {
+                t.capabilities
+                    .as_ref()
+                    .map(|c| PathBuf::from(&c.ffprobe_path))
+            })
             .ok_or_else(|| "ffprobe is not configured.".to_string())?;
         let jobs = self.scheduler.db.list_jobs_for_queue(queue_id)?;
         let real_jobs: Vec<JobRecord> = jobs
@@ -1949,13 +2040,19 @@ impl Backend {
             .filter(|j| !j.source_path.starts_with("mock://"))
             .collect();
         if real_jobs.is_empty() {
-            return Err("No real local videos in this tab to probe (synthetic mock clips are skipped).".to_string());
+            return Err(
+                "No real local videos in this tab to probe (synthetic mock clips are skipped)."
+                    .to_string(),
+            );
         }
         let now = Utc::now().timestamp();
         let results: Vec<Result<JobRecord, ()>> = real_jobs
             .into_par_iter()
             .map(|mut job| {
-                match media_shack_core::planner::probe_file(&ffprobe_bin, Path::new(&job.source_path)) {
+                match media_shack_core::planner::probe_file(
+                    &ffprobe_bin,
+                    Path::new(&job.source_path),
+                ) {
                     Ok(probe) => {
                         job.plan = Some(media_shack_core::planner::build_track_plan(
                             Path::new(&job.source_path),
@@ -1989,15 +2086,22 @@ impl Backend {
         Ok((ok_count, failed))
     }
 
-    pub fn get_ocr_engine_status(&self) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
+    pub fn get_ocr_engine_status(
+        &self,
+    ) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
         media_shack_core::intelligence::get_ocr_engine_status(&self.scheduler.db)
     }
 
-    pub fn set_ocr_engine_mode(&self, mode: &str) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
+    pub fn set_ocr_engine_mode(
+        &self,
+        mode: &str,
+    ) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
         media_shack_core::intelligence::set_ocr_engine_mode(&self.scheduler.db, mode)
     }
 
-    pub fn download_ppocrv6_models(&self) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
+    pub fn download_ppocrv6_models(
+        &self,
+    ) -> Result<media_shack_core::intelligence::OcrEngineStatus, String> {
         media_shack_core::intelligence::download_ppocrv6_models(&self.scheduler.db)
     }
 
@@ -2053,7 +2157,10 @@ impl Backend {
         } else {
             map.insert(queue_id.to_string(), ids.iter().cloned().collect());
         }
-        let _ = self.scheduler.db.set_workspace_json("ws_checked_jobs", &map);
+        let _ = self
+            .scheduler
+            .db
+            .set_workspace_json("ws_checked_jobs", &map);
     }
 }
 
@@ -2121,7 +2228,11 @@ fn build_mock_job(
             sample_aspect_ratio: None,
             display_aspect_ratio: None,
             pix_fmt: Some("yuv420p".to_string()),
-            bit_depth: Some(if codec == "hevc" || codec == "av1" { 10 } else { 8 }),
+            bit_depth: Some(if codec == "hevc" || codec == "av1" {
+                10
+            } else {
+                8
+            }),
             color_range: None,
             color_space: None,
             color_transfer: None,
@@ -2186,7 +2297,10 @@ fn build_mock_job(
         output_fingerprint: None,
         error_stage: None,
         error_message: if status == JobStatus::NeedsAttention {
-            Some("Audio stream requires AAC fallback for MP4 container (or switch to MKV)".to_string())
+            Some(
+                "Audio stream requires AAC fallback for MP4 container (or switch to MKV)"
+                    .to_string(),
+            )
         } else {
             None
         },
@@ -2204,7 +2318,11 @@ fn build_mock_job(
         encode_elapsed_secs: None,
         created_at: now,
         updated_at: now,
-        completed_at: if status == JobStatus::Completed { Some(now) } else { None },
+        completed_at: if status == JobStatus::Completed {
+            Some(now)
+        } else {
+            None
+        },
     }
 }
 

@@ -63,6 +63,7 @@ export function startApp() {
     "#org-move-subfolders": HTMLInputElement;
     "#org-move-collision": HTMLSelectElement;
     "[data-qp-flt]": HTMLButtonElement;
+    "[data-qp-act-sub]": HTMLButtonElement;
     "[data-org-del-id]": HTMLInputElement;
     "[data-ins-dec]": HTMLButtonElement;
   };
@@ -1162,7 +1163,8 @@ export function startApp() {
     const pct = Math.max(4, Math.min(100, Math.round((100 * bytes) / maxBytes)));
     return { percent: pct, label: `${pct}% of largest` };
   }
-  let queuePageFilter: "all" | "active" | "completed" | "undecided" | "failed" | "multi_codec" = "all";
+  let queuePageFilter: "all" | "active" | "completed" | "actionable" | "failed" = "all";
+  let queuePageActionableSubFilter: "undecided" | "multi_codec" = "undecided";
   let multiCodecIncludeDecided = true;
   let queuePageSameVideoPath: string | null = null;
   let queuePageHighlightedJobId: string | null = null;
@@ -2116,7 +2118,7 @@ export function startApp() {
         renderWorkspace();
         renderActionBar();
       };
-      actions.pauseLabel = !actions.queueActive && activeJob ? (q.pause_after_current ? "Pause scheduled" : "Pause after file") : "";
+      actions.pauseLabel = !actions.queueActive && activeJob ? (q.pause_after_current ? "Cancel pause" : "Pause after file") : "";
       actions.startHidden = actions.queueActive || actions.statsActive;
       persistCheckedJobsForQueue(q.id);
       Object.assign(actions, updateEncodeStartControl(q, jobs));
@@ -3147,6 +3149,7 @@ export function startApp() {
       },
       sort: { col: encodeSort.col || null, dir: encodeSort.dir || "desc" },
       queuePageFilter: queuePageFilter || "all",
+      queuePageActionableSubFilter: queuePageActionableSubFilter || "undecided",
       exploreFilterMode: exploreFilterMode || "all",
       sortMode: sortMode || "manual",
     };
@@ -3159,6 +3162,7 @@ export function startApp() {
     resetAllEncodeFilters();
     encodeSort = { col: null, dir: "desc" };
     queuePageFilter = "all";
+    queuePageActionableSubFilter = "undecided";
     queuePageSameVideoPath = null;
     exploreFilterMode = "all";
     sortMode = "manual";
@@ -3199,7 +3203,15 @@ export function startApp() {
           dir: saved.sort.dir === "asc" ? "asc" : "desc",
         };
       }
-      queuePageFilter = isOneOf(saved.queuePageFilter, ["all", "active", "completed", "undecided", "failed", "multi_codec"]) ? saved.queuePageFilter : "all";
+      if (saved.queuePageFilter === "undecided" || saved.queuePageFilter === "multi_codec") {
+        queuePageFilter = "actionable";
+        queuePageActionableSubFilter = saved.queuePageFilter;
+      } else {
+        queuePageFilter = isOneOf(saved.queuePageFilter, ["all", "active", "completed", "actionable", "failed"]) ? saved.queuePageFilter : "all";
+      }
+      if (isOneOf(saved.queuePageActionableSubFilter, ["undecided", "multi_codec"])) {
+        queuePageActionableSubFilter = saved.queuePageActionableSubFilter;
+      }
       exploreFilterMode = isOneOf(saved.exploreFilterMode, ["all", "unreviewed", "compress", "protected", "repair"]) ? saved.exploreFilterMode : "all";
       sortMode = isOneOf(saved.sortMode, ["manual", "largest", "bitrate"]) ? saved.sortMode : "manual";
     }
@@ -5955,9 +5967,56 @@ export function startApp() {
             if (activeColPopover && activeColPopover.dataset?.col === col) closeColFilterPopover();
             else { openColFilterPopover(col, button); if (activeColPopover) activeColPopover.dataset.col = col; }
           },
+          onBatchAction: async (ids, action) => {
+            if (!ids.length) return;
+            const aq = activeQueue();
+            if (!aq) return;
+            if (action === "batch-clear-selection") {
+              for (const id of ids) {
+                checkedJobIds.delete(id);
+                encodeRowsController?.updateSelection(id, false);
+              }
+              syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
+              return;
+            }
+            if (action === "batch-reload-probe") {
+              await reloadFfprobeData({ jobIds: ids, label: `${ids.length} selected videos` });
+              return;
+            }
+            if (action === "batch-forward") {
+              openForwardModal(aq, ids);
+              return;
+            }
+            if (action === "batch-start") {
+              await invoke("start_queue", { queueId: aq.id, selectedJobIds: ids }).catch((error) => showToast(String(error), "warn"));
+              await refreshSnapshot();
+              return;
+            }
+            if (action === "batch-remove") {
+              await Promise.all(ids.map((jid) => invoke("remove_job", { jobId: jid }).catch(() => {})));
+              for (const id of ids) checkedJobIds.delete(id);
+              showToast(`Removed ${ids.length} videos from tab.`, "info");
+              await refreshSnapshot();
+              return;
+            }
+          },
           onAction: (id, action) => {
             const job = encodeJobsById.get(id);
             if (!job) return;
+            if (action === "enqueue-single") {
+              const aq = activeQueue();
+              if (aq) {
+                void invoke("start_queue", { queueId: aq.id, selectedJobIds: [id] })
+                  .then(() => refreshSnapshot())
+                  .catch((error) => showToast(String(error), "warn"));
+              }
+              return;
+            }
+            if (action === "forward-single") {
+              const aq = activeQueue();
+              if (aq) openForwardModal(aq, [id]);
+              return;
+            }
             if (action === "details") {
               expandedJobIds.has(id) ? expandedJobIds.delete(id) : expandedJobIds.add(id);
               encodeRowsCache = null;
@@ -7170,19 +7229,18 @@ export function startApp() {
     const visibleMultiCodecGroups = multiCodecIncludeDecided
       ? allMultiCodecGroups
       : allMultiCodecGroups.filter((g) => !g.decided);
-    const isMultiCodecView = queuePageFilter === "multi_codec";
+    const isActionableView = queuePageFilter === "actionable";
+    const isMultiCodecView = isActionableView && queuePageActionableSubFilter === "multi_codec";
 
     const visible = queuePageFilter === "active"
       ? activeList
       : queuePageFilter === "completed"
         ? completedList
-        : queuePageFilter === "undecided"
-          ? undecidedList
+        : isActionableView
+          ? (isMultiCodecView ? [] : undecidedList)
           : queuePageFilter === "failed"
             ? failedList
-            : isMultiCodecView
-              ? []
-              : scopedQueued;
+            : scopedQueued;
 
     const removableVisible = visible.filter((j) =>
       !["probing", "encoding", "verifying", "publishing"].includes(j.status)
@@ -7230,11 +7288,9 @@ export function startApp() {
             <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${scopedQueued.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "undecided" ? "active" : ""}" data-qp-flt="undecided" title="Has both original and encoded video awaiting your keep/replace decision">Undecided <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
+            <button type="button" class="qp-filter-tab ${isActionableView ? "active" : ""}" data-qp-flt="actionable" title="Items awaiting your keep/replace decision or multi-codec comparison">Actionable <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
             <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
-            <button type="button" class="qp-filter-tab ${isMultiCodecView ? "active" : ""}" data-qp-flt="multi_codec" title="Compare multiple encoding schemas for the same file and pick one to replace">Multiple Codec <span class="qp-filter-cnt tabular-nums">${visibleMultiCodecGroups.length}</span></button>
           </div>
-          ${isMultiCodecView ? `<label class="qp-mc-toggle" title="Show or hide files that have already been replaced"><input type="checkbox" id="qp-mc-include-decided" class="switch-chk" ${multiCodecIncludeDecided ? "checked" : ""} /><span>Include decided</span></label>` : ""}
           ${queuePageSameVideoPath ? `<button type="button" id="qp-clear-same-video" class="qp-same-video-chip" title="Showing only encodes of ${escapeHtml(sameVideoName)} — click to show all"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span class="truncate">${escapeHtml(sameVideoName)}</span><span class="tabular-nums">(${scopedQueued.length})</span><span class="qp-same-video-chip-x" aria-hidden="true">×</span></button>` : ""}
         </div>
         <div class="queue-page-header-right">
@@ -7285,6 +7341,16 @@ export function startApp() {
           </div>
         </div>
       </div>
+
+      ${isActionableView ? `
+        <div class="qp-actionable-subbar" role="group" aria-label="Actionable filter">
+          <div class="qp-actionable-seg" role="tablist" aria-label="Actionable view">
+            <button type="button" class="qp-actionable-pill ${!isMultiCodecView ? "active" : ""}" data-qp-act-sub="undecided" role="tab" aria-selected="${!isMultiCodecView}" title="Completed encodes awaiting your keep/replace decision">Undecided <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
+            <button type="button" class="qp-actionable-pill ${isMultiCodecView ? "active" : ""}" data-qp-act-sub="multi_codec" role="tab" aria-selected="${isMultiCodecView}" title="Compare multiple encoding presets for the same file and pick one to replace">Multiple Codec <span class="qp-filter-cnt tabular-nums">${visibleMultiCodecGroups.length}</span></button>
+          </div>
+          ${isMultiCodecView ? `<label class="qp-mc-toggle" title="Show or hide files that have already been replaced"><input type="checkbox" id="qp-mc-include-decided" class="switch-chk" ${multiCodecIncludeDecided ? "checked" : ""} /><span>Include decided</span></label>` : ""}
+        </div>
+      ` : ""}
 
       ${(() => { const telJob = resolveTelemetryTargetJob(q.id, allQueued); return telJob ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(telJob, getJobLiveProgress(telJob.id, activeProg), liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`; })()}
 
@@ -7424,8 +7490,18 @@ export function startApp() {
     queryHtmlAll(el, "[data-qp-flt]").forEach((b) => {
       b.onclick = () => {
         const nextFilter = b.getAttribute("data-qp-flt");
-        if (!isOneOf(nextFilter, ["all", "active", "completed", "undecided", "failed", "multi_codec"])) return;
+        if (!isOneOf(nextFilter, ["all", "active", "completed", "actionable", "failed"])) return;
         queuePageFilter = nextFilter;
+        persistActiveTabFiltersIfChanged(q);
+        renderTabQueueView(q, tabJobs);
+      };
+    });
+    queryHtmlAll(el, "[data-qp-act-sub]").forEach((b) => {
+      b.onclick = () => {
+        const nextSub = b.getAttribute("data-qp-act-sub");
+        if (!isOneOf(nextSub, ["undecided", "multi_codec"])) return;
+        queuePageActionableSubFilter = nextSub;
+        persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
       };
     });
@@ -7717,6 +7793,34 @@ export function startApp() {
         queuePageRowsController?.updateSelected(id);
         renderSidebar();
         void ensureFullJobDetailLoaded(id);
+      },
+      onBatchAction: async (ids: string[], action: string) => {
+        if (!ids.length) return;
+        if (action === "batch-clear-selection") {
+          for (const id of ids) queueCheckedIds.delete(id);
+          renderTabQueueView(activeQueue(), activeQueueJobs());
+          renderSidebar();
+          return;
+        }
+        if (action === "batch-retry") {
+          await Promise.all(ids.map((jid) => invoke("retry_job", { jobId: jid }).catch(() => {})));
+          showToast(`Retried ${ids.length} queued jobs.`, "ok");
+          await refreshSnapshot();
+          return;
+        }
+        if (action === "batch-stop") {
+          await Promise.all(ids.map((jid) => invoke("stop_job", { jobId: jid }).catch(() => {})));
+          showToast(`Stopped ${ids.length} queued jobs.`, "info");
+          await refreshSnapshot();
+          return;
+        }
+        if (action === "batch-remove") {
+          await Promise.all(ids.map((jid) => invoke("remove_job", { jobId: jid }).catch(() => {})));
+          for (const id of ids) queueCheckedIds.delete(id);
+          showToast(`Removed ${ids.length} jobs from queue.`, "info");
+          await refreshSnapshot();
+          return;
+        }
       },
       onAction: async (id: string, action: string) => {
         const currentQueue = activeQueue();

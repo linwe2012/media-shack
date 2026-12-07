@@ -231,7 +231,7 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
           </button>
           <button id="btn-view-encode-queue" class="btn btn-secondary btn-sm" class:hidden={!actions.queueLabel || Boolean(encodeStrip)} class:active={actions.queueActive} type="button" title="Show this tab's Encode Queue">{actions.queueLabel || "Queue (0)"}</button>
-          <button id="btn-pause-after" class="btn btn-sm btn-warn-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">{actions.pauseLabel}</button>
+          <button id="btn-pause-after" class="btn btn-sm btn-secondary" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">{actions.pauseLabel}</button>
           <button id="btn-cancel-current" class="btn btn-sm btn-danger-outline" class:hidden={!actions.pauseLabel || Boolean(encodeStrip)} type="button">Cancel file</button>
           <button id="btn-start-queue" class="btn btn-primary btn-sm primary-cta-btn" class:hidden={actions.startHidden} disabled={actions.startDisabled} title={actions.startDisabled ? (actions.startLabel.startsWith('Waiting') ? 'Waiting for video metadata (ffprobe) to finish' : 'Select one or more videos in the list to start encoding') : actions.startLabel} type="button">{actions.startLabel}</button>
           <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm action-icon-btn" type="button" title="Toggle Side Panel" aria-label="Toggle Side Panel" aria-expanded="true">
@@ -433,12 +433,14 @@
                     <button
                       id="btn-strip-pause"
                       type="button"
-                      class="btn btn-sm btn-warn-outline"
+                      class="btn btn-sm btn-secondary"
+                      class:active={encodeStrip.pauseScheduled}
+                      aria-pressed={encodeStrip.pauseScheduled}
                       onclick={encodeStrip.pauseAfter}
-                      title="Pause queue after the current file finishes"
+                      title={encodeStrip.pauseScheduled ? 'Cancel pausing after the current file' : 'Pause queue after the current file finishes'}
                     >
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
-                      <span>{encodeStrip.pauseScheduled ? 'Pause Scheduled' : 'Pause After'}</span>
+                      <span>{encodeStrip.pauseScheduled ? 'Cancel Pause' : 'Pause After'}</span>
                     </button>
                   {:else if encodeStrip.hasPausedWaiting}
                     <button
@@ -468,7 +470,7 @@
                     <button
                       id="btn-strip-review"
                       type="button"
-                      class="btn btn-sm btn-ok-outline"
+                      class="btn btn-sm btn-secondary"
                       onclick={encodeStrip.openReview}
                       title="Review originals and encoded outputs"
                     >

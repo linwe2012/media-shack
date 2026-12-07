@@ -357,6 +357,7 @@ pub fn reload_ffprobe_data(
 pub struct AppState {
     pub scheduler: Arc<Scheduler>,
     pub comparison_decoder: media_shack_core::mpv_decoder::MpvFrameDecoder,
+    pub comparison_decoder_users: Mutex<usize>,
     pub task_manager: Arc<crate::tasks::TaskManager>,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub _instance_lock: Arc<Mutex<Option<crate::platform::InstanceLock>>>,
@@ -1816,8 +1817,13 @@ pub fn pause_after_current(state: State<'_, AppState>, queue_id: String) -> Resu
         .any(|j| matches!(j.status, JobStatus::Encoding | JobStatus::Verifying));
 
     if has_active_in_queue {
-        q.pause_after_current = true;
-        q.waiting_reason = Some("Pausing after current file".to_string());
+        if q.pause_after_current {
+            q.pause_after_current = false;
+            q.waiting_reason = None;
+        } else {
+            q.pause_after_current = true;
+            q.waiting_reason = Some("Pausing after current file".to_string());
+        }
     } else {
         q.is_paused = true;
         q.pause_after_current = false;
@@ -2379,9 +2385,67 @@ pub fn get_persistent_live_comparison_bundle(
     })
 }
 
+/// One explicit stopped-frame inspection for installations without libmpv.
+/// This is intentionally command-driven rather than polled, so it never launches
+/// recurring FFmpeg processes for live playback.
+#[tauri::command]
+pub fn get_live_comparison_snapshot(
+    state: State<'_, AppState>,
+    job_id: String,
+    timestamp_secs: Option<f64>,
+    delta_gain: Option<f64>,
+) -> Result<LiveComparisonBundle, String> {
+    let job = state.scheduler.db.get_job(&job_id)?.ok_or_else(|| format!("Job not found: {job_id}"))?;
+    let (partial, _, current_time) = state.scheduler.previews.active_encode_preview_sources(&job_id);
+    let (partial_path, _) = partial.ok_or_else(|| "The active output file is not available yet".to_string())?;
+    let ffmpeg = state.scheduler.tool_status.lock().ok()
+        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+        .ok_or_else(|| "ffmpeg is not configured".to_string())?;
+    let ts = timestamp_secs.unwrap_or_else(|| (current_time - 0.25).max(0.0));
+    let enc_jpeg = state.scheduler.previews.decode_comparison_frame(&ffmpeg, &partial_path, ts, false)?;
+    let orig_jpeg = state.scheduler.previews.decode_comparison_frame(&ffmpeg, Path::new(&job.source_path), ts, false)?;
+    let (delta_data_url, mae_pct, psnr_db) = if let Some(gain) = delta_gain {
+        let (delta, mae, psnr) = crate::preview::compute_frame_delta_jpeg(&orig_jpeg, &enc_jpeg, gain)?;
+        (Some(crate::preview::jpeg_data_url(&delta)), Some(mae), Some(psnr))
+    } else { (None, None, None) };
+    let active = job.status == JobStatus::Encoding;
+    Ok(LiveComparisonBundle {
+        info: Some(LivePreviewInfo {
+            job_id,
+            active,
+            mode: "ffmpeg_snapshot".to_string(),
+            media_time_secs: ts,
+            encoded_secs: current_time,
+            seek_target_secs: timestamp_secs,
+            waiting_first_frame: false,
+            frame_seq: 0,
+            worker_pid: None,
+            limitation: Some("Still frame inspection; live playback requires a native decoder.".to_string()),
+        }),
+        matched_ts_secs: Some(ts),
+        enc_data_url: Some(crate::preview::jpeg_data_url(&enc_jpeg)),
+        orig_data_url: Some(crate::preview::jpeg_data_url(&orig_jpeg)),
+        delta_data_url,
+        mae_pct,
+        psnr_db,
+    })
+}
+
+#[tauri::command]
+pub fn acquire_persistent_comparison_decoder(state: State<'_, AppState>) -> Result<(), String> {
+    let mut users = state.comparison_decoder_users.lock().map_err(|e| e.to_string())?;
+    state.comparison_decoder.available()?;
+    *users += 1;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn release_persistent_comparison_decoder(state: State<'_, AppState>) -> Result<(), String> {
-    state.comparison_decoder.release();
+    let mut users = state.comparison_decoder_users.lock().map_err(|e| e.to_string())?;
+    if *users > 0 {
+        *users -= 1;
+        if *users == 0 { state.comparison_decoder.release(); }
+    }
     Ok(())
 }
 

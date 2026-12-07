@@ -5002,40 +5002,6 @@ impl MediaShackApp {
                                 },
                             )),
                     )
-                    .child(
-                        div()
-                            .id("btn-open-tasks")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .bg(if self.tasks_modal_open {
-                                Palette::accent_soft()
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .hover(|s| s.bg(Palette::surface_elevated()))
-                            .tooltip(shell_tooltip("Task Manager & Resource Budgets"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tasks_modal_open = !this.tasks_modal_open;
-                                if this.tasks_modal_open {
-                                    this.refresh_tasks_and_cache(cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(lucide_icon(
-                                IconName::ListTodo,
-                                14.0,
-                                if self.tasks_modal_open {
-                                    Palette::accent_text()
-                                } else {
-                                    Palette::muted()
-                                },
-                            )),
-                    )
                     .when(
                         active_mode == TabType::Encode && self.cached_active_count > 0,
                         |el| {
@@ -5081,6 +5047,10 @@ impl MediaShackApp {
                     )
                     .when(is_running && active_mode != TabType::Encode, |el| {
                         let qid_pause = active_tab.as_ref().map(|t| t.id.clone());
+                        let pause_scheduled = active_tab
+                            .as_ref()
+                            .map(|t| t.pause_after_current)
+                            .unwrap_or(false);
                         el.child(
                             div()
                                 .id("btn-pause-after")
@@ -5091,12 +5061,22 @@ impl MediaShackApp {
                                 .py(px(5.0))
                                 .rounded(px(8.0))
                                 .cursor_pointer()
-                                .bg(Palette::warn_soft())
+                                .bg(if pause_scheduled {
+                                    Palette::surface_elevated()
+                                } else {
+                                    Palette::surface()
+                                })
+                                .hover(|s| s.bg(Palette::surface_elevated()))
                                 .border_1()
-                                .border_color(Palette::warn())
+                                .border_color(Palette::border())
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(Palette::warn())
+                                .text_color(Palette::text())
+                                .tooltip(shell_tooltip(if pause_scheduled {
+                                    "Cancel pausing after the current file"
+                                } else {
+                                    "Pause queue after the current file finishes"
+                                }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(ref id) = qid_pause {
                                         if let Err(err) = this.backend.pause_after_current(id) {
@@ -5105,8 +5085,12 @@ impl MediaShackApp {
                                         this.reload_meta_only(cx);
                                     }
                                 }))
-                                .child(lucide_icon(IconName::Pause, 12.5, Palette::warn()))
-                                .child("Pause after current"),
+                                .child(lucide_icon(IconName::Pause, 12.5, Palette::muted()))
+                                .child(if pause_scheduled {
+                                    "Cancel pause"
+                                } else {
+                                    "Pause after current"
+                                }),
                         )
                         .child(
                             div()
@@ -6022,21 +6006,31 @@ impl MediaShackApp {
                                 .px(px(10.0))
                                 .rounded(px(8.0))
                                 .cursor_pointer()
-                                .bg(Palette::warn_soft())
+                                .bg(if pause_scheduled {
+                                    Palette::surface_elevated()
+                                } else {
+                                    Palette::surface()
+                                })
+                                .hover(|s| s.bg(Palette::surface_elevated()))
                                 .border_1()
-                                .border_color(Palette::warn())
+                                .border_color(Palette::border())
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(Palette::warn())
+                                .text_color(Palette::text())
+                                .tooltip(shell_tooltip(if pause_scheduled {
+                                    "Cancel pausing after the current file"
+                                } else {
+                                    "Pause queue after the current file finishes"
+                                }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !qid_pause.is_empty() {
                                         let _ = this.backend.pause_after_current(&qid_pause);
                                         this.reload_meta_only(cx);
                                     }
                                 }))
-                                .child(lucide_icon(IconName::Pause, 12.0, Palette::warn()))
+                                .child(lucide_icon(IconName::Pause, 12.0, Palette::muted()))
                                 .child(if pause_scheduled {
-                                    "Pause Scheduled"
+                                    "Cancel Pause"
                                 } else {
                                     "Pause After"
                                 }),
@@ -6118,16 +6112,17 @@ impl MediaShackApp {
                                 .px(px(10.0))
                                 .rounded(px(8.0))
                                 .cursor_pointer()
-                                .bg(Palette::ok_soft())
+                                .bg(Palette::surface())
+                                .hover(|s| s.bg(Palette::surface_elevated()))
                                 .border_1()
-                                .border_color(Palette::ok())
+                                .border_color(Palette::border())
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(Palette::ok())
+                                .text_color(Palette::text())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_batch_resolve_modal(Vec::new(), cx);
                                 }))
-                                .child(lucide_icon(IconName::Eye, 13.0, Palette::ok()))
+                                .child(lucide_icon(IconName::Eye, 13.0, Palette::muted()))
                                 .child(format!("Review ({review_count})")),
                         )
                     }),
