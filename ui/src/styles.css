@@ -4612,6 +4612,127 @@ input[type="radio"] {
   background: color-mix(in srgb, var(--text) 3.5%, transparent);
 }
 
+/* Tighten the Videos list metadata without changing user-controlled column
+   widths or the large-list grid layout. */
+.encode-queue-surface:not(.tc-compact-table) thead th,
+.encode-queue-surface:not(.tc-compact-table) tbody tr.tc-row > td {
+  padding-inline: 6px;
+}
+
+/* Keep the high density queue readable without letting long cell text set
+   intrinsic column widths. Column widths remain controlled by its resizer. */
+.qp-table {
+  table-layout: fixed;
+  min-width: 0;
+}
+
+.qp-table thead th,
+.qp-table tbody tr.tc-row > td {
+  min-width: 0;
+  padding: 6px 8px;
+}
+
+.qp-table .col-resize-handle {
+  width: 10px;
+}
+
+.transcode-table.tc-fixed.qp-table thead th[data-column="status"] {
+  overflow: visible;
+  padding-inline: 0;
+  color: transparent;
+}
+
+.transcode-table.tc-fixed.qp-table thead th.qp-status-collapsed > .col-resize-handle {
+  top: auto;
+  bottom: 1px;
+  height: 4px;
+  width: 10px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--accent-solid);
+  opacity: 0.9;
+}
+
+.transcode-table.tc-fixed.qp-table tbody tr.tc-row > td[data-column="status"] {
+  padding-inline: 0;
+}
+
+.transcode-table.tc-fixed.qp-table tbody tr.tc-row > td.col-rank {
+  padding-inline: 2px;
+}
+
+.qp-table .col-rank .inline-row {
+  display: grid !important;
+  grid-template-columns: minmax(20px, 1fr) 13px;
+  grid-template-rows: 11px 11px;
+  column-gap: 1px;
+  gap: 0 !important;
+  align-items: center;
+  justify-items: center;
+}
+
+.qp-table .col-rank .muted {
+  grid-column: 1;
+  grid-row: 1 / 3;
+  min-width: 20px !important;
+}
+
+.qp-table .col-rank .btn {
+  grid-column: 2;
+  width: 13px;
+  min-width: 13px;
+  max-width: 13px;
+  height: 11px;
+  min-height: 11px;
+  padding: 0 !important;
+}
+
+.qp-table .col-rank .qp-mv-up { grid-row: 1; }
+.qp-table .col-rank .qp-mv-dn { grid-row: 2; }
+
+.qp-status-draggable {
+  cursor: grab;
+}
+
+.qp-status-draggable:active {
+  cursor: grabbing;
+}
+
+.qp-table .qp-actions-slots {
+  gap: 3px;
+}
+
+.qp-table .qp-act-left {
+  width: 62px;
+  gap: 3px;
+}
+
+.qp-table .qp-act-left > .btn {
+  min-width: 56px;
+  max-width: 76px;
+  padding-inline: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10.5px;
+}
+
+.qp-table .qp-act-right {
+  width: 90px;
+  gap: 3px;
+}
+
+.qp-table .qp-act-right > .btn-sm,
+.qp-table .qp-act-menu .btn-sm {
+  height: 24px;
+  min-height: 24px;
+  padding-inline: 6px;
+  font-size: 10.5px;
+}
+
+.qp-table .qp-act-menu {
+  width: 24px;
+}
+
 .transcode-table tbody tr.tc-row.selected {
   background: var(--accent-soft);
 }

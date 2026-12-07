@@ -1141,19 +1141,22 @@ export function startApp() {
     return defaults;
   })();
   function getVisibleQueueColKeys(): string[] {
-    const cols: string[] = ["chk"];
-    if (queueTableCols.rank) cols.push("rank");
-    cols.push("video");
-    if (queueTableCols.recipe) cols.push("recipe");
-    if (queueTableCols.source) cols.push("source");
-    if (queueTableCols.compression) cols.push("compression");
-    if (queueTableCols.status) cols.push("status");
-    cols.push("actions");
-    return cols;
+    const visible = new Set<string>(["chk", "video", "actions"]);
+    if (queueTableCols.rank) visible.add("rank");
+    if (queueTableCols.recipe) visible.add("recipe");
+    if (queueTableCols.source) visible.add("source");
+    if (queueTableCols.compression) visible.add("compression");
+    if (queueTableCols.status) visible.add("status");
+    const fallback = ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"];
+    let saved: unknown;
+    try { saved = JSON.parse(localStorage.getItem("ms_queue_col_order") || "null"); } catch {}
+    const order = Array.isArray(saved) ? saved.filter((key): key is string => typeof key === "string" && fallback.includes(key)) : [];
+    for (const key of fallback) if (!order.includes(key)) order.push(key);
+    return order.filter((key) => visible.has(key));
   }
 
-  const ENCODE_COL_DEFAULTS = { chk: 32, rowNum: 38, preview: 84, file: 280, codec: 90, res: 112, duration: 100, size: 86, bitrate: 98, status: 184, actions: 300 };
-  const QUEUE_COL_DEFAULTS = { chk: 32, rank: 58, video: 260, recipe: 176, source: 88, compression: 216, status: 136, actions: 256 };
+  const ENCODE_COL_DEFAULTS = { chk: 32, rowNum: 38, preview: 84, file: 280, codec: 86, res: 106, duration: 104, size: 74, bitrate: 86, status: 140, actions: 300 };
+  const QUEUE_COL_DEFAULTS = { chk: 32, rank: 42, video: 260, recipe: 176, source: 88, compression: 216, status: 136, actions: 256 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -1163,8 +1166,9 @@ export function startApp() {
           const merged: Record<string, number> = { ...defs };
           for (const key of Object.keys(defs)) {
             const width = parsed[key];
-            if (typeof width === "number" && Number.isFinite(width) && width > 0) merged[key] = width;
+            if (typeof width === "number" && Number.isFinite(width) && (width > 0 || (key === "status" && width === 0))) merged[key] = width;
           }
+          if (key === "ms_queue_col_widths_v8" && merged.rank === 58) merged.rank = 42;
           return merged as T;
         }
       }
@@ -1175,6 +1179,13 @@ export function startApp() {
     try { localStorage.setItem(key, JSON.stringify(widths)); } catch (_) {}
   };
   let encodeColWidths = loadColWidths("ms_encode_col_widths_v8", ENCODE_COL_DEFAULTS);
+  // Older releases saved the full default width map after resizing any one
+  // column. Move only unchanged legacy defaults to the denser preset while
+  // retaining any width the user actually customized.
+  const ENCODE_COL_LEGACY_DEFAULTS = { codec: 90, res: 112, duration: 100, size: 86, bitrate: 98, status: 184 };
+  for (const key of Object.keys(ENCODE_COL_LEGACY_DEFAULTS) as (keyof typeof ENCODE_COL_LEGACY_DEFAULTS)[]) {
+    if (encodeColWidths[key] === ENCODE_COL_LEGACY_DEFAULTS[key]) encodeColWidths[key] = ENCODE_COL_DEFAULTS[key];
+  }
   let queueColWidths = loadColWidths("ms_queue_col_widths_v8", QUEUE_COL_DEFAULTS);
   let isTableHeaderInteracting = false;
   let isColResizing = false;
@@ -4380,7 +4391,7 @@ export function startApp() {
       chk: 28,
       rowNum: 32,
       preview: 76,
-      rank: 48,
+      rank: 40,
       file: 140,
       video: 140,
       recipe: 100,
@@ -4391,7 +4402,7 @@ export function startApp() {
       source: 64,
       bitrate: 72,
       compression: 120,
-      status: 88,
+      status: 0,
       actions: 116,
     };
 
@@ -4401,7 +4412,7 @@ export function startApp() {
 
     const readBaseWidth = (key: string): number => {
       const fallback = defaultsMap[key] ?? 110;
-      const raw = Number(widthsMap[key] || fallback);
+      const raw = Number(widthsMap[key] ?? fallback);
       return Math.max(MIN_COL_WIDTHS[key] ?? 48, Math.round(raw));
     };
 
@@ -4413,6 +4424,7 @@ export function startApp() {
         total += w;
         const col = queryHtml(colgroup, `col[data-col-key="${k}"]`);
         if (col) col.style.width = `${w}px`;
+        if (k === "status") queryHtml(tbl, 'thead th[data-column="status"]')?.classList.toggle("qp-status-collapsed", w === 0);
       });
       tbl.style.width = `${total}px`;
       tbl.style.minWidth = `${total}px`;

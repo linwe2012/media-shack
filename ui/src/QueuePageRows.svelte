@@ -23,6 +23,65 @@
   let openMenuTriggerEl: HTMLElement | null = null;
   const openLogRowIds = new SvelteSet<string>();
   const inFlightRowActions = new SvelteSet<string>();
+  const queueColumnFallback = ['chk', 'rank', 'video', 'recipe', 'source', 'compression', 'status', 'actions'];
+
+  function readColumnOrder(): string[] {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem('ms_queue_col_order') || 'null');
+      const order = Array.isArray(saved) ? saved.filter((key): key is string => typeof key === 'string' && queueColumnFallback.includes(key)) : [];
+      for (const key of queueColumnFallback) if (!order.includes(key)) order.push(key);
+      return order;
+    } catch {
+      return [...queueColumnFallback];
+    }
+  }
+
+  function applyColumnOrder(): void {
+    if (!table) return;
+    const order = readColumnOrder();
+    const place = (parent: Element, selector: string) => {
+      const nodes = Array.from(parent.querySelectorAll<HTMLElement>(selector));
+      const byKey = new Map(nodes.map((node) => [node.dataset.column, node]));
+      for (const key of order) {
+        const node = byKey.get(key);
+        if (node) parent.appendChild(node);
+      }
+    };
+    const header = table.tHead?.rows[0];
+    if (header) place(header, ':scope > th[data-column]');
+    for (const body of Array.from(table.tBodies)) {
+      const row = body.querySelector<HTMLTableRowElement>('tr.tc-row');
+      if (row) place(row, ':scope > td[data-column]');
+    }
+    const colgroup = table.querySelector(':scope > colgroup');
+    if (colgroup) {
+      const byKey = new Map(Array.from(colgroup.children).map((node) => [((node as HTMLElement).dataset.colKey), node]));
+      for (const key of order) {
+        const node = byKey.get(key);
+        if (node) colgroup.appendChild(node);
+      }
+    }
+  }
+
+  function handleColumnDragStart(event: DragEvent, key: string): void {
+    if (key !== 'status') { event.preventDefault(); return; }
+    event.dataTransfer?.setData('text/plain', key);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+  }
+
+  function handleColumnDrop(event: DragEvent, targetKey: string): void {
+    const movingKey = event.dataTransfer?.getData('text/plain');
+    if (movingKey !== 'status') return;
+    event.preventDefault();
+    if (targetKey === movingKey || targetKey === 'chk') return;
+    const order = readColumnOrder().filter((key) => key !== movingKey);
+    const targetIndex = order.indexOf(targetKey);
+    const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    const after = target ? event.clientX > target.getBoundingClientRect().left + target.getBoundingClientRect().width / 2 : false;
+    order.splice(Math.max(0, targetIndex + (after ? 1 : 0)), 0, movingKey);
+    try { localStorage.setItem('ms_queue_col_order', JSON.stringify(order)); } catch {}
+    applyColumnOrder();
+  }
 
   function triggerRowAction(id: string, action: string): void {
     const key = `${id}::${action}`;
@@ -72,6 +131,14 @@
       for (const id of progressById.keys()) if (!ids.has(id)) progressById.delete(id);
       for (const id of compressionById.keys()) if (!ids.has(id)) compressionById.delete(id);
       if (openMenuRowId && !ids.has(openMenuRowId)) closeMenu();
+    });
+    applyColumnOrder();
+  }
+
+  export function updateSelected(id: string | null): void {
+    rows = rows.map((row) => {
+      const selected = row.id === id;
+      return row.selected === selected ? row : { ...row, selected };
     });
   }
 
@@ -151,17 +218,17 @@
 
 <table bind:this={table} class="transcode-table tc-fixed qp-table">
   <thead><tr>
-    <th class="col-chk" onclick={(event) => {
+    <th class="col-chk" data-column="chk" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'chk')} onclick={(event) => {
       if (event.target instanceof Element && event.target.closest('input')) return;
       if (master && !master.disabled) props.onToggleAll(!master.checked);
     }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all selectable visible jobs' : 'No idle visible jobs available to select'} onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
-    {#if visibleCols.rank}<th class="col-th col-rank">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    <th class="col-th">Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
-    {#if visibleCols.recipe}<th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    {#if visibleCols.source}<th class="col-th" style="text-align:right;">Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    {#if visibleCols.compression}<th class="col-th">Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    {#if visibleCols.status}<th class="col-th">Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
-    <th class="col-th" style="text-align:right;">Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
+    {#if visibleCols.rank}<th class="col-th col-rank" data-column="rank" ondragstart={(event) => handleColumnDragStart(event, 'rank')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'rank')}>#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    <th class="col-th" data-column="video" ondragstart={(event) => handleColumnDragStart(event, 'video')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'video')}>Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
+    {#if visibleCols.recipe}<th class="col-th" data-column="recipe" ondragstart={(event) => handleColumnDragStart(event, 'recipe')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'recipe')}>Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.source}<th class="col-th" data-column="source" style="text-align:right;" ondragstart={(event) => handleColumnDragStart(event, 'source')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'source')}>Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.compression}<th class="col-th" data-column="compression" ondragstart={(event) => handleColumnDragStart(event, 'compression')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'compression')}>Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.status}<th class="col-th qp-status-draggable" data-column="status" draggable="true" title="Drag to move this column" ondragstart={(event) => handleColumnDragStart(event, 'status')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'status')}>Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    <th class="col-th" data-column="actions" style="text-align:right;" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'actions')}>Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
   </tr></thead>
   {#each rows as row (row.id)}
     {@const progress = progressById.get(row.id) ?? row.progress}
@@ -171,15 +238,15 @@
         if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
         props.onSelect(row.id);
       }}>
-        <td class="col-chk" onclick={(event) => {
+        <td class="col-chk" data-column="chk" onclick={(event) => {
           if (event.target instanceof Element && event.target.closest('input')) return;
           if (!row.busy) props.onToggle(row.id, !row.checked);
         }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
-        {#if visibleCols.rank}<td class="tabular-nums col-rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
+        {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
           {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
           {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
         </div></td>{/if}
-        <td class="min-w-0"><div class="inline-row" style="gap:6px;">
+        <td class="min-w-0" data-column="video"><div class="inline-row" style="gap:6px;">
           {#if row.sameSourceCount > 1}
             <button
               type="button"
@@ -212,17 +279,17 @@
             <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
           </div>
         </div></td>
-        {#if visibleCols.recipe}<td class="min-w-0"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>{/if}
-        {#if visibleCols.source}<td class="tabular-nums" style="text-align:right;font-weight:600;">{row.sourceSize}</td>{/if}
-        {#if visibleCols.compression}<td data-q-ratio-cell><div class="tabular-nums">
+        {#if visibleCols.recipe}<td class="min-w-0" data-column="recipe"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>{/if}
+        {#if visibleCols.source}<td class="tabular-nums" data-column="source" style="text-align:right;font-weight:600;">{row.sourceSize}</td>{/if}
+        {#if visibleCols.compression}<td data-column="compression" data-q-ratio-cell><div class="tabular-nums">
           <div class="truncate" style:font-weight="600" style:color={compression.warn ? 'var(--warn, #f59e0b)' : compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={compression.label}>{compression.label}</div>
           {#if compression.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={compression.detail}>{compression.detail}</div>{/if}
         </div></td>{/if}
-        {#if visibleCols.status}<td data-q-status-cell>
+        {#if visibleCols.status}<td data-column="status" data-q-status-cell>
           {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
           {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
         </td>{/if}
-        <td class="col-actions" style="text-align:right;">
+        <td class="col-actions" data-column="actions" style="text-align:right;">
           <div class="qp-actions-slots">
             <div class="qp-act-left">
               {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
