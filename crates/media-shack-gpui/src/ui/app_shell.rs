@@ -20234,12 +20234,40 @@ impl MediaShackApp {
                                                  let Some(p) = paths.first() else { return };
                                                  let s = p.to_string_lossy().to_string();
                                                  let _ = this.update(cx, |app, cx| {
-                                                     let _ = app.backend.locate_ffmpeg_tools(None, Some(&s), None);
-                                                     app.settings_banner = Some(format!("Configured ffprobe: {s}"));
-                                                     app.reload_meta_only(cx);
+                                                     match app.backend.locate_ffmpeg_tools(None, Some(&s), None) {
+                                                         Ok(ts) => {
+                                                             app.settings_banner = Some(if ts.discovered {
+                                                                 format!("Configured ffprobe: {s}")
+                                                             } else {
+                                                                 ts.error.unwrap_or_else(|| "ffprobe check failed".to_string())
+                                                             });
+                                                             app.reload_meta_only(cx);
+                                                         }
+                                                         Err(e) => app.settings_banner = Some(e),
+                                                     }
+                                                     cx.notify();
                                                  });
                                              })
                                              .detach();
+                                         }),
+                                     ))
+                                     .child(crate::ui::palette::modal_btn(
+                                         "st-use-sys-ffmpeg",
+                                         "Use System / Auto",
+                                         false,
+                                         cx.listener(|this, _, _, cx| {
+                                             match this.backend.reset_ffmpeg_tools_to_auto() {
+                                                 Ok(ts) => {
+                                                     this.settings_banner = Some(if let Some(c) = ts.capabilities {
+                                                         format!("Using auto-discovered FFmpeg: {}", c.ffmpeg_path)
+                                                     } else {
+                                                         ts.error.unwrap_or_else(|| "FFmpeg not found".to_string())
+                                                     });
+                                                     this.reload_meta_only(cx);
+                                                 }
+                                                 Err(e) => this.settings_banner = Some(e),
+                                             }
+                                             cx.notify();
                                          }),
                                      ))
                                      .child({
@@ -22006,6 +22034,73 @@ impl MediaShackApp {
         .detach();
     }
 
+    fn render_locate_tool_btn(
+        id: &'static str,
+        label: &'static str,
+        is_ffmpeg: bool,
+        set_banner: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let prompt_title = if is_ffmpeg {
+            "Select ffmpeg Executable"
+        } else {
+            "Select ffprobe Executable"
+        };
+        let tool_name = if is_ffmpeg { "FFmpeg" } else { "ffprobe" };
+        crate::ui::palette::modal_btn(
+            id,
+            label,
+            false,
+            cx.listener(move |_this, _, _, cx| {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(prompt_title.into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = rx.await else {
+                        return;
+                    };
+                    let Some(p) = paths.first() else {
+                        return;
+                    };
+                    let s = p.to_string_lossy().to_string();
+                    let _ = this.update(cx, |app, cx| {
+                        let res = if is_ffmpeg {
+                            app.backend.locate_ffmpeg_tools(Some(&s), None, None)
+                        } else {
+                            app.backend.locate_ffmpeg_tools(None, Some(&s), None)
+                        };
+                        match res {
+                            Ok(ts) => {
+                                if set_banner {
+                                    app.settings_banner = Some(if ts.discovered {
+                                        format!("Configured {tool_name}: {s}")
+                                    } else {
+                                        ts.error
+                                            .unwrap_or_else(|| format!("{tool_name} check failed"))
+                                    });
+                                }
+                                app.reload_meta_only(cx);
+                            }
+                            Err(err) => {
+                                if set_banner {
+                                    app.settings_banner = Some(err);
+                                } else {
+                                    app.set_error(err);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }),
+        )
+        .into_any_element()
+    }
+
     fn render_tools_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tools = self.meta.as_ref().map(|s| s.tools.clone());
         let tools_ok = tools.as_ref().map(|t| t.discovered).unwrap_or(false);
@@ -22367,6 +22462,20 @@ impl MediaShackApp {
                                 }),
                             )
                         })
+                        .child(Self::render_locate_tool_btn(
+                            "btn-tools-select-ffmpeg",
+                            "Select ffmpeg…",
+                            true,
+                            false,
+                            cx,
+                        ))
+                        .child(Self::render_locate_tool_btn(
+                            "btn-tools-select-ffprobe",
+                            "Select ffprobe…",
+                            false,
+                            false,
+                            cx,
+                        ))
                         .child(crate::ui::palette::modal_btn(
                             "btn-tools-select-dir",
                             "Select tools folder…",
@@ -22395,6 +22504,18 @@ impl MediaShackApp {
                                     });
                                 })
                                 .detach();
+                            }),
+                        ))
+                        .child(crate::ui::palette::modal_btn(
+                            "btn-tools-use-system",
+                            "Use System / Auto",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                match this.backend.reset_ffmpeg_tools_to_auto() {
+                                    Ok(_) => this.reload_meta_only(cx),
+                                    Err(err) => this.set_error(err),
+                                }
+                                cx.notify();
                             }),
                         ))
                         .child(crate::ui::palette::modal_btn(

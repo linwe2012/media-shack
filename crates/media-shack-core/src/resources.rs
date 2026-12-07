@@ -1080,7 +1080,6 @@ fn download_exiftool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::find_tool_pair_with_data_dir;
 
     #[test]
     fn validate_archive_entry_path_rejects_traversal_and_absolute() {
@@ -1158,7 +1157,16 @@ mod tests {
             std::fs::set_permissions(&ff, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::set_permissions(&fp, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let pair = find_tool_pair_with_data_dir(Some(tmp.path()), None, None, None).unwrap();
+        let pair = crate::tools::find_tool_pair_with_context(
+            Some(tmp.path()),
+            None,
+            None,
+            None,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(pair.0, ff);
         assert_eq!(pair.1, fp);
     }

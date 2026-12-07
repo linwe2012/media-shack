@@ -96,12 +96,19 @@ pub fn discover_and_probe(
 
 fn repair_hint_text() -> String {
     if cfg!(target_os = "macos") {
-        "Click \"Download FFmpeg & ffprobe\" to fetch static builds automatically, install via Homebrew (`brew install ffmpeg`), or select your tools folder.".to_string()
+        "Select your custom `ffmpeg`/`ffprobe` executable or tools folder, install via Homebrew (`brew install ffmpeg`), or click \"Download FFmpeg & ffprobe\".".to_string()
     } else if cfg!(target_os = "windows") {
-        "Click \"Download FFmpeg & ffprobe\" to fetch static builds automatically, install FFmpeg (`winget install Gyan.FFmpeg`), or select your tools folder.".to_string()
+        "Select your custom `ffmpeg`/`ffprobe` executable or tools folder, install FFmpeg (`winget install Gyan.FFmpeg`), or click \"Download FFmpeg & ffprobe\".".to_string()
     } else {
-        "Click \"Download FFmpeg & ffprobe\" to fetch static builds automatically, install ffmpeg and ffprobe, or select your tools folder.".to_string()
+        "Select your custom `ffmpeg`/`ffprobe` executable or tools folder, install ffmpeg and ffprobe on PATH, or click \"Download FFmpeg & ffprobe\".".to_string()
     }
+}
+
+fn clean_setting_path(opt: Option<&str>) -> Option<PathBuf> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -122,6 +129,87 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Validates and persists FFmpeg/ffprobe path overrides or resets them to auto-discovery.
+pub fn apply_tool_location_settings(
+    db: &Database,
+    ffmpeg_path: Option<&str>,
+    ffprobe_path: Option<&str>,
+    tools_dir: Option<&str>,
+    reset_to_auto: bool,
+) -> Result<(), String> {
+    if reset_to_auto {
+        db.delete_setting("ffmpeg_path")?;
+        db.delete_setting("ffprobe_path")?;
+        db.delete_setting("tools_dir")?;
+        return Ok(());
+    }
+
+    if let Some(dir) = tools_dir {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            db.delete_setting("tools_dir")?;
+        } else {
+            let dir_path = Path::new(trimmed);
+            if !dir_path.is_dir() {
+                return Err(format!("Selected tools folder does not exist: {trimmed}"));
+            }
+            let has_ff = is_executable_file(&dir_path.join(FFMPEG_BIN));
+            let has_fp = is_executable_file(&dir_path.join(FFPROBE_BIN));
+            if !has_ff && !has_fp {
+                return Err(format!(
+                    "Selected folder does not contain executable `{FFMPEG_BIN}` or `{FFPROBE_BIN}`: {trimmed}"
+                ));
+            }
+            db.set_setting("tools_dir", &trimmed)?;
+            if ffmpeg_path.is_none() {
+                db.delete_setting("ffmpeg_path")?;
+            }
+            if ffprobe_path.is_none() {
+                db.delete_setting("ffprobe_path")?;
+            }
+        }
+    }
+
+    if let Some(ff) = ffmpeg_path {
+        let trimmed = ff.trim();
+        if trimmed.is_empty() {
+            db.delete_setting("ffmpeg_path")?;
+        } else {
+            let p = Path::new(trimmed);
+            if !is_executable_file(p) {
+                return Err(format!("Selected ffmpeg is not an executable file: {trimmed}"));
+            }
+            db.set_setting("ffmpeg_path", &trimmed)?;
+        }
+    }
+
+    if let Some(fp) = ffprobe_path {
+        let trimmed = fp.trim();
+        if trimmed.is_empty() {
+            db.delete_setting("ffprobe_path")?;
+        } else {
+            let p = Path::new(trimmed);
+            if !is_executable_file(p) {
+                return Err(format!("Selected ffprobe is not an executable file: {trimmed}"));
+            }
+            db.set_setting("ffprobe_path", &trimmed)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn find_in_dirs(dirs: &[PathBuf], bin_name: &str) -> Option<PathBuf> {
+    for dir in dirs {
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
 fn pair_in_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let ff = dir.join(FFMPEG_BIN);
     let fp = dir.join(FFPROBE_BIN);
@@ -148,58 +236,48 @@ pub fn find_tool_pair_with_data_dir(
     explicit_ffmpeg: Option<&str>,
     explicit_ffprobe: Option<&str>,
 ) -> Result<(PathBuf, PathBuf), String> {
-    // 0. Explicit persisted absolute paths (both valid, or one explicit + sibling in same directory)
-    match (explicit_ffmpeg, explicit_ffprobe) {
-        (Some(ff_s), Some(fp_s)) => {
-            let ff = PathBuf::from(ff_s);
-            let fp = PathBuf::from(fp_s);
-            if ff.is_absolute() && fp.is_absolute() && is_executable_file(&ff) && is_executable_file(&fp) {
-                return Ok((ff, fp));
-            }
-        }
-        (Some(ff_s), None) => {
-            let ff = PathBuf::from(ff_s);
-            if ff.is_absolute() && is_executable_file(&ff) {
-                if let Some(dir) = ff.parent() {
-                    let fp = dir.join(FFPROBE_BIN);
-                    if is_executable_file(&fp) {
-                        return Ok((ff, fp));
-                    }
-                }
-            }
-        }
-        (None, Some(fp_s)) => {
-            let fp = PathBuf::from(fp_s);
-            if fp.is_absolute() && is_executable_file(&fp) {
-                if let Some(dir) = fp.parent() {
-                    let ff = dir.join(FFMPEG_BIN);
-                    if is_executable_file(&ff) {
-                        return Ok((ff, fp));
-                    }
-                }
-            }
-        }
-        (None, None) => {}
-    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    find_tool_pair_with_context(
+        app_data_dir,
+        configured_dir,
+        explicit_ffmpeg,
+        explicit_ffprobe,
+        &path_dirs,
+        exe_dir.as_deref(),
+        true,
+    )
+}
 
-    // 1. Configured tools directory
-    if let Some(dir_s) = configured_dir {
-        let dir = PathBuf::from(dir_s);
-        if dir.is_absolute() {
-            if let Some(pair) = pair_in_dir(&dir) {
-                return Ok(pair);
-            }
-        }
+pub(crate) fn find_tool_pair_with_context(
+    app_data_dir: Option<&Path>,
+    configured_dir: Option<&str>,
+    explicit_ffmpeg: Option<&str>,
+    explicit_ffprobe: Option<&str>,
+    path_dirs: &[PathBuf],
+    exe_dir: Option<&Path>,
+    include_system_fallbacks: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let explicit_ff = clean_setting_path(explicit_ffmpeg).filter(|p| is_executable_file(p));
+    let explicit_fp = clean_setting_path(explicit_ffprobe).filter(|p| is_executable_file(p));
+
+    if let (Some(ff), Some(fp)) = (&explicit_ff, &explicit_fp) {
+        return Ok((ff.clone(), fp.clone()));
     }
 
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|p| p.canonicalize().ok());
+    let bundled_canon: Option<PathBuf> = exe_dir.and_then(|d| d.canonicalize().ok());
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    let mut push_trusted = |p: PathBuf| {
+    let push_dir = |search_dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, p: PathBuf, allow_bundled: bool| {
         if !p.is_absolute() {
             return;
         }
@@ -209,84 +287,107 @@ pub fn find_tool_pair_with_data_dir(
                     return;
                 }
             }
-            if seen.insert(canon.clone()) {
-                search_dirs.push(canon);
+            if !allow_bundled {
+                if let Some(ref b) = bundled_canon {
+                    if &canon == b {
+                        return;
+                    }
+                }
+            }
+            if seen.insert(canon) {
+                search_dirs.push(p);
             }
         }
     };
 
-    // 1b. Managed Resource Downloader directory under app_data_dir/tools/bin
+    // 1. User-configured tools folder takes highest directory priority
+    if let Some(dir) = clean_setting_path(configured_dir) {
+        push_dir(&mut search_dirs, &mut seen, dir, true);
+    }
+
+    // 2a. User's trusted PATH directories (e.g. ~/.local/bin, ~/bin, Homebrew on shell PATH)
+    for dir in path_dirs {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") || !dir.is_absolute() {
+            continue;
+        }
+        push_dir(&mut search_dirs, &mut seen, dir.clone(), false);
+    }
+
+    // 2b. User-local & standard OS install locations (essential when macOS Dock/Finder launches omit shell PATH)
+    if include_system_fallbacks {
+        #[cfg(unix)]
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            let home_path = PathBuf::from(home);
+            push_dir(&mut search_dirs, &mut seen, home_path.join(".local").join("bin"), false);
+            push_dir(&mut search_dirs, &mut seen, home_path.join("bin"), false);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/opt/homebrew/bin"), false);
+            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/usr/local/bin"), false);
+            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/opt/local/bin"), false);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            push_dir(&mut search_dirs, &mut seen, PathBuf::from(r"C:\ffmpeg\bin"), false);
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&pf).join("ffmpeg").join("bin"), false);
+            }
+            if let Ok(la) = std::env::var("LOCALAPPDATA") {
+                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&la).join("Programs").join("ffmpeg").join("bin"), false);
+                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&la).join("Microsoft").join("WinGet").join("Links"), false);
+            }
+            if let Ok(up) = std::env::var("USERPROFILE") {
+                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&up).join("scoop").join("shims"), false);
+            }
+            push_dir(&mut search_dirs, &mut seen, PathBuf::from(r"C:\ProgramData\chocolatey\bin"), false);
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/usr/local/bin"), false);
+            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/usr/bin"), false);
+        }
+    }
+
+    // 3. Managed Resource Downloader directory under app_data_dir/tools/bin
     if let Some(data_dir) = app_data_dir {
-        let managed = managed_tools_bin_dir(data_dir);
-        if managed.is_absolute() {
-            if let Some(pair) = pair_in_dir(&managed) {
-                return Ok(pair);
+        push_dir(&mut search_dirs, &mut seen, managed_tools_bin_dir(data_dir), true);
+    }
+
+    // 4. Bundled app sidecars (fallback when user has not installed FFmpeg on their system)
+    if let Some(dir) = exe_dir {
+        push_dir(&mut search_dirs, &mut seen, dir.to_path_buf(), true);
+        push_dir(&mut search_dirs, &mut seen, dir.join("binaries"), true);
+        #[cfg(target_os = "macos")]
+        push_dir(&mut search_dirs, &mut seen, dir.join("../Resources"), true);
+    }
+
+    // Resolve ffmpeg and ffprobe, honoring explicit choices even if their partner lives in another directory.
+    let ffmpeg = explicit_ff.or_else(|| {
+        if let Some(ref fp) = explicit_fp {
+            if let Some(sibling_ff) = fp.parent().map(|d| d.join(FFMPEG_BIN)).filter(|p| is_executable_file(p)) {
+                return Some(sibling_ff);
             }
         }
-    }
+        find_in_dirs(&search_dirs, FFMPEG_BIN)
+    });
 
-    // 1c. Bundled app sidecars (beside executable or inside macOS Contents/Resources)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            push_trusted(dir.to_path_buf());
-            push_trusted(dir.join("binaries"));
-            #[cfg(target_os = "macos")]
-            push_trusted(dir.join("../Resources"));
-        }
-    }
-
-    // 2. Installed locations (including both Homebrew prefixes on macOS and standard Windows locations)
-    #[cfg(target_os = "macos")]
-    {
-        push_trusted(PathBuf::from("/opt/homebrew/bin"));
-        push_trusted(PathBuf::from("/usr/local/bin"));
-        push_trusted(PathBuf::from("/opt/local/bin"));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        push_trusted(PathBuf::from(r"C:\ffmpeg\bin"));
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            push_trusted(PathBuf::from(&pf).join("ffmpeg").join("bin"));
-        }
-        if let Ok(la) = std::env::var("LOCALAPPDATA") {
-            push_trusted(PathBuf::from(&la).join("Programs").join("ffmpeg").join("bin"));
-            push_trusted(
-                PathBuf::from(&la)
-                    .join("Microsoft")
-                    .join("WinGet")
-                    .join("Links"),
-            );
-        }
-        if let Ok(up) = std::env::var("USERPROFILE") {
-            push_trusted(PathBuf::from(&up).join("scoop").join("shims"));
-        }
-        push_trusted(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        push_trusted(PathBuf::from("/usr/local/bin"));
-        push_trusted(PathBuf::from("/usr/bin"));
-    }
-
-    // 3. Trusted PATH directories (skip empty / relative / CWD)
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() || dir == Path::new(".") || !dir.is_absolute() {
-                continue;
+    let ffprobe = explicit_fp.or_else(|| {
+        if let Some(ref ff) = ffmpeg {
+            if let Some(sibling_fp) = ff.parent().map(|d| d.join(FFPROBE_BIN)).filter(|p| is_executable_file(p)) {
+                return Some(sibling_fp);
             }
-            push_trusted(dir);
         }
-    }
+        find_in_dirs(&search_dirs, FFPROBE_BIN)
+    });
 
-    for dir in search_dirs {
-        if let Some(pair) = pair_in_dir(&dir) {
-            return Ok(pair);
-        }
+    match (ffmpeg, ffprobe) {
+        (Some(ff), Some(fp)) => Ok((ff, fp)),
+        _ => Err("Could not find ffmpeg and ffprobe in configured tools, system PATH, Homebrew, or bundled sidecars.".to_string()),
     }
-
-    Err("Could not find ffmpeg and ffprobe in configured tools folder, standard install locations, or trusted PATH.".to_string())
 }
 
 fn compute_pair_identity(ffmpeg: &Path, ffprobe: &Path) -> Result<String, String> {
@@ -587,5 +688,129 @@ pub fn discover_optional_tools(db: &Database) -> OptionalToolsInfo {
             .map(|p| p.to_string_lossy().to_string()),
         ml_worker_path: crate::intelligence::discover_ml_worker()
             .map(|p| p.to_string_lossy().to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_exec(dir: &Path, name: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("create dir");
+        let p = dir.join(name);
+        std::fs::write(&p, b"#!/bin/sh\necho ok\n").expect("write mock binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).expect("chmod");
+        }
+        p
+    }
+
+    #[test]
+    fn user_path_and_explicit_single_ffmpeg_win_over_bundled_sidecars() {
+        let base = std::env::temp_dir().join(format!("ffq-tools-test-{}", uuid::Uuid::new_v4()));
+        let bundled_dir = base.join("bundled");
+        let user_path_dir = base.join("user_path");
+        let custom_dir = base.join("custom");
+        let data_dir = base.join("data");
+        let managed_dir = managed_tools_bin_dir(&data_dir);
+
+        let bundled_ff = write_exec(&bundled_dir, FFMPEG_BIN);
+        let bundled_fp = write_exec(&bundled_dir, FFPROBE_BIN);
+        let user_ff = write_exec(&user_path_dir, FFMPEG_BIN);
+        let user_fp = write_exec(&user_path_dir, FFPROBE_BIN);
+        let _managed_ff = write_exec(&managed_dir, FFMPEG_BIN);
+        let _managed_fp = write_exec(&managed_dir, FFPROBE_BIN);
+        let custom_ff = write_exec(&custom_dir, "ffmpeg-custom");
+
+        // 1. User's PATH binary must beat managed downloads and bundled app sidecars.
+        let (ff1, fp1) = find_tool_pair_with_context(
+            Some(&data_dir),
+            None,
+            None,
+            None,
+            std::slice::from_ref(&user_path_dir),
+            Some(&bundled_dir),
+            true,
+        )
+        .expect("resolve user PATH pair");
+        assert_eq!(ff1, user_ff);
+        assert_eq!(fp1, user_fp);
+
+        // 2. Explicit custom ffmpeg without sibling ffprobe still uses user's ffmpeg + fallback ffprobe.
+        let (ff2, fp2) = find_tool_pair_with_context(
+            Some(&data_dir),
+            None,
+            Some(custom_ff.to_str().unwrap()),
+            None,
+            std::slice::from_ref(&user_path_dir),
+            Some(&bundled_dir),
+            true,
+        )
+        .expect("resolve custom ffmpeg + fallback ffprobe");
+        assert_eq!(ff2, custom_ff);
+        assert_eq!(fp2, user_fp);
+
+        // 3. When no user PATH binaries exist, managed/bundled sidecars still provide zero-config fallback.
+        let (ff3, fp3) = find_tool_pair_with_context(
+            None,
+            None,
+            None,
+            None,
+            &[],
+            Some(&bundled_dir),
+            false,
+        )
+        .expect("resolve bundled fallback");
+        assert_eq!(ff3, bundled_ff);
+        assert_eq!(fp3, bundled_fp);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_tool_location_settings_validates_and_resets_cleanly() {
+        let base = std::env::temp_dir().join(format!("ffq-tools-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).expect("create temp db dir");
+        let db = Database::open(&base.join("test.db")).expect("open db");
+        let tools_dir = base.join("tools");
+        let custom_ff = write_exec(&tools_dir, FFMPEG_BIN);
+        let _custom_fp = write_exec(&tools_dir, FFPROBE_BIN);
+
+        // Setting explicit binary persists it.
+        apply_tool_location_settings(&db, custom_ff.to_str(), None, None, false).expect("set ff");
+        assert_eq!(
+            db.get_setting::<String>("ffmpeg_path").unwrap().as_deref(),
+            custom_ff.to_str()
+        );
+
+        // Selecting a tools_dir clears stale explicit ffmpeg_path/ffprobe_path so directory takes effect.
+        apply_tool_location_settings(&db, None, None, tools_dir.to_str(), false).expect("set dir");
+        assert_eq!(db.get_setting::<String>("ffmpeg_path").unwrap(), None);
+        assert_eq!(
+            db.get_setting::<String>("tools_dir").unwrap().as_deref(),
+            tools_dir.to_str()
+        );
+
+        // Reset to auto deletes all three settings.
+        apply_tool_location_settings(&db, None, None, None, true).expect("reset");
+        assert_eq!(db.get_setting::<String>("tools_dir").unwrap(), None);
+        assert_eq!(db.get_setting::<String>("ffmpeg_path").unwrap(), None);
+        assert_eq!(db.get_setting::<String>("ffprobe_path").unwrap(), None);
+
+        // Non-executable / missing path returns an error instead of breaking settings.
+        let bad = apply_tool_location_settings(
+            &db,
+            Some(base.join("does-not-exist").to_str().unwrap()),
+            None,
+            None,
+            false,
+        );
+        assert!(bad.is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

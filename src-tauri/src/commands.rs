@@ -384,16 +384,15 @@ pub fn locate_ffmpeg_tools(
     ffmpeg_path: Option<String>,
     ffprobe_path: Option<String>,
     tools_dir: Option<String>,
+    reset_to_auto: Option<bool>,
 ) -> Result<ToolStatus, String> {
-    if let Some(ref ff) = ffmpeg_path {
-        state.scheduler.db.set_setting("ffmpeg_path", ff)?;
-    }
-    if let Some(ref fp) = ffprobe_path {
-        state.scheduler.db.set_setting("ffprobe_path", fp)?;
-    }
-    if let Some(ref dir) = tools_dir {
-        state.scheduler.db.set_setting("tools_dir", dir)?;
-    }
+    media_shack_core::tools::apply_tool_location_settings(
+        &state.scheduler.db,
+        ffmpeg_path.as_deref(),
+        ffprobe_path.as_deref(),
+        tools_dir.as_deref(),
+        reset_to_auto.unwrap_or(false),
+    )?;
     let ts = state.scheduler.refresh_tools(true);
     state.scheduler.emit_snapshot_changed();
     Ok(ts)

@@ -554,15 +554,26 @@ impl Backend {
         ffprobe_path: Option<&str>,
         tools_dir: Option<&str>,
     ) -> Result<ToolStatus, String> {
-        if let Some(ff) = ffmpeg_path {
-            self.scheduler.db.set_setting("ffmpeg_path", &ff)?;
-        }
-        if let Some(fp) = ffprobe_path {
-            self.scheduler.db.set_setting("ffprobe_path", &fp)?;
-        }
-        if let Some(dir) = tools_dir {
-            self.scheduler.db.set_setting("tools_dir", &dir)?;
-        }
+        media_shack_core::tools::apply_tool_location_settings(
+            &self.scheduler.db,
+            ffmpeg_path,
+            ffprobe_path,
+            tools_dir,
+            false,
+        )?;
+        let ts = self.scheduler.refresh_tools(true);
+        self.scheduler.emit_snapshot_changed();
+        Ok(ts)
+    }
+
+    pub fn reset_ffmpeg_tools_to_auto(&self) -> Result<ToolStatus, String> {
+        media_shack_core::tools::apply_tool_location_settings(
+            &self.scheduler.db,
+            None,
+            None,
+            None,
+            true,
+        )?;
         let ts = self.scheduler.refresh_tools(true);
         self.scheduler.emit_snapshot_changed();
         Ok(ts)

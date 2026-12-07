@@ -10497,6 +10497,10 @@ export function startApp() {
   }
 
   function openToolsModal() {
+    renderToolsModal();
+  }
+
+  function renderToolsModal(toolsError?: string) {
     const ts = snapshot.tools;
     const caps = ts.capabilities;
     const dlProg = settingsView.resourceDownloadProgress;
@@ -10506,7 +10510,9 @@ export function startApp() {
          <p><strong>ffprobe:</strong> <span class="mono">${escapeHtml(caps.ffprobe_path)}</span><br><span class="muted">${escapeHtml(caps.ffprobe_version)}</span></p>
          <p><strong>Available encoders:</strong> ${caps.available_codecs.map((c) => c.toUpperCase()).join(", ") || "None (Remux only)"}</p>`
       : `<p><strong>Status:</strong> ${escapeHtml(ts.error || "Not found")}</p><p>${escapeHtml(ts.repair_hint || "")}</p>`;
-    if (isDownloadingFfmpeg) {
+    if (toolsError) {
+      html += `<p style="margin-top:8px;color:var(--err);"><strong>Configuration error:</strong> ${escapeHtml(toolsError)}</p>`;
+    } else if (isDownloadingFfmpeg) {
       const pctText = dlProg?.percent != null ? `${dlProg.percent.toFixed(0)}%` : "…";
       const fileText = dlProg?.file_label || "Preparing download…";
       html += `<p id="tools-modal-dl-status" style="margin-top:8px;color:var(--accent-text);"><strong>Downloading:</strong> ${escapeHtml(fileText)} (${escapeHtml(pctText)})</p>`;
@@ -10521,7 +10527,7 @@ export function startApp() {
         resourceDownloadMessage: null,
         resourceDownloadProgress: null,
       });
-      openToolsModal();
+      renderToolsModal();
       try {
         const outcome = await invoke<{ catalog: import("./settings-view.svelte").ResourceCatalogStatus }>("download_resource", {
           resourceId: "ffmpeg",
@@ -10535,14 +10541,38 @@ export function startApp() {
           resourceDownloadMessage: "Downloaded and verified FFmpeg & ffprobe.",
         });
         await refreshSnapshot();
-        openToolsModal();
+        renderToolsModal();
       } catch (err) {
         updateSettingsView({
           resourceDownloadingId: null,
           resourceDownloadProgress: null,
           resourceDownloadError: String(err),
         });
-        openToolsModal();
+        renderToolsModal();
+      }
+    };
+    const applyToolLocation = async (payload: {
+      ffmpegPath?: string;
+      ffprobePath?: string;
+      toolsDir?: string;
+      resetToAuto?: boolean;
+    }) => {
+      try {
+        await invoke("locate_ffmpeg_tools", payload);
+        await refreshSnapshot();
+        void invoke<import("./settings-view.svelte").ResourceCatalogStatus>("get_resource_catalog")
+          .then((resourceCatalog) => updateSettingsView({ resourceCatalog }))
+          .catch(() => undefined);
+        renderToolsModal();
+      } catch (err) {
+        renderToolsModal(String(err));
+      }
+    };
+    const pickExecutable = async (field: "ffmpegPath" | "ffprobePath") => {
+      const picked = await dialog.open({ directory: false, multiple: false });
+      const filePath = Array.isArray(picked) ? picked[0] : picked;
+      if (filePath) {
+        await applyToolLocation({ [field]: filePath });
       }
     };
     openModal("FFmpeg & ffprobe Tools", html, [
@@ -10555,8 +10585,33 @@ export function startApp() {
         cls: caps ? "btn" : "btn btn-primary",
         onClick: () => { void startFfmpegDownload(Boolean(caps)); },
       },
-      { label: "Select tools folder…", cls: "btn", onClick: async () => { const dir = await dialog.open({ directory: true }); if (dir) { await invoke("locate_ffmpeg_tools", { toolsDir: dir }); openToolsModal(); } } },
-      { label: "Recheck", cls: "btn", onClick: async () => { await invoke("recheck_tools"); await refreshSnapshot(); openToolsModal(); } },
+      { label: "Select ffmpeg…", cls: "btn", onClick: () => { void pickExecutable("ffmpegPath"); } },
+      { label: "Select ffprobe…", cls: "btn", onClick: () => { void pickExecutable("ffprobePath"); } },
+      {
+        label: "Select tools folder…",
+        cls: "btn",
+        onClick: async () => {
+          const picked = await dialog.open({ directory: true });
+          const dir = Array.isArray(picked) ? picked[0] : picked;
+          if (dir) {
+            await applyToolLocation({ toolsDir: dir });
+          }
+        },
+      },
+      { label: "Use System / Auto", cls: "btn", onClick: () => { void applyToolLocation({ resetToAuto: true }); } },
+      {
+        label: "Recheck",
+        cls: "btn",
+        onClick: async () => {
+          try {
+            await invoke("recheck_tools");
+            await refreshSnapshot();
+            renderToolsModal();
+          } catch (err) {
+            renderToolsModal(String(err));
+          }
+        },
+      },
       { label: "Done", cls: caps ? "btn btn-primary" : "btn", onClick: closeModal },
     ]);
   }
