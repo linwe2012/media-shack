@@ -94,6 +94,7 @@ impl QueuePageColWidths {
 
 pub(super) struct QueuePageState {
     pub filter_by_tab: HashMap<String, &'static str>,
+    pub actionable_subfilter_by_tab: HashMap<String, &'static str>,
     pub same_video_filter_by_tab: HashMap<String, String>,
     pub multi_codec_include_decided: bool,
     pub queued_jobs_cache: HashMap<String, Arc<Vec<JobRecord>>>,
@@ -122,6 +123,7 @@ impl Default for QueuePageState {
     fn default() -> Self {
         Self {
             filter_by_tab: HashMap::new(),
+            actionable_subfilter_by_tab: HashMap::new(),
             same_video_filter_by_tab: HashMap::new(),
             multi_codec_include_decided: true,
             queued_jobs_cache: HashMap::new(),
@@ -402,10 +404,16 @@ fn parse_filter_key(s: &str) -> &'static str {
     match s {
         "active" => "active",
         "completed" => "completed",
-        "undecided" => "undecided",
+        "actionable" | "undecided" | "multi_codec" => "actionable",
         "failed" => "failed",
-        "multi_codec" => "multi_codec",
         _ => "all",
+    }
+}
+
+fn parse_actionable_subfilter_key(s: &str) -> &'static str {
+    match s {
+        "multi_codec" => "multi_codec",
+        _ => "undecided",
     }
 }
 
@@ -427,6 +435,25 @@ impl MediaShackApp {
         }
     }
 
+    pub(super) fn active_actionable_subfilter(&self) -> &'static str {
+        let qid = self.active_queue_id();
+        self.queue_ui
+            .actionable_subfilter_by_tab
+            .get(&qid)
+            .copied()
+            .unwrap_or("undecided")
+    }
+
+    pub(super) fn set_active_actionable_subfilter(&mut self, subfilter: &'static str) {
+        let qid = self.active_queue_id();
+        if !qid.is_empty() {
+            self.queue_ui
+                .actionable_subfilter_by_tab
+                .insert(qid, parse_actionable_subfilter_key(subfilter));
+            self.persist_queue_page_prefs();
+        }
+    }
+
     pub(super) fn load_persisted_queue_page_prefs(&mut self) {
         if let Ok(val) = self.backend.get_ui_filters() {
             if let Some(obj) = val.get("gpui_queue_filters").and_then(|v| v.as_object()) {
@@ -435,6 +462,23 @@ impl MediaShackApp {
                         self.queue_ui
                             .filter_by_tab
                             .insert(k.clone(), parse_filter_key(s));
+                        if s == "multi_codec" || s == "undecided" {
+                            self.queue_ui
+                                .actionable_subfilter_by_tab
+                                .insert(k.clone(), parse_actionable_subfilter_key(s));
+                        }
+                    }
+                }
+            }
+            if let Some(obj) = val
+                .get("gpui_queue_actionable_subfilters")
+                .and_then(|v| v.as_object())
+            {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        self.queue_ui
+                            .actionable_subfilter_by_tab
+                            .insert(k.clone(), parse_actionable_subfilter_key(s));
                     }
                 }
             }
@@ -484,6 +528,16 @@ impl MediaShackApp {
         let _ = self
             .backend
             .save_ui_filters("gpui_queue_filters", serde_json::Value::Object(map));
+        let sub_map: serde_json::Map<String, serde_json::Value> = self
+            .queue_ui
+            .actionable_subfilter_by_tab
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String((*v).to_string())))
+            .collect();
+        let _ = self.backend.save_ui_filters(
+            "gpui_queue_actionable_subfilters",
+            serde_json::Value::Object(sub_map),
+        );
         if let Ok(cols_json) = serde_json::to_value(self.queue_ui.col_widths) {
             let _ = self
                 .backend
@@ -761,13 +815,20 @@ impl MediaShackApp {
         let multi_codec_cnt = visible_multi_codec_groups.len();
 
         let active_filter = self.active_queue_page_filter();
-        let is_multi_codec_view = active_filter == "multi_codec";
+        let actionable_subfilter = self.active_actionable_subfilter();
+        let is_actionable_view = active_filter == "actionable";
+        let is_multi_codec_view = is_actionable_view && actionable_subfilter == "multi_codec";
         let visible_jobs: Vec<JobRecord> = match active_filter {
             "active" => active_list.iter().map(|j| (*j).clone()).collect(),
             "completed" => completed_list.iter().map(|j| (*j).clone()).collect(),
-            "undecided" => undecided_list.iter().map(|j| (*j).clone()).collect(),
+            "actionable" => {
+                if is_multi_codec_view {
+                    Vec::new()
+                } else {
+                    undecided_list.iter().map(|j| (*j).clone()).collect()
+                }
+            }
             "failed" => failed_list.iter().map(|j| (*j).clone()).collect(),
-            "multi_codec" => Vec::new(),
             _ => scoped_queued.clone(),
         };
 
@@ -939,13 +1000,16 @@ impl MediaShackApp {
         let scoped_total = scoped_queued.len();
         let visible_count = visible_jobs.len();
 
-        let filter_pills: [(&'static str, &'static str, usize, bool); 6] = [
+        let filter_pills: [(&'static str, &'static str, usize, bool); 5] = [
             ("all", "All", scoped_total, false),
             ("active", "Active", active_cnt, false),
             ("completed", "Done", completed_cnt, false),
-            ("undecided", "Undecided", undecided_cnt, false),
+            ("actionable", "Actionable", undecided_cnt, false),
             ("failed", "Stopped", failed_cnt, failed_cnt > 0),
-            ("multi_codec", "Multiple Codec", multi_codec_cnt, false),
+        ];
+        let actionable_sub_pills: [(&'static str, &'static str, usize); 2] = [
+            ("undecided", "Undecided", undecided_cnt),
+            ("multi_codec", "Multiple Codec", multi_codec_cnt),
         ];
 
         let qid_restart_sel = qid.clone();
@@ -1055,60 +1119,7 @@ impl MediaShackApp {
                                             .child(format!("{cnt}")),
                                     )
                             }))
-                            .when(is_multi_codec_view, |el| {
-                                el.child(
-                                    div()
-                                        .id("qp-mc-include-decided")
-                                        .ml(px(6.0))
-                                        .pl(px(10.0))
-                                        .border_l_1()
-                                        .border_color(Palette::border())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.queue_ui.multi_codec_include_decided =
-                                                !this.queue_ui.multi_codec_include_decided;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .w(px(30.0))
-                                                .h(px(17.0))
-                                                .p(px(2.0))
-                                                .rounded(px(999.0))
-                                                .bg(if include_decided {
-                                                    Palette::accent()
-                                                } else {
-                                                    Palette::surface_elevated()
-                                                })
-                                                .border_1()
-                                                .border_color(if include_decided {
-                                                    Palette::accent()
-                                                } else {
-                                                    Palette::border()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .when(include_decided, |d| d.justify_end())
-                                                .when(!include_decided, |d| d.justify_start())
-                                                .child(
-                                                    div()
-                                                        .w(px(11.0))
-                                                        .h(px(11.0))
-                                                        .rounded(px(999.0))
-                                                        .bg(gpui::rgb(0xFFFFFF)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(Palette::muted())
-                                                .child("Include decided"),
-                                        ),
-                                )
-                            })
+
                             .when_some(same_video_chip, |el, (vid_name, vid_cnt)| {
                                 let qid_clear = qid.clone();
                                 el.child(
@@ -1221,6 +1232,127 @@ impl MediaShackApp {
                     ),
             )
 
+            // 1b. Actionable Sub-Filter Bar (Undecided vs. Multiple Codec + Include Decided toggle)
+            .when(is_actionable_view, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .p(px(2.0))
+                                .rounded(px(8.0))
+                                .bg(Palette::surface())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .children(actionable_sub_pills.into_iter().map(|(sub_key, sub_lbl, sub_cnt)| {
+                                    let on = actionable_subfilter == sub_key;
+                                    div()
+                                        .id(SharedString::from(format!("qp-act-sub-{sub_key}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .h(px(24.0))
+                                        .px(px(9.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .when(!on, |d| d.hover(|s| s.bg(Palette::hover_bg())))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_active_actionable_subfilter(sub_key);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .font_weight(if on {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if on {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .child(sub_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(if on {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .child(format!("{sub_cnt}")),
+                                        )
+                                })),
+                        )
+                        .when(is_multi_codec_view, |bar| {
+                            bar.child(
+                                div()
+                                    .id("qp-mc-include-decided")
+                                    .pl(px(10.0))
+                                    .border_l_1()
+                                    .border_color(Palette::border())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.queue_ui.multi_codec_include_decided =
+                                            !this.queue_ui.multi_codec_include_decided;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(30.0))
+                                            .h(px(17.0))
+                                            .p(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(if include_decided {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .border_1()
+                                            .border_color(if include_decided {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::border()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .when(include_decided, |d| d.justify_end())
+                                            .when(!include_decided, |d| d.justify_start())
+                                            .child(
+                                                div()
+                                                    .w(px(11.0))
+                                                    .h(px(11.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(gpui::rgb(0xFFFFFF)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(Palette::muted())
+                                            .child("Include decided"),
+                                    ),
+                            )
+                        }),
+                )
+            })
             // Page Body (Live Telemetry + Selection Bar + Fixed-Header Queue Table)
             .child(
                 div()
@@ -3647,13 +3779,13 @@ impl MediaShackApp {
                             } else {
                                 Palette::border_strong()
                             })
-                            .bg(if all_vis_checked {
+                            .bg(if all_vis_checked || some_vis_checked {
                                 Palette::accent()
                             } else {
                                 Palette::surface()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if all_vis_checked {
+                                if all_vis_checked || some_vis_checked {
                                     for id in &selectable_visible_ids {
                                         this.queue_checked_ids.remove(id);
                                     }
@@ -3673,7 +3805,7 @@ impl MediaShackApp {
                                         .w(px(8.0))
                                         .h(px(2.0))
                                         .rounded_full()
-                                        .bg(Palette::accent()),
+                                        .bg(Palette::accent_fg()),
                                 )
                             }),
                     ),
@@ -6011,7 +6143,12 @@ mod tests {
         assert_eq!(parse_filter_key("active"), "active");
         assert_eq!(parse_filter_key("completed"), "completed");
         assert_eq!(parse_filter_key("failed"), "failed");
-        assert_eq!(parse_filter_key("multi_codec"), "multi_codec");
+        assert_eq!(parse_filter_key("actionable"), "actionable");
+        assert_eq!(parse_filter_key("undecided"), "actionable");
+        assert_eq!(parse_filter_key("multi_codec"), "actionable");
         assert_eq!(parse_filter_key("unknown"), "all");
+        assert_eq!(parse_actionable_subfilter_key("multi_codec"), "multi_codec");
+        assert_eq!(parse_actionable_subfilter_key("undecided"), "undecided");
+        assert_eq!(parse_actionable_subfilter_key("unknown"), "undecided");
     }
 }

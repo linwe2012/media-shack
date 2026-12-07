@@ -1,7 +1,5 @@
 <script lang="ts">
   import { flushSync, untrack } from 'svelte';
-  import { SvelteSet } from 'svelte/reactivity';
-  import { showToast } from './chrome/chrome.svelte';
   import type { EncodeQueueRow, EncodeQueueSurfaceState, EncodeViewMode, MetricBarMode, TableColumnsConfig } from './encode-queue-types';
 
   type Props = EncodeQueueSurfaceState & {
@@ -12,6 +10,7 @@
     onSort: (column: string) => void;
     onFilter: (column: string, button: HTMLButtonElement) => void;
     onClearFilters?: () => void;
+    onRetryPoster?: (id: string) => void;
   };
 
   const VISIBLE = 1;
@@ -78,7 +77,6 @@
   let galleryCols = $state(untrack(() => props.galleryCols ?? 0));
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
-  const openLogRowIds = new SvelteSet<string>();
   let masterInput: HTMLInputElement | undefined = $state();
   let tableElement: HTMLTableElement | undefined = $state();
   let hasVisibleRows = $derived(rows.some((row) => row.visible));
@@ -107,20 +105,6 @@
     + (visibleCols.status ? 1 : 0)
   );
 
-  function toggleLogRow(id: string) {
-    if (openLogRowIds.has(id)) openLogRowIds.delete(id);
-    else openLogRowIds.add(id);
-  }
-
-  function copyFfmpegLog(err: NonNullable<EncodeQueueRow['error']>) {
-    const parts = [err.message];
-    if (err.command) parts.push(`Command:\n${err.command}`);
-    if (err.diagnostics) parts.push(`FFmpeg Log:\n${err.diagnostics}`);
-    navigator.clipboard?.writeText(parts.join('\n\n')).then(
-      () => showToast('Copied FFmpeg log to clipboard', 'ok'),
-      () => showToast('Failed to copy log', 'warn'),
-    );
-  }
 
   function onThumbError(event: Event) {
     (event.currentTarget as HTMLImageElement).classList.add('is-empty');
@@ -369,8 +353,8 @@
 {#if viewMode === 'gallery'}
   <div class="tc-gallery-wrap">
     <div class="tc-gallery-head">
-      <label class="inline-row" style="gap:6px;cursor:pointer;font-size:12px;" title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'}>
-        <input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'} aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} />
+      <label class="inline-row" style="gap:6px;cursor:pointer;font-size:12px;" title={!hasSelectableVisible ? 'No visible selectable files to toggle' : (allChecked || someChecked) ? 'Clear selection' : 'Select all visible files'}>
+        <input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={!hasSelectableVisible ? 'No visible selectable files to toggle' : (allChecked || someChecked) ? 'Clear selection' : 'Select all visible files'} aria-label="Toggle all visible selectable files" onchange={(event) => { const next = !(allChecked || someChecked); event.currentTarget.checked = next; props.onToggleAll(next); }} />
         <span class="muted">Select all visible</span>
       </label>
     </div>
@@ -420,9 +404,14 @@
                 if (event.key === 'Enter') props.onSelect(row.id);
               }}
             >
-              <div class="tc-gallery-thumb">
+              <div class="tc-gallery-thumb" title={row.posterError ? `Preview unavailable: ${row.posterError}` : undefined}>
                 <div class="tc-thumb-placeholder" aria-hidden="true">
-                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                  {#if row.posterError}
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--warn, #f59e0b)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+                    <button type="button" class="btn-link" style="font-size:10px;" title={`Retry preview: ${row.posterError}`} onclick={(event) => { event.stopPropagation(); props.onRetryPoster?.(row.id); }}>Retry</button>
+                  {:else}
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                  {/if}
                 </div>
                 {#if row.posterUrl}
                   <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
@@ -501,8 +490,8 @@
     <tr>
       <th class="col-chk" onclick={(event) => {
         if (event.target instanceof Element && event.target.closest('input')) return;
-        if (masterInput && !masterInput.disabled) props.onToggleAll(!masterInput.checked);
-      }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all visible selectable files' : 'No visible selectable files to toggle'} aria-label="Toggle all visible selectable files" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+        if (masterInput && !masterInput.disabled) props.onToggleAll(!(allChecked || someChecked));
+      }}><input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={!hasSelectableVisible ? 'No visible selectable files to toggle' : (allChecked || someChecked) ? 'Clear selection' : 'Select all visible files'} aria-label="Toggle all visible selectable files" onchange={(event) => { const next = !(allChecked || someChecked); event.currentTarget.checked = next; props.onToggleAll(next); }} /></th>
       {#if visibleCols.rowNum}
         <th class="col-rownum muted tabular-nums">#</th>
       {/if}
@@ -510,10 +499,10 @@
         <th class="col-preview">Preview</th>
       {/if}
       {#each columns.filter(([key]) => (compact || key !== 'target') && isColVisible(key)) as [key, label] (key)}
-        <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} aria-sort={sortColumn === key ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
-          <span class="col-th-inner">
-            <button type="button" class="col-sort-btn" class:is-sorted={sortColumn === key} data-col-sort={key} title={`Sort by ${label}`} onclick={() => props.onSort(key)}>
-              <span>{label}</span><span class="col-sort-icon" aria-hidden="true">{sortColumn === key ? (sortDirection === 'asc' ? '↑' : '↓') : '⇅'}</span>
+        <th class:col-th={!compact} class:col-th-right={key === 'size' || key === 'bitrate'} data-col-hdr={key} aria-sort={sortColumn === key ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'} style={key === 'size' || key === 'bitrate' ? 'text-align:right;' : ''}>
+          <span class="col-th-inner" class:col-th-has-tight-icon={key === 'duration'}>
+            <button type="button" class="col-sort-btn" class:is-sorted={sortColumn === key} data-col-sort={key} title={`Sort by ${label}`} aria-label={`Sort by ${label}`} onclick={() => props.onSort(key)}>
+              <span class="col-hdr-label">{label}</span>{#if key === 'duration'}<span class="col-hdr-icon-tight" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg></span>{/if}<span class="col-sort-icon" aria-hidden="true">{sortColumn === key ? (sortDirection === 'asc' ? '↑' : '↓') : '⇅'}</span>
             </button>
             <button type="button" class="col-flt-btn" class:is-filtered={activeFilters[key]} data-col-flt={key} title={`Filter ${label}`} aria-label={`Filter by ${label}`} onclick={(event) => props.onFilter(key, event.currentTarget)}>
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" /></svg>
@@ -563,9 +552,14 @@
         {#if visibleCols.rowNum}<td data-col="rowNum" class="col-rownum muted tabular-nums" style="font-size:11px;">{rowNum}</td>{/if}
         {#if showPreviewCol && visibleCols.preview}
           <td data-col="preview" class="col-preview">
-            <div class="tc-thumb">
+            <div class="tc-thumb" title={row.posterError ? `Preview unavailable: ${row.posterError}` : undefined}>
               <div class="tc-thumb-placeholder" aria-hidden="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                {#if row.posterError}
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--warn, #f59e0b)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+                  <button type="button" class="btn-link" style="font-size:10px;" title={`Retry preview: ${row.posterError}`} onclick={(event) => { event.stopPropagation(); props.onRetryPoster?.(row.id); }}>Retry</button>
+                {:else}
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
+                {/if}
               </div>
               {#if row.posterUrl}
                 <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
@@ -667,36 +661,6 @@
           {/if}
         </td>
       </tr>
-      {#if row.error}
-      {@const logOpen = openLogRowIds.has(row.id)}
-      <tr class="tc-subrow tc-compact-error" data-detail-job-id={row.id} hidden={!state.visible}><td colspan={colSpan}>
-          <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span class="tc-compact-error-message" style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span>
-            <div class="inline-row tc-compact-error-actions" style="gap:6px;">
-              {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
-              {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" data-row-action="open-staged">Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-secondary" data-row-action="resolve-same">Resolve All {row.error.sameCount} Same…</button>{/if}
-              {:else if row.error.showRepairFixes !== false}
-                {#if row.error.canDeinterlace}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-deinterlace" title="Apply bwdif deinterlacing and unlock for encoding">Deinterlace &amp; Encode</button>{/if}
-                {#if row.error.canConvertPixFmt}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-pix-fmt" title="Convert pixel format to 4:2:0 and unlock for encoding">Convert 4:2:0 &amp; Encode</button>{/if}
-                {#if row.error.canEncodeHdr}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-hdr" title="Encode in 10-bit preserving HDR metadata">Encode HDR (10-bit)</button>{/if}
-                {#if row.error.canRemux}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-remux" title="Switch this file to lossless Remux (stream copy)">Remux (Copy)</button>{/if}
-                {#if row.error.canMkv}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-mkv">Use MKV</button>{/if}
-                {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-secondary" data-row-action="retry-tolerant" title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts">Retry Tolerant</button>{/if}
-                <button type="button" class="btn btn-sm btn-secondary" data-row-action="repair">Send to Repair</button>
-              {/if}
-            </div>
-          </div>
-          {#if logOpen && (row.error.diagnostics || row.error.command)}
-            <div class="tc-error-log-wrap">
-              <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:4px;">
-                <span class="muted" style="font-size:10.5px;font-weight:600;">FFmpeg Output (last 80 lines)</span>
-                <button type="button" class="btn-link" style="font-size:11px;" onclick={() => row.error && copyFfmpegLog(row.error)}>Copy Log</button>
-              </div>
-              {#if row.error.command}<pre class="mono muted tc-error-log-cmd">{row.error.command}</pre>{/if}
-              {#if row.error.diagnostics}<pre class="mono tc-error-log-pre">{row.error.diagnostics}</pre>{/if}
-            </div>
-          {/if}
-        </td></tr>
-      {/if}
       {#if row.details}
       <tr class="tc-subrow tc-compact-detail" hidden={!state.visible}><td colspan={colSpan}>
           <div>{row.details.summary}</div>

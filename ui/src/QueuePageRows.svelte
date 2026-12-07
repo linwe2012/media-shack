@@ -135,17 +135,16 @@
     applyColumnOrder();
   }
 
-  export function updateSelected(id: string | null): void {
-    rows = rows.map((row) => {
-      const selected = row.id === id;
-      return row.selected === selected ? row : { ...row, selected };
-    });
-  }
-
   export function updateProgress(id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']): void {
     if (progress) progressById.set(id, progress);
     else progressById.delete(id);
     compressionById.set(id, compression);
+  }
+
+  export function updateSelected(id: string | null): void {
+    flushSync(() => {
+      rows = rows.map((row) => (row.selected === (row.id === id) ? row : { ...row, selected: row.id === id }));
+    });
   }
 
   export function getTable(): HTMLTableElement | null { return table || null; }
@@ -220,8 +219,12 @@
   <thead><tr>
     <th class="col-chk" data-column="chk" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'chk')} onclick={(event) => {
       if (event.target instanceof Element && event.target.closest('input')) return;
-      if (master && !master.disabled) props.onToggleAll(!master.checked);
-    }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all selectable visible jobs' : 'No idle visible jobs available to select'} onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+      if (master && !master.disabled) props.onToggleAll(!(allChecked || someChecked));
+    }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={!hasSelectableVisible ? 'No idle visible jobs available to select' : (allChecked || someChecked) ? 'Clear selection' : 'Select all visible jobs'} onchange={(event) => {
+      const next = !(allChecked || someChecked);
+      event.currentTarget.checked = next;
+      props.onToggleAll(next);
+    }} /></th>
     {#if visibleCols.rank}<th class="col-th col-rank" data-column="rank" ondragstart={(event) => handleColumnDragStart(event, 'rank')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'rank')}>#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>{/if}
     <th class="col-th" data-column="video" ondragstart={(event) => handleColumnDragStart(event, 'video')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'video')}>Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
     {#if visibleCols.recipe}<th class="col-th" data-column="recipe" ondragstart={(event) => handleColumnDragStart(event, 'recipe')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'recipe')}>Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>{/if}
