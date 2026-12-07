@@ -266,6 +266,26 @@ impl Scheduler {
         status
     }
 
+    /// Returns cached tool capabilities if their binary paths still exist on disk,
+    /// otherwise re-probes tool locations (self-healing after in-place app/Homebrew updates).
+    pub fn ensure_valid_tool_capabilities(&self) -> Option<ToolCapabilities> {
+        let cached = self
+            .tool_status
+            .lock()
+            .ok()
+            .and_then(|t| t.capabilities.clone());
+        if let Some(ref caps) = cached {
+            let ff = Path::new(&caps.ffmpeg_path);
+            let fp = Path::new(&caps.ffprobe_path);
+            let ff_ok = !ff.is_absolute() || ff.is_file();
+            let fp_ok = !fp.is_absolute() || fp.is_file();
+            if ff_ok && fp_ok {
+                return cached;
+            }
+        }
+        self.refresh_tools(true).capabilities
+    }
+
     pub fn reconcile_on_launch(&self) -> Result<(), String> {
         // 1. Reconcile pending publish intents
         for intent in self.db.list_pending_publish_intents()? {
@@ -602,10 +622,8 @@ impl Scheduler {
 
     fn execute_sample_request(&self, req: PendingSampleRequest) {
         let ff_opt = self
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|ts| ts.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)));
+            .ensure_valid_tool_capabilities()
+            .map(|c| PathBuf::from(&c.ffmpeg_path));
         let Some(ffmpeg_path) = ff_opt else {
             return;
         };
@@ -821,12 +839,7 @@ impl Scheduler {
     fn execute_job(&self, mut queue: QueueTab, mut job: JobRecord) {
         self.acquire_power_assertion_if_needed(&queue);
 
-        let Some(caps) = self
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.clone())
-        else {
+        let Some(caps) = self.ensure_valid_tool_capabilities() else {
             return;
         };
         let ffmpeg_path = PathBuf::from(&caps.ffmpeg_path);
@@ -1818,10 +1831,8 @@ impl Scheduler {
         }
 
         let ffprobe_path = self
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+            .ensure_valid_tool_capabilities()
+            .map(|c| PathBuf::from(&c.ffprobe_path))
             .ok_or_else(|| "ffprobe is not configured".to_string())?;
 
         let src_path = Path::new(&job.source_path);
@@ -2444,6 +2455,47 @@ mod tests {
         let (no_prog_bytes, no_prog_reason) = format_canceled_stats_summary(&job, None, 0.7);
         assert_eq!(no_prog_bytes, None);
         assert!(no_prog_reason.contains("before first encoded frame"));
+    }
+
+    #[test]
+    fn ensure_valid_tool_capabilities_refreshes_when_cached_binary_missing() {
+        let dir = temp_sched_dir("tool_self_heal");
+        let db = Database::open(&dir).unwrap();
+        let fake_bin = dir.join("fake_tools");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let ff = fake_bin.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        let fp = fake_bin.join(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+        // Note: only verifies missing-path fallback trigger when pointed to nonexistent absolute path
+        let sched = Scheduler::new(db);
+        if let Ok(mut ts) = sched.tool_status.lock() {
+            ts.discovered = true;
+            ts.capabilities = Some(ToolCapabilities {
+                ffmpeg_path: dir.join("missing/ffmpeg").to_string_lossy().to_string(),
+                ffprobe_path: dir.join("missing/ffprobe").to_string_lossy().to_string(),
+                ffmpeg_version: "7".to_string(),
+                ffprobe_version: "7".to_string(),
+                has_libx265: true,
+                has_libsvtav1: true,
+                has_aac: true,
+                has_matroska: true,
+                has_mp4: true,
+                has_mov_text: true,
+                available_codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+                smoke_tests: Vec::new(),
+                checked_at: 0,
+                identity_key: "stale".to_string(),
+            });
+        }
+        let refreshed = sched.ensure_valid_tool_capabilities();
+        // Must have replaced the stale missing identity_key ("stale") via re-discovery
+        if let Some(caps) = refreshed {
+            assert_ne!(caps.identity_key, "stale");
+            assert!(Path::new(&caps.ffmpeg_path).is_file());
+        } else {
+            let ts = sched.tool_status.lock().unwrap();
+            assert!(!ts.discovered);
+        }
+        let _ = (ff, fp, std::fs::remove_dir_all(&dir));
     }
 
     #[test]

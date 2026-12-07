@@ -54,18 +54,14 @@ pub struct BatchResolveResult {
 
 fn ffprobe_from_scheduler(sched: &Scheduler) -> Option<PathBuf> {
     sched
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)))
+        .ensure_valid_tool_capabilities()
+        .map(|c| PathBuf::from(&c.ffprobe_path))
 }
 
 fn ffmpeg_from_scheduler(sched: &Scheduler) -> Option<PathBuf> {
     sched
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffmpeg_path)))
+        .ensure_valid_tool_capabilities()
+        .map(|c| PathBuf::from(&c.ffmpeg_path))
 }
 
 fn apply_queue_config_to_job(
@@ -887,18 +883,9 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
         let Ok(mut all_jobs) = sched.db.list_all_jobs() else {
             return;
         };
-        let mut fp_opt = sched
-            .tool_status
-            .lock()
-            .ok()
-            .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
-        if fp_opt.as_ref().map(|p| !p.is_file()).unwrap_or(true) {
-            let refreshed = sched.refresh_tools(false);
-            fp_opt = refreshed
-                .capabilities
-                .as_ref()
-                .map(|c| PathBuf::from(&c.ffprobe_path));
-        }
+        let fp_opt = sched
+            .ensure_valid_tool_capabilities()
+            .map(|c| PathBuf::from(&c.ffprobe_path));
         let Some(fp_bin) = fp_opt.filter(|p| p.is_file()) else {
             return;
         };
@@ -1285,11 +1272,7 @@ pub fn retry_job_with_preset_in_scheduler(
         JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
     );
 
-    let ffprobe_opt: Option<PathBuf> = sched
-        .tool_status
-        .lock()
-        .ok()
-        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
+    let ffprobe_opt = ffprobe_from_scheduler(sched);
     let mut reserved = sched.db.list_all_destination_paths()?;
     let now = Utc::now().timestamp();
 

@@ -145,12 +145,87 @@ verify_commit_version() {
   done
 }
 
+ensure_macos_ffmpeg_sidecars() {
+  local dest_macos_dir="$1"
+  local existing_backup_dir="${2:-}"
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+  mkdir -p "$dest_macos_dir"
+
+  local arch mr_arch rust_target
+  arch="$(uname -m)"
+  if [[ "$arch" == "arm64" ]]; then
+    mr_arch="arm64"
+    rust_target="aarch64-apple-darwin"
+  else
+    mr_arch="amd64"
+    rust_target="x86_64-apple-darwin"
+  fi
+
+  local cache_dir="${CARGO_TARGET_DIR:-$HOME/Library/Caches/media-shack/target}/bundled-tools/$arch"
+  mkdir -p "$cache_dir"
+
+  for tool in ffmpeg ffprobe; do
+    local dest_bin="$dest_macos_dir/$tool"
+    if [[ -x "$dest_bin" ]]; then
+      continue
+    fi
+    if [[ -n "$existing_backup_dir" && -x "$existing_backup_dir/$tool" ]]; then
+      cp -p "$existing_backup_dir/$tool" "$dest_bin"
+      chmod +x "$dest_bin"
+      continue
+    fi
+    local repo_sidecar="$ROOT_DIR/src-tauri/binaries/${tool}-${rust_target}"
+    if [[ -x "$repo_sidecar" ]]; then
+      cp -p "$repo_sidecar" "$dest_bin"
+      chmod +x "$dest_bin"
+      continue
+    fi
+    local cached_bin="$cache_dir/$tool"
+    if [[ ! -x "$cached_bin" ]]; then
+      echo "Fetching static macOS $tool sidecar for $APP_NAME ($mr_arch)..."
+      local zip_tmp="$cache_dir/${tool}.zip"
+      local ext_tmp="$cache_dir/${tool}_extract"
+      rm -rf "$ext_tmp" "$zip_tmp"
+      mkdir -p "$ext_tmp"
+      if curl -fsSL -o "$zip_tmp" "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${mr_arch}/snapshot/${tool}.zip" \
+        && unzip -j -o -q "$zip_tmp" -d "$ext_tmp" \
+        && [[ -f "$ext_tmp/$tool" ]]; then
+        chmod +x "$ext_tmp/$tool"
+        xattr -cr "$ext_tmp/$tool" 2>/dev/null || true
+        if "$ext_tmp/$tool" -version >/dev/null 2>&1; then
+          mv "$ext_tmp/$tool" "$cached_bin"
+        fi
+      fi
+      rm -rf "$ext_tmp" "$zip_tmp"
+    fi
+    if [[ -x "$cached_bin" ]]; then
+      cp -p "$cached_bin" "$dest_bin"
+      chmod +x "$dest_bin"
+    else
+      echo "WARNING: Could not bundle $tool into $dest_macos_dir; app will fall back to external PATH." >&2
+    fi
+  done
+}
+
 install_app_bundle() {
   local bundle_path="$1"
+  local backup_sidecars=""
+  if [[ -d "$INSTALL_PATH/Contents/MacOS" ]]; then
+    backup_sidecars="$(mktemp -d /tmp/media-shack-sidecars.XXXXXX)"
+    for tool in ffmpeg ffprobe; do
+      if [[ -x "$INSTALL_PATH/Contents/MacOS/$tool" ]]; then
+        cp -p "$INSTALL_PATH/Contents/MacOS/$tool" "$backup_sidecars/$tool"
+      fi
+    done
+  fi
   if [[ -d "$INSTALL_PATH" ]]; then
     rm -rf "$INSTALL_PATH"
   fi
   cp -R "$bundle_path" "$INSTALL_PATH"
+  ensure_macos_ffmpeg_sidecars "$INSTALL_PATH/Contents/MacOS" "$backup_sidecars"
+  if [[ -n "$backup_sidecars" ]]; then
+    rm -rf "$backup_sidecars"
+  fi
   xattr -cr "$INSTALL_PATH"
   echo "Installed to $INSTALL_PATH"
 
