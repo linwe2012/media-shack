@@ -43,7 +43,7 @@ impl Default for QueuePageColWidths {
             source: 68.0,
             compression: 148.0,
             status: 118.0,
-            actions: 228.0,
+            actions: 242.0,
         }
     }
 }
@@ -451,7 +451,7 @@ impl MediaShackApp {
                         }
                         .clamp(96.0, 280.0),
                         actions: if is_legacy_v3 {
-                            parsed.actions.max(228.0)
+                            parsed.actions.max(242.0)
                         } else {
                             parsed.actions
                         }
@@ -4412,7 +4412,7 @@ impl MediaShackApp {
                                 }),
                         )
                     })
-                    // Actions + Overflow menu
+                    // Actions + Overflow menu (aligned 3-track layout)
                     .child(
                         div()
                             .w(px(cols.actions))
@@ -4420,7 +4420,7 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(4.0))
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .flex_1()
@@ -4429,310 +4429,355 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .gap(px(4.0))
-                                    .when(can_live_delta_inline, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("qp-delta-{row_i}")))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::accent_soft())
-                                                .border_1()
-                                                .border_color(Palette::accent_border())
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Palette::accent_text())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_preview_compare_for_job(&jid_delta, cx);
-                                                }))
-                                                .child("Live Delta"),
-                                        )
-                                    })
-                                    .when(is_stoppable, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("qp-stop-{row_i}")))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::danger_soft())
-                                                .border_1()
-                                                .border_color(Palette::danger())
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::danger())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if let Err(e) = this.backend.cancel_job_file(&jid_stop) {
-                                                        this.set_error(e);
-                                                    } else {
-                                                        this.reload_active_queue_data(cx);
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child("Stop"),
-                                        )
-                                    })
-                                    .when(job.status == JobStatus::Completed, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("qp-show-{row_i}")))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::surface_elevated())
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::text())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if let Err(e) = this.backend.reveal_output(&jid_show) {
-                                                        this.set_error(e);
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child("Show"),
-                                        )
-                                        .child(if let Some((target_id, target_rank)) = replaced_sibling.filter(|_| can_replace_orig) {
-                                            let target_id_click = target_id.clone();
-                                            div()
-                                                .id(SharedString::from(format!("qp-jump-replaced-{row_i}")))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::warn_soft())
-                                                .border_1()
-                                                .border_color(Palette::warn())
-                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Palette::warn())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let qid = this.active_queue_id();
-                                                    if !qid.is_empty() {
-                                                        this.queue_ui.filter_by_tab.insert(qid, "all");
-                                                    }
-                                                    this.selected_job_id = Some(target_id_click.clone());
-                                                    if let Some(rows) = this.active_rows() {
-                                                        this.selected_job_index =
-                                                            rows.iter().position(|r| r.id == target_id_click);
-                                                    }
-                                                    this.sidebar_tab = SidebarTab::JobDetails;
-                                                    this.sidebar_open = true;
-                                                    this.ensure_detail_job_loaded(&target_id_click, cx);
-                                                    this.queue_ui.highlighted_job_id = Some(target_id_click.clone());
-                                                    this.queue_ui.highlight_gen = this.queue_ui.highlight_gen.wrapping_add(1);
-                                                    let hl_gen = this.queue_ui.highlight_gen;
-                                                    let approx_y = ((target_rank.saturating_sub(1)) as f32 * 48.0).max(0.0);
-                                                    this.queue_ui.scroll_handle.set_offset(point(px(0.0), px(-approx_y)));
-                                                    cx.spawn(async move |weak, cx| {
-                                                        cx.background_executor()
-                                                            .timer(std::time::Duration::from_millis(2400))
-                                                            .await;
-                                                        let _ = weak.update(cx, |app, cx| {
-                                                            if app.queue_ui.highlight_gen == hl_gen {
-                                                                app.queue_ui.highlighted_job_id = None;
+                                    .gap(px(5.0))
+                                    // Left action track (fixed 72px)
+                                    .child(
+                                        div()
+                                            .w(px(72.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .when(can_live_delta_inline, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-delta-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .w(px(70.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::accent_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::accent_border())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Palette::accent_text())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_preview_compare_for_job(&jid_delta, cx);
+                                                        }))
+                                                        .child("Live Delta"),
+                                                )
+                                            })
+                                            .when(job.status == JobStatus::Completed, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-show-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .w(px(64.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Err(e) = this.backend.reveal_output(&jid_show) {
+                                                                this.set_error(e);
                                                                 cx.notify();
                                                             }
-                                                        });
-                                                    })
-                                                    .detach();
-                                                    cx.notify();
-                                                }))
-                                                .child(format!("Replaced #{target_rank} ↗"))
-                                                .into_any_element()
-                                        } else if can_replace_orig {
-                                            div()
-                                                .id(SharedString::from(format!("qp-replace-{row_i}")))
-                                                .flex_shrink_0()
-                                                .w(px(64.0))
-                                                .flex()
-                                                .justify_center()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::accent_soft())
-                                                .border_1()
-                                                .border_color(Palette::accent_border())
-                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Palette::accent_text())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.release_inline_preview_handles();
-                                                    match this
-                                                        .backend
-                                                        .replace_original_with_completed_output(&jid_replace)
-                                                    {
-                                                        Ok(_) => {
-                                                            this.set_status(format!(
-                                                                "Replaced original \"{jid_replace_name}\" with encoded output."
-                                                            ));
-                                                            this.reload_active_queue_data(cx);
-                                                        }
-                                                        Err(e) => this.set_error(e),
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child("Replace")
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id(SharedString::from(format!("qp-replaced-{row_i}")))
-                                                .flex_shrink_0()
-                                                .w(px(64.0))
-                                                .flex()
-                                                .justify_center()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .bg(Palette::surface_elevated())
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .opacity(0.58)
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::muted())
-                                                .child("Replaced")
-                                                .into_any_element()
-                                        })
-                                    })
-                                    .when(job.status == JobStatus::BelowSavingsTarget, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("qp-req-{row_i}")))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::surface_elevated())
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .text_size(px(10.5))
-                                                .text_color(Palette::text())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let qid = this.active_queue_id();
-                                                    if !qid.is_empty() {
-                                                        this.run_enqueue_with_consent(
-                                                            &qid,
-                                                            std::slice::from_ref(&jid_requeue_btn),
-                                                            None,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }))
-                                                .child("Re-queue"),
-                                        )
-                                    })
-                                    .when(job.status != JobStatus::Completed && recoverable, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("qp-res-{row_i}")))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::accent())
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Palette::accent_fg())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_batch_resolve_modal(
-                                                        vec![jid_resolve_btn.clone()],
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("Resolve…"),
-                                        )
-                                    })
-                                    .when(
-                                        job.status != JobStatus::Completed
-                                            && !recoverable
-                                            && matches!(
-                                                job.status,
-                                                JobStatus::Failed
-                                                    | JobStatus::Interrupted
-                                                    | JobStatus::Canceled
-                                                    | JobStatus::NeedsAttention
+                                                        }))
+                                                        .child("Show"),
+                                                )
+                                            })
+                                            .when(job.status == JobStatus::BelowSavingsTarget, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-req-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .w(px(64.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let qid = this.active_queue_id();
+                                                            if !qid.is_empty() {
+                                                                this.run_enqueue_with_consent(
+                                                                    &qid,
+                                                                    std::slice::from_ref(&jid_requeue_btn),
+                                                                    None,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        }))
+                                                        .child("Re-queue"),
+                                                )
+                                            })
+                                            .when(job.status != JobStatus::Completed && recoverable, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-res-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .w(px(64.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::accent())
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::accent_fg())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_batch_resolve_modal(
+                                                                vec![jid_resolve_btn.clone()],
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("Resolve…"),
+                                                )
+                                            })
+                                            .when(
+                                                job.status != JobStatus::Completed
+                                                    && !recoverable
+                                                    && matches!(
+                                                        job.status,
+                                                        JobStatus::Failed
+                                                            | JobStatus::Interrupted
+                                                            | JobStatus::Canceled
+                                                            | JobStatus::NeedsAttention
+                                                    ),
+                                                |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(SharedString::from(format!("qp-ret-{row_i}")))
+                                                            .flex_shrink_0()
+                                                            .w(px(64.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .whitespace_nowrap()
+                                                            .px(px(6.0))
+                                                            .py(px(2.5))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                                            .text_size(px(10.5))
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                match this.backend.retry_jobs(std::slice::from_ref(&jid_retry)) {
+                                                                    Ok(_) => this.reload_active_queue_data(cx),
+                                                                    Err(e) => this.set_error(e),
+                                                                }
+                                                                cx.notify();
+                                                            }))
+                                                            .child("Retry"),
+                                                    )
+                                                },
                                             ),
-                                        |d| {
-                                            d.child(
-                                                div()
-                                                    .id(SharedString::from(format!("qp-ret-{row_i}")))
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .px(px(6.0))
-                                                    .py(px(2.5))
-                                                    .rounded(px(5.0))
-                                                    .cursor_pointer()
-                                                    .bg(Palette::surface_elevated())
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .hover(|s| s.bg(Palette::hover_bg()))
-                                                    .text_size(px(10.5))
-                                                    .text_color(Palette::text())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        match this.backend.retry_jobs(std::slice::from_ref(&jid_retry)) {
-                                                            Ok(_) => this.reload_active_queue_data(cx),
-                                                            Err(e) => this.set_error(e),
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Retry"),
-                                            )
-                                        },
                                     )
-                                    .when(job.status != JobStatus::Completed && has_source_file, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("qp-fnd-{row_i}")))
-                                                .flex_shrink_0()
-                                                .p(px(4.0))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if let Err(e) = this.backend.reveal_output(&jid_src_btn) {
-                                                        this.set_error(e);
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(lucide_icon(
-                                                    IconName::FolderOpen,
-                                                    12.0,
-                                                    Palette::muted(),
-                                                )),
-                                        )
-                                    }),
+                                    // Right action track (fixed 104px so Replace / Replaced #N / Stop+Finder never shift left buttons)
+                                    .child(
+                                        div()
+                                            .w(px(104.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(4.0))
+                                            .when(is_stoppable, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-stop-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::danger_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::danger())
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::danger())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Err(e) = this.backend.cancel_job_file(&jid_stop) {
+                                                                this.set_error(e);
+                                                            } else {
+                                                                this.reload_active_queue_data(cx);
+                                                            }
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Stop"),
+                                                )
+                                            })
+                                            .when(job.status == JobStatus::Completed, |d| {
+                                                d.child(if let Some((target_id, target_rank)) = replaced_sibling.filter(|_| can_replace_orig) {
+                                                    let target_id_click = target_id.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-jump-replaced-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .w(px(104.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::warn_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::warn())
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Palette::warn())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let qid = this.active_queue_id();
+                                                            if !qid.is_empty() {
+                                                                this.queue_ui.filter_by_tab.insert(qid, "all");
+                                                            }
+                                                            this.selected_job_id = Some(target_id_click.clone());
+                                                            if let Some(rows) = this.active_rows() {
+                                                                this.selected_job_index =
+                                                                    rows.iter().position(|r| r.id == target_id_click);
+                                                            }
+                                                            this.sidebar_tab = SidebarTab::JobDetails;
+                                                            this.sidebar_open = true;
+                                                            this.ensure_detail_job_loaded(&target_id_click, cx);
+                                                            this.queue_ui.highlighted_job_id = Some(target_id_click.clone());
+                                                            this.queue_ui.highlight_gen = this.queue_ui.highlight_gen.wrapping_add(1);
+                                                            let hl_gen = this.queue_ui.highlight_gen;
+                                                            let approx_y = ((target_rank.saturating_sub(1)) as f32 * 48.0).max(0.0);
+                                                            this.queue_ui.scroll_handle.set_offset(point(px(0.0), px(-approx_y)));
+                                                            cx.spawn(async move |weak, cx| {
+                                                                cx.background_executor()
+                                                                    .timer(std::time::Duration::from_millis(2400))
+                                                                    .await;
+                                                                let _ = weak.update(cx, |app, cx| {
+                                                                    if app.queue_ui.highlight_gen == hl_gen {
+                                                                        app.queue_ui.highlighted_job_id = None;
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                            })
+                                                            .detach();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(format!("Replaced #{target_rank} ↗"))
+                                                        .into_any_element()
+                                                } else if can_replace_orig {
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-replace-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .w(px(104.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::accent_soft())
+                                                        .border_1()
+                                                        .border_color(Palette::accent_border())
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Palette::accent_text())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.release_inline_preview_handles();
+                                                            match this
+                                                                .backend
+                                                                .replace_original_with_completed_output(&jid_replace)
+                                                            {
+                                                                Ok(_) => {
+                                                                    this.set_status(format!(
+                                                                        "Replaced original \"{jid_replace_name}\" with encoded output."
+                                                                    ));
+                                                                    this.reload_active_queue_data(cx);
+                                                                }
+                                                                Err(e) => this.set_error(e),
+                                                            }
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Replace")
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-replaced-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .w(px(104.0))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border())
+                                                        .opacity(0.58)
+                                                        .text_size(px(10.5))
+                                                        .text_color(Palette::muted())
+                                                        .child("Replaced")
+                                                        .into_any_element()
+                                                })
+                                            })
+                                            .when(job.status != JobStatus::Completed && has_source_file, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-fnd-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .p(px(4.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if let Err(e) = this.backend.reveal_output(&jid_src_btn) {
+                                                                this.set_error(e);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .child(lucide_icon(
+                                                            IconName::FolderOpen,
+                                                            12.0,
+                                                            Palette::muted(),
+                                                        )),
+                                                )
+                                            }),
+                                    ),
                             )
-                            .when(!overflow_items.is_empty(), |d| {
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .when(!overflow_items.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .relative()
@@ -4838,6 +4883,7 @@ impl MediaShackApp {
                                         }),
                                 )
                             }),
+                            ),
                     ),
             )
             // Inline Error Subrow + Expandable FFmpeg Log Viewer

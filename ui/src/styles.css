@@ -4309,10 +4309,61 @@ input[type="radio"] {
 }
 
 .btn.btn-replace-active,
-.btn.btn-replace-done {
-  min-width: 74px;
+.btn.btn-replace-done,
+.btn.btn-replace-sibling {
+  width: 112px;
+  min-width: 112px;
+  max-width: 112px;
   justify-content: center;
   text-align: center;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.qp-actions-slots {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.qp-act-left {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  width: 76px;
+  flex-shrink: 0;
+}
+
+.qp-act-left > .btn {
+  min-width: 72px;
+  justify-content: center;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.qp-act-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  width: 112px;
+  flex-shrink: 0;
+}
+
+.qp-act-menu {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  flex-shrink: 0;
 }
 
 .btn.btn-replace-active {

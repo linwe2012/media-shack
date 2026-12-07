@@ -17,9 +17,26 @@
   let someChecked = $state(untrack(() => props.someChecked));
   let visibleCols = $state(untrack(() => props.visibleCols));
   let visibleColCount = $derived(3 + (visibleCols.rank ? 1 : 0) + (visibleCols.recipe ? 1 : 0) + (visibleCols.source ? 1 : 0) + (visibleCols.compression ? 1 : 0) + (visibleCols.status ? 1 : 0));
+  let hasVisibleRows = $derived(rows.some((row) => row.visible));
+  let hasSelectableVisible = $derived(rows.some((row) => row.visible && !row.busy));
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
   const openLogRowIds = new SvelteSet<string>();
+  const inFlightRowActions = new SvelteSet<string>();
+
+  function triggerRowAction(id: string, action: string): void {
+    const key = `${id}::${action}`;
+    if (inFlightRowActions.has(key)) return;
+    inFlightRowActions.add(key);
+    try {
+      const result = props.onAction(id, action) as unknown;
+      Promise.resolve(result).finally(() => {
+        setTimeout(() => inFlightRowActions.delete(key), 180);
+      });
+    } catch {
+      inFlightRowActions.delete(key);
+    }
+  }
   let master: HTMLInputElement;
 
   function toggleLogRow(id: string) {
@@ -137,7 +154,7 @@
     <th class="col-chk" onclick={(event) => {
       if (event.target instanceof Element && event.target.closest('input')) return;
       if (master && !master.disabled) props.onToggleAll(!master.checked);
-    }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!rows.some((row) => row.visible && !row.busy)} title="Toggle all removable visible jobs" onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
+    }}><input id="qp-chk-master" bind:this={master} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={hasSelectableVisible ? 'Toggle all selectable visible jobs' : 'No idle visible jobs available to select'} onchange={(event) => props.onToggleAll(event.currentTarget.checked)} /></th>
     {#if visibleCols.rank}<th class="col-th col-rank">#<span class="col-resize-handle" data-resize-col="rank" title="Drag to resize · Double-click to reset"></span></th>{/if}
     <th class="col-th">Video<span class="col-resize-handle" data-resize-col="video" title="Drag to resize · Double-click to reset"></span></th>
     {#if visibleCols.recipe}<th class="col-th">Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>{/if}
@@ -157,7 +174,7 @@
         <td class="col-chk" onclick={(event) => {
           if (event.target instanceof Element && event.target.closest('input')) return;
           if (!row.busy) props.onToggle(row.id, !row.checked);
-        }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
+        }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
         {#if visibleCols.rank}<td class="tabular-nums col-rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
           {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
           {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
@@ -205,32 +222,45 @@
           {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
           {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
         </td>{/if}
-        <td class="col-actions" style="text-align:right;"><div class="inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;min-width:0;">
-          <div class="inline-row" style="justify-content:flex-end;gap:4px;flex-wrap:nowrap;flex:1;min-width:0;overflow:hidden;">
-          {#each row.actions as action (action.id)}<button type="button" class={action.className} style="flex-shrink:0;" title={action.title} aria-label={action.title} disabled={Boolean(action.disabled)} onclick={(event) => { event.stopPropagation(); if (!action.disabled) props.onAction(row.id, action.id); }}>
-            {#if action.id === 'reveal-source'}
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
-            {:else}{action.label}{/if}
-          </button>{/each}
-          </div>
-          {#if row.overflowActions && row.overflowActions.length > 0}
-            <div class="qp-row-menu-wrap">
-              <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
-              {#if openMenuRowId === row.id}
-                <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                  {#each row.overflowActions as action (action.id)}
-                    <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); props.onAction(row.id, action.id); }}>{action.label}</button>
-                  {/each}
+        <td class="col-actions" style="text-align:right;">
+          <div class="qp-actions-slots">
+            <div class="qp-act-left">
+              {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
+                {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
+                <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>{action.label}</button>
+              {/each}
+            </div>
+            <div class="qp-act-right">
+              {#each row.actions.filter((a) => a.id.startsWith('replace-') || a.id.startsWith('jump-replaced:') || a.id === 'stop' || a.id === 'reveal-source' || a.id === 'remove') as action (action.id)}
+                {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
+                <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>
+                  {#if action.id === 'reveal-source'}
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                  {:else}{action.label}{/if}
+                </button>
+              {/each}
+            </div>
+            <div class="qp-act-menu">
+              {#if row.overflowActions && row.overflowActions.length > 0}
+                <div class="qp-row-menu-wrap">
+                  <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
+                  {#if openMenuRowId === row.id}
+                    <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
+                      {#each row.overflowActions as action (action.id)}
+                        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
+                      {/each}
+                    </div>
+                  {/if}
                 </div>
               {/if}
             </div>
-          {/if}
-        </div></td>
+          </div>
+        </td>
       </tr>
       {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
         {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
-        {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-primary" title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts" onclick={() => props.onAction(row.id, 'retry-tolerant')}>Retry Tolerant</button>{/if}
-        {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => props.onAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" onclick={() => props.onAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
+        {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::retry-tolerant`)} title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts" onclick={() => triggerRowAction(row.id, 'retry-tolerant')}>Retry Tolerant</button>{/if}
+        {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => triggerRowAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::resolve-same`)} onclick={() => triggerRowAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
       </div></div>
       {#if logOpen && (row.error.diagnostics || row.error.command)}
         <div class="tc-error-log-wrap">
@@ -245,4 +275,16 @@
       </td></tr>{/if}
     </tbody>
   {/each}
+  {#if rows.length > 0 && !hasVisibleRows}
+    <tbody>
+      <tr>
+        <td colspan={visibleColCount}>
+          <div class="tc-filter-empty">
+            <strong>No queued items match this filter</strong>
+            <p class="muted">Switch filter tabs above to view other queued items.</p>
+          </div>
+        </td>
+      </tr>
+    </tbody>
+  {/if}
 </table>
