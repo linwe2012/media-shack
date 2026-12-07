@@ -5441,7 +5441,7 @@ export function startApp() {
         }
       }
       if (["failed", "interrupted", "needs_attention"].includes(job.status) || (job.status === "canceled" && job.status_reason !== "Not selected")) {
-        if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
+        if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-secondary" });
         else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-secondary" });
       }
       if (job.status !== "listed") {
@@ -6693,7 +6693,7 @@ export function startApp() {
         }
         if (isPublishRecoverableJob(job)) {
           if (job.staged_path || job.error_stage === "confirm_replace") overflowActions.push({ id: "compare", label: "Compare Staged", title: "Compare staged output", className: "btn btn-sm btn-secondary" });
-          actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-primary" });
+          actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-secondary" });
         } else if (["failed", "interrupted", "canceled", "needs_attention"].includes(job.status)) {
           actions.push({ id: "retry", label: "Retry", title: "Retry this job", className: "btn btn-sm btn-secondary" });
           if (job.status === "failed" && !job.recipe?.tolerant_decode) {
@@ -6912,13 +6912,13 @@ export function startApp() {
             </div>
           </div>
           ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
-          ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Retry Failed (${retryableIds.length})</span></button>` : ""}
+          ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? "btn-secondary" : "btn-primary"}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Retry Failed (${retryableIds.length})</span></button>` : ""}
           <div class="qp-row-menu-wrap">
             <button type="button" id="qp-more-btn" class="btn btn-sm btn-secondary qp-hamburger-btn ${qpMoreMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpMoreMenuOpen}" aria-label="Queue actions" title="Queue actions">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
             </button>
             <div id="qp-more-menu" class="qp-row-menu ${qpMoreMenuOpen ? "" : "hidden"}" role="menu">
-              <button type="button" id="qp-clear-finished" class="qp-row-menu-item" role="menuitem" ${finishedIds.length === 0 ? "disabled" : ""}>Clear Finished (${finishedIds.length})</button>
+              <button type="button" id="qp-clear-finished" class="qp-row-menu-item" role="menuitem" ${finishedIds.length === 0 ? 'disabled title="No finished jobs to clear"' : 'title="Remove finished jobs from Queue"'}>Clear Finished (${finishedIds.length})</button>
             </div>
           </div>
         </div>
@@ -6932,7 +6932,7 @@ export function startApp() {
           <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
             ${sameIssueExpandable.length > 0 ? `<button type="button" id="qp-sel-same-err" class="btn btn-sm btn-secondary">Select +${sameIssueExpandable.length} Same Error</button>` : ""}
             ${checkedRecoverable.length > 0 ? `<button type="button" id="qp-batch-resolve" class="btn btn-sm btn-primary">Batch Resolve (${checkedRecoverable.length})…</button>` : ""}
-            ${checkedRetryable.length > 0 ? `<button type="button" id="qp-retry-checked" class="btn btn-sm btn-primary" title="Retry checked failed/interrupted items">Retry Failed (${checkedRetryable.length})</button>` : ""}
+            ${checkedRetryable.length > 0 ? `<button type="button" id="qp-retry-checked" class="btn btn-sm ${checkedRecoverable.length > 0 ? "btn-secondary" : "btn-primary"}" title="Retry checked failed/interrupted items">Retry Failed (${checkedRetryable.length})</button>` : ""}`
             ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-secondary" title="Restart checked items using the current Queue Setup">Restart (${checkedRequeueable.length})</button>` : ""}
             <button type="button" id="qp-remove-checked" class="btn btn-sm btn-danger-outline">Remove ${checkedRemovable.length} from Queue</button>
             <button type="button" id="qp-clear-checked" class="btn btn-sm btn-ghost">Clear</button>

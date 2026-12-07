@@ -253,8 +253,27 @@
     const button = target.closest<HTMLButtonElement>('button');
     if (button?.dataset.rowAction) {
       if (button.disabled) return;
+      const action = button.dataset.rowAction;
       openMenuRowId = null;
-      props.onAction(id, button.dataset.rowAction);
+      if (action === 'details') {
+        props.onAction(id, action);
+        return;
+      }
+      if (button.dataset.inFlight === '1') return;
+      button.dataset.inFlight = '1';
+      button.disabled = true;
+      try {
+        const res = props.onAction(id, action) as unknown;
+        Promise.resolve(res).finally(() => {
+          setTimeout(() => {
+            delete button.dataset.inFlight;
+            button.disabled = false;
+          }, 180);
+        });
+      } catch {
+        delete button.dataset.inFlight;
+        button.disabled = false;
+      }
     } else if (!button && !target.closest('input') && !target.closest('.qp-row-menu-wrap') && row?.dataset.jobId) {
       if (event.shiftKey) {
         window.getSelection()?.removeAllRanges();
@@ -540,7 +559,7 @@
       </tr>
       {:else}
       <tr hidden={!state.visible} class="tc-row" class:tc-compact-row={compact} class:selected={state.selected} class:tc-unchecked={row.selectable && !(state.checked)} class:menu-open={openMenuRowId === row.id} data-job-id={row.id}>
-        <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} aria-label={`Select ${row.name}`} /></td>
+        <td class="col-chk"><input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} title={row.selectable ? `Select ${row.name}` : 'Already queued'} aria-label={`Select ${row.name}`} /></td>
         {#if visibleCols.rowNum}<td data-col="rowNum" class="col-rownum muted tabular-nums" style="font-size:11px;">{rowNum}</td>{/if}
         {#if showPreviewCol && visibleCols.preview}
           <td data-col="preview" class="col-preview">
@@ -654,14 +673,14 @@
           <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span class="tc-compact-error-message" style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span>
             <div class="inline-row tc-compact-error-actions" style="gap:6px;">
               {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
-              {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" data-row-action="open-staged">Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-primary" data-row-action="resolve-same">Resolve All {row.error.sameCount} Same…</button>{/if}
+              {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" data-row-action="open-staged">Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-secondary" data-row-action="resolve-same">Resolve All {row.error.sameCount} Same…</button>{/if}
               {:else if row.error.showRepairFixes !== false}
-                {#if row.error.canDeinterlace}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-deinterlace" title="Apply bwdif deinterlacing and unlock for encoding">Deinterlace &amp; Encode</button>{/if}
-                {#if row.error.canConvertPixFmt}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-pix-fmt" title="Convert pixel format to 4:2:0 and unlock for encoding">Convert 4:2:0 &amp; Encode</button>{/if}
-                {#if row.error.canEncodeHdr}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-hdr" title="Encode in 10-bit preserving HDR metadata">Encode HDR (10-bit)</button>{/if}
+                {#if row.error.canDeinterlace}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-deinterlace" title="Apply bwdif deinterlacing and unlock for encoding">Deinterlace &amp; Encode</button>{/if}
+                {#if row.error.canConvertPixFmt}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-pix-fmt" title="Convert pixel format to 4:2:0 and unlock for encoding">Convert 4:2:0 &amp; Encode</button>{/if}
+                {#if row.error.canEncodeHdr}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-hdr" title="Encode in 10-bit preserving HDR metadata">Encode HDR (10-bit)</button>{/if}
                 {#if row.error.canRemux}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-remux" title="Switch this file to lossless Remux (stream copy)">Remux (Copy)</button>{/if}
-                {#if row.error.canMkv}<button type="button" class="btn btn-sm btn-primary" data-row-action="fix-mkv">Use MKV</button>{/if}
-                {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-primary" data-row-action="retry-tolerant" title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts">Retry Tolerant</button>{/if}
+                {#if row.error.canMkv}<button type="button" class="btn btn-sm btn-secondary" data-row-action="fix-mkv">Use MKV</button>{/if}
+                {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-secondary" data-row-action="retry-tolerant" title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts">Retry Tolerant</button>{/if}
                 <button type="button" class="btn btn-sm btn-secondary" data-row-action="repair">Send to Repair</button>
               {/if}
             </div>
