@@ -8282,17 +8282,30 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
 }
 
 .status-bar-left {
-  min-width: 0;
+  flex: 1 1 0;
+  min-width: auto;
+  justify-content: flex-start;
   height: 100%;
   padding: 0 12px;
   gap: 10px;
 }
 
+.status-bar-left > * {
+  flex-shrink: 0;
+}
+
 .status-bar-right {
+  flex: 1 1 0;
+  min-width: auto;
+  justify-content: flex-end;
   align-items: stretch;
   height: 100%;
   padding: 0;
   gap: 0;
+}
+
+.status-bar-right > * {
+  flex-shrink: 0;
 }
 
 .status-bar-right > .status-bar-secondary {
@@ -9382,7 +9395,7 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   display: flex;
   align-items: center;
   justify-content: center;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   height: 100%;
   padding: 0 8px;

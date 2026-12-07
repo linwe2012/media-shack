@@ -5885,7 +5885,7 @@ impl MediaShackApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w_0()
                 .h_full()
                 .px(px(6.0))
@@ -18182,8 +18182,10 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .items_center()
+                    .justify_start()
+                    .flex_1()
+                    .h_full()
                     .gap(px(10.0))
-                    .min_w_0()
                     .child(if let Some(oldest) = running_encodes.first().cloned() {
                         let total_running = running_encodes.len();
                         let file_name = oldest.file_name;
@@ -18202,6 +18204,7 @@ impl MediaShackApp {
                         div()
                             .id("btn-status-running-encodes")
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(6.0))
                             .h(px(22.0))
@@ -18387,6 +18390,8 @@ impl MediaShackApp {
                 div()
                     .flex()
                     .items_center()
+                    .justify_end()
+                    .flex_1()
                     .gap(px(0.0))
                     .h_full()
                     .when(cfg!(debug_assertions) && show_sandbox, |el| {
