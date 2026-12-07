@@ -1148,6 +1148,11 @@ impl Scheduler {
                     .and_then(|flags| flags.iter().next().map(|(k, v)| (k.clone(), v.clone())));
             }
         }
+        let last_progress = self
+            .active_progresses
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&job.id).cloned());
         if let Ok(mut map) = self.active_progresses.lock() {
             map.remove(&job.id);
         }
@@ -1166,11 +1171,21 @@ impl Scheduler {
             }
         }
 
+        let attempt_elapsed_secs = encode_started.elapsed().as_secs_f64();
         match outcome {
             EncodeRunOutcome::Canceled { diagnostics } => {
                 let _ = self.db.record_attempt_finish(&attempt_id, None, "canceled");
+                let (saved_out_bytes, reason) = format_canceled_stats_summary(
+                    &job,
+                    last_progress.as_ref(),
+                    attempt_elapsed_secs,
+                );
                 job.status = JobStatus::Canceled;
-                job.status_reason = Some("Canceled by user".to_string());
+                job.encode_elapsed_secs = Some(attempt_elapsed_secs);
+                if saved_out_bytes.is_some() {
+                    job.output_bytes = saved_out_bytes;
+                }
+                job.status_reason = Some(reason);
                 job.diagnostics = Some(diagnostics);
                 job.updated_at = Utc::now().timestamp();
                 let _ = self.db.upsert_job(&job);
@@ -1191,6 +1206,7 @@ impl Scheduler {
                     format!("+{:.1}% larger", -est_savings_pct)
                 };
                 job.status = JobStatus::BelowSavingsTarget;
+                job.encode_elapsed_secs = Some(attempt_elapsed_secs);
                 job.output_bytes = Some(est_output_bytes);
                 job.cleanup_outcome = CleanupOutcome::Kept;
                 job.status_reason = Some(format!(
@@ -1217,6 +1233,7 @@ impl Scheduler {
                     bv.insert(vol_stats.volume_id.clone(), reason.clone());
                 }
                 job.status = JobStatus::NeedsAttention;
+                job.encode_elapsed_secs = Some(attempt_elapsed_secs);
                 job.error_stage = Some("disk_space".to_string());
                 job.error_message = Some(reason.clone());
                 job.diagnostics = Some(diagnostics);
@@ -1232,6 +1249,7 @@ impl Scheduler {
                 let _ = self
                     .db
                     .record_attempt_finish(&attempt_id, exit_code, "failed");
+                job.encode_elapsed_secs = Some(attempt_elapsed_secs);
                 self.mark_job_failed(&mut queue, &mut job, "encoding", &error_message, &diagnostics);
             }
             EncodeRunOutcome::Finished {
@@ -1239,7 +1257,7 @@ impl Scheduler {
                 partial_path,
                 diagnostics,
             } => {
-                job.encode_elapsed_secs = Some(encode_started.elapsed().as_secs_f64());
+                job.encode_elapsed_secs = Some(attempt_elapsed_secs);
                 let _ = self.db.record_attempt_finish(&attempt_id, Some(0), "encoded");
                 self.verify_and_publish(
                     &mut queue,
@@ -2235,6 +2253,86 @@ pub fn format_bytes_short(b: u64) -> String {
     }
 }
 
+fn format_elapsed_compact(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0.0s".to_string();
+    }
+    if secs < 60.0 {
+        return format!("{secs:.1}s");
+    }
+    let total = secs.round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else {
+        format!("{m}m {s:02}s")
+    }
+}
+
+/// Formats a summary of preserved encoding progress and estimates when a job is canceled.
+pub fn format_canceled_stats_summary(
+    job: &JobRecord,
+    last_prog: Option<&JobProgressEvent>,
+    elapsed_secs: f64,
+) -> (Option<u64>, String) {
+    let effective_elapsed = last_prog
+        .map(|p| elapsed_secs.max(p.elapsed_secs))
+        .unwrap_or(elapsed_secs);
+    let elapsed_str = format_elapsed_compact(effective_elapsed);
+    let Some(p) = last_prog else {
+        return (
+            None,
+            format!("Canceled by user before first encoded frame ({elapsed_str})"),
+        );
+    };
+    let dur = p
+        .duration_secs
+        .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
+        .unwrap_or(0.0);
+    let mut parts: Vec<String> = Vec::new();
+    if dur > 0.0 && p.out_time_secs >= 0.0 {
+        let pct = ((p.out_time_secs / dur) * 100.0).clamp(0.0, 100.0);
+        parts.push(format!("Canceled by user at {pct:.1}%"));
+    } else {
+        parts.push("Canceled by user".to_string());
+    }
+    if p.bytes_written > 0 {
+        parts.push(format!("{} written", format_bytes_short(p.bytes_written)));
+    }
+    let ratio_opt = p.est_final_ratio.filter(|r| r.is_finite() && *r > 0.0);
+    let est_out_opt = ratio_opt.and_then(|r| {
+        if job.input_bytes > 0 {
+            Some(((job.input_bytes as f64) / r).round() as u64)
+        } else {
+            None
+        }
+    });
+    if let Some(r) = ratio_opt {
+        let saved_pct = ((1.0 - 1.0 / r) * 100.0).round() as i64;
+        let delta_str = if saved_pct >= 0 {
+            format!("{saved_pct}% smaller")
+        } else {
+            format!("+{}% larger", -saved_pct)
+        };
+        if let Some(est_out) = est_out_opt {
+            parts.push(format!(
+                "est. {r:.2}:1 ({delta_str}, ~{})",
+                format_bytes_short(est_out)
+            ));
+        } else {
+            parts.push(format!("est. {r:.2}:1 ({delta_str})"));
+        }
+    }
+    if let Some(sp) = p.speed.filter(|s| s.is_finite() && *s > 0.0) {
+        parts.push(format!("{sp:.2}x"));
+    }
+    parts.push(elapsed_str);
+    let preserved_bytes = est_out_opt.or_else(|| (p.bytes_written > 0).then_some(p.bytes_written));
+    (preserved_bytes, parts.join(" · "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2275,6 +2373,77 @@ mod tests {
         assert!(!source_fingerprint_matches(&prev_full, &cur_mid));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canceled_stats_summary_preserves_progress_ratio_and_written_bytes() {
+        let job = JobRecord {
+            id: "j-canceled-stats".to_string(),
+            queue_id: "q1".to_string(),
+            batch_id: "b1".to_string(),
+            position: 0,
+            source_path: "/tmp/sample.mp4".to_string(),
+            source_rel_path: "sample.mp4".to_string(),
+            source_root: None,
+            source_fingerprint: None,
+            destination_path: "/tmp/sample.hevc.mp4".to_string(),
+            dest_volume_id: None,
+            output_mode: OutputMode::TemplateFolder,
+            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+            staged_path: None,
+            staged_bytes: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            compat_overrides: CompatOverrides::default(),
+            status: JobStatus::Encoding,
+            status_reason: None,
+            probe: None,
+            plan: None,
+            input_bytes: 100 * 1024 * 1024,
+            output_bytes: None,
+            output_fingerprint: None,
+            error_stage: None,
+            error_message: None,
+            diagnostics: None,
+            cleanup_policy: CleanupPolicy::ReviewAfterCompletion,
+            cleanup_outcome: CleanupOutcome::None,
+            cleanup_error: None,
+            consent_id: None,
+            full_decode_verified: false,
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            tool_versions: None,
+            current_attempt_id: None,
+            encode_elapsed_secs: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+        };
+        let prog = JobProgressEvent {
+            job_id: job.id.clone(),
+            queue_id: "q1".to_string(),
+            status: JobStatus::Encoding,
+            out_time_secs: 26.3,
+            duration_secs: Some(100.0),
+            speed: Some(1.25),
+            fps: Some(30.0),
+            bytes_written: 33 * 1024 * 1024,
+            eta_secs: Some(59.0),
+            est_final_ratio: Some(0.56),
+            elapsed_secs: 42.5,
+        };
+        let (est_bytes, reason) = format_canceled_stats_summary(&job, Some(&prog), 42.5);
+        assert!(est_bytes.is_some_and(|b| b > 170 * 1024 * 1024));
+        assert!(reason.contains("26.3%"));
+        assert!(reason.contains("33.0 MiB written"));
+        assert!(reason.contains("0.56:1"));
+        assert!(reason.contains("larger"));
+        assert!(reason.contains("1.25x"));
+        assert!(reason.contains("42.5s"));
+
+        let (no_prog_bytes, no_prog_reason) = format_canceled_stats_summary(&job, None, 0.7);
+        assert_eq!(no_prog_bytes, None);
+        assert!(no_prog_reason.contains("before first encoded frame"));
     }
 
     #[test]

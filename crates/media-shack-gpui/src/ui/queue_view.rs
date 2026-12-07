@@ -103,7 +103,6 @@ pub(super) struct QueuePageState {
     pub telemetry_expanded: bool,
     pub telemetry_metric: TelemetryChartMetric,
     pub open_menu_job_id: Option<String>,
-    pub preset_menu_job_id: Option<String>,
     pub open_log_job_ids: HashSet<String>,
     pub priority_menu_open: bool,
     pub cols_menu_open: bool,
@@ -131,7 +130,6 @@ impl Default for QueuePageState {
             telemetry_expanded: false,
             telemetry_metric: TelemetryChartMetric::Speed,
             open_menu_job_id: None,
-            preset_menu_job_id: None,
             open_log_job_ids: HashSet::new(),
             priority_menu_open: false,
             cols_menu_open: false,
@@ -1500,7 +1498,6 @@ impl MediaShackApp {
                         this.queue_ui.priority_menu_open = false;
                         this.queue_ui.more_menu_open = false;
                         this.queue_ui.open_menu_job_id = None;
-                        this.queue_ui.preset_menu_job_id = None;
                         cx.notify();
                     }))
                     .child(lucide_icon(
@@ -3712,14 +3709,27 @@ impl MediaShackApp {
             };
             (lbl, detail, col)
         } else if known_out > 0 {
+            let time_s = fmt_encode_time(job.encode_elapsed_secs);
+            let dur = job.probe.as_ref().and_then(|p| p.format.duration_secs);
+            let spd_s = match (dur, job.encode_elapsed_secs) {
+                (Some(d), Some(e)) if d > 0.0 && e > 0.0 => format!(" ({:.2}x)", d / e),
+                _ => String::new(),
+            };
             let prefix = if job.staged_path.is_some() {
                 "Staged"
+            } else if matches!(job.status, JobStatus::Canceled | JobStatus::BelowSavingsTarget) {
+                "Est."
             } else {
                 "Out"
             };
+            let detail = if !time_s.is_empty() {
+                format!("{prefix} {} · {time_s}{spd_s}", format_bytes_pub(known_out))
+            } else {
+                format!("{prefix} {}", format_bytes_pub(known_out))
+            };
             (
                 fmt_ratio(job.input_bytes, known_out),
-                format!("{prefix} {}", format_bytes_pub(known_out)),
+                detail,
                 Palette::warn(),
             )
         } else if matches!(
@@ -3727,6 +3737,17 @@ impl MediaShackApp {
             JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
         ) {
             ("Starting…".to_string(), String::new(), Palette::muted())
+        } else if matches!(
+            job.status,
+            JobStatus::Canceled | JobStatus::Interrupted | JobStatus::Failed | JobStatus::BelowSavingsTarget
+        ) && job.encode_elapsed_secs.is_some_and(|s| s > 0.0)
+        {
+            let time_s = fmt_encode_time(job.encode_elapsed_secs);
+            (
+                status_label_str(job.status).to_string(),
+                format!("Ran {time_s}"),
+                Palette::warn(),
+            )
         } else {
             ("—".to_string(), String::new(), Palette::muted())
         };
@@ -3783,6 +3804,8 @@ impl MediaShackApp {
         };
 
         // Row actions & overflow items
+        let can_live_delta_inline =
+            !job.source_path.starts_with("mock://") && job.status == JobStatus::Encoding;
         let can_open_delta = !job.source_path.starts_with("mock://")
             && (job.status == JobStatus::Encoding
                 || (job.status == JobStatus::Completed
@@ -3809,12 +3832,26 @@ impl MediaShackApp {
         };
         let noticeably_larger =
             can_retry_preset && is_noticeably_larger_job(&job, row_prog.as_ref());
-        let preset_menu_open =
-            self.queue_ui.preset_menu_job_id.as_deref() == Some(job.id.as_str());
 
         // Overflow menu entries: (id, label, is_danger)
         let mut overflow_items: Vec<(String, String, bool)> = Vec::new();
+        if noticeably_larger {
+            for pr in &saved_presets {
+                overflow_items.push((
+                    format!("retry-preset:{}:{}", pr.kind, pr.id),
+                    format!("Retry preset (Larger): {} ({})", pr.name, pr.summary),
+                    false,
+                ));
+            }
+        }
         if job.status == JobStatus::Completed {
+            if can_open_delta {
+                overflow_items.push((
+                    "compare".to_string(),
+                    "Live Delta (Compare Output)".to_string(),
+                    false,
+                ));
+            }
             if can_replace_orig && replaced_sibling.is_some() {
                 overflow_items.push((
                     "replace-orig".to_string(),
@@ -3834,12 +3871,14 @@ impl MediaShackApp {
                 "Re-queue with current setup".to_string(),
                 false,
             ));
-            for pr in &saved_presets {
-                overflow_items.push((
-                    format!("retry-preset:{}:{}", pr.kind, pr.id),
-                    format!("Retry preset: {} ({})", pr.name, pr.summary),
-                    false,
-                ));
+            if !noticeably_larger {
+                for pr in &saved_presets {
+                    overflow_items.push((
+                        format!("retry-preset:{}:{}", pr.kind, pr.id),
+                        format!("Retry preset: {} ({})", pr.name, pr.summary),
+                        false,
+                    ));
+                }
             }
             overflow_items.push(("remove".to_string(), "Remove from Queue".to_string(), true));
         } else {
@@ -3857,12 +3896,14 @@ impl MediaShackApp {
                     false,
                 ));
             }
-            for pr in &saved_presets {
-                overflow_items.push((
-                    format!("retry-preset:{}:{}", pr.kind, pr.id),
-                    format!("Retry preset: {} ({})", pr.name, pr.summary),
-                    false,
-                ));
+            if !noticeably_larger {
+                for pr in &saved_presets {
+                    overflow_items.push((
+                        format!("retry-preset:{}:{}", pr.kind, pr.id),
+                        format!("Retry preset: {} ({})", pr.name, pr.summary),
+                        false,
+                    ));
+                }
             }
             if can_compare_staged {
                 overflow_items.push(("compare".to_string(), "Compare Staged".to_string(), false));
@@ -3872,20 +3913,45 @@ impl MediaShackApp {
             }
         }
 
-        // Error subrow data
-        let show_error_subrow = matches!(job.status, JobStatus::Failed | JobStatus::NeedsAttention)
-            && (job.error_message.is_some() || job.diagnostics.is_some());
+        // Error / Status reason subrow data
+        let show_error_subrow = (matches!(
+            job.status,
+            JobStatus::Failed
+                | JobStatus::NeedsAttention
+                | JobStatus::Interrupted
+                | JobStatus::BelowSavingsTarget
+        ) || (job.status == JobStatus::Canceled
+            && job.status_reason.as_deref() != Some("Not selected")))
+            && (job.error_message.is_some()
+                || job.status_reason.is_some()
+                || job.diagnostics.is_some());
         let error_message_full = if show_error_subrow {
-            let base = job
-                .error_message
-                .as_deref()
-                .unwrap_or("FFmpeg encode failed");
-            let issue_det = job
-                .plan
-                .as_ref()
-                .and_then(|pl| pl.issues.first())
-                .map(|iss| iss.details.as_str())
-                .filter(|d| !d.is_empty() && !base.contains(d));
+            let is_failure = matches!(job.status, JobStatus::Failed | JobStatus::NeedsAttention);
+            let base = if is_failure {
+                job.error_message
+                    .as_deref()
+                    .or(job.status_reason.as_deref())
+                    .unwrap_or("FFmpeg encode failed")
+            } else {
+                job.status_reason
+                    .as_deref()
+                    .or(job.error_message.as_deref())
+                    .unwrap_or(match job.status {
+                        JobStatus::Canceled => "Canceled",
+                        JobStatus::BelowSavingsTarget => "Skipped below savings target",
+                        JobStatus::Interrupted => "Interrupted before completion",
+                        _ => "Stopped",
+                    })
+            };
+            let issue_det = if is_failure {
+                job.plan
+                    .as_ref()
+                    .and_then(|pl| pl.issues.first())
+                    .map(|iss| iss.details.as_str())
+                    .filter(|d| !d.is_empty() && !base.contains(d))
+            } else {
+                None
+            };
             match issue_det {
                 Some(det) => format!("{base} — {det}"),
                 None => base.to_string(),
@@ -3979,7 +4045,6 @@ impl MediaShackApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.queue_ui.open_menu_job_id = None;
-                        this.queue_ui.preset_menu_job_id = None;
                         this.queue_ui.priority_menu_open = false;
                         this.queue_ui.cols_menu_open = false;
                         this.queue_ui.more_menu_open = false;
@@ -4365,7 +4430,7 @@ impl MediaShackApp {
                                     .items_center()
                                     .justify_end()
                                     .gap(px(4.0))
-                                    .when(can_open_delta, |d| {
+                                    .when(can_live_delta_inline, |d| {
                                         d.child(
                                             div()
                                                 .id(SharedString::from(format!("qp-delta-{row_i}")))
@@ -4496,6 +4561,9 @@ impl MediaShackApp {
                                             div()
                                                 .id(SharedString::from(format!("qp-replace-{row_i}")))
                                                 .flex_shrink_0()
+                                                .w(px(64.0))
+                                                .flex()
+                                                .justify_center()
                                                 .whitespace_nowrap()
                                                 .px(px(6.0))
                                                 .py(px(2.5))
@@ -4531,6 +4599,9 @@ impl MediaShackApp {
                                             div()
                                                 .id(SharedString::from(format!("qp-replaced-{row_i}")))
                                                 .flex_shrink_0()
+                                                .w(px(64.0))
+                                                .flex()
+                                                .justify_center()
                                                 .whitespace_nowrap()
                                                 .px(px(6.0))
                                                 .py(px(2.5))
@@ -4661,149 +4732,6 @@ impl MediaShackApp {
                                         )
                                     }),
                             )
-                            .when(noticeably_larger, |d| {
-                                let jid_preset_btn = job.id.clone();
-                                let presets_list = saved_presets.clone();
-                                d.child(
-                                    div()
-                                        .relative()
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "qp-preset-btn-{row_i}"
-                                                )))
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(6.0))
-                                                .py(px(2.5))
-                                                .rounded(px(5.0))
-                                                .cursor_pointer()
-                                                .bg(if preset_menu_open {
-                                                    Palette::accent_soft()
-                                                } else {
-                                                    Palette::warn_soft()
-                                                })
-                                                .border_1()
-                                                .border_color(if preset_menu_open {
-                                                    Palette::accent_border()
-                                                } else {
-                                                    Palette::warn()
-                                                })
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if preset_menu_open {
-                                                    Palette::accent_text()
-                                                } else {
-                                                    Palette::warn()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.queue_ui.open_menu_job_id = None;
-                                                    this.queue_ui.priority_menu_open = false;
-                                                    this.queue_ui.cols_menu_open = false;
-                                                    this.queue_ui.more_menu_open = false;
-                                                    if this.queue_ui.preset_menu_job_id.as_deref()
-                                                        == Some(jid_preset_btn.as_str())
-                                                    {
-                                                        this.queue_ui.preset_menu_job_id = None;
-                                                    } else {
-                                                        this.queue_ui.preset_menu_job_id =
-                                                            Some(jid_preset_btn.clone());
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child("Preset ▾"),
-                                        )
-                                        .when(preset_menu_open, |m| {
-                                            let jid_menu = jid_menu_job.id.clone();
-                                            m.child(
-                                                deferred(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(24.0))
-                                                        .right_0()
-                                                        .w(px(240.0))
-                                                        .p(px(4.0))
-                                                        .rounded(px(8.0))
-                                                        .bg(Palette::surface())
-                                                        .border_1()
-                                                        .border_color(Palette::border_strong())
-                                                        .shadow_md()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(2.0))
-                                                        .child(
-                                                            div()
-                                                                .px(px(8.0))
-                                                                .py(px(3.0))
-                                                                .text_size(px(10.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(Palette::muted())
-                                                                .child("Retry with Saved Preset"),
-                                                        )
-                                                        .when(presets_list.is_empty(), |box_el| {
-                                                            box_el.child(
-                                                                div()
-                                                                    .px(px(8.0))
-                                                                    .py(px(6.0))
-                                                                    .text_xs()
-                                                                    .text_color(Palette::muted())
-                                                                    .child("No saved presets yet. Use + Save Preset in Setup."),
-                                                            )
-                                                        })
-                                                        .children(presets_list.into_iter().map(
-                                                            |pr| {
-                                                                let j_act = jid_menu.clone();
-                                                                let pid = pr.id.clone();
-                                                                let pkind = pr.kind;
-                                                                let pname = pr.name.clone();
-                                                                div()
-                                                                    .id(SharedString::from(format!(
-                                                                        "qp-pr-{row_i}-{pkind}-{pid}"
-                                                                    )))
-                                                                    .px(px(8.0))
-                                                                    .py(px(5.0))
-                                                                    .rounded(px(6.0))
-                                                                    .cursor_pointer()
-                                                                    .hover(|s| s.bg(Palette::hover_bg()))
-                                                                    .flex()
-                                                                    .flex_col()
-                                                                    .gap(px(1.0))
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.queue_ui.preset_menu_job_id = None;
-                                                                            this.retry_job_with_saved_preset(
-                                                                                &j_act,
-                                                                                &pid,
-                                                                                Some(pkind),
-                                                                                &pname,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                                    .child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .font_weight(FontWeight::MEDIUM)
-                                                                            .text_color(Palette::text())
-                                                                            .child(pr.name),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(px(10.0))
-                                                                            .text_color(Palette::muted())
-                                                                            .child(pr.summary),
-                                                                    )
-                                                            },
-                                                        )),
-                                                )
-                                                .with_priority(3),
-                                            )
-                                        }),
-                                )
-                            })
                             .when(!overflow_items.is_empty(), |d| {
                                 d.child(
                                     div()
@@ -4828,7 +4756,6 @@ impl MediaShackApp {
                                                 .text_color(Palette::muted())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.queue_ui.preset_menu_job_id = None;
                                                     this.queue_ui.priority_menu_open = false;
                                                     this.queue_ui.cols_menu_open = false;
                                                     this.queue_ui.more_menu_open = false;

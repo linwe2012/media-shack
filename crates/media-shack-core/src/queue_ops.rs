@@ -821,8 +821,13 @@ pub fn stop_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<(), Stri
             job.status,
             JobStatus::Queued | JobStatus::Ready | JobStatus::Probing
         ) {
+            let prior_status = job.status;
             job.status = JobStatus::Canceled;
-            job.error_message = Some("Stopped by user".to_string());
+            job.status_reason = Some(match prior_status {
+                JobStatus::Probing => "Canceled by user while probing".to_string(),
+                _ => "Canceled by user while waiting in queue".to_string(),
+            });
+            job.error_message = None;
             job.updated_at = Utc::now().timestamp();
             sched.db.upsert_job(&job)?;
             sched.emit_snapshot_changed();
@@ -853,14 +858,16 @@ pub fn stop_all_queue_jobs_in_scheduler(sched: &Scheduler, queue_id: &str) -> Re
             JobStatus::Probing => {
                 sched.cancel_active_job(Some(&job.id));
                 job.status = JobStatus::Canceled;
-                job.error_message = Some("Stopped by user".to_string());
+                job.status_reason = Some("Canceled by user while probing".to_string());
+                job.error_message = None;
                 job.updated_at = now;
                 sched.db.upsert_job(&job)?;
                 stopped += 1;
             }
             JobStatus::Queued | JobStatus::Ready => {
                 job.status = JobStatus::Canceled;
-                job.error_message = Some("Stopped by user".to_string());
+                job.status_reason = Some("Canceled by user while waiting in queue".to_string());
+                job.error_message = None;
                 job.updated_at = now;
                 sched.db.upsert_job(&job)?;
                 stopped += 1;

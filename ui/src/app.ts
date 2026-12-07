@@ -5429,7 +5429,7 @@ export function startApp() {
       if (job.status === "encoding") actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
       if (job.status === "completed") {
         if (canOpenDelta) {
-          actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+          overflowActions.push({ id: "live", label: "Live Delta (Compare Output)", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
         }
         actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
@@ -5458,26 +5458,33 @@ export function startApp() {
       }
 
       let error: EncodeQueueRow['error'] = null;
-      if (["failed", "needs_attention"].includes(job.status) && (job.error_message || job.diagnostics)) {
+      const showReasonRow = (
+        ["failed", "needs_attention", "interrupted", "below_savings_target"].includes(job.status)
+        || (job.status === "canceled" && job.status_reason !== "Not selected")
+      ) && Boolean(job.error_message || job.status_reason || job.diagnostics);
+      if (showReasonRow) {
         const recoverable = isPublishRecoverableJob(job);
         const sameCount = recoverable ? allJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
-        const issueDetails = job.plan?.issues?.[0]?.details;
-        const baseMsg = job.error_message || "FFmpeg encode failed";
+        const isFailureOrAttention = ["failed", "needs_attention"].includes(job.status);
+        const issueDetails = isFailureOrAttention ? job.plan?.issues?.[0]?.details : undefined;
+        const baseMsg = (isFailureOrAttention ? job.error_message : (job.status_reason || job.error_message))
+          || (job.status === "canceled" ? "Canceled" : job.status === "below_savings_target" ? "Skipped below savings target" : job.status === "interrupted" ? "Interrupted before completion" : "FFmpeg encode failed");
         const message = issueDetails && !baseMsg.includes(issueDetails)
           ? `${baseMsg} — ${issueDetails}`
           : baseMsg;
         const gatedMsg = `${baseMsg} ${issueDetails || ""}`.toLowerCase();
-        const hasGatedIssue = Boolean(job.plan?.issues?.some((issue) => issue.kind === "unsupported_video_feature")) || gatedMsg.includes("gated video format");
+        const hasGatedIssue = isFailureOrAttention && (Boolean(job.plan?.issues?.some((issue) => issue.kind === "unsupported_video_feature")) || gatedMsg.includes("gated video format"));
         error = {
           message,
           isFailed: job.status === "failed",
           recoverable,
-          canMkv: Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)),
-          canRemux: Boolean(job.plan?.issues?.some((issue) => issue.can_remux)) || hasGatedIssue,
+          canMkv: isFailureOrAttention && Boolean(job.plan?.issues?.some((issue) => issue.can_use_mkv)),
+          canRemux: isFailureOrAttention && (Boolean(job.plan?.issues?.some((issue) => issue.can_remux)) || hasGatedIssue),
           canDeinterlace: hasGatedIssue && gatedMsg.includes("interlaced"),
           canConvertPixFmt: hasGatedIssue && (gatedMsg.includes("pixel format") || gatedMsg.includes("unknown pixel")),
           canEncodeHdr: hasGatedIssue && (gatedMsg.includes("hdr") || gatedMsg.includes("wide-gamut")),
           canRetryTolerant: job.status === "failed" && !recoverable && !job.recipe?.tolerant_decode,
+          showRepairFixes: isFailureOrAttention,
           sameCount,
           diagnostics: job.diagnostics?.trim() ? job.diagnostics.trim().split("\n").slice(-80).join("\n") : null,
           command: job.plan?.printable_command || null,
@@ -5823,14 +5830,28 @@ export function startApp() {
     if (knownOut > 0) {
       const ratio = job.input_bytes > 0 ? job.input_bytes / knownOut : null;
       const saved = ratio ? Math.round((1 - 1 / ratio) * 100) : null;
+      const timeStr = fmtEncodeTime(job);
+      const outKind = job.staged_path
+        ? "Staged"
+        : (job.status === "canceled" || job.status === "below_savings_target")
+          ? "Est."
+          : "Out";
       return {
         label: fmtRatio(job.input_bytes, knownOut),
-        detail: `${job.staged_path ? "Staged" : "Out"} ${fmtBytes(knownOut)}`,
+        detail: `${outKind} ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`,
         kind: "known",
         warn: saved !== null && saved < 0,
       };
     }
     if (["encoding", "verifying", "publishing"].includes(job.status)) return { label: "Starting…", detail: "", kind: "starting" };
+    const stopTimeStr = fmtEncodeTime(job);
+    if (stopTimeStr && ["canceled", "interrupted", "failed", "below_savings_target"].includes(job.status)) {
+      return {
+        label: job.status === "canceled" ? "Canceled" : statusLabel(job.status),
+        detail: `Ran ${stopTimeStr}`,
+        kind: "known",
+      };
+    }
     return { label: "—", detail: "", kind: "empty" };
   }
 
@@ -6636,7 +6657,7 @@ export function startApp() {
       }
       if (job.status === "completed") {
         if (canOpenDelta) {
-          actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+          overflowActions.push({ id: "live", label: "Live Delta (Compare Output)", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
         }
         actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
@@ -6691,17 +6712,25 @@ export function startApp() {
         }
       }
 
-      if (isNoticeablyLarger && canRetryWithPreset) {
-        actions.push({ id: "retry-preset-pick", label: "Preset…", title: "Retry this larger file using one of your saved presets", className: "btn btn-sm btn-secondary" });
+      const presetOverflowItems: QueuePageRow['actions'] = [];
+      if (canRetryWithPreset) {
+        presetOverflowItems.push({
+          id: "retry-preset-pick",
+          label: isNoticeablyLarger ? "Retry with Preset (Output Larger)…" : "Retry with Preset…",
+          title: "Choose a saved preset or workflow profile to retry this job",
+          className: "btn btn-sm btn-secondary",
+        });
       }
       for (const opt of savedPresetOptions) {
-        overflowActions.push({
+        presetOverflowItems.push({
           id: `retry-preset:${opt.kind}:${opt.id}`,
           label: `Retry preset: ${opt.name} (${opt.summary})`,
           title: `Retry with saved ${opt.kind} "${opt.name}"`,
           className: "btn btn-sm btn-secondary",
         });
       }
+      if (isNoticeablyLarger) overflowActions.unshift(...presetOverflowItems);
+      else overflowActions.push(...presetOverflowItems);
       const waiting = waitIndex.get(job.id);
       const recoverable = isPublishRecoverableJob(job);
       const sameCount = recoverable ? allQueued.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).length : 0;
@@ -6723,10 +6752,15 @@ export function startApp() {
         sameSourceFilterActive: Boolean(activeSameVideoPath && srcKey && activeSameVideoPath === srcKey),
         progress: active ? buildProgressSummary(active, true) : null,
         compression: buildQueueCompressionView(job, active), actions, overflowActions,
-        error: ["failed", "needs_attention"].includes(job.status) && (job.error_message || job.diagnostics) ? {
+        error: ((
+          ["failed", "needs_attention", "interrupted", "below_savings_target"].includes(job.status)
+          || (job.status === "canceled" && job.status_reason !== "Not selected")
+        ) && (job.error_message || job.status_reason || job.diagnostics)) ? {
           message: (() => {
-            const issueDetails = job.plan?.issues?.[0]?.details;
-            const baseMsg = job.error_message || "FFmpeg encode failed";
+            const isFailureOrAttention = ["failed", "needs_attention"].includes(job.status);
+            const issueDetails = isFailureOrAttention ? job.plan?.issues?.[0]?.details : undefined;
+            const baseMsg = (isFailureOrAttention ? job.error_message : (job.status_reason || job.error_message))
+              || (job.status === "canceled" ? "Canceled" : job.status === "below_savings_target" ? "Skipped below savings target" : job.status === "interrupted" ? "Interrupted before completion" : "FFmpeg encode failed");
             return issueDetails && !baseMsg.includes(issueDetails)
               ? `${baseMsg} — ${issueDetails}`
               : baseMsg;

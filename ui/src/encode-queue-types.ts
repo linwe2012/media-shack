@@ -39,6 +39,7 @@ export type EncodeQueueRow = {
     canConvertPixFmt?: boolean;
     canEncodeHdr?: boolean;
     canRetryTolerant?: boolean;
+    showRepairFixes?: boolean;
     sameCount: number;
     diagnostics: string | null;
     command: string | null;

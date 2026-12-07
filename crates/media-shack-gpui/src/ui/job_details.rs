@@ -823,15 +823,23 @@ impl MediaShackApp {
             );
         }
 
-        // 4. Error & Diagnostics Log Card (when present)
+        // 4. Error, Status Reason & Diagnostics Log Card (when present)
         if let Some(j) = full_job {
-            if j.error_message.is_some() || j.diagnostics.is_some() {
+            if j.error_message.is_some() || j.status_reason.is_some() || j.diagnostics.is_some() {
+                let is_failure = matches!(j.status, JobStatus::Failed | JobStatus::NeedsAttention);
+                let accent_col = if is_failure {
+                    Palette::danger()
+                } else {
+                    Palette::warn()
+                };
                 let log_copy = j
                     .diagnostics
                     .clone()
                     .or_else(|| j.error_message.clone())
+                    .or_else(|| j.status_reason.clone())
                     .unwrap_or_default();
                 let log_preview: String = log_copy.chars().take(700).collect();
+                let reason_text = j.error_message.clone().or_else(|| j.status_reason.clone());
                 cards.push(
                     div()
                         .flex()
@@ -841,7 +849,7 @@ impl MediaShackApp {
                         .rounded(px(10.0))
                         .bg(Palette::surface_elevated())
                         .border_1()
-                        .border_color(Palette::danger())
+                        .border_color(accent_col)
                         .child(
                             div()
                                 .flex()
@@ -854,10 +862,11 @@ impl MediaShackApp {
                                         .items_center()
                                         .gap(px(6.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::danger())
-                                        .child(lucide_icon(IconName::Terminal, 12.5, Palette::danger()))
+                                        .text_color(accent_col)
+                                        .child(lucide_icon(IconName::Terminal, 12.5, accent_col))
                                         .child(format!(
-                                            "Diagnostics{}",
+                                            "{}{}",
+                                            if is_failure { "Diagnostics" } else { "Status & Diagnostics" },
                                             j.error_stage
                                                 .as_deref()
                                                 .map(|s| format!(" ({s})"))
@@ -887,8 +896,8 @@ impl MediaShackApp {
                                         .child("Copy Log"),
                                 ),
                         )
-                        .when_some(j.error_message.as_ref(), |d, msg| {
-                            d.child(div().text_xs().text_color(Palette::text()).child(msg.clone()))
+                        .when_some(reason_text, |d, msg| {
+                            d.child(div().text_xs().text_color(Palette::text()).child(msg))
                         })
                         .when(!log_preview.is_empty(), |d| {
                             d.child(

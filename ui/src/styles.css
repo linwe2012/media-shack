@@ -4308,6 +4308,13 @@ input[type="radio"] {
   padding-inline: 8px;
 }
 
+.btn.btn-replace-active,
+.btn.btn-replace-done {
+  min-width: 74px;
+  justify-content: center;
+  text-align: center;
+}
+
 .btn.btn-replace-active {
   background: var(--accent-soft);
   border-color: var(--accent-border, var(--accent));

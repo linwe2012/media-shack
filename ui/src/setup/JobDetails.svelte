@@ -566,7 +566,7 @@
       </div>
       {#if detail.outputBytes > 0}
         <div class="tabular-nums" style="font-size:11.5px;font-weight:600;" style:color={job.status === 'completed' ? 'var(--ok)' : 'var(--warn)'}>
-          {job.staged_path && job.status !== 'completed' ? 'Staged output' : 'Output'}: {formatBytes(detail.outputBytes)} · {detail.ratio}
+          {job.staged_path && job.status !== 'completed' ? 'Staged output' : (job.status === 'canceled' || job.status === 'below_savings_target') ? 'Previous / Est. output' : 'Output'}: {formatBytes(detail.outputBytes)} · {detail.ratio}{job.encode_elapsed_secs && job.encode_elapsed_secs > 0 ? ` · ${job.encode_elapsed_secs.toFixed(1)}s` : ''}
         </div>
       {/if}
       <div class="inline-row" style:gap="6px">
@@ -664,16 +664,16 @@
       <pre class="mono muted" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:0;">{job.plan?.printable_command || 'Will be planned before encode'}</pre>
     </div>
 
-    {#if job.error_message || job.diagnostics}
+    {#if job.error_message || job.status_reason || job.diagnostics}
       <div class="setup-card">
         <div class="setup-card-head">
-          <span class="setup-kicker">Error &amp; FFmpeg Log</span>
+          <span class="setup-kicker">{job.status === 'failed' || job.status === 'needs_attention' ? 'Error & FFmpeg Log' : 'Status Reason & FFmpeg Log'}</span>
           {#if job.diagnostics}
             <button
               type="button"
               class="btn-link"
               onclick={() => {
-                const text = [job.error_message, job.plan?.printable_command ? `Command:\n${job.plan.printable_command}` : '', job.diagnostics ? `FFmpeg Log:\n${job.diagnostics}` : ''].filter(Boolean).join('\n\n');
+                const text = [job.error_message || job.status_reason, job.plan?.printable_command ? `Command:\n${job.plan.printable_command}` : '', job.diagnostics ? `FFmpeg Log:\n${job.diagnostics}` : ''].filter(Boolean).join('\n\n');
                 navigator.clipboard?.writeText(text).then(
                   () => showToast('Copied FFmpeg log to clipboard', 'ok'),
                   () => showToast('Failed to copy log', 'warn'),
@@ -682,7 +682,8 @@
             >Copy Log</button>
           {/if}
         </div>
-        {#if job.error_message}<div style="font-size:11.5px;color:var(--danger, var(--err));word-break:break-word;margin-bottom:6px;">{job.error_message}</div>{/if}
+        {#if job.error_message}<div style="font-size:11.5px;color:var(--danger, var(--err));word-break:break-word;margin-bottom:6px;">{job.error_message}</div>
+        {:else if job.status_reason}<div style="font-size:11.5px;color:var(--warn);word-break:break-word;margin-bottom:6px;">{job.status_reason}</div>{/if}
         {#if job.diagnostics}
           {#key job.id}
             <details open={job.status === 'failed'}>
