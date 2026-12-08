@@ -6255,15 +6255,17 @@ export function startApp() {
     encodeRowsController?.updateProgress(id, buildProgressSummary(prog, _detailed));
   }
 
-  function buildProgressSummary(prog, _detailed) {
+  function buildProgressSummary(prog, forQueueTable) {
     const dur = prog.duration_secs || 1;
     const pct = Math.min(100, Math.max(0, (prog.out_time_secs / dur) * 100));
-    const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
-    const savedPct = ratio ? Math.round((1 - 1 / ratio) * 100) : 0;
     const parts = [`${pct.toFixed(1)}%`];
     if (prog.speed) parts.push(`${prog.speed.toFixed(2)}x`);
-    parts.push(prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B");
-    if (ratio) parts.push(`${ratio.toFixed(2)}:1 (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})`);
+    if (!forQueueTable) {
+      const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
+      const savedPct = ratio ? Math.round((1 - 1 / ratio) * 100) : 0;
+      parts.push(prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B");
+      if (ratio) parts.push(`${ratio.toFixed(2)}:1 (${savedPct >= 0 ? `-${savedPct}%` : `+${Math.abs(savedPct)}%`})`);
+    }
     parts.push(`ETA ${prog.eta_secs ? fmtDuration(prog.eta_secs) : "—"}`);
     return { percent: pct, summary: parts.join(" · ") };
   }
@@ -6292,7 +6294,7 @@ export function startApp() {
       const suffix = estimate ? ` → ~${fmtBytes(estimate)}` : "";
       return {
         label: ratio ? `${ratio.toFixed(2)}:1 · ${saved >= 0 ? `${saved}% smaller` : `+${Math.abs(saved)}% larger`}` : "Estimating…",
-        detail: `Now ${prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B"}${suffix} · ETA ${prog.eta_secs ? fmtDuration(prog.eta_secs) : "—"}`,
+        detail: `Now ${prog.bytes_written > 0 ? fmtBytes(prog.bytes_written) : "0 B"}${suffix}`,
         kind: "live",
         warn: saved !== null && saved < 0,
       };

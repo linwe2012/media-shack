@@ -4475,13 +4475,12 @@ impl MediaShackApp {
                 .map(|b| format!(" → ~{}", format_bytes_pub(b)))
                 .unwrap_or_default();
             let detail = format!(
-                "Now {}{est_suffix} · ETA {}",
+                "Now {}{est_suffix}",
                 if p.bytes_written > 0 {
                     format_bytes_pub(p.bytes_written)
                 } else {
                     "0 B".to_string()
-                },
-                p.eta_secs.map(fmt_dur).unwrap_or_else(|| "—".to_string())
+                }
             );
             let col = if saved.is_some_and(|s| s < 0) {
                 Palette::warn()
@@ -7239,6 +7238,9 @@ impl MediaShackApp {
                     let mut parts = vec![format!("{pct:.1}%")];
                     if let Some(sp) = p.speed {
                         parts.push(format!("{sp:.2}x"));
+                    }
+                    if let Some(eta) = p.eta_secs {
+                        parts.push(format!("ETA {}", fmt_dur(eta)));
                     }
                     ((pct / 100.0) as f32, parts.join(" · "))
                 })
