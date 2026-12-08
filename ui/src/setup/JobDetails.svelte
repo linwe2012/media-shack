@@ -377,14 +377,16 @@
               type="button"
               class="inline-delta-mode-btn"
               class:active={previewTabMode === 'delta'}
+              title="Compare Original, Encoded & Delta"
               onclick={() => setInlinePreviewMode('delta')}
-            >Original · Encoded · Delta</button>
+            >Compare</button>
             <button
               type="button"
               class="inline-delta-mode-btn"
               class:active={previewTabMode === 'video'}
+              title="Inline video player"
               onclick={() => setInlinePreviewMode('video')}
-            >Video Player</button>
+            >Video</button>
           </div>
         </div>
       {/if}

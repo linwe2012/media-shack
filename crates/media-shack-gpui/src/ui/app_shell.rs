@@ -6204,7 +6204,7 @@ impl MediaShackApp {
                                 .bg(if lineage_open {
                                     Palette::text().opacity(0.11)
                                 } else {
-                                    rgba(0x00000000).into()
+                                    rgba(0x00000000)
                                 })
                                 .hover(move |s| {
                                     s.bg(if lineage_open {
@@ -19274,7 +19274,7 @@ impl MediaShackApp {
                             .bg(if bg_open {
                                 Palette::text().opacity(0.11)
                             } else {
-                                rgba(0x00000000).into()
+                                rgba(0x00000000)
                             })
                             .hover(move |s| {
                                 s.bg(if bg_open {

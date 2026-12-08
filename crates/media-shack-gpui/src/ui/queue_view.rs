@@ -4372,9 +4372,7 @@ impl MediaShackApp {
                     .px(px(10.0))
                     .py(px(5.0))
                     .gap(px(6.0))
-                    .bg(if is_highlighted {
-                        Palette::accent_soft()
-                    } else if is_sel || is_checked {
+                    .bg(if is_highlighted || is_sel || is_checked {
                         Palette::accent_soft()
                     } else {
                         Palette::surface()
@@ -6043,8 +6041,8 @@ impl MediaShackApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        fmt_ratio, is_noticeably_larger_job, parse_filter_key, QueuePageColWidths,
-        QueuePageVisibleCols,
+        fmt_ratio, is_noticeably_larger_job, parse_actionable_subfilter_key, parse_filter_key,
+        QueuePageColWidths, QueuePageVisibleCols,
     };
     use crate::models::{JobProgressEvent, JobRecord, JobStatus};
 

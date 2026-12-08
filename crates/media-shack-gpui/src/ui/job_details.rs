@@ -258,7 +258,7 @@ impl MediaShackApp {
                 .gap(px(6.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .child(
@@ -791,7 +791,7 @@ impl MediaShackApp {
                 .gap(px(8.0))
                 .p(px(12.0))
                 .rounded(px(10.0))
-                .bg(Palette::surface_elevated())
+                .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border())
                 .child(
@@ -914,7 +914,7 @@ impl MediaShackApp {
                     .gap(px(8.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
-                    .bg(Palette::surface_elevated())
+                    .bg(Palette::surface())
                     .border_1()
                     .border_color(Palette::border())
                     .child(
@@ -1061,7 +1061,7 @@ impl MediaShackApp {
                         .gap(px(6.0))
                         .p(px(12.0))
                         .rounded(px(10.0))
-                        .bg(Palette::surface_elevated())
+                        .bg(Palette::surface())
                         .border_1()
                         .border_color(accent_col)
                         .child(
