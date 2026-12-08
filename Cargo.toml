@@ -50,3 +50,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Fast incremental release profile for local GPUI builds (`--profile release-fast`).
+# Keeps opt-level = 3, strip = true, and panic = "abort", while disabling ThinLTO
+# and using 16 codegen units so Cargo can incrementally rebuild only edited crates/CGUs.
+[profile.release-fast]
+inherits = "release"
+incremental = true
+lto = false
+codegen-units = 16

@@ -608,7 +608,7 @@ prune_cargo_artifacts() {
         }
       };
 
-      for (const profile of ["debug", "release"]) {
+      for (const profile of ["debug", "release", "release-fast"]) {
         sweepHashedDir(path.join(targetDir, profile, "deps"), false);
         sweepHashedDir(path.join(targetDir, profile, "build"), true);
         sweepHashedDir(path.join(targetDir, profile, "incremental"), true);

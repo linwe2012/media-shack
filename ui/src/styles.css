@@ -6316,8 +6316,9 @@ body.os-windows .window-controls-slot:empty {
 }
 
 #window-controls-slot .decorum-tb-btn {
+  cursor: default !important;
   width: 46px;
-  height: 39px;
+  height: 36px;
   color: var(--text);
   font-size: 10px;
   transition: background-color 110ms ease, color 110ms ease;
@@ -6328,7 +6329,7 @@ body.os-windows .window-controls-slot:empty {
 }
 
 #window-controls-slot #decorum-tb-close:hover {
-  background-color: #e81123 !important;
+  background-color: #c42b1c !important;
   color: #ffffff;
 }
 

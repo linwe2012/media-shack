@@ -373,6 +373,7 @@ pub struct MediaShackApp {
     pub(super) status_message: Option<String>,
     pub(super) status_is_error: bool,
     pub(super) confirm_quit_open: bool,
+    win_close_hovered: bool,
     // Phase 1–4 feature parity state
     pub(super) palette_open: bool,
     pub(super) palette_input: Entity<InputState>,
@@ -1079,6 +1080,7 @@ impl MediaShackApp {
             status_message: None,
             status_is_error: false,
             confirm_quit_open: false,
+            win_close_hovered: false,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
@@ -4036,11 +4038,19 @@ impl MediaShackApp {
 
     fn render_window_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_maximized = window.is_maximized();
+        let icon_color = Palette::text();
+        let close_icon_color = if self.win_close_hovered {
+            rgb(0xFFFFFF)
+        } else {
+            icon_color
+        };
+
         div()
             .flex()
             .flex_shrink_0()
             .items_stretch()
             .h(px(40.0))
+            .cursor_default()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -4051,12 +4061,13 @@ impl MediaShackApp {
                     .justify_center()
                     .w(px(46.0))
                     .h(px(40.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(Palette::surface_elevated()))
+                    .cursor_default()
+                    .hover(|s| s.bg(Palette::hover_bg()))
+                    .active(|s| s.bg(Palette::tab_hover()))
                     .on_click(cx.listener(|_this, _, window, _cx| {
                         window.minimize_window();
                     }))
-                    .child(div().w(px(10.0)).h(px(1.0)).bg(Palette::text())),
+                    .child(div().w(px(10.0)).h(px(1.0)).bg(icon_color)),
             )
             .child(
                 div()
@@ -4067,8 +4078,9 @@ impl MediaShackApp {
                     .justify_center()
                     .w(px(46.0))
                     .h(px(40.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(Palette::surface_elevated()))
+                    .cursor_default()
+                    .hover(|s| s.bg(Palette::hover_bg()))
+                    .active(|s| s.bg(Palette::tab_hover()))
                     .on_click(cx.listener(|_this, _, window, _cx| {
                         window.zoom_window();
                     }))
@@ -4078,15 +4090,27 @@ impl MediaShackApp {
                             .w(px(10.0))
                             .h(px(10.0))
                             .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .border_1()
-                                    .border_color(Palette::text())
-                                    .rounded(px(1.0)),
+                                // Back L-frame peeking behind the top-right edge so hover/translucent
+                                // backgrounds remain transparent inside the front square.
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _cx| {
+                                        let ox = f32::from(bounds.origin.x);
+                                        let oy = f32::from(bounds.origin.y);
+                                        let mut pb = PathBuilder::stroke(px(1.0));
+                                        pb.move_to(point(px(ox + 2.0), px(oy + 2.0)));
+                                        pb.line_to(point(px(ox + 2.0), px(oy + 0.5)));
+                                        pb.line_to(point(px(ox + 9.0), px(oy + 0.5)));
+                                        pb.line_to(point(px(ox + 9.5), px(oy + 1.0)));
+                                        pb.line_to(point(px(ox + 9.5), px(oy + 8.0)));
+                                        pb.line_to(point(px(ox + 8.0), px(oy + 8.0)));
+                                        if let Ok(path) = pb.build() {
+                                            window.paint_path(path, Hsla::from(icon_color));
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
                             )
                             .child(
                                 div()
@@ -4095,18 +4119,17 @@ impl MediaShackApp {
                                     .left_0()
                                     .w(px(8.0))
                                     .h(px(8.0))
-                                    .bg(Palette::tab_strip())
                                     .border_1()
-                                    .border_color(Palette::text())
-                                    .rounded(px(1.0)),
+                                    .border_color(icon_color)
+                                    .rounded(px(1.5)),
                             )
                     } else {
                         div()
-                            .w(px(9.0))
-                            .h(px(9.0))
+                            .w(px(10.0))
+                            .h(px(10.0))
                             .border_1()
-                            .border_color(Palette::text())
-                            .rounded(px(1.0))
+                            .border_color(icon_color)
+                            .rounded(px(1.5))
                     }),
             )
             .child(
@@ -4118,14 +4141,39 @@ impl MediaShackApp {
                     .justify_center()
                     .w(px(46.0))
                     .h(px(40.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xE81123)).text_color(rgb(0xFFFFFF)))
+                    .cursor_default()
+                    .hover(|s| s.bg(rgb(0xC42B1C)))
+                    .active(|s| s.bg(rgb(0xB12618)))
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                        if this.win_close_hovered != *hovered {
+                            this.win_close_hovered = *hovered;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.handle_window_should_close(cx) {
                             window.remove_window();
                         }
                     }))
-                    .child(lucide_icon(IconName::X, 14.0, Palette::text())),
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _cx| {
+                                let ox = f32::from(bounds.origin.x);
+                                let oy = f32::from(bounds.origin.y);
+                                let mut pb = PathBuilder::stroke(px(1.05));
+                                pb.move_to(point(px(ox + 0.75), px(oy + 0.75)));
+                                pb.line_to(point(px(ox + 9.25), px(oy + 9.25)));
+                                pb.move_to(point(px(ox + 9.25), px(oy + 0.75)));
+                                pb.line_to(point(px(ox + 0.75), px(oy + 9.25)));
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, Hsla::from(close_icon_color));
+                                }
+                            },
+                        )
+                        .w(px(10.0))
+                        .h(px(10.0)),
+                    ),
             )
     }
 
