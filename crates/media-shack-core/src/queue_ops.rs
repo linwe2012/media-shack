@@ -2484,6 +2484,8 @@ pub fn replace_original_with_completed_output_in_db(
     job.output_mode = OutputMode::ReplaceOriginal;
     job.cleanup_outcome = CleanupOutcome::Trashed;
     job.cleanup_error = None;
+    job.probe = None;
+    job.plan = None;
     job.output_bytes = Some(out_bytes);
     job.output_fingerprint = new_out_fp.clone();
     job.status_reason = Some(format!(

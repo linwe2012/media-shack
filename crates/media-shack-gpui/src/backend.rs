@@ -1535,14 +1535,16 @@ impl Backend {
             let dir_cache = self.scheduler.db.get_dir_scan_cache(queue_id)?;
             let mut existing_by_path: HashMap<String, (String, u64)> =
                 HashMap::with_capacity(existing_rows.len());
+            let mut listed_by_path: HashMap<String, String> = HashMap::new();
             for r in &existing_rows {
                 if target_source.is_some() && !Path::new(&r.source_path).starts_with(&root_dir) {
                     continue;
                 }
-                existing_by_path.insert(
-                    media_shack_core::catalog::normalize_display_path(Path::new(&r.source_path)),
-                    (r.id.clone(), r.input_bytes),
-                );
+                let norm = media_shack_core::catalog::normalize_display_path(Path::new(&r.source_path));
+                if r.status == JobStatus::Listed {
+                    listed_by_path.entry(norm.clone()).or_insert_with(|| r.id.clone());
+                }
+                existing_by_path.insert(norm, (r.id.clone(), r.input_bytes));
             }
 
             let mut updated_dirs: Vec<(String, i64)> = Vec::new();
@@ -1658,7 +1660,11 @@ impl Backend {
                     .cloned()
                     .ok_or_else(|| format!("Could not fingerprint {} during rescan", path.display()))?;
                 let job_id = if identity.content_changed_paths.contains(&path_key) {
-                    Uuid::new_v4().to_string()
+                    // Update an existing Listed row in place instead of creating a duplicate Listed row.
+                    listed_by_path
+                        .get(&path_key)
+                        .cloned()
+                        .unwrap_or_else(|| Uuid::new_v4().to_string())
                 } else {
                     existing_by_path
                         .get(&path_key)
@@ -1738,6 +1744,39 @@ impl Backend {
             if !new_jobs.is_empty() {
                 self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
             }
+            let mut reprobed_stale = 0usize;
+            if !identity.stale_probe_job_ids.is_empty() {
+                if let Some(fp) = ffprobe_path.as_deref() {
+                    let stale_jobs: Vec<JobRecord> = identity
+                        .stale_probe_job_ids
+                        .iter()
+                        .filter_map(|jid| self.scheduler.db.get_job(jid).ok().flatten())
+                        .filter(|j| !j.source_path.starts_with("mock://") && Path::new(&j.source_path).is_file())
+                        .collect();
+                    use rayon::prelude::*;
+                    let refreshed: Vec<JobRecord> = stale_jobs
+                        .into_par_iter()
+                        .filter_map(|mut j| {
+                            let p = Path::new(&j.source_path);
+                            let pr = crate::planner::probe_file(fp, p).ok()?;
+                            let pl = crate::planner::build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
+                            if j.status != JobStatus::Completed {
+                                if let Ok(meta) = std::fs::metadata(p) {
+                                    j.input_bytes = meta.len();
+                                }
+                            }
+                            j.probe = Some(pr);
+                            j.plan = Some(pl);
+                            j.updated_at = now;
+                            Some(j)
+                        })
+                        .collect();
+                    reprobed_stale = refreshed.len();
+                    if !refreshed.is_empty() {
+                        self.scheduler.db.upsert_jobs_batch(&refreshed)?;
+                    }
+                }
+            }
             let _ = self
                 .scheduler
                 .db
@@ -1749,10 +1788,10 @@ impl Backend {
                 scanned_dirs,
                 unchanged_dirs,
                 added: added_count,
-                modified: modified_count,
+                modified: modified_count + reprobed_stale,
                 removed: 0,
                 unchanged_files,
-                probed_files,
+                probed_files: probed_files + reprobed_stale,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 is_mock: false,
                 preserved_missing_job_ids: identity.preserved_missing_job_ids,

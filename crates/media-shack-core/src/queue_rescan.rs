@@ -23,6 +23,9 @@ pub struct QueueRescanIdentityReport {
     pub preserved_missing_job_ids: HashSet<String>,
     /// Discovered paths for which multiple old/new identities make automatic binding unsafe.
     pub ambiguous_paths: HashSet<String>,
+    /// Existing jobs whose on-disk file matched by identity, but whose stored `probe` is missing
+    /// or has a stale file size (e.g. after in-place replacement) and should be re-probed.
+    pub stale_probe_job_ids: HashSet<String>,
     pub updated_count: usize,
 }
 
@@ -201,6 +204,11 @@ pub fn reconcile_queue_rescan_identities(
         for source_group in source_groups {
             if identity_matches_expected(&source_group.fingerprint, current) {
                 any_match = true;
+                for job in &source_group.jobs {
+                    if job_needs_reprobe(job, current) {
+                        report.stale_probe_job_ids.insert(job.id.clone());
+                    }
+                }
                 let updates: Vec<RescanJobReferenceUpdate> = source_group
                     .jobs
                     .iter()
@@ -230,10 +238,86 @@ pub fn reconcile_queue_rescan_identities(
                 }
             }
         }
+        // Backfill legacy rows imported before fingerprinting existed when their recorded size
+        // matches the on-disk file, preventing duplicate Listed rows on every rescan.
+        if !any_match {
+            let legacy_same_size: Vec<&&JobRecord> = group
+                .iter()
+                .filter(|job| {
+                    job.source_fingerprint.is_none() && job.input_bytes == current.size_bytes
+                })
+                .collect();
+            if !legacy_same_size.is_empty() {
+                any_match = true;
+                for job in &legacy_same_size {
+                    if job_needs_reprobe(job, current) {
+                        report.stale_probe_job_ids.insert(job.id.clone());
+                    }
+                }
+                let updates: Vec<RescanJobReferenceUpdate> = legacy_same_size
+                    .iter()
+                    .map(|job| {
+                        let replaces_same_path = job.destination_path == job.source_path;
+                        RescanJobReferenceUpdate {
+                            job_id: job.id.clone(),
+                            old_source_path: job.source_path.clone(),
+                            expected_source_fingerprint: None,
+                            new_source_path: Some(job.source_path.clone()),
+                            new_source_rel_path: Some(job.source_rel_path.clone()),
+                            new_source_root: job.source_root.clone(),
+                            new_source_fingerprint: Some(current.clone()),
+                            old_destination_path: job.destination_path.clone(),
+                            expected_output_fingerprint: job.output_fingerprint.clone(),
+                            new_destination_path: replaces_same_path
+                                .then(|| job.destination_path.clone()),
+                            new_output_fingerprint: replaces_same_path.then(|| current.clone()),
+                        }
+                    })
+                    .collect();
+                if db.relink_rescan_reference_group(&updates, current)? {
+                    for update in updates {
+                        report.relinked_job_ids.insert(update.job_id);
+                        report.updated_count += 1;
+                    }
+                }
+            }
+        }
         if any_match {
             report.suppress_new_import_paths.insert(path_key.clone());
         } else {
             report.content_changed_paths.insert(path_key.clone());
+        }
+    }
+
+    // Suppress already-known encoded variant outputs and staged files sitting inside scanned
+    // folders so rescanning never imports encoded outputs as duplicate Listed rows.
+    for job in &jobs {
+        if (job.status == JobStatus::Completed || job.output_fingerprint.is_some())
+            && !job.destination_path.is_empty()
+        {
+            let dest_key = crate::catalog::normalize_display_path(Path::new(&job.destination_path));
+            if !by_source_path.contains_key(&dest_key) {
+                if let Some(current_dest) = report.fingerprints_by_path.get(&dest_key) {
+                    let matches_output = job
+                        .output_fingerprint
+                        .as_ref()
+                        .map(|fp| identity_matches_expected(fp, current_dest))
+                        .unwrap_or(true);
+                    if matches_output {
+                        report.suppress_new_import_paths.insert(dest_key);
+                    }
+                }
+            }
+        }
+        if let Some(ref staged) = job.staged_path {
+            if !staged.is_empty() {
+                let staged_key = crate::catalog::normalize_display_path(Path::new(staged));
+                if !by_source_path.contains_key(&staged_key)
+                    && report.fingerprints_by_path.contains_key(&staged_key)
+                {
+                    report.suppress_new_import_paths.insert(staged_key);
+                }
+            }
         }
     }
 
@@ -526,6 +610,16 @@ fn identity_token(fp: &SourceFingerprint) -> String {
             "native:{}:{}:{}:{}:{}:{}",
             fp.volume_id, fp.file_id, fp.size_bytes, fp.mtime_ns, fp.head_hash, fp.link_count
         )
+    }
+}
+
+fn job_needs_reprobe(job: &JobRecord, current: &SourceFingerprint) -> bool {
+    match job.probe.as_ref() {
+        None => true,
+        Some(probe) => probe
+            .format
+            .size_bytes
+            .is_some_and(|sz| sz > 0 && sz != current.size_bytes),
     }
 }
 
@@ -1043,5 +1137,107 @@ mod tests {
             db.get_job(&b.id).unwrap().unwrap().source_path,
             old_b.to_string_lossy()
         );
+    }
+
+    #[test]
+    fn existing_completed_variant_outputs_are_suppressed_from_reimport() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("clip.mp4");
+        let variant_a = root.join("clip.hevc_crf20.mkv");
+        let variant_b = root.join("clip.av1_crf24.mkv");
+        std::fs::write(&source, b"original source bytes").unwrap();
+        std::fs::write(&variant_a, b"encoded hevc variant").unwrap();
+        std::fs::write(&variant_b, b"encoded av1 variant").unwrap();
+        let source_fp = capture_file_identity_with_hash_cache(&db, &source, None, None).unwrap();
+        let fp_a = capture_file_identity_with_hash_cache(&db, &variant_a, None, None).unwrap();
+
+        let mut job_a = job(&queue_id, &source, source_fp.clone(), JobStatus::Completed);
+        job_a.destination_path = variant_a.to_string_lossy().to_string();
+        job_a.output_fingerprint = Some(fp_a);
+        db.upsert_job(&job_a).unwrap();
+
+        // Legacy completed variant without output_fingerprint should also be suppressed.
+        let mut job_b = job(&queue_id, &source, source_fp, JobStatus::Completed);
+        job_b.destination_path = variant_b.to_string_lossy().to_string();
+        job_b.output_fingerprint = None;
+        db.upsert_job(&job_b).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[source.clone(), variant_a.clone(), variant_b.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report
+            .suppress_new_import_paths
+            .contains(&crate::catalog::normalize_display_path(&source)));
+        assert!(report
+            .suppress_new_import_paths
+            .contains(&crate::catalog::normalize_display_path(&variant_a)));
+        assert!(report
+            .suppress_new_import_paths
+            .contains(&crate::catalog::normalize_display_path(&variant_b)));
+    }
+
+    #[test]
+    fn legacy_row_without_fingerprint_backfills_without_duplicating() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("legacy.mp4");
+        std::fs::write(&source, b"legacy bytes 12345").unwrap();
+        let fp = capture_file_identity_with_hash_cache(&db, &source, None, None).unwrap();
+        let mut legacy = job(&queue_id, &source, fp, JobStatus::Listed);
+        legacy.source_fingerprint = None;
+        legacy.input_bytes = std::fs::metadata(&source).unwrap().len();
+        db.upsert_job(&legacy).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[source.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        let norm = crate::catalog::normalize_display_path(&source);
+        assert!(report.suppress_new_import_paths.contains(&norm));
+        assert!(!report.content_changed_paths.contains(&norm));
+        assert!(db.get_job(&legacy.id).unwrap().unwrap().source_fingerprint.is_some());
+    }
+
+    #[test]
+    fn replaced_job_with_missing_probe_is_flagged_for_reprobe() {
+        let (temp, db, queue_id) = db();
+        let root = temp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("replaced.mp4");
+        std::fs::write(&source, b"encoded replacement bytes").unwrap();
+        let fp = capture_file_identity_with_hash_cache(&db, &source, None, None).unwrap();
+        let mut replaced = job(&queue_id, &source, fp.clone(), JobStatus::Completed);
+        replaced.destination_path = source.to_string_lossy().to_string();
+        replaced.output_fingerprint = Some(fp);
+        replaced.probe = None;
+        db.upsert_job(&replaced).unwrap();
+
+        let report = reconcile_queue_rescan_identities(
+            &db,
+            &queue_id,
+            &[root],
+            &[source.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(report.stale_probe_job_ids.contains(&replaced.id));
+        assert!(report
+            .suppress_new_import_paths
+            .contains(&crate::catalog::normalize_display_path(&source)));
     }
 }

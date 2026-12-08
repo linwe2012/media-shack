@@ -5155,6 +5155,12 @@ pub async fn rescan_tab_folders(
     root_path: Option<String>,
 ) -> Result<RescanDeltaReport, String> {
     let db = state.scheduler.db.clone();
+    let ffprobe_path = state
+        .scheduler
+        .tool_status
+        .lock()
+        .ok()
+        .and_then(|t| t.capabilities.as_ref().map(|c| PathBuf::from(&c.ffprobe_path)));
     let qid_clone = queue_id.clone();
     let app_for_emit = app.clone();
     let root_for_emit = root_path.clone();
@@ -5254,6 +5260,13 @@ pub async fn rescan_tab_folders(
         let identity_report = media_shack_core::reconcile_queue_rescan_identities(
             &db, &qid_clone, &dedup_roots, &discovered_paths, None, None,
         )?;
+        let mut listed_by_path: HashMap<String, String> = HashMap::new();
+        for j in &existing_jobs {
+            if j.status == JobStatus::Listed {
+                let norm = media_shack_core::catalog::normalize_display_path(Path::new(&j.source_path));
+                listed_by_path.entry(norm).or_insert_with(|| j.id.clone());
+            }
+        }
         let mut to_upsert = Vec::new();
         for path in &discovered_paths {
             let path_str = path.to_string_lossy().to_string();
@@ -5277,8 +5290,13 @@ pub async fn rescan_tab_folders(
             let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root)).ok().map(|v| v.volume_id);
             let pos = next_pos;
             next_pos += 1;
+            let job_id = if identity_report.content_changed_paths.contains(&identity_key) {
+                listed_by_path.get(&identity_key).cloned().unwrap_or_else(|| Uuid::new_v4().to_string())
+            } else {
+                Uuid::new_v4().to_string()
+            };
             to_upsert.push(JobRecord {
-                id: Uuid::new_v4().to_string(), queue_id: qid_clone.clone(), batch_id: batch_id.clone(), position: pos,
+                id: job_id, queue_id: qid_clone.clone(), batch_id: batch_id.clone(), position: pos,
                 source_path: path_str, source_rel_path: rel, source_root: Some(root.to_string_lossy().to_string()),
                 source_fingerprint: Some(fingerprint), output_fingerprint: None, destination_path: final_dest.to_string_lossy().to_string(),
                 dest_volume_id: dest_vol_id, output_mode: queue.output_config.mode, replace_behavior: queue.output_config.replace_behavior,
@@ -5292,10 +5310,39 @@ pub async fn rescan_tab_folders(
             });
         }
         if !to_upsert.is_empty() { db.upsert_jobs_batch(&to_upsert)?; }
+        let mut reprobed_stale = 0usize;
+        if !identity_report.stale_probe_job_ids.is_empty() {
+            if let Some(fp) = ffprobe_path.as_deref() {
+                let mut refreshed = Vec::new();
+                for jid in &identity_report.stale_probe_job_ids {
+                    if let Ok(Some(mut j)) = db.get_job(jid) {
+                        let p = Path::new(&j.source_path);
+                        if !j.source_path.starts_with("mock://") && p.is_file() {
+                            if let Ok(pr) = crate::planner::probe_file(fp, p) {
+                                let pl = crate::planner::build_track_plan(p, &pr, &j.recipe, &j.compat_overrides);
+                                if j.status != JobStatus::Completed {
+                                    if let Ok(meta) = std::fs::metadata(p) {
+                                        j.input_bytes = meta.len();
+                                    }
+                                }
+                                j.probe = Some(pr);
+                                j.plan = Some(pl);
+                                j.updated_at = now;
+                                refreshed.push(j);
+                            }
+                        }
+                    }
+                }
+                reprobed_stale = refreshed.len();
+                if !refreshed.is_empty() {
+                    db.upsert_jobs_batch(&refreshed)?;
+                }
+            }
+        }
         db.replace_tab_dir_mtimes(&qid_clone, &next_dir_mtimes)?;
         let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: 100, current_dir: String::new(), active: false });
         let added_count = to_upsert.len();
-        let updated_count = identity_report.updated_count;
+        let updated_count = identity_report.updated_count + reprobed_stale;
         let unchanged_count = discovered_paths.len().saturating_sub(added_count).saturating_add(identity_report.preserved_missing_job_ids.len());
         Ok(RescanDeltaReport { queue_id: qid_clone, roots_scanned: dedup_roots.len(), dirs_checked, dirs_skipped_unchanged: 0,
             added_count, updated_count, removed_count: 0, unchanged_count, elapsed_ms: t0.elapsed().as_millis() as u64 })
