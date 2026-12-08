@@ -333,9 +333,10 @@
           </span>
           <input id="inp-film-grain" class="crf-num-pill" type="number" min="0" max="50" step="1" value={recipe?.film_grain ?? 0} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
         </div>
-        <div class="seg-grid-4" role="group" aria-label="AV1 Film Grain Synthesis presets">
-          {#each [{ v: 0, l: "Off" }, { v: 8, l: "Light (8)" }, { v: 15, l: "Med (15)" }, { v: 25, l: "Heavy (25)" }] as opt (opt.v)}
-            <button type="button" class="seg-btn" class:active={(recipe?.film_grain ?? 0) === opt.v} aria-pressed={(recipe?.film_grain ?? 0) === opt.v} onclick={() => setFilmGrain(opt.v)}>{opt.l}</button>
+        <input id="rng-film-grain" class="full-range" type="range" min="0" max="50" step="1" value={recipe?.film_grain ?? 0} oninput={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level slider (0 to 50)" />
+        <div class="seg-grid-6" style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;" role="group" aria-label="AV1 Film Grain Synthesis presets">
+          {#each [{ v: 0, l: "Off" }, { v: 4, l: "4" }, { v: 8, l: "8" }, { v: 15, l: "15" }, { v: 25, l: "25" }, { v: 40, l: "40" }] as opt (opt.v)}
+            <button type="button" class="seg-btn" class:active={(recipe?.film_grain ?? 0) === opt.v} aria-pressed={(recipe?.film_grain ?? 0) === opt.v} title={opt.v === 0 ? "Disable Film Grain Synthesis" : `Set Film Grain Synthesis level to ${opt.v}`} onclick={() => setFilmGrain(opt.v)}>{opt.l}</button>
           {/each}
         </div>
         {#if (recipe?.film_grain ?? 0) > 0}

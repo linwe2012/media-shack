@@ -82,9 +82,28 @@ if [[ "$LOCAL_ONLY" == false ]]; then
   fi
 fi
 
-# Acquire an atomic lock so concurrent callers (direct or queued) serialize cleanly
+# Acquire an atomic lock so concurrent callers (direct or queued) serialize cleanly,
+# automatically reaping stale locks left behind by interrupted/crashed releases.
 LOCK_WAIT=0
 while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+  if [[ -f "$LOCK_DIR/pid" ]]; then
+    LOCK_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ "$LOCK_PID" =~ ^[0-9]+$ ]] && ! kill -0 "$LOCK_PID" 2>/dev/null; then
+      echo "Reaping stale release lock held by dead PID ${LOCK_PID} ($LOCK_DIR)..."
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+      continue
+    fi
+  elif [[ -d "$LOCK_DIR" ]]; then
+    # Empty lock dir with no pid file (from an older release.sh or SIGKILL right after mkdir)
+    LOCK_AGE="$(python3 -c 'import os,sys,time
+try: print(int(time.time() - os.path.getmtime(sys.argv[1])))
+except Exception: print(0)' "$LOCK_DIR" 2>/dev/null || echo 0)"
+    if [[ "$LOCK_AGE" =~ ^[0-9]+$ ]] && (( LOCK_AGE >= 15 )); then
+      echo "Reaping stale pid-less release lock (${LOCK_AGE}s old: $LOCK_DIR)..."
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+      continue
+    fi
+  fi
   if (( LOCK_WAIT == 0 )); then
     echo "Another release is in progress; waiting in queue..."
   fi
@@ -95,6 +114,7 @@ while ! mkdir "$LOCK_DIR" 2>/dev/null; do
     exit 1
   fi
 done
+printf '%s\n' "$$" > "$LOCK_DIR/pid"
 
 WT_DIR=""
 cleanup_release() {
@@ -127,9 +147,9 @@ cleanup_release() {
     rm -f "$WT_DIR/node_modules"
     git -C "$ROOT_DIR" worktree remove --force "$WT_DIR" 2>/dev/null || rm -rf "$WT_DIR"
   fi
-  rmdir "$LOCK_DIR" 2>/dev/null || true
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
-trap cleanup_release EXIT
+trap cleanup_release INT TERM EXIT
 
 # Compact any additional queued `release` requests in .dev-executor/requests/ into this
 # single release run, stacking their release notes and merging --files scopes.

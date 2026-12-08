@@ -14,33 +14,58 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build target matrix (macOS Intel only on minor/major .0 releases or manual dispatch)
+        id: set-matrix
+        shell: bash
+        run: |
+          python3 - "${GITHUB_EVENT_NAME}" "${GITHUB_REF}" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re, sys
+          event_name, ref = sys.argv[1], sys.argv[2]
+          include_intel = (
+              event_name == "workflow_dispatch"
+              or bool(re.match(r"^refs/tags/v\d+\.\d+\.0$", ref))
+          )
+          entries = [
+              {
+                  "name": "macos-arm64",
+                  "os": "macos-latest",
+                  "rust_target": "aarch64-apple-darwin",
+                  "build_gpui": True,
+                  "bundle_glob": "target/aarch64-apple-darwin/release/bundle/dmg/*.dmg\ntarget/aarch64-apple-darwin/release/bundle/gpui/*.zip",
+              },
+              {
+                  "name": "windows-x64",
+                  "os": "windows-latest",
+                  "rust_target": "x86_64-pc-windows-msvc",
+                  "build_gpui": True,
+                  "bundle_glob": "target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe\ntarget/x86_64-pc-windows-msvc/release/bundle/portable/*.zip\ntarget/x86_64-pc-windows-msvc/release/bundle/gpui/*.zip",
+              },
+          ]
+          if include_intel:
+              entries.insert(1, {
+                  "name": "macos-x64",
+                  "os": "macos-15-intel",
+                  "rust_target": "x86_64-apple-darwin",
+                  "build_gpui": False,
+                  "bundle_glob": "target/x86_64-apple-darwin/release/bundle/dmg/*.dmg",
+              })
+          print("matrix=" + json.dumps({"include": entries}))
+          PY
+
   build:
+    needs: plan
     strategy:
       fail-fast: true
-      matrix:
-        include:
-          - name: macos-arm64
-            os: macos-latest
-            rust_target: aarch64-apple-darwin
-            build_gpui: true
-            bundle_glob: |
-              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-              target/aarch64-apple-darwin/release/bundle/gpui/*.zip
-          - name: macos-x64
-            os: macos-15-intel
-            rust_target: x86_64-apple-darwin
-            build_gpui: false
-            bundle_glob: target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-          - name: windows-x64
-            os: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            build_gpui: true
-            bundle_glob: |
-              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-              target/x86_64-pc-windows-msvc/release/bundle/portable/*.zip
-              target/x86_64-pc-windows-msvc/release/bundle/gpui/*.zip
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
 
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
     steps:
       - name: Checkout repository
@@ -229,8 +254,13 @@ jobs:
           ffprobe -version
 
       - name: Run Rust unit & integration tests (Core + Tauri + GPUI)
+        shell: bash
         run: |
-          cargo test --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack -p media-shack-gpui
+          if [ "${{ matrix.build_gpui }}" = "true" ]; then
+            cargo test --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack -p media-shack-gpui
+          else
+            cargo test --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack
+          fi
           python3 scripts/check-ui-parity.py
 
       - name: Cache Tauri bundler tools (Windows)
