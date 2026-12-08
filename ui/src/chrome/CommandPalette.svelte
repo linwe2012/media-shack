@@ -51,13 +51,17 @@
       keywords: 'refresh restart ui',
       run: () => window.location.reload(),
     },
-    {
-      id: 'create-mock-organize-50k',
-      label: 'Create Mock Organize Tab (50,000 Videos)',
-      category: 'Developer',
-      keywords: 'stress test mock 50k dedupe duplicates organize benchmark fake filesystem',
-      run: () => emit('ms-dev-create-mock-organize-50k', { count: 50000 }),
-    },
+    ...(import.meta.env.DEV
+      ? [
+          {
+            id: 'create-mock-organize-50k',
+            label: 'Create Mock Organize Tab (50,000 Videos)',
+            category: 'Developer',
+            keywords: 'stress test mock 50k dedupe duplicates organize benchmark fake filesystem',
+            run: () => emit('ms-dev-create-mock-organize-50k', { count: 50000 }),
+          },
+        ]
+      : []),
     {
       id: 'theme-high-contrast',
       label: 'Theme: High Contrast',

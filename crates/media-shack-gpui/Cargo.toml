@@ -1,11 +1,14 @@
 [package]
 name = "media-shack-gpui"
-version = "0.4.14"
+version = "0.4.15"
 description = "Media Shack (GPUI) — native GPU-accelerated local video archiving, triage, and repair desktop app"
 authors = ["Media Shack Contributors"]
 edition = "2021"
 rust-version = "1.92"
 default-run = "media-shack-gpui"
+
+[features]
+stress-tools = []
 
 [dependencies]
 media-shack-core = { path = "../media-shack-core" }

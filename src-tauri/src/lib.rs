@@ -1,5 +1,7 @@
 pub mod catalog_commands;
 pub mod commands;
+#[cfg(feature = "stress-tools")]
+pub mod stress_tools;
 
 pub use media_shack_core::{
     analysis, cache, catalog, cleanup, db, duplicates, integrity, intelligence, metadata_interop,
