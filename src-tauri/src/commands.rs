@@ -1565,7 +1565,12 @@ pub fn commit_staged_import(
 
     for it in items {
         let src_path = PathBuf::from(&it.source_path);
-        let fp = capture_file_identity(&src_path).ok();
+        let fp = Some(media_shack_core::capture_file_identity_with_hash_cache(
+            &state.scheduler.db,
+            &src_path,
+            None,
+            None,
+        )?);
         let final_dest = resolve_destination_path_with_config(
             &src_path,
             Path::new(&it.source_rel_path),
@@ -5155,120 +5160,56 @@ pub async fn rescan_tab_folders(
     let root_for_emit = root_path.clone();
     let report = tokio::task::spawn_blocking(move || -> Result<RescanDeltaReport, String> {
         let t0 = std::time::Instant::now();
-        let queue = db
-            .get_queue(&qid_clone)?
-            .ok_or_else(|| "Queue not found".to_string())?;
+        let queue = db.get_queue(&qid_clone)?.ok_or_else(|| "Queue not found".to_string())?;
         let existing_jobs = db.list_jobs_for_queue(&qid_clone)?;
         let prev_dir_mtimes = db.get_tab_dir_mtimes(&qid_clone)?;
-
-        let scoped_root = root_path
-            .as_deref()
-            .map(str::trim)
+        let scoped_root = root_path.as_deref().map(str::trim)
             .filter(|s| !s.is_empty() && !s.starts_with("mock://"));
-
         let mut dedup_roots: Vec<PathBuf> = Vec::new();
         if let Some(rp) = scoped_root {
             let p = PathBuf::from(rp);
-            if p.is_dir() {
-                dedup_roots.push(p);
-            } else if let Some(parent) = p.parent() {
-                if parent.is_dir() {
-                    dedup_roots.push(parent.to_path_buf());
-                }
-            }
+            if p.is_dir() { dedup_roots.push(p); }
+            else if let Some(parent) = p.parent().filter(|p| p.is_dir()) { dedup_roots.push(parent.to_path_buf()); }
         } else {
-            // Collect unique real filesystem roots attached to this tab.
             let mut root_set: HashSet<PathBuf> = HashSet::new();
             for j in &existing_jobs {
-                if let Some(ref sr) = j.source_root {
-                    if sr.starts_with("mock://") || sr.trim().is_empty() {
-                        continue;
-                    }
+                if let Some(sr) = &j.source_root {
                     let p = PathBuf::from(sr);
-                    if p.is_dir() {
-                        root_set.insert(p);
-                        continue;
-                    }
+                    if !sr.starts_with("mock://") && p.is_dir() { root_set.insert(p); continue; }
                 }
                 if !j.source_path.starts_with("mock://") {
-                    if let Some(parent) = Path::new(&j.source_path).parent() {
-                        if parent.is_dir() {
-                            root_set.insert(parent.to_path_buf());
-                        }
-                    }
+                    if let Some(parent) = Path::new(&j.source_path).parent().filter(|p| p.is_dir()) { root_set.insert(parent.to_path_buf()); }
                 }
             }
-
-            // Collapse nested roots so we don't walk the same subtree twice.
             let mut roots: Vec<PathBuf> = root_set.into_iter().collect();
             roots.sort_by_key(|p| p.components().count());
             for r in roots {
-                if !dedup_roots.iter().any(|anc| r.starts_with(anc)) {
-                    dedup_roots.push(r);
-                }
+                if !dedup_roots.iter().any(|anc| r.starts_with(anc)) { dedup_roots.push(r); }
             }
         }
-
         if dedup_roots.is_empty() {
-            return Ok(RescanDeltaReport {
-                queue_id: qid_clone,
-                roots_scanned: 0,
-                dirs_checked: 0,
-                dirs_skipped_unchanged: 0,
-                added_count: 0,
-                updated_count: 0,
-                removed_count: 0,
-                unchanged_count: existing_jobs.len(),
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            });
+            return Ok(RescanDeltaReport { queue_id: qid_clone, roots_scanned: 0, dirs_checked: 0,
+                dirs_skipped_unchanged: 0, added_count: 0, updated_count: 0, removed_count: 0,
+                unchanged_count: existing_jobs.len(), elapsed_ms: t0.elapsed().as_millis() as u64 });
         }
-
-        let mut existing_by_path: HashMap<String, JobRecord> =
-            HashMap::with_capacity(existing_jobs.len());
-        let mut existing_by_dir: HashMap<String, Vec<String>> = HashMap::new();
-        let mut reserved_dests: HashSet<String> = HashSet::new();
-        for j in existing_jobs {
-            reserved_dests.insert(j.destination_path.to_ascii_lowercase());
-            if let Some(parent) = Path::new(&j.source_path).parent() {
-                existing_by_dir
-                    .entry(parent.to_string_lossy().to_string())
-                    .or_default()
-                    .push(j.source_path.clone());
-            }
-            existing_by_path.insert(j.source_path.clone(), j);
-        }
-
-        let dest_root = queue
-            .destination_root
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| dedup_roots[0].clone());
+        let mut reserved_dests: HashSet<String> = existing_jobs.iter().map(|j| j.destination_path.to_ascii_lowercase()).collect();
+        let dest_root = queue.destination_root.as_deref().filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from).unwrap_or_else(|| dedup_roots[0].clone());
         let recipe = queue.recipe.clone();
         let mut next_pos = db.next_job_position(&qid_clone)?;
         let batch_id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
-
         let mut next_dir_mtimes: HashMap<String, i64> = HashMap::new();
         if scoped_root.is_some() {
-            for (dir_str, mtime) in &prev_dir_mtimes {
-                let dir_path = Path::new(dir_str);
-                if !dedup_roots.iter().any(|r| dir_path.starts_with(r)) {
-                    next_dir_mtimes.insert(dir_str.clone(), *mtime);
-                }
+            for (dir, mtime) in &prev_dir_mtimes {
+                if !dedup_roots.iter().any(|r| Path::new(dir).starts_with(r)) { next_dir_mtimes.insert(dir.clone(), *mtime); }
             }
         }
-        let mut visited_dirs: HashSet<String> = HashSet::new();
-        let mut to_upsert: Vec<JobRecord> = Vec::new();
-        let mut to_remove_ids: Vec<String> = Vec::new();
+        let mut visited_dirs = HashSet::new();
+        let mut discovered_paths: Vec<PathBuf> = Vec::new();
         let mut dirs_checked = 0usize;
-        let mut dirs_skipped_unchanged = 0usize;
-        let mut added_count = 0usize;
-        let mut updated_count = 0usize;
-        let mut removed_count = 0usize;
-        let mut unchanged_count = 0usize;
-        let total_roots = dedup_roots.len();
         let mut last_emit = std::time::Instant::now();
+        let total_roots = dedup_roots.len();
         let _ = app_for_emit.emit(
             "rescan_progress",
             RescanProgressPayload {
@@ -5280,249 +5221,84 @@ pub async fn rescan_tab_folders(
                 active: true,
             },
         );
-
         for (root_idx, root) in dedup_roots.iter().enumerate() {
-            let root_str = root.to_string_lossy().to_string();
-            let mut stack: Vec<PathBuf> = vec![root.clone()];
+            let mut stack = vec![root.clone()];
             while let Some(dir) = stack.pop() {
                 let dir_str = dir.to_string_lossy().to_string();
-                if !visited_dirs.insert(dir_str.clone()) {
-                    continue;
-                }
-                let dir_meta = match std::fs::metadata(&dir) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let dir_mtime_ns = dir_meta.modified().map(system_time_to_nanos).unwrap_or(0);
-                next_dir_mtimes.insert(dir_str.clone(), dir_mtime_ns);
+                if !visited_dirs.insert(dir_str.clone()) { continue; }
+                let dir_meta = match std::fs::metadata(&dir) { Ok(m) => m, Err(_) => continue };
+                let mtime_ns = dir_meta.modified().map(system_time_to_nanos).unwrap_or(0);
+                next_dir_mtimes.insert(dir_str.clone(), mtime_ns);
                 dirs_checked += 1;
-
                 if last_emit.elapsed().as_millis() >= 100 {
                     last_emit = std::time::Instant::now();
-                    let remaining = stack.len() + total_roots.saturating_sub(root_idx + 1);
-                    let est_total = (dirs_checked + remaining).max(1);
-                    let pct = ((dirs_checked * 90) / est_total + 5).clamp(5, 95) as u8;
-                    let _ = app_for_emit.emit(
-                        "rescan_progress",
-                        RescanProgressPayload {
-                            queue_id: qid_clone.clone(),
-                            root_path: root_for_emit.clone(),
-                            dirs_checked,
-                            percent: pct,
-                            current_dir: dir_str.clone(),
-                            active: true,
-                        },
-                    );
+                    let pct = ((dirs_checked * 80) / (dirs_checked + stack.len() + total_roots.saturating_sub(root_idx + 1)).max(1) + 5).clamp(5, 85) as u8;
+                    let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: pct, current_dir: dir_str.clone(), active: true });
                 }
-
-                let dir_unchanged = prev_dir_mtimes.get(&dir_str).copied() == Some(dir_mtime_ns);
-                let entries = match std::fs::read_dir(&dir) {
-                    Ok(rd) => rd,
-                    Err(_) => continue,
-                };
-
-                if dir_unchanged {
-                    dirs_skipped_unchanged += 1;
-                    unchanged_count += existing_by_dir.get(&dir_str).map(|v| v.len()).unwrap_or(0);
-                    for entry in entries.flatten() {
-                        let ft = match entry.file_type() {
-                            Ok(ft) => ft,
-                            Err(_) => continue,
-                        };
-                        if ft.is_dir() && !ft.is_symlink() {
-                            let name = entry.file_name().to_string_lossy().to_string();
-                            if !name.starts_with('.')
-                                && name != "node_modules"
-                                && name != "$RECYCLE.BIN"
-                            {
-                                stack.push(entry.path());
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let mut seen_in_dir: HashSet<String> = HashSet::new();
+                let entries = match std::fs::read_dir(&dir) { Ok(rd) => rd, Err(_) => continue };
                 for entry in entries.flatten() {
-                    let ft = match entry.file_type() {
-                        Ok(ft) => ft,
-                        Err(_) => continue,
-                    };
+                    let ft = match entry.file_type() { Ok(ft) => ft, Err(_) => continue };
                     let path = entry.path();
                     if ft.is_dir() && !ft.is_symlink() {
                         let name = entry.file_name().to_string_lossy().to_string();
-                        if !name.starts_with('.')
-                            && name != "node_modules"
-                            && name != "$RECYCLE.BIN"
-                        {
-                            stack.push(path);
-                        }
-                        continue;
-                    }
-                    if !ft.is_file() || !crate::planner::is_video_hint_ext(&path) {
-                        continue;
-                    }
-                    let path_str = path.to_string_lossy().to_string();
-                    seen_in_dir.insert(path_str.clone());
-                    let meta = match entry.metadata() {
-                        Ok(m) => m,
-                        Err(_) => continue,
-                    };
-                    let file_size = meta.len();
-                    let file_mtime_ns = meta.modified().map(system_time_to_nanos).unwrap_or(0);
-
-                    if let Some(existing) = existing_by_path.get(&path_str) {
-                        let prev_mtime = existing
-                            .source_fingerprint
-                            .as_ref()
-                            .map(|fp| fp.mtime_ns)
-                            .unwrap_or(0);
-                        if existing.input_bytes == file_size
-                            && (prev_mtime == 0 || prev_mtime == file_mtime_ns)
-                        {
-                            unchanged_count += 1;
-                        } else {
-                            let mut updated = existing.clone();
-                            updated.input_bytes = file_size;
-                            updated.source_fingerprint = capture_file_identity(&path).ok();
-                            updated.probe = None;
-                            updated.plan = None;
-                            updated.status_reason = Some("Computing media stats…".to_string());
-                            updated.updated_at = now;
-                            to_upsert.push(updated);
-                            updated_count += 1;
-                        }
-                    } else {
-                        let rel = path
-                            .strip_prefix(root)
-                            .unwrap_or(&path)
-                            .to_string_lossy()
-                            .to_string();
-                        let final_dest = resolve_destination_path_with_config(
-                            &path,
-                            Path::new(&rel),
-                            &dest_root,
-                            &recipe,
-                            &queue.output_config,
-                            &mut reserved_dests,
-                        )
-                        .unwrap_or_else(|_| dest_root.join(&rel));
-                        let dest_vol_id =
-                            disk_space_for_path(final_dest.parent().unwrap_or(&dest_root))
-                                .ok()
-                                .map(|v| v.volume_id);
-                        let pos = next_pos;
-                        next_pos += 1;
-                        to_upsert.push(JobRecord {
-                            id: Uuid::new_v4().to_string(),
-                            queue_id: qid_clone.clone(),
-                            batch_id: batch_id.clone(),
-                            position: pos,
-                            source_path: path_str,
-                            source_rel_path: rel,
-                            source_root: Some(root_str.clone()),
-                            source_fingerprint: capture_file_identity(&path).ok(),
-                            output_fingerprint: None,
-                            destination_path: final_dest.to_string_lossy().to_string(),
-                            dest_volume_id: dest_vol_id,
-                            output_mode: queue.output_config.mode,
-                            replace_behavior: queue.output_config.replace_behavior,
-                            staged_path: None,
-                            staged_bytes: None,
-                            recipe: recipe.clone(),
-                            compat_overrides: CompatOverrides::default(),
-                            status: JobStatus::Listed,
-                            status_reason: Some("Computing media stats…".to_string()),
-                            probe: None,
-                            plan: None,
-                            input_bytes: file_size,
-                            output_bytes: None,
-                            error_stage: None,
-                            error_message: None,
-                            diagnostics: None,
-                            cleanup_policy: queue.cleanup_policy,
-                            cleanup_outcome: CleanupOutcome::None,
-                            cleanup_error: None,
-                            consent_id: None,
-                            full_decode_verified: false,
-                            min_savings_enabled: queue.min_savings_enabled,
-                            min_savings_pct: queue.min_savings_pct,
-                            min_savings_mb: queue.min_savings_mb,
-                            tool_versions: None,
-                            current_attempt_id: None,
-                            encode_elapsed_secs: None,
-                            created_at: now,
-                            updated_at: now,
-                            completed_at: None,
-                        });
-                        added_count += 1;
-                    }
-                }
-
-                // Prune missing Listed files from this modified directory.
-                if let Some(prev_files) = existing_by_dir.get(&dir_str) {
-                    for p in prev_files {
-                        if !seen_in_dir.contains(p) && !Path::new(p).exists() {
-                            if let Some(ex) = existing_by_path.get(p) {
-                                if ex.status == JobStatus::Listed {
-                                    to_remove_ids.push(ex.id.clone());
-                                    removed_count += 1;
-                                }
-                            }
-                        }
+                        if !name.starts_with('.') && name != "node_modules" && name != "$RECYCLE.BIN" { stack.push(path); }
+                    } else if ft.is_file() && crate::planner::is_video_hint_ext(&path) {
+                        // Always inventory and stat files: editing a file does not reliably change its parent directory mtime.
+                        if entry.metadata().is_ok() { discovered_paths.push(path); }
                     }
                 }
             }
         }
-
-        // Also prune Listed files from directories that disappeared completely under scanned roots.
-        for (dir_str, prev_files) in &existing_by_dir {
-            if visited_dirs.contains(dir_str) {
+        discovered_paths.sort();
+        discovered_paths.dedup();
+        let identity_report = media_shack_core::reconcile_queue_rescan_identities(
+            &db, &qid_clone, &dedup_roots, &discovered_paths, None, None,
+        )?;
+        let mut to_upsert = Vec::new();
+        for path in &discovered_paths {
+            let path_str = path.to_string_lossy().to_string();
+            let identity_key = media_shack_core::catalog::normalize_display_path(path);
+            if identity_report.suppress_new_import_paths.contains(&identity_key)
+                || identity_report.ambiguous_paths.contains(&identity_key)
+            {
                 continue;
             }
-            let dir_path = Path::new(dir_str);
-            if dedup_roots.iter().any(|r| dir_path.starts_with(r)) && !dir_path.exists() {
-                for p in prev_files {
-                    if let Some(ex) = existing_by_path.get(p) {
-                        if ex.status == JobStatus::Listed {
-                            to_remove_ids.push(ex.id.clone());
-                            removed_count += 1;
-                        }
-                    }
-                }
-            }
+            let Some(fingerprint) = identity_report.fingerprints_by_path.get(&identity_key).cloned() else {
+                // The source changed or became unreadable during fingerprinting. A later rescan
+                // can safely retry it; don't create a row without the identity used for matching.
+                continue;
+            };
+            let meta = match std::fs::metadata(path) { Ok(m) => m, Err(_) => continue };
+            let file_size = meta.len();
+            let root = dedup_roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.components().count()).unwrap_or(&dedup_roots[0]);
+            let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string();
+            let final_dest = resolve_destination_path_with_config(path, Path::new(&rel), &dest_root, &recipe, &queue.output_config, &mut reserved_dests)
+                .unwrap_or_else(|_| dest_root.join(&rel));
+            let dest_vol_id = disk_space_for_path(final_dest.parent().unwrap_or(&dest_root)).ok().map(|v| v.volume_id);
+            let pos = next_pos;
+            next_pos += 1;
+            to_upsert.push(JobRecord {
+                id: Uuid::new_v4().to_string(), queue_id: qid_clone.clone(), batch_id: batch_id.clone(), position: pos,
+                source_path: path_str, source_rel_path: rel, source_root: Some(root.to_string_lossy().to_string()),
+                source_fingerprint: Some(fingerprint), output_fingerprint: None, destination_path: final_dest.to_string_lossy().to_string(),
+                dest_volume_id: dest_vol_id, output_mode: queue.output_config.mode, replace_behavior: queue.output_config.replace_behavior,
+                staged_path: None, staged_bytes: None, recipe: recipe.clone(), compat_overrides: CompatOverrides::default(),
+                status: JobStatus::Listed, status_reason: Some("Computing media stats…".to_string()), probe: None, plan: None,
+                input_bytes: file_size, output_bytes: None, error_stage: None, error_message: None, diagnostics: None,
+                cleanup_policy: queue.cleanup_policy, cleanup_outcome: CleanupOutcome::None, cleanup_error: None, consent_id: None,
+                full_decode_verified: false, min_savings_enabled: queue.min_savings_enabled, min_savings_pct: queue.min_savings_pct,
+                min_savings_mb: queue.min_savings_mb, tool_versions: None, current_attempt_id: None, encode_elapsed_secs: None,
+                created_at: now, updated_at: now, completed_at: None,
+            });
         }
-
-        if !to_upsert.is_empty() {
-            db.upsert_jobs_batch(&to_upsert)?;
-        }
-        if !to_remove_ids.is_empty() {
-            db.delete_jobs_batch(&to_remove_ids)?;
-        }
+        if !to_upsert.is_empty() { db.upsert_jobs_batch(&to_upsert)?; }
         db.replace_tab_dir_mtimes(&qid_clone, &next_dir_mtimes)?;
-        let _ = app_for_emit.emit(
-            "rescan_progress",
-            RescanProgressPayload {
-                queue_id: qid_clone.clone(),
-                root_path: root_for_emit.clone(),
-                dirs_checked,
-                percent: 100,
-                current_dir: String::new(),
-                active: false,
-            },
-        );
-
-        Ok(RescanDeltaReport {
-            queue_id: qid_clone,
-            roots_scanned: dedup_roots.len(),
-            dirs_checked,
-            dirs_skipped_unchanged,
-            added_count,
-            updated_count,
-            removed_count,
-            unchanged_count,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-        })
+        let _ = app_for_emit.emit("rescan_progress", RescanProgressPayload { queue_id: qid_clone.clone(), root_path: root_for_emit.clone(), dirs_checked, percent: 100, current_dir: String::new(), active: false });
+        let added_count = to_upsert.len();
+        let updated_count = identity_report.updated_count;
+        let unchanged_count = discovered_paths.len().saturating_sub(added_count).saturating_add(identity_report.preserved_missing_job_ids.len());
+        Ok(RescanDeltaReport { queue_id: qid_clone, roots_scanned: dedup_roots.len(), dirs_checked, dirs_skipped_unchanged: 0,
+            added_count, updated_count, removed_count: 0, unchanged_count, elapsed_ms: t0.elapsed().as_millis() as u64 })
     })
     .await
     .map_err(|e| format!("rescan_tab_folders task failed: {e}"))??;

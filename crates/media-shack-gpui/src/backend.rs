@@ -29,6 +29,7 @@ pub struct DeltaScanReport {
     pub probed_files: usize,
     pub elapsed_ms: f64,
     pub is_mock: bool,
+    pub preserved_missing_job_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1218,6 +1219,8 @@ impl Backend {
         let probed_done_counter = Arc::new(AtomicUsize::new(0));
         let progress_for_probe = progress.clone();
         let cancel_for_probe = cancel.clone();
+        let fingerprint_error = Arc::new(Mutex::new(None::<String>));
+        let fingerprint_error_for_probe = fingerprint_error.clone();
 
         let probed_results: Vec<(JobRecord, bool)> = candidates
             .par_iter()
@@ -1287,6 +1290,21 @@ impl Backend {
                             queue.recipe.container.ext()
                         ))
                     });
+                let source_fingerprint = media_shack_core::capture_file_identity_with_hash_cache(
+                    &self.scheduler.db,
+                    path,
+                    cancel_for_probe.as_deref(),
+                    None,
+                );
+                let source_fingerprint = match source_fingerprint {
+                    Ok(fingerprint) => fingerprint,
+                    Err(error) => {
+                        if let Ok(mut prior) = fingerprint_error_for_probe.lock() {
+                            prior.get_or_insert(error);
+                        }
+                        return None;
+                    }
+                };
                 let job = JobRecord {
                     id: Uuid::new_v4().to_string(),
                     queue_id: queue_id.to_string(),
@@ -1295,7 +1313,7 @@ impl Backend {
                     source_path: path.to_string_lossy().to_string(),
                     source_rel_path: rel,
                     source_root: root_opt.as_ref().map(|r| r.to_string_lossy().to_string()),
-                    source_fingerprint: crate::platform::capture_file_identity(path).ok(),
+                    source_fingerprint: Some(source_fingerprint),
                     destination_path: computed_dest.to_string_lossy().to_string(),
                     dest_volume_id: None,
                     output_mode: queue.output_config.mode,
@@ -1332,7 +1350,6 @@ impl Backend {
                 Some((job, did_probe))
             })
             .collect();
-
         if is_canceled() {
             if let Some(ref prog) = progress {
                 if let Ok(mut p) = prog.lock() {
@@ -1348,6 +1365,9 @@ impl Backend {
                 source_label,
                 canceled: true,
             });
+        }
+        if let Some(error) = fingerprint_error.lock().ok().and_then(|mut error| error.take()) {
+            return Err(error);
         }
 
         let probed_count = probed_results.iter().filter(|(_, ok)| *ok).count();
@@ -1486,7 +1506,7 @@ impl Backend {
             .db
             .get_queue(queue_id)?
             .ok_or_else(|| "Tab not found".to_string())?;
-        let existing_rows = self.scheduler.db.list_job_rows_for_queue(queue_id)?;
+        let existing_rows = self.scheduler.db.list_jobs_for_queue(queue_id)?;
         let meta_map: HashMap<String, TabWorkspaceMeta> = self
             .scheduler
             .db
@@ -1519,17 +1539,16 @@ impl Backend {
                 if target_source.is_some() && !Path::new(&r.source_path).starts_with(&root_dir) {
                     continue;
                 }
-                existing_by_path.insert(r.source_path.clone(), (r.id.clone(), r.input_bytes));
+                existing_by_path.insert(
+                    media_shack_core::catalog::normalize_display_path(Path::new(&r.source_path)),
+                    (r.id.clone(), r.input_bytes),
+                );
             }
 
-            let mut seen_paths: std::collections::HashSet<String> =
-                std::collections::HashSet::with_capacity(existing_rows.len());
             let mut updated_dirs: Vec<(String, i64)> = Vec::new();
             let mut new_or_mod_files: Vec<(PathBuf, u64)> = Vec::new();
             let mut scanned_dirs = 0usize;
             let mut unchanged_dirs = 0usize;
-            let mut unchanged_files = 0usize;
-            let mut modified_count = 0usize;
 
             let mut stack = vec![root_dir.clone()];
             while let Some(dir) = stack.pop() {
@@ -1546,14 +1565,14 @@ impl Backend {
                 }
                 updated_dirs.push((dir_key, dir_mtime));
 
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
+                let entries = std::fs::read_dir(&dir)
+                    .map_err(|e| format!("Could not scan {}: {e}", dir.display()))?;
+                for entry in entries {
+                    let entry = entry
+                        .map_err(|e| format!("Could not read entries in {}: {e}", dir.display()))?;
                     let path = entry.path();
-                    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                        continue;
-                    };
+                    let meta = std::fs::symlink_metadata(&path)
+                        .map_err(|e| format!("Could not inspect {}: {e}", path.display()))?;
                     if meta.file_type().is_symlink() {
                         continue;
                     }
@@ -1564,33 +1583,29 @@ impl Backend {
                             stack.push(path);
                         }
                     } else if meta.is_file() && crate::planner::is_video_hint_ext(&path) {
-                        let p_str = path.to_string_lossy().to_string();
                         let size_bytes = meta.len();
-                        seen_paths.insert(p_str.clone());
-                        if let Some((_, old_bytes)) = existing_by_path.get(&p_str) {
-                            if *old_bytes == size_bytes {
-                                unchanged_files += 1;
-                            } else {
-                                modified_count += 1;
-                                new_or_mod_files.push((path, size_bytes));
-                            }
-                        } else {
-                            new_or_mod_files.push((path, size_bytes));
-                        }
+                        new_or_mod_files.push((path, size_bytes));
                     }
                 }
             }
 
-            // Detect deleted files
-            let removed_ids: Vec<String> = existing_by_path
-                .iter()
-                .filter(|(p, _)| !seen_paths.contains(*p))
-                .map(|(_, (id, _))| id.clone())
-                .collect();
-            let removed_count = removed_ids.len();
-            if !removed_ids.is_empty() {
-                let _ = self.scheduler.db.delete_jobs_batch(&removed_ids);
-            }
+            let discovered_paths: Vec<PathBuf> =
+                new_or_mod_files.iter().map(|(path, _)| path.clone()).collect();
+            let identity = media_shack_core::reconcile_queue_rescan_identities(
+                &self.scheduler.db,
+                queue_id,
+                std::slice::from_ref(&root_dir),
+                &discovered_paths,
+                None,
+                None,
+            )?;
+            let modified_count = identity.content_changed_paths.len();
+            let unchanged_files = identity.suppress_new_import_paths.len();
+            new_or_mod_files.retain(|(path, _)| {
+                !identity
+                    .suppress_new_import_paths
+                    .contains(&media_shack_core::catalog::normalize_display_path(path))
+            });
 
             // Probe & insert newly added / modified files in parallel
             let ffprobe_path = self.scheduler.tool_status.lock().ok().and_then(|t| {
@@ -1625,6 +1640,10 @@ impl Backend {
             let now = Utc::now().timestamp();
             let batch_id = Uuid::new_v4().to_string();
             let mut new_jobs = Vec::with_capacity(probed_entries.len());
+            let mut local_reserved: std::collections::HashSet<String> = existing_rows
+                .iter()
+                .map(|r| r.destination_path.to_ascii_lowercase())
+                .collect();
 
             for (next_pos, (path, size_bytes, probe, plan)) in (start_pos..).zip(probed_entries) {
                 let rel = path
@@ -1632,10 +1651,20 @@ impl Backend {
                     .unwrap_or(path)
                     .to_string_lossy()
                     .to_string();
-                let job_id = existing_by_path
-                    .get(&path.to_string_lossy().to_string())
-                    .map(|(id, _)| id.clone())
-                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let path_key = media_shack_core::catalog::normalize_display_path(path);
+                let source_fingerprint = identity
+                    .fingerprints_by_path
+                    .get(&path_key)
+                    .cloned()
+                    .ok_or_else(|| format!("Could not fingerprint {} during rescan", path.display()))?;
+                let job_id = if identity.content_changed_paths.contains(&path_key) {
+                    Uuid::new_v4().to_string()
+                } else {
+                    existing_by_path
+                        .get(&path_key)
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string())
+                };
                 let dest_root = queue
                     .destination_root
                     .as_deref()
@@ -1646,7 +1675,6 @@ impl Backend {
                             .unwrap_or_else(|| Path::new("."))
                             .to_path_buf()
                     });
-                let mut local_reserved = std::collections::HashSet::new();
                 let computed_dest =
                     media_shack_core::planner::resolve_destination_path_with_config(
                         path,
@@ -1669,10 +1697,10 @@ impl Backend {
                     queue_id: queue_id.to_string(),
                     batch_id: batch_id.clone(),
                     position: next_pos,
-                    source_path: path.to_string_lossy().to_string(),
+                    source_path: path_key.clone(),
                     source_rel_path: rel,
-                    source_root: Some(root_dir.to_string_lossy().to_string()),
-                    source_fingerprint: crate::platform::capture_file_identity(path).ok(),
+                    source_root: Some(media_shack_core::catalog::normalize_display_path(&root_dir)),
+                    source_fingerprint: Some(source_fingerprint),
                     destination_path: computed_dest.to_string_lossy().to_string(),
                     dest_volume_id: None,
                     output_mode: queue.output_config.mode,
@@ -1722,11 +1750,12 @@ impl Backend {
                 unchanged_dirs,
                 added: added_count,
                 modified: modified_count,
-                removed: removed_count,
+                removed: 0,
                 unchanged_files,
                 probed_files,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 is_mock: false,
+                preserved_missing_job_ids: identity.preserved_missing_job_ids,
             });
         }
 
@@ -1784,6 +1813,7 @@ impl Backend {
             probed_files: new_jobs.len(),
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             is_mock: true,
+            preserved_missing_job_ids: HashSet::new(),
         })
     }
 

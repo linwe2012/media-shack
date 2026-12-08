@@ -1171,7 +1171,7 @@ export function startApp() {
   let queuePageSameVideoPath: string | null = null;
   let queuePageHighlightedJobId: string | null = null;
   let queuePageHighlightTimer: ReturnType<typeof setTimeout> | null = null;
-  let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']) => void; updateSelected: (id: string | null) => void; getTable: () => HTMLTableElement | null; scrollToRow: (id: string) => void } | null = null;
+  let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression'], bitrateDiff?: QueuePageRow['bitrateDiff']) => void; updateSelected: (id: string | null) => void; getTable: () => HTMLTableElement | null; scrollToRow: (id: string) => void } | null = null;
   let queuePageRowsMountTarget: HTMLDivElement | null = null;
   let queuePageRowsQueueId: string | null = null;
   let queuePageRowsColsSig: string | null = null;

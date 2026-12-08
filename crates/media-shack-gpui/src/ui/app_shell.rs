@@ -7068,6 +7068,9 @@ impl MediaShackApp {
                 app.is_rescanning = false;
                 match res {
                     Ok((report, meta, rows)) => {
+                        app.queue_ui
+                            .missing_source_job_ids_by_queue
+                            .insert(qid.clone(), report.preserved_missing_job_ids.clone());
                         app.active_progress = meta.active_progress.clone();
                         app.meta = Some(meta);
                         app.tab_rows_cache.insert(qid.clone(), Arc::new(rows));
@@ -7080,7 +7083,7 @@ impl MediaShackApp {
                             "Delta rescan"
                         };
                         app.status_message = Some(format!(
-                            "{mode_tag} in {:.1} ms · +{} new, {} modified, {} removed · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
+                            "{mode_tag} in {:.1} ms · +{} new, {} modified, {} missing · {} unchanged skipped ({} ffprobe calls, {}/{} dirs unchanged).",
                             report.elapsed_ms,
                             report.added,
                             report.modified,

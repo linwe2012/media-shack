@@ -3052,6 +3052,12 @@ impl Backend {
                 },
                 None => (None, None, JobStatus::Listed, None),
             };
+            let source_fingerprint = media_shack_core::capture_file_identity_with_hash_cache(
+                &self.scheduler.db,
+                src_p,
+                None,
+                None,
+            )?;
             let job = JobRecord {
                 id: Uuid::new_v4().to_string(),
                 queue_id: queue_id.to_string(),
@@ -3060,7 +3066,7 @@ impl Backend {
                 source_path: entry.path.clone(),
                 source_rel_path: entry.filename.clone(),
                 source_root: Some(entry.parent_dir.clone()),
-                source_fingerprint: capture_file_identity(src_p).ok(),
+                source_fingerprint: Some(source_fingerprint),
                 destination_path: dest.to_string_lossy().to_string(),
                 dest_volume_id: dest_vol,
                 output_mode: q.output_config.mode,

@@ -14,6 +14,7 @@ pub mod planner;
 pub mod platform;
 pub mod preview;
 pub mod queue_ops;
+pub mod queue_rescan;
 pub mod recovery;
 pub mod repair;
 pub mod resources;
@@ -24,3 +25,8 @@ pub mod tasks;
 pub mod tools;
 pub mod updater;
 pub mod verify;
+
+pub use queue_rescan::{
+    capture_file_identity_with_hash_cache, reconcile_queue_rescan_identities,
+    QueueRescanIdentityReport,
+};

@@ -112,6 +112,7 @@ impl QueuePageColWidths {
 pub(super) struct QueuePageState {
     pub filter_by_tab: HashMap<String, &'static str>,
     pub group_by_filename_by_tab: HashMap<String, bool>,
+    pub missing_source_job_ids_by_queue: HashMap<String, HashSet<String>>,
     pub collapsed_source_groups_by_tab: HashMap<String, HashSet<String>>,
     pub actionable_subfilter_by_tab: HashMap<String, &'static str>,
     pub same_video_filter_by_tab: HashMap<String, String>,
@@ -143,6 +144,7 @@ impl Default for QueuePageState {
         Self {
             filter_by_tab: HashMap::new(),
             group_by_filename_by_tab: HashMap::new(),
+            missing_source_job_ids_by_queue: HashMap::new(),
             collapsed_source_groups_by_tab: HashMap::new(),
             actionable_subfilter_by_tab: HashMap::new(),
             same_video_filter_by_tab: HashMap::new(),
@@ -4771,7 +4773,12 @@ impl MediaShackApp {
         }
 
         // Error / Status reason subrow data
-        let show_error_subrow = (matches!(
+        let is_missing_source = self
+            .queue_ui
+            .missing_source_job_ids_by_queue
+            .get(&job.queue_id)
+            .is_some_and(|ids| ids.contains(&job.id));
+        let show_error_subrow = (is_missing_source || matches!(
             job.status,
             JobStatus::Failed
                 | JobStatus::NeedsAttention
@@ -4781,10 +4788,13 @@ impl MediaShackApp {
             && job.status_reason.as_deref() != Some("Not selected")))
             && (job.error_message.is_some()
                 || job.status_reason.is_some()
-                || job.diagnostics.is_some());
+                || job.diagnostics.is_some()
+                || is_missing_source);
         let error_message_full = if show_error_subrow {
             let is_failure = matches!(job.status, JobStatus::Failed | JobStatus::NeedsAttention);
-            let base = if is_failure {
+            let base = if is_missing_source {
+                "Source missing from attached folder"
+            } else if is_failure {
                 job.error_message
                     .as_deref()
                     .or(job.status_reason.as_deref())
@@ -5822,6 +5832,8 @@ impl MediaShackApp {
             .when(show_error_subrow, |el| {
                 let err_color = if job.status == JobStatus::Failed {
                     Palette::danger()
+                } else if is_missing_source {
+                    Palette::muted()
                 } else {
                     Palette::warn()
                 };
@@ -8838,8 +8850,11 @@ mod tests {
                 error_stage: None,
                 error_message: None,
                 diagnostics: None,
-                cleanup_policy: crate::models::CleanupPolicy::KeepOriginal,
+                cleanup_policy: crate::models::CleanupPolicy::KeepOriginals,
                 cleanup_outcome: crate::models::CleanupOutcome::Pending,
+                cleanup_error: None,
+                consent_id: None,
+                full_decode_verified: false,
                 min_savings_enabled: false,
                 min_savings_pct: 0.0,
                 min_savings_mb: 0.0,

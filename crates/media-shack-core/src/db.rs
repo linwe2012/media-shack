@@ -1,6 +1,7 @@
 use crate::models::*;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -17,6 +18,22 @@ pub struct PendingJobCandidate {
 pub struct Database {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub app_data_dir: PathBuf,
+}
+
+/// Narrow queue rescan mutation; this deliberately excludes scheduler state, metrics,
+/// recipes, and completion history so a scan cannot restore a stale full JobRecord.
+pub struct RescanJobReferenceUpdate {
+    pub job_id: String,
+    pub old_source_path: String,
+    pub expected_source_fingerprint: Option<SourceFingerprint>,
+    pub new_source_path: Option<String>,
+    pub new_source_rel_path: Option<String>,
+    pub new_source_root: Option<String>,
+    pub new_source_fingerprint: Option<SourceFingerprint>,
+    pub old_destination_path: String,
+    pub expected_output_fingerprint: Option<SourceFingerprint>,
+    pub new_destination_path: Option<String>,
+    pub new_output_fingerprint: Option<SourceFingerprint>,
 }
 
 impl Database {
@@ -2467,6 +2484,165 @@ impl Database {
         Ok(())
     }
 
+    /// Atomically rebind a set of sibling rows after identity-based queue rescan.
+    /// Returns `false` if any row was deleted/changed or became active while hashes were read.
+    /// Only source location/fingerprint fields are updated; all scheduler/history fields survive.
+    pub fn relink_rescan_reference_group(
+        &self,
+        updates: &[RescanJobReferenceUpdate],
+        candidate: &SourceFingerprint,
+    ) -> Result<bool, String> {
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let updating_ids: HashSet<&str> = updates
+            .iter()
+            .map(|update| update.job_id.as_str())
+            .collect();
+
+        // A different live job must not begin using this candidate while we bind to it.
+        let mut candidate_conflict = false;
+        {
+            let mut stmt = tx
+                .prepare("SELECT id, source_path, destination_path, source_fingerprint_json, output_fingerprint_json FROM jobs WHERE status IN ('probing','encoding','verifying','publishing')")
+                .map_err(|e| e.to_string())?;
+            let active_rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            for (id, source_path, destination_path, source_fp_json, output_fp_json) in active_rows {
+                if updating_ids.contains(id.as_str()) {
+                    continue;
+                }
+                let target_path = updates[0]
+                    .new_source_path
+                    .as_deref()
+                    .or(updates[0].new_destination_path.as_deref())
+                    .unwrap_or_default();
+                let same_path = source_path == target_path || destination_path == target_path;
+                let same_identity = [source_fp_json.as_deref(), output_fp_json.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|json| serde_json::from_str::<SourceFingerprint>(json).ok())
+                    .any(|fp| {
+                        fp.volume_id == candidate.volume_id && fp.file_id == candidate.file_id
+                    });
+                if same_path || same_identity {
+                    candidate_conflict = true;
+                    break;
+                }
+            }
+        }
+        if candidate_conflict {
+            tx.rollback().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        for update in updates {
+            let expected_source_json = update
+                .expected_source_fingerprint
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let new_source_json = update
+                .new_source_fingerprint
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let expected_output_json = update
+                .expected_output_fingerprint
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let new_output_json = update
+                .new_output_fingerprint
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let changed = tx
+                .execute(
+                    "UPDATE jobs SET
+                        source_path = COALESCE(?1, source_path),
+                        source_rel_path = COALESCE(?2, source_rel_path),
+                        source_root = COALESCE(?3, source_root),
+                        source_fingerprint_json = COALESCE(?4, source_fingerprint_json),
+                        destination_path = COALESCE(?5, destination_path),
+                        output_fingerprint_json = COALESCE(?6, output_fingerprint_json),
+                        updated_at = ?7
+                     WHERE id = ?8 AND source_path = ?9
+                       AND source_fingerprint_json IS ?10
+                       AND destination_path = ?11
+                       AND output_fingerprint_json IS ?12
+                       AND status NOT IN ('probing','encoding','verifying','publishing')",
+                    params![
+                        update.new_source_path,
+                        update.new_source_rel_path,
+                        update.new_source_root,
+                        new_source_json,
+                        update.new_destination_path,
+                        new_output_json,
+                        now,
+                        update.job_id,
+                        update.old_source_path,
+                        expected_source_json,
+                        update.old_destination_path,
+                        expected_output_json,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed != 1 {
+                tx.rollback().map_err(|e| e.to_string())?;
+                return Ok(false);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Claim a ready queue row before handing it to a worker. The Probing state is
+    /// visible to concurrent rescan reconciliation, closing the selection-to-dispatch race.
+    pub fn claim_job_for_dispatch(&self, job_id: &str) -> Result<Option<JobRecord>, String> {
+        let changed = {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "UPDATE jobs SET status = 'probing', updated_at = ?1
+                 WHERE id = ?2 AND status IN ('ready','queued')",
+                params![Utc::now().timestamp(), job_id],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        if changed != 1 {
+            return Ok(None);
+        }
+        self.get_job(job_id)
+    }
+
+    pub fn release_job_dispatch_claim(&self, job_id: &str) -> Result<(), String> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE jobs SET status = 'ready', updated_at = ?1 WHERE id = ?2 AND status = 'probing'",
+            params![Utc::now().timestamp(), job_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_job(&self, job_id: &str) -> Result<(), String> {
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -2715,12 +2891,11 @@ impl Database {
                      ORDER BY position ASC, created_at ASC, id ASC",
                 )
                 .map_err(|e| e.to_string())?;
-            let rows = stmt.query_map(params![queue_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![queue_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
             rows
         };
         let after_index = ordered

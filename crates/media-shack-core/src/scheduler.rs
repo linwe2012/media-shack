@@ -856,7 +856,11 @@ impl Scheduler {
                         if in_flight_dests.contains(&dest_key) {
                             continue;
                         }
-                        found_ready = Some(full_job);
+                        // Claim atomically before returning the clone to the worker. Rescan
+                        // treats Probing as active, so it cannot rebind paths in this gap.
+                        if let Ok(Some(claimed_job)) = self.db.claim_job_for_dispatch(&c.id) {
+                            found_ready = Some(claimed_job);
+                        }
                         break;
                     }
                 }
@@ -930,6 +934,7 @@ impl Scheduler {
         self.acquire_power_assertion_if_needed(&queue);
 
         let Some(caps) = self.ensure_valid_tool_capabilities() else {
+            self.release_preflight_claim(&mut job);
             return;
         };
         let ffmpeg_path = PathBuf::from(&caps.ffmpeg_path);
@@ -1031,6 +1036,7 @@ impl Scheduler {
                     &queue.id,
                     Some(format!("Waiting for destination drive: {e}")),
                 );
+                self.release_preflight_claim(&mut job);
                 self.emit_snapshot_changed();
                 return;
             }
@@ -1049,6 +1055,7 @@ impl Scheduler {
                     &queue.id,
                     Some("Waiting for destination drive".to_string()),
                 );
+                self.release_preflight_claim(&mut job);
                 self.emit_snapshot_changed();
                 return;
             }
@@ -1073,6 +1080,7 @@ impl Scheduler {
                 bv.insert(vol_stats.volume_id.clone(), reason.clone());
             }
             self.set_queue_waiting_reason(&queue.id, Some(reason));
+            self.release_preflight_claim(&mut job);
             self.emit_snapshot_changed();
             return;
         }
@@ -1095,6 +1103,7 @@ impl Scheduler {
                 bv.insert(vol_stats.volume_id.clone(), reason.clone());
             }
             self.set_queue_waiting_reason(&queue.id, Some(reason));
+            self.release_preflight_claim(&mut job);
             self.emit_snapshot_changed();
             return;
         }
@@ -1963,6 +1972,13 @@ impl Scheduler {
                 latest_q.waiting_reason = Some(format!("Paused on error: {cause}"));
                 let _ = self.db.upsert_queue(&latest_q);
             }
+        }
+    }
+
+    fn release_preflight_claim(&self, job: &mut JobRecord) {
+        if job.status == JobStatus::Probing {
+            let _ = self.db.release_job_dispatch_claim(&job.id);
+            job.status = JobStatus::Ready;
         }
     }
 
@@ -2944,6 +2960,7 @@ mod tests {
         let mut rr = 0;
         let (_, picked1) = sched2.pick_next_job(&mut rr).expect("pick 1");
         assert_eq!(picked1.id, "job-p1");
+        assert_eq!(picked1.status, JobStatus::Probing);
         sched2
             .in_flight_jobs
             .lock()
