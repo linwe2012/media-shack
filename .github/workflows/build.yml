@@ -128,15 +128,6 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
-      - name: Configure sccache
-        uses: mozilla-actions/sccache-action@v0.0.9
-
-      - name: Enable sccache for Cargo builds
-        shell: bash
-        run: |
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -253,15 +244,9 @@ jobs:
           ffmpeg -version
           ffprobe -version
 
-      - name: Run Rust unit & integration tests (Core + Tauri + GPUI)
+      - name: Check UI parity
         shell: bash
-        run: |
-          if [ "${{ matrix.build_gpui }}" = "true" ]; then
-            cargo test --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack -p media-shack-gpui
-          else
-            cargo test --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack
-          fi
-          python3 scripts/check-ui-parity.py
+        run: python3 scripts/check-ui-parity.py
 
       - name: Cache Tauri bundler tools (Windows)
         if: runner.os == 'Windows'
@@ -440,8 +425,69 @@ jobs:
           path: ${{ matrix.bundle_glob }}
           if-no-files-found: error
 
+  test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install frontend dependencies and validate Svelte UI
+        run: |
+          npm ci
+          npm run check
+          npm run build
+
+      - name: Install Rust 1.93.0
+        uses: dtolnay/rust-toolchain@1.93.0
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "test-macos-arm64"
+          cache-on-failure: true
+
+      - name: Compute monthly cache key for bundled media tools
+        id: media-cache-date
+        shell: bash
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached FFmpeg & libmpv binaries
+        id: media-tools-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: src-tauri/binaries
+          key: media-tools-macos-arm64-v2-${{ steps.media-cache-date.outputs.month }}
+          restore-keys: |
+            media-tools-macos-arm64-v2-
+
+      - name: Expose cached FFmpeg tools on PATH (macOS)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-ffbin
+          cp "src-tauri/binaries/ffmpeg-aarch64-apple-darwin" /tmp/ci-ffbin/ffmpeg
+          cp "src-tauri/binaries/ffprobe-aarch64-apple-darwin" /tmp/ci-ffbin/ffprobe
+          chmod +x /tmp/ci-ffbin/ffmpeg /tmp/ci-ffbin/ffprobe
+          echo "/tmp/ci-ffbin" >> "$GITHUB_PATH"
+
+      - name: Verify FFmpeg tools
+        run: |
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Run Rust unit & integration tests (Core + Tauri + GPUI) and UI parity check
+        shell: bash
+        run: |
+          cargo test -p media-shack-core -p media-shack -p media-shack-gpui
+          python3 scripts/check-ui-parity.py
+
   release:
-    needs: build
+    needs: [test, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
