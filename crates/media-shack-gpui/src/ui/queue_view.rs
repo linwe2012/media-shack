@@ -417,6 +417,33 @@ fn parse_actionable_subfilter_key(s: &str) -> &'static str {
     }
 }
 
+/// Group queue entries for the same source video together for UI display,
+/// placing each video's group at the position of its first entry while
+/// preserving each group's internal order.
+fn group_queue_jobs_by_source(jobs: Vec<JobRecord>) -> Vec<JobRecord> {
+    let mut order: Vec<String> = Vec::with_capacity(jobs.len());
+    let mut buckets: HashMap<String, Vec<JobRecord>> = HashMap::with_capacity(jobs.len());
+    for job in jobs {
+        let trimmed = job.source_path.trim();
+        let key = if trimmed.is_empty() {
+            format!("__job__:{}", job.id)
+        } else {
+            trimmed.to_string()
+        };
+        if !buckets.contains_key(&key) {
+            order.push(key.clone());
+        }
+        buckets.entry(key).or_default().push(job);
+    }
+    let mut grouped = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some(items) = buckets.remove(&key) {
+            grouped.extend(items);
+        }
+    }
+    grouped
+}
+
 impl MediaShackApp {
     pub(super) fn active_queue_page_filter(&self) -> &'static str {
         let qid = self.active_queue_id();
@@ -677,7 +704,7 @@ impl MediaShackApp {
                         .then_with(|| a.created_at.cmp(&b.created_at))
                         .then_with(|| a.id.cmp(&b.id))
                 });
-                v
+                group_queue_jobs_by_source(v)
             })
             .unwrap_or_default();
 
@@ -4109,15 +4136,14 @@ impl MediaShackApp {
         };
 
         // Row actions & overflow items
-        let can_live_delta_inline =
-            !job.source_path.starts_with("mock://") && job.status == JobStatus::Encoding;
-        let can_open_delta = !job.source_path.starts_with("mock://")
+        let can_delta_inline = !job.source_path.starts_with("mock://")
             && (job.status == JobStatus::Encoding
                 || (job.status == JobStatus::Completed
                     && job.cleanup_outcome != CleanupOutcome::Trashed
                     && !job.destination_path.is_empty()
-                    && job.destination_path != job.source_path)
-                || job.staged_path.is_some());
+                    && job.destination_path != job.source_path));
+        let can_open_delta = can_delta_inline
+            || (!job.source_path.starts_with("mock://") && job.staged_path.is_some());
         let has_source_file =
             !job.source_path.is_empty() && !job.source_path.starts_with("mock://");
         let can_replace_orig = job.status == JobStatus::Completed
@@ -4151,10 +4177,10 @@ impl MediaShackApp {
             }
         }
         if job.status == JobStatus::Completed {
-            if can_open_delta {
+            if can_open_delta && !can_delta_inline {
                 overflow_items.push((
                     "compare".to_string(),
-                    "Live Delta (Compare Output)".to_string(),
+                    "Delta (Compare Output)".to_string(),
                     false,
                 ));
             }
@@ -4774,7 +4800,7 @@ impl MediaShackApp {
                                             .flex()
                                             .items_center()
                                             .justify_end()
-                                            .when(can_live_delta_inline, |d| {
+                                            .when(can_delta_inline, |d| {
                                                 d.child(
                                                     div()
                                                         .id(SharedString::from(format!("qp-delta-{row_i}")))
@@ -4797,7 +4823,7 @@ impl MediaShackApp {
                                                             cx.stop_propagation();
                                                             this.open_preview_compare_for_job(&jid_delta, cx);
                                                         }))
-                                                        .child("Live Delta"),
+                                                        .child("Delta"),
                                                 )
                                             })
 
@@ -6041,8 +6067,8 @@ impl MediaShackApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        fmt_ratio, is_noticeably_larger_job, parse_actionable_subfilter_key, parse_filter_key,
-        QueuePageColWidths, QueuePageVisibleCols,
+        fmt_ratio, group_queue_jobs_by_source, is_noticeably_larger_job,
+        parse_actionable_subfilter_key, parse_filter_key, QueuePageColWidths, QueuePageVisibleCols,
     };
     use crate::models::{JobProgressEvent, JobRecord, JobStatus};
 
@@ -6148,5 +6174,49 @@ mod tests {
         assert_eq!(parse_actionable_subfilter_key("multi_codec"), "multi_codec");
         assert_eq!(parse_actionable_subfilter_key("undecided"), "undecided");
         assert_eq!(parse_actionable_subfilter_key("unknown"), "undecided");
+    }
+
+    #[test]
+    fn group_queue_jobs_by_source_clusters_same_video_preserving_order() {
+        let mk = |id: &str, src: &str, pos: i64| -> JobRecord {
+            let mut j: JobRecord = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "queue_id": "q1",
+                "source_path": src,
+                "source_rel_path": src,
+                "destination_path": format!("{src}.{id}.mp4"),
+                "status": "completed",
+                "position": pos,
+                "input_bytes": 1000,
+                "recipe": {
+                    "family": "archive",
+                    "codec": "hevc",
+                    "variant": "balanced",
+                    "crf": 24,
+                    "effort": "medium",
+                    "container": "mp4"
+                },
+                "output_mode": "new_file",
+                "cleanup_outcome": "none",
+                "created_at": pos,
+                "updated_at": pos
+            }))
+            .unwrap();
+            j.id = id.to_string();
+            j
+        };
+        let input = vec![
+            mk("a1", "/v/a.mp4", 1),
+            mk("b1", "/v/b.mp4", 2),
+            mk("a2", "/v/a.mp4", 3),
+            mk("c1", "/v/c.mp4", 4),
+            mk("b2", "/v/b.mp4", 5),
+            mk("a3", "/v/a.mp4", 6),
+        ];
+        let grouped_ids: Vec<String> = group_queue_jobs_by_source(input)
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(grouped_ids, vec!["a1", "a2", "a3", "b1", "b2", "c1"]);
     }
 }

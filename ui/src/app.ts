@@ -5759,11 +5759,10 @@ export function startApp() {
         (job.status === "completed" && job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path) ||
         Boolean(job.staged_path)
       );
-      if (job.status === "encoding") actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+      if (job.status === "encoding" || (job.status === "completed" && canOpenDelta)) {
+        actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+      }
       if (job.status === "completed") {
-        if (canOpenDelta) {
-          overflowActions.push({ id: "live", label: "Live Delta (Compare Output)", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
-        }
         actions.push({ id: "show", label: "Show", title: "Open output in Finder", className: "btn btn-sm btn-secondary" });
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         if (canReplaceOrig) {
@@ -7009,15 +7008,14 @@ export function startApp() {
             })),
           ]
         : [];
-      if (job.status === "encoding") actions.push({ id: "live", label: "Live Delta", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+      if (job.status === "encoding" || (job.status === "completed" && canOpenDelta)) {
+        actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+      }
       if (isStoppable) actions.push({ id: "stop", label: "Stop", title: isBusy ? "Stop this active job" : "Stop and cancel this queued job", className: "btn btn-sm btn-danger-outline" });
       if (job.status !== "completed" && job.status !== "below_savings_target" && job.status !== "listed") {
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Add this file back to the Queue with current setup", className: "btn btn-sm btn-secondary" });
       }
       if (job.status === "completed") {
-        if (canOpenDelta) {
-          overflowActions.push({ id: "live", label: "Live Delta (Compare Output)", title: "Open Live Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
-        }
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         const siblingSrc = (job.source_path || "").trim();
         const replacedSibling = siblingSrc ? replacedBySource.get(siblingSrc) : undefined;
@@ -7157,19 +7155,53 @@ export function startApp() {
     const prevElScrollLeft = sameQueueTab ? el.scrollLeft : 0;
     const prevWrapScrollTop = sameQueueTab && existingTableWrap ? existingTableWrap.scrollTop : 0;
     const prevWrapScrollLeft = sameQueueTab && existingTableWrap ? existingTableWrap.scrollLeft : 0;
-    if (queuePageRowsController && (queuePageRowsMountTarget !== existingTableWrap || queuePageRowsQueueId !== q.id)) {
+    const existingTableCount = existingTableWrap ? existingTableWrap.querySelectorAll(":scope > table").length : 0;
+    const canPreserveMountedTable = Boolean(
+      queuePageRowsController &&
+      existingTableWrap &&
+      queuePageRowsMountTarget === existingTableWrap &&
+      queuePageRowsQueueId === q.id &&
+      existingTableCount === 1
+    );
+    if (queuePageRowsController && !canPreserveMountedTable) {
       unmount(queuePageRowsController);
       queuePageRowsController = null;
       queuePageRowsMountTarget = null;
       queuePageRowsQueueId = null;
     }
-    // Keep the Svelte target and its mounted component intact while refreshing the legacy shell.
-    existingTableWrap?.remove();
+    // Keep the Svelte target and its mounted component intact only when reusing the exact live mount.
+    if (canPreserveMountedTable) {
+      existingTableWrap?.remove();
+    }
     persistActiveTabFiltersIfChanged(q);
 
-    const allQueued = (tabJobs || [])
-      .filter(isQueuedJob)
-      .sort((a, b) => (a.position || 0) - (b.position || 0) || (a.created_at || 0) - (b.created_at || 0) || a.id.localeCompare(b.id));
+    const groupQueueJobsBySource = (jobs: JobRecord[]): JobRecord[] => {
+      const order: string[] = [];
+      const buckets = new Map<string, JobRecord[]>();
+      for (const job of jobs) {
+        const trimmed = (job.source_path || "").trim();
+        const key = trimmed ? trimmed : `__job__:${job.id}`;
+        let list = buckets.get(key);
+        if (!list) {
+          list = [];
+          buckets.set(key, list);
+          order.push(key);
+        }
+        list.push(job);
+      }
+      const grouped: JobRecord[] = [];
+      for (const key of order) {
+        const list = buckets.get(key);
+        if (list) grouped.push(...list);
+      }
+      return grouped;
+    };
+
+    const allQueued = groupQueueJobsBySource(
+      (tabJobs || [])
+        .filter(isQueuedJob)
+        .sort((a, b) => (a.position || 0) - (b.position || 0) || (a.created_at || 0) - (b.created_at || 0) || a.id.localeCompare(b.id))
+    );
     const runOrderByJobId = new Map(allQueued.map((job, index) => [job.id, index + 1] as const));
 
     if (queuePageSameVideoPath && !allQueued.some((j) => (j.source_path || "").trim() === queuePageSameVideoPath)) {
@@ -7437,8 +7469,10 @@ export function startApp() {
     `;
 
     const tableWrapSlot = queryHtmlAs<HTMLDivElement>(el, "#qp-table-wrap");
-    if (visible.length > 0 && existingTableWrap && tableWrapSlot) tableWrapSlot.replaceWith(existingTableWrap);
-    const wrap = visible.length > 0 ? existingTableWrap || tableWrapSlot : null;
+    if (canPreserveMountedTable && existingTableWrap && tableWrapSlot) {
+      tableWrapSlot.replaceWith(existingTableWrap);
+    }
+    const wrap = tableWrapSlot ? (canPreserveMountedTable && existingTableWrap ? existingTableWrap : tableWrapSlot) : null;
 
     if (!el.dataset.telBound) {
       el.dataset.telBound = "1";
@@ -7965,19 +7999,20 @@ export function startApp() {
     const qpCols = getVisibleQueueColKeys();
     const qpColsSig = qpCols.join(",");
     if (!queuePageRowsController) {
+      wrap.replaceChildren();
       queuePageRowsController = mount(QueuePageRows, { renderer: undefined, target: wrap, props });
       queuePageRowsController.update(tableState);
       queuePageRowsMountTarget = wrap;
       queuePageRowsQueueId = q.id;
       queuePageRowsColsSig = qpColsSig;
       const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
-      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, false);
+      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
     } else {
       queuePageRowsController.update(tableState);
       if (queuePageRowsColsSig !== qpColsSig) {
         queuePageRowsColsSig = qpColsSig;
         const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
-        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, false);
+        if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
       }
     }
     if (sameQueueTab) {
