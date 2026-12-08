@@ -229,12 +229,8 @@ jobs:
           ffprobe -version
 
       - name: Run Rust unit & integration tests (Core + Tauri + GPUI)
-        env:
-          # Release dependencies must unwind when linked into Rust's test harness.
-          # This step-local override leaves optimized distribution builds on abort.
-          CARGO_PROFILE_RELEASE_PANIC: unwind
         run: |
-          cargo test --release --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack -p media-shack-gpui
+          cargo test --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack -p media-shack-gpui
           python3 scripts/check-ui-parity.py
 
       - name: Cache Tauri bundler tools (Windows)
