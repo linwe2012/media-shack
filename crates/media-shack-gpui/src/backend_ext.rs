@@ -3582,6 +3582,7 @@ mod tests {
             source_path: src.to_string(),
             source_rel_path: "rel.mp4".to_string(),
             status: JobStatus::Listed,
+            is_queued: false,
             input_bytes: 1,
             output_bytes: None,
             video_codec: "H264".to_string(),

@@ -5556,7 +5556,7 @@ impl MediaShackApp {
 
         if let Some(ref r) = rows {
             for j in r.iter() {
-                if j.status == JobStatus::Listed {
+                if !j.is_queued {
                     continue;
                 }
                 queued_count += 1;

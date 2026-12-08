@@ -1450,6 +1450,8 @@ pub struct AppSnapshot {
     #[serde(default)]
     pub active_progresses: Vec<JobProgressEvent>,
     #[serde(default)]
+    pub suspended_job_ids: Vec<String>,
+    #[serde(default)]
     pub active_speed_history: Vec<SpeedSample>,
     pub sample_preview: Option<SamplePreviewState>,
     pub live_preview: Option<LivePreviewInfo>,

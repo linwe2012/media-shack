@@ -1024,6 +1024,21 @@ impl MediaShackApp {
     }
 
     fn render_confirm_quit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let suspended_cnt = self.backend.suspended_job_count();
+        let (title_text, body_text) = if suspended_cnt > 0 {
+            (
+                "Suspended Transcoding Tasks",
+                format!(
+                    "You have {suspended_cnt} suspended transcoding task(s). Closing Media Shack will terminate them and any suspended tasks will have to restart from the beginning."
+                ),
+            )
+        } else {
+            (
+                "Active Encode in Progress",
+                "An encode or queue is currently running. Stop active encodes and quit Media Shack?"
+                    .to_string(),
+            )
+        };
         modal_backdrop(
             "confirm-quit-backdrop",
             cx.listener(|this, _, _, cx| {
@@ -1053,14 +1068,14 @@ impl MediaShackApp {
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(Palette::text())
-                                .child("Active Encode in Progress"),
+                                .child(title_text),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(Palette::muted())
-                        .child("An encode or queue is currently running. Stop active encodes and quit Media Shack?"),
+                        .child(body_text),
                 )
                 .child(
                     div()

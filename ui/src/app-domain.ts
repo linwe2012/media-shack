@@ -347,6 +347,7 @@ export interface AppSnapshot {
   morning_summary: MorningSummary;
   active_progress: JobProgressEvent | null;
   active_progresses?: JobProgressEvent[];
+  suspended_job_ids?: string[];
   active_speed_history: SpeedSample[];
   sample_preview: SamplePreviewState | null;
   live_preview: LivePreviewInfo | null;

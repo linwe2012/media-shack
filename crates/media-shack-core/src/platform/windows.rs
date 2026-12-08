@@ -240,12 +240,37 @@ impl Drop for SupervisedChild {
     }
 }
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSuspendProcess(process_handle: HANDLE) -> i32;
+    fn NtResumeProcess(process_handle: HANDLE) -> i32;
+}
+
 impl SupervisedChild {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
 
+    pub fn suspend_group(&mut self) -> Result<(), String> {
+        let status = unsafe { NtSuspendProcess(self.child.as_raw_handle() as HANDLE) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("NtSuspendProcess failed with NTSTATUS 0x{status:08x}"))
+        }
+    }
+
+    pub fn resume_group(&mut self) -> Result<(), String> {
+        let status = unsafe { NtResumeProcess(self.child.as_raw_handle() as HANDLE) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!("NtResumeProcess failed with NTSTATUS 0x{status:08x}"))
+        }
+    }
+
     pub fn kill_group(&mut self) {
+        let _ = self.resume_group();
         let _ = self.child.kill();
     }
 }

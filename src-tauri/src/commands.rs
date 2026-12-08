@@ -2726,6 +2726,21 @@ pub fn check_close_status(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
+pub fn get_suspended_job_count(state: State<'_, AppState>) -> usize {
+    crate::queue_ops::suspended_job_count_in_scheduler(&state.scheduler)
+}
+
+#[tauri::command]
+pub fn suspend_job_encode(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    crate::queue_ops::suspend_job_in_scheduler(&state.scheduler, &job_id)
+}
+
+#[tauri::command]
+pub fn resume_job_encode(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    crate::queue_ops::resume_job_in_scheduler(&state.scheduler, &job_id)
+}
+
+#[tauri::command]
 pub fn stop_and_quit(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
     crate::queue_ops::stop_all_queues_for_quit(&state.scheduler)?;
     app.exit(0);

@@ -4,7 +4,7 @@ use crate::platform::{disk_space_for_path, spawn_supervised_ffmpeg};
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io::Read;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,8 @@ pub enum EncodeRunOutcome {
     },
     Canceled {
         diagnostics: String,
+        preserved_partial_path: Option<PathBuf>,
+        preserved_partial_bytes: Option<u64>,
     },
     DiskReserveCrossed {
         free_bytes: u64,
@@ -201,6 +203,7 @@ pub struct RunEncodeParams<'a> {
     pub reserve_bytes: u64,
     pub early_abort: Option<EarlyAbortPolicy>,
     pub cancel_flag: &'a Arc<AtomicBool>,
+    pub suspend_flag: Option<&'a Arc<AtomicBool>>,
     pub preview_pipe_dir: Option<&'a Path>,
     pub preview_buffer: Option<PreviewPacketBuffer>,
     pub on_progress: Box<dyn Fn(JobProgressEvent) + Send + Sync>,
@@ -544,12 +547,26 @@ pub fn run_ffmpeg_attempt_with_pid(
     let mut last_space_check = Instant::now();
     let mut disk_crossed: Option<(u64, u64)> = None;
     let mut was_canceled = false;
+    let mut is_suspended = false;
 
     let exit_status = loop {
         match supervised.child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(_) => break None,
+        }
+
+        if let Some(sf) = params.suspend_flag {
+            let want_suspended = sf.load(Ordering::Relaxed);
+            if want_suspended && !is_suspended {
+                if supervised.suspend_group().is_ok() {
+                    is_suspended = true;
+                }
+            } else if !want_suspended && is_suspended {
+                if supervised.resume_group().is_ok() {
+                    is_suspended = false;
+                }
+            }
         }
 
         let mut should_terminate = false;
@@ -562,7 +579,10 @@ pub fn run_ffmpeg_attempt_with_pid(
             .unwrap_or(false)
         {
             should_terminate = true;
-        } else if params.reserve_bytes > 0 && last_space_check.elapsed() >= Duration::from_secs(2) {
+        } else if !is_suspended
+            && params.reserve_bytes > 0
+            && last_space_check.elapsed() >= Duration::from_secs(2)
+        {
             last_space_check = Instant::now();
             if let Ok(vs) = disk_space_for_path(params.staging_dir) {
                 if vs.free_bytes < params.reserve_bytes {
@@ -573,12 +593,40 @@ pub fn run_ffmpeg_attempt_with_pid(
         }
 
         if should_terminate {
-            // Partial output is discarded immediately on cancel/early-abort/disk-reserve,
-            // so terminate right away via the supervisor control pipe instead of waiting on `q`.
-            drop(stdin_opt.take());
-            supervised.kill_group();
-            let st = supervised.child.wait().ok();
-            break st;
+            if is_suspended {
+                let _ = supervised.resume_group();
+                is_suspended = false;
+            }
+            if was_canceled {
+                if let Some(mut stdin) = stdin_opt.take() {
+                    let _ = stdin.write_all(b"q\n");
+                    let _ = stdin.flush();
+                    drop(stdin);
+                }
+                let grace_deadline = Instant::now() + Duration::from_millis(1800);
+                let mut graceful_st = None;
+                while Instant::now() < grace_deadline {
+                    match supervised.child.try_wait() {
+                        Ok(Some(st)) => {
+                            graceful_st = Some(st);
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+                        Err(_) => break,
+                    }
+                }
+                if graceful_st.is_some() {
+                    break graceful_st;
+                }
+                supervised.kill_group();
+                let st = supervised.child.wait().ok();
+                break st;
+            } else {
+                drop(stdin_opt.take());
+                supervised.kill_group();
+                let st = supervised.child.wait().ok();
+                break st;
+            }
         }
 
         std::thread::sleep(Duration::from_millis(40));
@@ -618,9 +666,23 @@ pub fn run_ffmpeg_attempt_with_pid(
     }
 
     if was_canceled || params.cancel_flag.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(params.partial_path);
-        let _ = std::fs::remove_dir_all(params.staging_dir);
-        return EncodeRunOutcome::Canceled { diagnostics };
+        let preserved = std::fs::metadata(params.partial_path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 4096)
+            .map(|m| (params.partial_path.to_path_buf(), m.len()));
+        let (preserved_partial_path, preserved_partial_bytes) = match preserved {
+            Some((p, len)) => (Some(p), Some(len)),
+            None => {
+                let _ = std::fs::remove_file(params.partial_path);
+                let _ = std::fs::remove_dir_all(params.staging_dir);
+                (None, None)
+            }
+        };
+        return EncodeRunOutcome::Canceled {
+            diagnostics,
+            preserved_partial_path,
+            preserved_partial_bytes,
+        };
     }
 
     if let Some((progress_pct, est_savings_pct, required_savings_pct, est_output_bytes)) =

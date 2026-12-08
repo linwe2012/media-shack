@@ -175,6 +175,9 @@ pub(super) fn is_queued_job_record(j: &JobRecord) -> bool {
 }
 
 fn is_publish_recoverable(j: &JobRecord) -> bool {
+    if j.status == JobStatus::Canceled {
+        return false;
+    }
     j.staged_path.is_some()
         || matches!(
             j.error_stage.as_deref(),
@@ -4084,26 +4087,38 @@ impl MediaShackApp {
             ("—".to_string(), String::new(), Palette::muted())
         };
 
+        let is_suspended = job.status == JobStatus::Encoding
+            && self
+                .meta
+                .as_ref()
+                .is_some_and(|m| m.suspended_job_ids.iter().any(|id| id == &job.id));
+
         // Status cell
-        let live_bar: Option<(f32, String)> = row_prog.as_ref().map(|p| {
-            let dur = p
-                .duration_secs
-                .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
-                .unwrap_or(1.0)
-                .max(0.1);
-            let pct = ((p.out_time_secs / dur) * 100.0).clamp(0.0, 100.0);
-            let mut parts = vec![format!("{pct:.1}%")];
-            if let Some(sp) = p.speed {
-                parts.push(format!("{sp:.2}x"));
-            }
-            if let Some(eta) = p.eta_secs {
-                parts.push(format!("ETA {}", fmt_dur(eta)));
-            }
-            ((pct / 100.0) as f32, parts.join(" · "))
-        });
+        let live_bar: Option<(f32, String)> = if is_suspended {
+            None
+        } else {
+            row_prog.as_ref().map(|p| {
+                let dur = p
+                    .duration_secs
+                    .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
+                    .unwrap_or(1.0)
+                    .max(0.1);
+                let pct = ((p.out_time_secs / dur) * 100.0).clamp(0.0, 100.0);
+                let mut parts = vec![format!("{pct:.1}%")];
+                if let Some(sp) = p.speed {
+                    parts.push(format!("{sp:.2}x"));
+                }
+                if let Some(eta) = p.eta_secs {
+                    parts.push(format!("ETA {}", fmt_dur(eta)));
+                }
+                ((pct / 100.0) as f32, parts.join(" · "))
+            })
+        };
 
         let (st_lbl, st_bg, st_fg) = if job.status == JobStatus::Completed {
             ("Done", Palette::ok_soft(), Palette::ok())
+        } else if is_suspended {
+            ("Suspended", Palette::warn_soft(), Palette::warn())
         } else if is_busy {
             (
                 status_label_str(job.status),
@@ -4141,7 +4156,16 @@ impl MediaShackApp {
                 || (job.status == JobStatus::Completed
                     && job.cleanup_outcome != CleanupOutcome::Trashed
                     && !job.destination_path.is_empty()
-                    && job.destination_path != job.source_path));
+                    && job.destination_path != job.source_path)
+                || (matches!(
+                    job.status,
+                    JobStatus::Canceled | JobStatus::Interrupted | JobStatus::Failed
+                ) && job
+                    .staged_path
+                    .as_deref()
+                    .is_some_and(|p| !p.is_empty())));
+        let jid_suspend = job.id.clone();
+        let jid_retry_right = job.id.clone();
         let can_open_delta = can_delta_inline
             || (!job.source_path.starts_with("mock://") && job.staged_path.is_some());
         let has_source_file =
@@ -4888,7 +4912,8 @@ impl MediaShackApp {
                                                 )
                                             })
                                             .when(
-                                                job.status != JobStatus::Completed
+                                                !can_delta_inline
+                                                    && job.status != JobStatus::Completed
                                                     && !recoverable
                                                     && matches!(
                                                         job.status,
@@ -4929,7 +4954,7 @@ impl MediaShackApp {
                                                 },
                                             ),
                                     )
-                                    // Right action track (fixed 104px so Replace / Replaced #N / Stop+Finder never shift left buttons)
+                                    // Right action track (fixed 104px so Replace / Replaced #N / Pause+Stop never shift left buttons)
                                     .child(
                                         div()
                                             .w(px(104.0))
@@ -4938,6 +4963,50 @@ impl MediaShackApp {
                                             .items_center()
                                             .justify_end()
                                             .gap(px(4.0))
+                                            .when(job.status == JobStatus::Encoding, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("qp-susp-{row_i}")))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(if is_suspended {
+                                                            Palette::warn_soft()
+                                                        } else {
+                                                            Palette::surface_elevated()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_suspended {
+                                                            Palette::warn()
+                                                        } else {
+                                                            Palette::border()
+                                                        })
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_size(px(10.5))
+                                                        .text_color(if is_suspended {
+                                                            Palette::warn()
+                                                        } else {
+                                                            Palette::text()
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let res = if is_suspended {
+                                                                this.backend.resume_job_encode(&jid_suspend)
+                                                            } else {
+                                                                this.backend.suspend_job_encode(&jid_suspend)
+                                                            };
+                                                            match res {
+                                                                Ok(_) => this.reload_meta_only(cx),
+                                                                Err(e) => this.set_error(e),
+                                                            }
+                                                            cx.notify();
+                                                        }))
+                                                        .child(if is_suspended { "Resume" } else { "Pause" }),
+                                                )
+                                            })
                                             .when(is_stoppable, |d| {
                                                 d.child(
                                                     div()
@@ -4965,6 +5034,48 @@ impl MediaShackApp {
                                                         .child("Stop"),
                                                 )
                                             })
+                                            .when(
+                                                can_delta_inline
+                                                    && job.status != JobStatus::Completed
+                                                    && !recoverable
+                                                    && matches!(
+                                                        job.status,
+                                                        JobStatus::Failed
+                                                            | JobStatus::Interrupted
+                                                            | JobStatus::Canceled
+                                                            | JobStatus::NeedsAttention
+                                                    ),
+                                                |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(SharedString::from(format!("qp-ret-r-{row_i}")))
+                                                            .flex_shrink_0()
+                                                            .w(px(64.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .whitespace_nowrap()
+                                                            .px(px(6.0))
+                                                            .py(px(2.5))
+                                                            .rounded(px(5.0))
+                                                            .cursor_pointer()
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                                            .text_size(px(10.5))
+                                                            .text_color(Palette::text())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                match this.backend.retry_jobs(std::slice::from_ref(&jid_retry_right)) {
+                                                                    Ok(_) => this.reload_active_queue_data(cx),
+                                                                    Err(e) => this.set_error(e),
+                                                                }
+                                                                cx.notify();
+                                                            }))
+                                                            .child("Retry"),
+                                                    )
+                                                },
+                                            )
                                             .when(job.status == JobStatus::Completed, |d| {
                                                 d.child(if let Some((target_id, target_rank)) = replaced_sibling.filter(|_| can_replace_orig) {
                                                     let target_id_click = target_id.clone();
@@ -6179,31 +6290,46 @@ mod tests {
     #[test]
     fn group_queue_jobs_by_source_clusters_same_video_preserving_order() {
         let mk = |id: &str, src: &str, pos: i64| -> JobRecord {
-            let mut j: JobRecord = serde_json::from_value(serde_json::json!({
-                "id": id,
-                "queue_id": "q1",
-                "source_path": src,
-                "source_rel_path": src,
-                "destination_path": format!("{src}.{id}.mp4"),
-                "status": "completed",
-                "position": pos,
-                "input_bytes": 1000,
-                "recipe": {
-                    "family": "archive",
-                    "codec": "hevc",
-                    "variant": "balanced",
-                    "crf": 24,
-                    "effort": "medium",
-                    "container": "mp4"
-                },
-                "output_mode": "new_file",
-                "cleanup_outcome": "none",
-                "created_at": pos,
-                "updated_at": pos
-            }))
-            .unwrap();
-            j.id = id.to_string();
-            j
+            JobRecord {
+                schema_version: 1,
+                id: id.to_string(),
+                queue_id: "q1".to_string(),
+                position: pos,
+                source_path: src.to_string(),
+                source_rel_path: src.to_string(),
+                source_fingerprint: None,
+                destination_path: format!("{src}.{id}.mp4"),
+                output_mode: crate::models::OutputMode::NewFile,
+                replace_behavior: crate::models::ReplaceBehavior::AutoDeleteOriginal,
+                staged_path: None,
+                staged_bytes: None,
+                recipe: crate::models::EncodeRecipe::archive_balanced_default(),
+                compat_overrides: crate::models::CompatOverrides::default(),
+                status: JobStatus::Completed,
+                status_reason: None,
+                probe: None,
+                plan: None,
+                input_bytes: 1_000,
+                output_bytes: None,
+                output_fingerprint: None,
+                error_stage: None,
+                error_message: None,
+                diagnostics: None,
+                cleanup_policy: crate::models::CleanupPolicy::KeepOriginals,
+                cleanup_outcome: crate::models::CleanupOutcome::None,
+                cleanup_error: None,
+                consent_id: None,
+                full_decode_verified: false,
+                min_savings_enabled: false,
+                min_savings_pct: 10.0,
+                min_savings_mb: 0.0,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: None,
+                created_at: pos,
+                updated_at: pos,
+                completed_at: None,
+            }
         };
         let input = vec![
             mk("a1", "/v/a.mp4", 1),

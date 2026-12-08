@@ -1336,7 +1336,8 @@ impl Database {
                                AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation')
                              ORDER BY pi.updated_at DESC LIMIT 1),
                             (SELECT ja.partial_path FROM job_attempts ja
-                             WHERE ja.job_id = jobs.id AND ja.status = 'encoded'
+                             WHERE ja.job_id = jobs.id AND ja.status IN ('encoded', 'canceled')
+                               AND ja.partial_path IS NOT NULL
                              ORDER BY ja.started_at DESC LIMIT 1)
                         ) AS active_staged_path,
                         (SELECT pi.staged_size FROM publish_intents pi
@@ -1791,8 +1792,24 @@ impl Database {
                         COALESCE(SUM(input_bytes), 0),
                         SUM(CASE WHEN status = 'encoding' THEN 1 ELSE 0 END),
                         SUM(CASE WHEN status IN ('encoding', 'verifying', 'publishing') THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN status != 'listed' AND NOT (status = 'canceled' AND COALESCE(status_reason, '') = 'Not selected') THEN 1 ELSE 0 END),
-                        COALESCE(SUM(CASE WHEN status != 'listed' AND NOT (status = 'canceled' AND COALESCE(status_reason, '') = 'Not selected') THEN input_bytes ELSE 0 END), 0),
+                        SUM(CASE WHEN (
+                            status IN ('queued', 'probing', 'ready', 'encoding', 'verifying', 'publishing', 'completed', 'below_savings_target', 'failed', 'interrupted')
+                            OR (status = 'canceled' AND COALESCE(status_reason, '') != 'Not selected')
+                            OR (status = 'needs_attention' AND (
+                                COALESCE(error_stage, '') IN ('encoding', 'verifying', 'publishing', 'confirm_replace')
+                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                                OR EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.status = 'encoded' AND ja.partial_path IS NOT NULL)
+                            ))
+                        ) THEN 1 ELSE 0 END),
+                        COALESCE(SUM(CASE WHEN (
+                            status IN ('queued', 'probing', 'ready', 'encoding', 'verifying', 'publishing', 'completed', 'below_savings_target', 'failed', 'interrupted')
+                            OR (status = 'canceled' AND COALESCE(status_reason, '') != 'Not selected')
+                            OR (status = 'needs_attention' AND (
+                                COALESCE(error_stage, '') IN ('encoding', 'verifying', 'publishing', 'confirm_replace')
+                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                                OR EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.status = 'encoded' AND ja.partial_path IS NOT NULL)
+                            ))
+                        ) THEN input_bytes ELSE 0 END), 0),
                         SUM(CASE WHEN status IN ('completed', 'below_savings_target') THEN 1 ELSE 0 END),
                         COALESCE(SUM(CASE WHEN status IN ('completed', 'below_savings_target') THEN input_bytes ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN status IN ('encoding', 'verifying', 'publishing') THEN input_bytes ELSE 0 END), 0)
@@ -3430,6 +3447,7 @@ pub struct JobRowSummary {
     pub source_path: String,
     pub source_rel_path: String,
     pub status: JobStatus,
+    pub is_queued: bool,
     pub input_bytes: u64,
     pub output_bytes: Option<u64>,
     pub video_codec: String,
@@ -3478,7 +3496,16 @@ impl Database {
             .prepare(
                 "SELECT id, queue_id, position, source_path, source_rel_path, status,
                         input_bytes, output_bytes, video_codec, video_width, video_height,
-                        duration_secs, bitrate_bps, created_at
+                        duration_secs, bitrate_bps, created_at,
+                        CASE WHEN (
+                            status IN ('queued', 'probing', 'ready', 'encoding', 'verifying', 'publishing', 'completed', 'below_savings_target', 'failed', 'interrupted')
+                            OR (status = 'canceled' AND COALESCE(status_reason, '') != 'Not selected')
+                            OR (status = 'needs_attention' AND (
+                                COALESCE(error_stage, '') IN ('encoding', 'verifying', 'publishing', 'confirm_replace')
+                                OR EXISTS (SELECT 1 FROM publish_intents pi WHERE pi.job_id = jobs.id AND pi.state IN ('pending', 'failed', 'needs_attention', 'awaiting_confirmation'))
+                                OR EXISTS (SELECT 1 FROM job_attempts ja WHERE ja.job_id = jobs.id AND ja.status = 'encoded' AND ja.partial_path IS NOT NULL)
+                            ))
+                        ) THEN 1 ELSE 0 END AS is_queued
                  FROM jobs
                  WHERE queue_id = ?1
                  ORDER BY position ASC, created_at ASC, id ASC",
@@ -3498,6 +3525,7 @@ impl Database {
                     source_path: r.get(3)?,
                     source_rel_path: r.get(4)?,
                     status: JobStatus::from_str(&st_s),
+                    is_queued: r.get::<_, i64>(14)? != 0,
                     input_bytes: r.get::<_, i64>(6)?.max(0) as u64,
                     output_bytes: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                     video_codec,

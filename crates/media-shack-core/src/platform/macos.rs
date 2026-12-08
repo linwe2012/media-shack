@@ -3,7 +3,7 @@ use crate::platform::common::{compute_head_tail_hash, verify_no_symlink_ancestor
 use crate::platform::{PublishOutcome, VolumeStats};
 use std::ffi::{c_void, CStr, CString};
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -183,7 +183,41 @@ impl SupervisedChild {
         self.child.id()
     }
 
+    pub fn suspend_group(&mut self) -> Result<(), String> {
+        if let Some(ref mut pipe) = self._control_pipe_write {
+            pipe.write_all(b"S")
+                .and_then(|_| pipe.flush())
+                .map_err(|e| format!("Failed sending suspend signal to supervisor: {e}"))?;
+            return Ok(());
+        }
+        if self.pgid > 0 {
+            let rc = unsafe { libc::kill(-self.pgid, libc::SIGSTOP) };
+            if rc != 0 {
+                return Err(format!("SIGSTOP failed: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resume_group(&mut self) -> Result<(), String> {
+        if let Some(ref mut pipe) = self._control_pipe_write {
+            pipe.write_all(b"R")
+                .and_then(|_| pipe.flush())
+                .map_err(|e| format!("Failed sending resume signal to supervisor: {e}"))?;
+            return Ok(());
+        }
+        if self.pgid > 0 {
+            let rc = unsafe { libc::kill(-self.pgid, libc::SIGCONT) };
+            if rc != 0 {
+                return Err(format!("SIGCONT failed: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn kill_group(&mut self) {
+        // Resume first so a suspended ffmpeg process can receive SIGTERM cleanly.
+        let _ = self.resume_group();
         // When running under the supervisor, close the control pipe first so the live supervisor
         // receives EOF and terminates ffmpeg's separate process group (-child_pid). Killing
         // -self.pgid first would kill the supervisor before it can reap ffmpeg, leaving ffmpeg orphaned.
@@ -200,6 +234,7 @@ impl SupervisedChild {
         }
         if self.pgid > 0 {
             unsafe {
+                libc::kill(-self.pgid, libc::SIGCONT);
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
         }
@@ -376,6 +411,10 @@ pub fn run_supervisor_entrypoint(args: &[String]) -> i32 {
             match pipe_file.read(&mut buf) {
                 Ok(0) | Err(_) => {
                     unsafe {
+                        libc::kill(child_pid, libc::SIGCONT);
+                        if child_pid > 1 {
+                            libc::kill(-child_pid, libc::SIGCONT);
+                        }
                         libc::kill(child_pid, libc::SIGTERM);
                         if child_pid > 1 {
                             libc::kill(-child_pid, libc::SIGTERM);
@@ -390,7 +429,25 @@ pub fn run_supervisor_entrypoint(args: &[String]) -> i32 {
                     }
                     std::process::exit(143);
                 }
-                Ok(_) => {}
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        match b {
+                            b'S' => unsafe {
+                                libc::kill(child_pid, libc::SIGSTOP);
+                                if child_pid > 1 {
+                                    libc::kill(-child_pid, libc::SIGSTOP);
+                                }
+                            },
+                            b'R' => unsafe {
+                                libc::kill(child_pid, libc::SIGCONT);
+                                if child_pid > 1 {
+                                    libc::kill(-child_pid, libc::SIGCONT);
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     });

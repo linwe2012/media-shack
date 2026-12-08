@@ -141,6 +141,7 @@ pub struct UiMetaSnapshot {
     pub tools: ToolStatus,
     pub active_progress: Option<JobProgressEvent>,
     pub active_progresses: Vec<JobProgressEvent>,
+    pub suspended_job_ids: Vec<String>,
     pub active_speed_history: Vec<SpeedSample>,
     pub power_assertion_active: bool,
     pub parallel_encode_limit: usize,
@@ -366,6 +367,7 @@ impl Backend {
             tools,
             active_progress,
             active_progresses,
+            suspended_job_ids: self.scheduler.suspended_job_ids(),
             active_speed_history,
             power_assertion_active,
             parallel_encode_limit,
@@ -785,6 +787,18 @@ impl Backend {
 
     pub fn check_close_status(&self) -> Result<bool, String> {
         crate::queue_ops::check_close_status_in_scheduler(&self.scheduler)
+    }
+
+    pub fn suspended_job_count(&self) -> usize {
+        crate::queue_ops::suspended_job_count_in_scheduler(&self.scheduler)
+    }
+
+    pub fn suspend_job_encode(&self, job_id: &str) -> Result<bool, String> {
+        crate::queue_ops::suspend_job_in_scheduler(&self.scheduler, job_id)
+    }
+
+    pub fn resume_job_encode(&self, job_id: &str) -> Result<bool, String> {
+        crate::queue_ops::resume_job_in_scheduler(&self.scheduler, job_id)
     }
 
     pub fn stop_for_quit(&self) -> Result<(), String> {

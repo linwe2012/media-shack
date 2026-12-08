@@ -91,7 +91,40 @@ impl SupervisedChild {
         self.child.id()
     }
 
+    pub fn suspend_group(&mut self) -> Result<(), String> {
+        if let Some(ref mut pipe) = self._control_pipe_write {
+            pipe.write_all(b"S")
+                .and_then(|_| pipe.flush())
+                .map_err(|e| format!("Failed sending suspend signal to supervisor: {e}"))?;
+            return Ok(());
+        }
+        if self.pgid > 0 {
+            let rc = unsafe { libc::kill(-self.pgid, libc::SIGSTOP) };
+            if rc != 0 {
+                return Err(format!("SIGSTOP failed: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resume_group(&mut self) -> Result<(), String> {
+        if let Some(ref mut pipe) = self._control_pipe_write {
+            pipe.write_all(b"R")
+                .and_then(|_| pipe.flush())
+                .map_err(|e| format!("Failed sending resume signal to supervisor: {e}"))?;
+            return Ok(());
+        }
+        if self.pgid > 0 {
+            let rc = unsafe { libc::kill(-self.pgid, libc::SIGCONT) };
+            if rc != 0 {
+                return Err(format!("SIGCONT failed: {}", std::io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn kill_group(&mut self) {
+        let _ = self.resume_group();
         // Close the supervisor control pipe first so the live supervisor receives EOF and
         // terminates ffmpeg's separate process group (-child_pid) cleanly without orphaning it.
         if let Some(control_pipe) = self._control_pipe_write.take() {
@@ -107,6 +140,7 @@ impl SupervisedChild {
         }
         if self.pgid > 0 {
             unsafe {
+                libc::kill(-self.pgid, libc::SIGCONT);
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
         }
@@ -270,6 +304,10 @@ pub fn run_supervisor_entrypoint(args: &[String]) -> i32 {
             match pipe_file.read(&mut buf) {
                 Ok(0) | Err(_) => {
                     unsafe {
+                        libc::kill(child_pid, libc::SIGCONT);
+                        if child_pid > 1 {
+                            libc::kill(-child_pid, libc::SIGCONT);
+                        }
                         libc::kill(child_pid, libc::SIGTERM);
                         if child_pid > 1 {
                             libc::kill(-child_pid, libc::SIGTERM);
@@ -284,7 +322,25 @@ pub fn run_supervisor_entrypoint(args: &[String]) -> i32 {
                     }
                     std::process::exit(143);
                 }
-                Ok(_) => {}
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        match b {
+                            b'S' => unsafe {
+                                libc::kill(child_pid, libc::SIGSTOP);
+                                if child_pid > 1 {
+                                    libc::kill(-child_pid, libc::SIGSTOP);
+                                }
+                            },
+                            b'R' => unsafe {
+                                libc::kill(child_pid, libc::SIGCONT);
+                                if child_pid > 1 {
+                                    libc::kill(-child_pid, libc::SIGCONT);
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     });

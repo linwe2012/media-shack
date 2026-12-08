@@ -45,6 +45,7 @@ pub struct Scheduler {
     pub active_speed_history: Arc<Mutex<Vec<SpeedSample>>>,
     pub active_cancel_flag: ActiveCancelFlagSlot,
     pub active_cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub active_suspend_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub active_encode_pid: Arc<Mutex<Option<(String, u32)>>>,
     pub active_encode_pids: Arc<Mutex<HashMap<String, (String, u32)>>>,
     pub in_flight_jobs: Arc<Mutex<HashSet<String>>>,
@@ -85,6 +86,7 @@ impl Scheduler {
             active_speed_history: Arc::new(Mutex::new(Vec::new())),
             active_cancel_flag: Arc::new(Mutex::new(None)),
             active_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            active_suspend_flags: Arc::new(Mutex::new(HashMap::new())),
             active_encode_pid: Arc::new(Mutex::new(None)),
             active_encode_pids: Arc::new(Mutex::new(HashMap::new())),
             in_flight_jobs: Arc::new(Mutex::new(HashSet::new())),
@@ -189,6 +191,79 @@ impl Scheduler {
                 }
             }
         }
+        if let Ok(sflags) = self.active_suspend_flags.lock() {
+            match job_id {
+                Some(id) => {
+                    if let Some(flag) = sflags.get(id) {
+                        flag.store(false, Ordering::Relaxed);
+                    }
+                }
+                None => {
+                    for flag in sflags.values() {
+                        flag.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn suspend_active_job(&self, job_id: &str) -> bool {
+        let changed = self
+            .active_suspend_flags
+            .lock()
+            .ok()
+            .and_then(|flags| flags.get(job_id).cloned())
+            .map(|flag| {
+                flag.store(true, Ordering::Relaxed);
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.emit_snapshot_changed();
+        }
+        changed
+    }
+
+    pub fn resume_active_job(&self, job_id: &str) -> bool {
+        let changed = self
+            .active_suspend_flags
+            .lock()
+            .ok()
+            .and_then(|flags| flags.get(job_id).cloned())
+            .map(|flag| {
+                flag.store(false, Ordering::Relaxed);
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.emit_snapshot_changed();
+        }
+        changed
+    }
+
+    pub fn suspended_job_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .active_suspend_flags
+            .lock()
+            .ok()
+            .map(|flags| {
+                flags
+                    .iter()
+                    .filter(|(_, flag)| flag.load(Ordering::Relaxed))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    pub fn suspended_job_count(&self) -> usize {
+        self.active_suspend_flags
+            .lock()
+            .ok()
+            .map(|flags| flags.values().filter(|f| f.load(Ordering::Relaxed)).count())
+            .unwrap_or(0)
     }
 
     pub fn apply_priority_for_queue(&self, queue_id: &str, priority: ProcessPriority) {
@@ -1078,8 +1153,12 @@ impl Scheduler {
         self.emit_snapshot_changed();
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let suspend_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut flags) = self.active_cancel_flags.lock() {
             flags.insert(job.id.clone(), cancel_flag.clone());
+        }
+        if let Ok(mut flags) = self.active_suspend_flags.lock() {
+            flags.insert(job.id.clone(), suspend_flag.clone());
         }
         if let Ok(mut cf) = self.active_cancel_flag.lock() {
             *cf = Some((job.id.clone(), cancel_flag.clone()));
@@ -1136,6 +1215,7 @@ impl Scheduler {
                     None
                 },
                 cancel_flag: &cancel_flag,
+                suspend_flag: Some(&suspend_flag),
                 preview_pipe_dir: Some(&preview_pipe_dir),
                 preview_buffer: pkt_buf,
                 on_progress: Box::new(move |ev| {
@@ -1185,6 +1265,9 @@ impl Scheduler {
         if let Ok(mut flags) = self.active_cancel_flags.lock() {
             flags.remove(&job.id);
         }
+        if let Ok(mut flags) = self.active_suspend_flags.lock() {
+            flags.remove(&job.id);
+        }
         if let Ok(mut cf) = self.active_cancel_flag.lock() {
             if cf.as_ref().map(|(id, _)| id == &job.id).unwrap_or(false) {
                 *cf = self
@@ -1219,7 +1302,11 @@ impl Scheduler {
 
         let attempt_elapsed_secs = encode_started.elapsed().as_secs_f64();
         match outcome {
-            EncodeRunOutcome::Canceled { diagnostics } => {
+            EncodeRunOutcome::Canceled {
+                diagnostics,
+                preserved_partial_path,
+                preserved_partial_bytes,
+            } => {
                 let _ = self.db.record_attempt_finish(&attempt_id, None, "canceled");
                 let (saved_out_bytes, reason) = format_canceled_stats_summary(
                     &job,
@@ -1228,6 +1315,8 @@ impl Scheduler {
                 );
                 job.status = JobStatus::Canceled;
                 job.encode_elapsed_secs = Some(attempt_elapsed_secs);
+                job.staged_path = preserved_partial_path.map(|p| p.to_string_lossy().to_string());
+                job.staged_bytes = preserved_partial_bytes;
                 if saved_out_bytes.is_some() {
                     job.output_bytes = saved_out_bytes;
                 }
@@ -2309,6 +2398,7 @@ impl Scheduler {
             morning_summary,
             active_progress,
             active_progresses,
+            suspended_job_ids: self.suspended_job_ids(),
             active_speed_history,
             sample_preview,
             live_preview,

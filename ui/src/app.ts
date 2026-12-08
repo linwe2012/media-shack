@@ -159,7 +159,8 @@ export function startApp() {
     };
   }
   function isPublishRecoverableJob(j: JobRecord): boolean {
-    return Boolean(j && (j.staged_path || j.error_stage === "publishing" || j.error_stage === "confirm_replace"));
+    if (!j || j.status === "canceled") return false;
+    return Boolean(j.staged_path || j.error_stage === "publishing" || j.error_stage === "confirm_replace");
   }
   function knownJobOutputBytes(j: JobRecord): number {
     return Number(j?.output_bytes || j?.staged_bytes || 0);
@@ -5759,7 +5760,7 @@ export function startApp() {
         (job.status === "completed" && job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path) ||
         Boolean(job.staged_path)
       );
-      if (job.status === "encoding" || (job.status === "completed" && canOpenDelta)) {
+      if (job.status === "encoding" || (job.status === "completed" && canOpenDelta) || (["canceled", "interrupted", "failed"].includes(job.status) && canOpenDelta)) {
         actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
       }
       if (job.status === "completed") {
@@ -7008,8 +7009,17 @@ export function startApp() {
             })),
           ]
         : [];
-      if (job.status === "encoding" || (job.status === "completed" && canOpenDelta)) {
+      const isSuspended = job.status === "encoding" && Boolean(snapshot?.suspended_job_ids?.includes(job.id));
+      if (job.status === "encoding" || (job.status === "completed" && canOpenDelta) || (["canceled", "interrupted", "failed"].includes(job.status) && canOpenDelta)) {
         actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+      }
+      if (job.status === "encoding") {
+        actions.push({
+          id: isSuspended ? "resume-encode" : "suspend-encode",
+          label: isSuspended ? "Resume" : "Pause",
+          title: isSuspended ? "Resume suspended FFmpeg transcode" : "Temporarily suspend FFmpeg transcode",
+          className: isSuspended ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-secondary",
+        });
       }
       if (isStoppable) actions.push({ id: "stop", label: "Stop", title: isBusy ? "Stop this active job" : "Stop and cancel this queued job", className: "btn btn-sm btn-danger-outline" });
       if (job.status !== "completed" && job.status !== "below_savings_target" && job.status !== "listed") {
@@ -7115,12 +7125,14 @@ export function startApp() {
         mediaSummary: `${info.codec} · ${info.res} · ${info.dur > 0 ? fmtDuration(info.dur) : "—"}`,
         target: (job.recipe.family === "remux" ? `Remux · ${job.recipe.container.toUpperCase()}` : `${job.recipe.codec.toUpperCase()} CRF ${job.recipe.crf}${job.recipe.max_height ? ` · ≤${job.recipe.max_height}p` : ""} · ${job.recipe.container.toUpperCase()}`) + (job.recipe.tolerant_decode ? " · Tolerant" : ""),
         destinationPath: job.destination_path, destinationName: job.destination_path.split(/[/\\]/).pop() || "",
-        sourceSize: fmtBytes(job.input_bytes), status, statusClass,
+        sourceSize: fmtBytes(job.input_bytes),
+        status: isSuspended ? "Suspended" : status,
+        statusClass: isSuspended ? "status-pill status-paused" : statusClass,
         jobStatus: job.status,
         sameSourceCount,
         sameSourcePresetCount,
         sameSourceFilterActive: Boolean(activeSameVideoPath && srcKey && activeSameVideoPath === srcKey),
-        progress: active ? buildProgressSummary(active, true) : null,
+        progress: (active && !isSuspended) ? buildProgressSummary(active, true) : null,
         compression: buildQueueCompressionView(job, active), actions, overflowActions,
         error: ((
           ["failed", "needs_attention", "interrupted", "below_savings_target"].includes(job.status)
@@ -7873,6 +7885,8 @@ export function startApp() {
           return;
         }
         if (action === "live") { openLivePreviewModal(id); return; }
+        if (action === "suspend-encode") { await invoke("suspend_job_encode", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
+        if (action === "resume-encode") { await invoke("resume_job_encode", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "stop") { await invoke("stop_job", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "show") { await invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
         if (action === "reveal-source") { await invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
@@ -12649,8 +12663,13 @@ export function startApp() {
     ev.preventDefault();
     try {
       const busy = await invoke<boolean>("check_close_status");
-      if (!busy) { forceAllowClose = true; return tauriWindow.getCurrentWindow().close(); }
-      openModal("Encoding Still in Progress", `<p><strong>Media Shack</strong> is currently processing jobs.</p>`, [
+      const suspendedCount = await invoke<number>("get_suspended_job_count").catch(() => 0);
+      if (!busy && suspendedCount === 0) { forceAllowClose = true; return tauriWindow.getCurrentWindow().close(); }
+      const modalTitle = suspendedCount > 0 ? "Suspended Tasks Will Restart" : "Encoding Still in Progress";
+      const modalBody = suspendedCount > 0
+        ? `<p><strong>Media Shack</strong> has <strong>${suspendedCount}</strong> suspended transcoding task${suspendedCount === 1 ? "" : "s"}. Closing now will terminate them and any suspended tasks will have to restart from the beginning.</p>`
+        : `<p><strong>Media Shack</strong> is currently processing jobs.</p>`;
+      openModal(modalTitle, modalBody, [
         { label: "Keep Running (Minimize)", cls: "btn btn-primary", onClick: async () => { closeModal(); await tauriWindow.getCurrentWindow().minimize(); } },
         { label: "Stop and Quit", cls: "btn btn-danger", onClick: () => invoke("stop_and_quit") },
         { label: "Stay Here", cls: "btn", onClick: closeModal },

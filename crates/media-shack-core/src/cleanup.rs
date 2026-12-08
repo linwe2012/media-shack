@@ -232,8 +232,10 @@ pub fn find_blocking_job_reference(
         if !job_references_same_source(other, &norm, fp) {
             continue;
         }
-        // Hold the source while a sibling is currently scheduled or running. Terminal
-        // and passive rows can be rebound to the replacement after the atomic swap.
+        // Hold the source while a sibling is currently scheduled or running.
+        // During unattended cleanup, also hold the source while any retryable
+        // sibling still needs it; manual replacement can rebind terminal and
+        // passive rows to the replacement after the atomic swap.
         let other_needs_source = matches!(
             other.status,
             JobStatus::Queued
@@ -242,7 +244,14 @@ pub fn find_blocking_job_reference(
                 | JobStatus::Encoding
                 | JobStatus::Verifying
                 | JobStatus::Publishing
-        );
+        ) || (is_unattended
+            && matches!(
+                other.status,
+                JobStatus::NeedsAttention
+                    | JobStatus::Failed
+                    | JobStatus::Canceled
+                    | JobStatus::Interrupted
+            ));
         if other_needs_source {
             return Some(format!(
                 "Source is still referenced by job '{}' ({:?}).",
@@ -1901,5 +1910,64 @@ mod tests {
                 .is_none(),
             "stale passive Listed sibling should be removed after source cleanup"
         );
+    }
+
+    #[test]
+    fn unattended_cleanup_blocks_on_retryable_sibling_while_manual_allows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("clip.mp4");
+        let out = dir.path().join("clip.compressed.mp4");
+        std::fs::write(&src, b"original-source-content").expect("write src");
+        std::fs::write(&out, b"encoded-output-content").expect("write out");
+        let src_fp = capture_file_identity(&src).expect("src_fp");
+        let out_fp = capture_file_identity_with_blake3(&out).expect("out_fp");
+
+        let mut completed = make_completed_job(
+            "job-completed",
+            "q-main",
+            1,
+            &src,
+            &out,
+            Some(src_fp.clone()),
+            Some(out_fp.clone()),
+        );
+        completed.output_bytes = Some(out_fp.size_bytes);
+        completed.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
+        completed.consent_id = Some("consent-1".to_string());
+
+        for status in [
+            JobStatus::Failed,
+            JobStatus::Canceled,
+            JobStatus::Interrupted,
+            JobStatus::NeedsAttention,
+        ] {
+            let mut sibling = make_completed_job(
+                "job-sibling",
+                "q-main",
+                2,
+                &src,
+                &dir.path().join("other.mp4"),
+                Some(src_fp.clone()),
+                None,
+            );
+            sibling.status = status;
+            sibling.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
+
+            let all = vec![completed.clone(), sibling];
+            let (unattended_ok, unattended_reason) =
+                evaluate_cleanup_eligibility(&completed, &all, true);
+            assert!(
+                !unattended_ok,
+                "unattended cleanup must hold source for retryable sibling status {status:?}"
+            );
+            assert!(unattended_reason.is_some());
+
+            let (manual_ok, manual_reason) =
+                evaluate_cleanup_eligibility(&completed, &all, false);
+            assert!(
+                manual_ok,
+                "manual cleanup/replacement must not be blocked by terminal sibling {status:?}: {manual_reason:?}"
+            );
+        }
     }
 }

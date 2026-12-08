@@ -970,6 +970,18 @@ pub fn check_close_status_in_scheduler(sched: &Scheduler) -> Result<bool, String
     Ok(has_active || any_running)
 }
 
+pub fn suspended_job_count_in_scheduler(sched: &Scheduler) -> usize {
+    sched.suspended_job_count()
+}
+
+pub fn suspend_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<bool, String> {
+    Ok(sched.suspend_active_job(job_id))
+}
+
+pub fn resume_job_in_scheduler(sched: &Scheduler, job_id: &str) -> Result<bool, String> {
+    Ok(sched.resume_active_job(job_id))
+}
+
 pub fn stop_all_queues_for_quit(sched: &Scheduler) -> Result<(), String> {
     sched.cancel_active_job(None);
     for mut q in sched.db.list_queues()? {

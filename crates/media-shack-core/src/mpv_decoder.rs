@@ -49,6 +49,8 @@ struct DecoderCore {
     render_update: RenderUpdate,
     render_free: RenderFree,
     pixels: Vec<u8>,
+    loaded_path: Option<String>,
+    last_rendered_ts: Option<f64>,
 }
 unsafe impl Send for DecoderCore {}
 
@@ -204,6 +206,8 @@ impl DecoderCore {
                 render_update,
                 render_free,
                 pixels: Vec::new(),
+                loaded_path: None,
+                last_rendered_ts: None,
             })
         }
     }
@@ -270,55 +274,21 @@ impl DecoderCore {
         }
     }
 
-    fn decode(
-        &mut self,
-        path: &Path,
-        seek_secs: f64,
-        max_width: u32,
-    ) -> Result<(RgbaImage, f64), String> {
-        if !path.is_file() {
-            return Err(format!("Media file not found: {}", path.display()));
-        }
-        let path_str = path.to_string_lossy().into_owned();
-        let start_value = if seek_secs > 0.05 {
-            format!("+{:.3}", seek_secs)
-        } else {
-            "none".to_string()
-        };
-        self.set_string("start", &start_value);
-        self.set_string("pause", "yes");
-        self.command(&["loadfile", &path_str, "replace"]);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut ready = false;
-        let mut opened = false;
+    fn stop_and_wait_idle(&mut self) {
+        self.command(&["stop"]);
+        self.loaded_path = None;
+        self.last_rendered_ts = None;
+        let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
-            let flags = unsafe { (self.render_update)(self.render) };
-            let matches = self.property_string("path").as_deref() == Some(path_str.as_str());
-            if matches
-                && !self.property_flag("idle-active")
-                && self.property_flag("vo-configured")
-                && self.property_double("time-pos").is_some()
-            {
-                opened = true;
-                if flags & 1 != 0 || ready {
-                    break;
-                }
-                ready = true;
-            }
-            if matches && self.property_flag("eof-reached") && !self.property_flag("vo-configured")
-            {
+            let _ = unsafe { (self.render_update)(self.render) };
+            if self.property_flag("idle-active") || self.property_string("path").is_none() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(5));
         }
-        if !opened {
-            self.command(&["stop"]);
-            return Err("libmpv did not configure a decodable video frame".into());
-        }
-        let matched = self
-            .property_double("time-pos")
-            .unwrap_or(seek_secs)
-            .max(0.0);
+    }
+
+    fn render_current_frame(&mut self, max_width: u32, as_bgra: bool) -> Result<RgbaImage, String> {
         let src_w = self
             .property_double("video-params/w")
             .unwrap_or(640.0)
@@ -333,7 +303,13 @@ impl DecoderCore {
         w = w.max(2);
         h = h.max(2);
         let stride = w as usize * 4;
-        self.pixels.resize(stride * h as usize, 0);
+        let needed = stride * h as usize;
+        if self.pixels.len() != needed {
+            self.pixels.resize(needed, 0);
+        }
+        // Always zero before rendering so stale pixels from any previous frame
+        // can never leak into the output buffer.
+        self.pixels.fill(0);
         let mut size = [w as c_int, h as c_int];
         let fmt = CString::new("bgra").unwrap();
         let mut row = stride;
@@ -361,22 +337,191 @@ impl DecoderCore {
         ];
         let rc = unsafe { (self.render_frame)(self.render, params.as_mut_ptr()) };
         if rc < 0 || self.pixels.iter().all(|&b| b == 0) {
-            self.command(&["stop"]);
             return Err(format!("libmpv returned no frame pixels ({rc})"));
         }
-        let mut rgba = self.pixels.clone();
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        let mut out = self.pixels.clone();
+        if !as_bgra {
+            for px in out.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
         }
-        let image = RgbaImage::from_raw(w, h, rgba).ok_or("Invalid decoded frame dimensions")?;
-        self.command(&["stop"]);
-        let _ = unsafe { (self.render_update)(self.render) };
+        RgbaImage::from_raw(w, h, out).ok_or_else(|| "Invalid decoded frame dimensions".into())
+    }
+
+    fn decode_internal(
+        &mut self,
+        path: &Path,
+        seek_secs: f64,
+        max_width: u32,
+        keep_open: bool,
+        as_bgra: bool,
+    ) -> Result<(RgbaImage, f64), String> {
+        if !path.is_file() {
+            return Err(format!("Media file not found: {}", path.display()));
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        let target_ts = seek_secs.max(0.0);
+        let already_loaded = keep_open
+            && self.loaded_path.as_deref() == Some(path_str.as_str())
+            && self.property_string("path").as_deref() == Some(path_str.as_str())
+            && !self.property_flag("idle-active")
+            && self.property_flag("vo-configured");
+
+        if already_loaded {
+            self.set_string("pause", "yes");
+            let same_ts = self
+                .last_rendered_ts
+                .is_some_and(|prev| (prev - target_ts).abs() < 0.015);
+            if !same_ts {
+                let _ = unsafe { (self.render_update)(self.render) };
+                let s = format!("{:.3}", target_ts);
+                self.command(&["seek", &s, "absolute", "exact"]);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut settled_at: Option<Instant> = None;
+                while Instant::now() < deadline {
+                    let flags = unsafe { (self.render_update)(self.render) };
+                    let seeking = self.property_flag("seeking");
+                    if !seeking {
+                        if (flags & 1) != 0 {
+                            break;
+                        }
+                        let cur_ts = self.property_double("time-pos").unwrap_or(-1.0);
+                        if (cur_ts - target_ts).abs() < 0.08 {
+                            let since = *settled_at.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_millis(60) {
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(6));
+                }
+            }
+        } else {
+            // Stop any prior file cleanly so a stale VO frame from a different
+            // file can never be returned before the new file renders its first frame.
+            if self.loaded_path.is_some() || !self.property_flag("idle-active") {
+                self.stop_and_wait_idle();
+            }
+            let start_value = if target_ts > 0.05 {
+                format!("+{:.3}", target_ts)
+            } else {
+                "none".to_string()
+            };
+            let _ = unsafe { (self.render_update)(self.render) };
+            self.set_string("start", &start_value);
+            self.set_string("pause", "yes");
+            self.command(&["loadfile", &path_str, "replace"]);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut got_frame = false;
+            while Instant::now() < deadline {
+                let flags = unsafe { (self.render_update)(self.render) };
+                let matches = self.property_string("path").as_deref() == Some(path_str.as_str());
+                if matches
+                    && !self.property_flag("idle-active")
+                    && self.property_flag("vo-configured")
+                    && !self.property_flag("seeking")
+                    && self.property_double("time-pos").is_some()
+                    && (flags & 1) != 0
+                {
+                    got_frame = true;
+                    break;
+                }
+                if matches
+                    && self.property_flag("eof-reached")
+                    && !self.property_flag("vo-configured")
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            if !got_frame {
+                self.stop_and_wait_idle();
+                return Err("libmpv did not render a decodable video frame".into());
+            }
+        }
+
+        let matched = self
+            .property_double("time-pos")
+            .unwrap_or(target_ts)
+            .max(0.0);
+        let image = match self.render_current_frame(max_width, as_bgra) {
+            Ok(img) => img,
+            Err(e) => {
+                if !keep_open {
+                    self.stop_and_wait_idle();
+                }
+                return Err(e);
+            }
+        };
+
+        if keep_open {
+            self.loaded_path = Some(path_str);
+            self.last_rendered_ts = Some(matched);
+        } else {
+            self.stop_and_wait_idle();
+        }
         Ok((image, matched))
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.set_string("pause", if paused { "yes" } else { "no" });
+    }
+
+    fn seek_exact(&mut self, seek_secs: f64) {
+        let s = format!("{:.3}", seek_secs.max(0.0));
+        self.command(&["seek", &s, "absolute", "exact"]);
+        self.last_rendered_ts = None;
+    }
+
+    fn poll_playback_frame_bgra(
+        &mut self,
+        max_width: u32,
+        force_render: bool,
+    ) -> Result<MpvPlaybackPoll, String> {
+        let idle = self.property_flag("idle-active");
+        let vo_ok = self.property_flag("vo-configured");
+        let time_pos = self.property_double("time-pos");
+        if idle || !vo_ok || time_pos.is_none() {
+            return Ok(MpvPlaybackPoll {
+                frame_bgra: None,
+                time_pos: 0.0,
+                duration: self.property_double("duration").unwrap_or(0.0).max(0.0),
+                eof: self.property_flag("eof-reached"),
+                ready: false,
+            });
+        }
+        let flags = unsafe { (self.render_update)(self.render) };
+        let cur_ts = time_pos.unwrap_or(0.0).max(0.0);
+        let frame_bgra = if force_render || (flags & 1) != 0 {
+            let img = self.render_current_frame(max_width, true).ok();
+            if img.is_some() {
+                self.last_rendered_ts = Some(cur_ts);
+            }
+            img
+        } else {
+            None
+        };
+        Ok(MpvPlaybackPoll {
+            frame_bgra,
+            time_pos: cur_ts,
+            duration: self.property_double("duration").unwrap_or(0.0).max(0.0),
+            eof: self.property_flag("eof-reached"),
+            ready: true,
+        })
     }
 }
 
-/// Lazy, reusable in-process decoder. Its single libmpv instance is retained
-/// across all calls, including seeks from the GPUI and Tauri comparison UIs.
+#[derive(Debug, Clone)]
+pub struct MpvPlaybackPoll {
+    pub frame_bgra: Option<RgbaImage>,
+    pub time_pos: f64,
+    pub duration: f64,
+    pub eof: bool,
+    pub ready: bool,
+}
+
+/// Lazy, reusable in-process decoder. Its libmpv instance is created on demand
+/// and destroyed immediately when `release()` is called.
 pub struct MpvFrameDecoder(Mutex<Option<DecoderCore>>);
 impl Default for MpvFrameDecoder {
     fn default() -> Self {
@@ -387,6 +532,7 @@ impl MpvFrameDecoder {
     pub fn new() -> Self {
         Self(Mutex::new(None))
     }
+    /// Decodes a single RGBA frame and stops playback immediately (used by one-shot callers).
     pub fn decode_frame_at(
         &self,
         path: &Path,
@@ -400,7 +546,63 @@ impl MpvFrameDecoder {
         guard
             .as_mut()
             .ok_or("libmpv decoder unavailable")?
-            .decode(path, secs, max_width)
+            .decode_internal(path, secs, max_width, false, false)
+    }
+    /// Decodes a single BGRA frame (native GPUI `RenderImage` pixel order) while keeping the
+    /// file loaded for fast subsequent seeks until `release()` is called.
+    pub fn decode_frame_bgra_keep_open(
+        &self,
+        path: &Path,
+        secs: f64,
+        max_width: u32,
+    ) -> Result<(RgbaImage, f64), String> {
+        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        if guard.is_none() {
+            *guard = Some(DecoderCore::open()?);
+        }
+        guard
+            .as_mut()
+            .ok_or("libmpv decoder unavailable")?
+            .decode_internal(path, secs, max_width, true, true)
+    }
+    /// Decodes a single BGRA frame and stops immediately (used for actively-growing live staging files).
+    pub fn decode_frame_bgra_oneshot(
+        &self,
+        path: &Path,
+        secs: f64,
+        max_width: u32,
+    ) -> Result<(RgbaImage, f64), String> {
+        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        if guard.is_none() {
+            *guard = Some(DecoderCore::open()?);
+        }
+        guard
+            .as_mut()
+            .ok_or("libmpv decoder unavailable")?
+            .decode_internal(path, secs, max_width, false, true)
+    }
+    pub fn set_paused(&self, paused: bool) {
+        if let Ok(guard) = self.0.lock() {
+            if let Some(core) = guard.as_ref() {
+                core.set_paused(paused);
+            }
+        }
+    }
+    pub fn seek_exact(&self, secs: f64) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(core) = guard.as_mut() {
+                core.seek_exact(secs);
+            }
+        }
+    }
+    pub fn poll_playback_frame_bgra(
+        &self,
+        max_width: u32,
+        force_render: bool,
+    ) -> Result<MpvPlaybackPoll, String> {
+        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        let core = guard.as_mut().ok_or("libmpv decoder is not open")?;
+        core.poll_playback_frame_bgra(max_width, force_render)
     }
     pub fn available(&self) -> Result<(), String> {
         let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
