@@ -7,6 +7,10 @@ export type QueuePageRow = {
   checked: boolean;
   selected: boolean;
   highlighted?: boolean;
+  groupStart?: boolean;
+  groupLabel?: string;
+  groupPath?: string;
+  groupSize?: number;
   busy: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;

@@ -195,3 +195,5 @@ Include the shortest reproduction and exact visible error for failures. For an a
 | Tauri on Apple Silicon | Open the six-frame Explore storyboard for a five-second H.264 clip, then reopen it. | All six frames appeared. The FFmpeg invocation log contained six frame extractions across both opens. |
 | GPUI on Apple Silicon | Compare generated identical and lossy video frames, seek near the end, then release both decoder contexts. | Identical frames had zero mean absolute error. The lossy encode had a nonzero difference, including after seeking. |
 | Shared queue core | Queue two replacement candidates for one source, then exercise replacement with sibling records. | The focused queue tests passed for distinct destinations, source identity and sibling record updates. |
+
+| Tauri on Apple Silicon, filename grouping | Group one source with three variants and a different file interleaved at #2, then turn grouping off. | The grouped source showed #1, #3 and #4. The flat table restored #1, #2, #3, #4. The sidebar copy action confirmed success, and the completed pair opened with both frames and measured delta. |

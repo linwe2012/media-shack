@@ -270,6 +270,14 @@
     {@const progress = progressById.get(row.id) ?? row.progress}
     {@const compression = compressionById.get(row.id) ?? row.compression}
     <tbody>
+      {#if row.visible && row.groupStart}
+        <tr class="qp-source-group-heading">
+          <td colspan={visibleColCount} title={row.groupPath}>
+            <span class="qp-source-group-name truncate">{row.groupLabel}</span>
+            <span class="qp-source-group-count tabular-nums">{row.groupSize} {row.groupSize === 1 ? 'output' : 'outputs'}</span>
+          </td>
+        </tr>
+      {/if}
       <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
         if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
         props.onSelect(row.id);

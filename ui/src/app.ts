@@ -1166,6 +1166,7 @@ export function startApp() {
   }
   let queuePageFilter: "all" | "active" | "completed" | "actionable" | "failed" = "all";
   let queuePageActionableSubFilter: "undecided" | "multi_codec" = "undecided";
+  let queuePageGroupBySource = false;
   let multiCodecIncludeDecided = true;
   let queuePageSameVideoPath: string | null = null;
   let queuePageHighlightedJobId: string | null = null;
@@ -3257,6 +3258,7 @@ export function startApp() {
       sort: { col: encodeSort.col || null, dir: encodeSort.dir || "desc" },
       queuePageFilter: queuePageFilter || "all",
       queuePageActionableSubFilter: queuePageActionableSubFilter || "undecided",
+      queuePageGroupBySource,
       exploreFilterMode: exploreFilterMode || "all",
       sortMode: sortMode || "manual",
     };
@@ -3270,6 +3272,7 @@ export function startApp() {
     encodeSort = { col: null, dir: "desc" };
     queuePageFilter = "all";
     queuePageActionableSubFilter = "undecided";
+    queuePageGroupBySource = false;
     queuePageSameVideoPath = null;
     exploreFilterMode = "all";
     sortMode = "manual";
@@ -3319,6 +3322,7 @@ export function startApp() {
       if (isOneOf(saved.queuePageActionableSubFilter, ["undecided", "multi_codec"])) {
         queuePageActionableSubFilter = saved.queuePageActionableSubFilter;
       }
+      queuePageGroupBySource = saved.queuePageGroupBySource === true;
       exploreFilterMode = isOneOf(saved.exploreFilterMode, ["all", "unreviewed", "compress", "protected", "repair"]) ? saved.exploreFilterMode : "all";
       sortMode = isOneOf(saved.sortMode, ["manual", "largest", "bitrate"]) ? saved.sortMode : "manual";
     }
@@ -7043,10 +7047,14 @@ export function startApp() {
     const sameSourceCounts = new Map<string, number>();
     const sameSourcePresets = new Map<string, Set<string>>();
     const replacedBySource = new Map<string, { jobId: string; rank: number }>();
+    const pendingBySource = new Map<string, number>();
     for (let i = 0; i < allQueued.length; i++) {
       const job = allQueued[i];
       const sp = (job.source_path || "").trim();
       if (sp) {
+        if (["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(job.status)) {
+          pendingBySource.set(sp, (pendingBySource.get(sp) || 0) + 1);
+        }
         sameSourceCounts.set(sp, (sameSourceCounts.get(sp) || 0) + 1);
         const recipeKey = job.recipe.family === "remux"
           ? `remux:${job.recipe.container}`
@@ -7135,6 +7143,10 @@ export function startApp() {
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         const siblingSrc = (job.source_path || "").trim();
         const replacedSibling = siblingSrc ? replacedBySource.get(siblingSrc) : undefined;
+        const pendingSiblingCount = siblingSrc
+          ? Math.max(0, (pendingBySource.get(siblingSrc) || 0) - (isStoppable ? 1 : 0))
+          : 0;
+        const replaceBlockedTitle = `Finish or stop the other ${pendingSiblingCount} queued variant${pendingSiblingCount === 1 ? "" : "s"} before replacing the original; the source is still in use.`;
         if (canReplaceOrig && replacedSibling && replacedSibling.jobId !== job.id) {
           actions.push({
             id: `jump-replaced:${replacedSibling.jobId}`,
@@ -7145,18 +7157,20 @@ export function startApp() {
           overflowActions.push({
             id: "replace-orig",
             label: "Replace original with this output…",
-            title: "Replace the original file with this output even though another encode already replaced it",
+            title: pendingSiblingCount > 0 ? replaceBlockedTitle : "Replace the original file with this output even though another encode already replaced it",
             className: "btn btn-sm btn-secondary",
+            disabled: pendingSiblingCount > 0,
           });
         } else if (canReplaceOrig) {
           const largerThanOrig = isJobOutputLargerThanOriginal(job);
           actions.push({
             id: "replace-orig",
-            label: "Replace",
-            title: largerThanOrig
+            label: pendingSiblingCount > 0 ? "Replace after variants finish" : "Replace",
+            title: pendingSiblingCount > 0 ? replaceBlockedTitle : largerThanOrig
               ? "Output is larger than the original file — click to confirm replacing original (moves original to Trash)"
               : "Replace original file with this output (moves original to Trash)",
             className: largerThanOrig ? "btn btn-sm btn-replace-warn" : "btn btn-sm btn-replace-active",
+            disabled: pendingSiblingCount > 0,
           });
         } else {
           const isReplacedOrig = job.output_mode === "replace_original" || job.destination_path === job.source_path;
@@ -7423,6 +7437,7 @@ export function startApp() {
           ${queuePageSameVideoPath ? `<button type="button" id="qp-clear-same-video" class="qp-same-video-chip" title="Showing only encodes of ${escapeHtml(sameVideoName)} — click to show all"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span class="truncate">${escapeHtml(sameVideoName)}</span><span class="tabular-nums">(${scopedQueued.length})</span><span class="qp-same-video-chip-x" aria-hidden="true">×</span></button>` : ""}
         </div>
         <div class="queue-page-header-right">
+          <button type="button" id="qp-group-source-btn" class="btn btn-sm btn-secondary ${queuePageGroupBySource ? "active" : ""}" aria-pressed="${queuePageGroupBySource}" title="Group queue rows by full source file path; ranks keep execution order">Group by file</button>
           <div class="qp-row-menu-wrap">
             <button type="button" id="qp-perf-btn" class="btn btn-sm btn-secondary qp-perf-trigger ${qpPerfMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpPerfMenuOpen}" title="Parallel encodes and CPU priority">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
@@ -7639,6 +7654,11 @@ export function startApp() {
         persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
       };
+    });
+    queryHtml(el, "#qp-group-source-btn")?.addEventListener("click", () => {
+      queuePageGroupBySource = !queuePageGroupBySource;
+      persistActiveTabFiltersIfChanged(q);
+      renderTabQueueView(q, tabJobs);
     });
     queryHtmlAll(el, "[data-qp-act-sub]").forEach((b) => {
       b.onclick = () => {
@@ -7917,8 +7937,35 @@ export function startApp() {
     queuePageVisibleIds = new Set(visible.map((job) => job.id));
     queuePageAllJobs = allQueued;
     queueJobsById = new Map(allQueued.map((job) => [job.id, job]));
+    const queueRows = buildQueuePageRows(q, allQueued, queuePageVisibleIds, activeProg, queuePageSameVideoPath);
+    if (queuePageGroupBySource) {
+      const groups = new Map<string, QueuePageRow[]>();
+      for (const row of queueRows) {
+        if (!row.visible) continue;
+        const sourcePath = row.sourcePath.trim();
+        const key = sourcePath || `\u0000${row.id}`;
+        const group = groups.get(key) || [];
+        group.push(row);
+        groups.set(key, group);
+      }
+      const orderedGroups = Array.from(groups.entries())
+        .map(([key, group]) => ({ key, rows: group.sort((a, b) => a.rank - b.rank), firstRank: Math.min(...group.map((row) => row.rank)) }))
+        .sort((a, b) => a.firstRank - b.firstRank || a.key.localeCompare(b.key));
+      const visibleGroupedRows: QueuePageRow[] = [];
+      for (const group of orderedGroups) {
+        const first = group.rows[0];
+        const path = first.sourcePath.trim();
+        const label = path.split(/[\\/]/).pop() || first.name;
+        first.groupStart = true;
+        first.groupLabel = label;
+        first.groupPath = path;
+        first.groupSize = group.rows.length;
+        visibleGroupedRows.push(...group.rows);
+      }
+      queueRows.splice(0, queueRows.length, ...visibleGroupedRows, ...queueRows.filter((row) => !row.visible));
+    }
     const tableState: QueuePageViewState = {
-      rows: buildQueuePageRows(q, allQueued, queuePageVisibleIds, activeProg, queuePageSameVideoPath),
+      rows: queueRows,
       allChecked,
       someChecked,
       visibleCols: { ...queueTableCols },

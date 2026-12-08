@@ -94,6 +94,7 @@ impl QueuePageColWidths {
 
 pub(super) struct QueuePageState {
     pub filter_by_tab: HashMap<String, &'static str>,
+    pub group_by_filename_by_tab: HashMap<String, bool>,
     pub actionable_subfilter_by_tab: HashMap<String, &'static str>,
     pub same_video_filter_by_tab: HashMap<String, String>,
     pub multi_codec_include_decided: bool,
@@ -123,6 +124,7 @@ impl Default for QueuePageState {
     fn default() -> Self {
         Self {
             filter_by_tab: HashMap::new(),
+            group_by_filename_by_tab: HashMap::new(),
             actionable_subfilter_by_tab: HashMap::new(),
             same_video_filter_by_tab: HashMap::new(),
             multi_codec_include_decided: true,
@@ -429,6 +431,29 @@ fn sort_queue_for_execution(jobs: &mut [JobRecord]) {
     });
 }
 
+fn group_queue_jobs_by_source(jobs: Vec<JobRecord>) -> Vec<(String, Vec<JobRecord>)> {
+    let mut groups: Vec<(String, Vec<JobRecord>)> = Vec::new();
+    let mut group_positions: HashMap<String, usize> = HashMap::new();
+    for job in jobs {
+        let source = job.source_path.trim();
+        let key = if source.is_empty() {
+            format!("__job:{}", job.id)
+        } else {
+            source.to_string()
+        };
+        let index = if let Some(index) = group_positions.get(&key).copied() {
+            index
+        } else {
+            let index = groups.len();
+            groups.push((key.clone(), Vec::new()));
+            group_positions.insert(key, index);
+            index
+        };
+        groups[index].1.push(job);
+    }
+    groups
+}
+
 impl MediaShackApp {
     pub(super) fn active_queue_page_filter(&self) -> &'static str {
         let qid = self.active_queue_id();
@@ -494,6 +519,18 @@ impl MediaShackApp {
                     }
                 }
             }
+            if let Some(obj) = val
+                .get("gpui_queue_group_by_filename")
+                .and_then(|v| v.as_object())
+            {
+                for (k, v) in obj {
+                    if let Some(enabled) = v.as_bool() {
+                        self.queue_ui
+                            .group_by_filename_by_tab
+                            .insert(k.clone(), enabled);
+                    }
+                }
+            }
             let cols_val = val
                 .get("gpui_queue_cols_v4")
                 .or_else(|| val.get("gpui_queue_cols_v3"));
@@ -549,6 +586,16 @@ impl MediaShackApp {
         let _ = self.backend.save_ui_filters(
             "gpui_queue_actionable_subfilters",
             serde_json::Value::Object(sub_map),
+        );
+        let group_map: serde_json::Map<String, serde_json::Value> = self
+            .queue_ui
+            .group_by_filename_by_tab
+            .iter()
+            .map(|(k, enabled)| (k.clone(), serde_json::Value::Bool(*enabled)))
+            .collect();
+        let _ = self.backend.save_ui_filters(
+            "gpui_queue_group_by_filename",
+            serde_json::Value::Object(group_map),
         );
         if let Ok(cols_json) = serde_json::to_value(self.queue_ui.col_widths) {
             let _ = self
@@ -662,6 +709,12 @@ impl MediaShackApp {
             .as_ref()
             .map(|t| t.id.clone())
             .unwrap_or_default();
+        let group_by_filename = self
+            .queue_ui
+            .group_by_filename_by_tab
+            .get(&qid)
+            .copied()
+            .unwrap_or(false);
         let tab_is_paused = active_tab.as_ref().map(|t| t.is_paused).unwrap_or(false);
         let tab_priority = active_tab
             .as_ref()
@@ -1167,6 +1220,66 @@ impl MediaShackApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .when(!is_multi_codec_view, |el| {
+                                el.child(
+                                    div()
+                                        .id("qp-group-by-filename")
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .h(px(30.0))
+                                        .px(px(9.0))
+                                        .rounded(px(8.0))
+                                        .cursor_pointer()
+                                        .bg(if group_by_filename {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if group_by_filename {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .text_xs()
+                                        .font_weight(if group_by_filename {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if group_by_filename {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let qid = this.active_queue_id();
+                                            let enabled = this
+                                                .queue_ui
+                                                .group_by_filename_by_tab
+                                                .get(&qid)
+                                                .copied()
+                                                .unwrap_or(false);
+                                            this.queue_ui
+                                                .group_by_filename_by_tab
+                                                .insert(qid, !enabled);
+                                            this.persist_queue_page_prefs();
+                                            cx.notify();
+                                        }))
+                                        .child(lucide_icon(
+                                            IconName::Layers,
+                                            12.5,
+                                            if group_by_filename {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            },
+                                        ))
+                                        .child("Group by filename"),
+                                )
+                            })
                             .child(self.render_queue_columns_picker(cx))
                             .child(self.render_queue_perf_dropdown(cur_parallel, tab_priority, cx))
                             .when(
@@ -1661,6 +1774,136 @@ impl MediaShackApp {
                 let all_queued_arc = Arc::new(all_queued.clone());
                 let waiting_ids_arc = Arc::new(waiting_ids);
                 let table_min_w = cols.min_table_width(vis);
+                let scheduler_rank_by_id: HashMap<&str, usize> = all_queued
+                    .iter()
+                    .enumerate()
+                    .map(|(index, job)| (job.id.as_str(), index + 1))
+                    .collect();
+                let mut table_rows: Vec<AnyElement> = Vec::new();
+                if group_by_filename {
+                    for (group_idx, (source_key, jobs)) in
+                        group_queue_jobs_by_source(visible_jobs).into_iter().enumerate()
+                    {
+                        let Some(first) = jobs.first() else { continue };
+                        let file_name = job_file_name(first).to_string();
+                        let group_count = jobs.len();
+                        table_rows.push(
+                            div()
+                                .id(SharedString::from(format!("qp-source-group-{group_idx}")))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px(px(11.0))
+                                .py(px(6.0))
+                                .bg(Palette::surface_elevated())
+                                .border_t_1()
+                                .border_color(Palette::border())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .min_w_0()
+                                        .child(lucide_icon(IconName::Layers, 12.0, Palette::accent_text()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(file_name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .text_color(Palette::muted())
+                                        .child(format!("{group_count} outputs")),
+                                )
+                                .into_any_element(),
+                        );
+                        for job in jobs {
+                            let row_i = scheduler_rank_by_id
+                                .get(job.id.as_str())
+                                .copied()
+                                .unwrap_or(1)
+                                .saturating_sub(1);
+                            let src_key = job.source_path.trim();
+                            let same_src_cnt = same_source_counts
+                                .get(src_key)
+                                .copied()
+                                .unwrap_or(1);
+                            let same_src_active = active_same_video
+                                .as_deref()
+                                .is_some_and(|sp| !src_key.is_empty() && sp == src_key);
+                            let replaced_sibling = replaced_by_source
+                                .get(src_key)
+                                .filter(|(rid, _)| rid != &job.id)
+                                .cloned();
+                            table_rows.push(
+                                self.render_queue_row(
+                                    row_i,
+                                    job,
+                                    tab_is_paused,
+                                    cols,
+                                    vis,
+                                    same_src_cnt,
+                                    same_src_active,
+                                    replaced_sibling,
+                                    &sel_vis_arc,
+                                    &all_queued_arc,
+                                    &waiting_ids_arc,
+                                    &waiting_pos_map,
+                                    &error_group_counts,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
+                        }
+                        let _ = source_key;
+                    }
+                } else {
+                    for job in visible_jobs {
+                        let row_i = scheduler_rank_by_id
+                            .get(job.id.as_str())
+                            .copied()
+                            .unwrap_or(1)
+                            .saturating_sub(1);
+                        let src_key = job.source_path.trim();
+                        let same_src_cnt = same_source_counts
+                            .get(src_key)
+                            .copied()
+                            .unwrap_or(1);
+                        let same_src_active = active_same_video
+                            .as_deref()
+                            .is_some_and(|sp| !src_key.is_empty() && sp == src_key);
+                        let replaced_sibling = replaced_by_source
+                            .get(src_key)
+                            .filter(|(rid, _)| rid != &job.id)
+                            .cloned();
+                        table_rows.push(
+                            self.render_queue_row(
+                                row_i,
+                                job,
+                                tab_is_paused,
+                                cols,
+                                vis,
+                                same_src_cnt,
+                                same_src_active,
+                                replaced_sibling,
+                                &sel_vis_arc,
+                                &all_queued_arc,
+                                &waiting_ids_arc,
+                                &waiting_pos_map,
+                                &error_group_counts,
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                }
                 div()
                     .relative()
                     .flex()
@@ -1716,36 +1959,7 @@ impl MediaShackApp {
                                             .overflow_y_scroll()
                                             .track_scroll(&self.queue_ui.scroll_handle)
                                             .pb(px(10.0))
-                                            .children(visible_jobs.into_iter().enumerate().map(|(row_i, job)| {
-                                                let src_key = job.source_path.trim();
-                                                let same_src_cnt = same_source_counts
-                                                    .get(src_key)
-                                                    .copied()
-                                                    .unwrap_or(1);
-                                                let same_src_active = active_same_video
-                                                    .as_deref()
-                                                    .is_some_and(|sp| !src_key.is_empty() && sp == src_key);
-                                                let replaced_sibling = replaced_by_source
-                                                    .get(src_key)
-                                                    .filter(|(rid, _)| rid != &job.id)
-                                                    .cloned();
-                                                self.render_queue_row(
-                                                    row_i,
-                                                    job,
-                                                    tab_is_paused,
-                                                    cols,
-                                                    vis,
-                                                    same_src_cnt,
-                                                    same_src_active,
-                                                    replaced_sibling,
-                                                    &sel_vis_arc,
-                                                    &all_queued_arc,
-                                                    &waiting_ids_arc,
-                                                    &waiting_pos_map,
-                                                    &error_group_counts,
-                                                    cx,
-                                                )
-                                            })),
+                                            .children(table_rows),
                                     ),
                             ),
                     )
@@ -6468,6 +6682,11 @@ mod tests {
             mk("a3", "/v/a.mp4", 6),
         ];
         sort_queue_for_execution(&mut input);
+        let grouped_ids: Vec<String> = super::group_queue_jobs_by_source(input.clone())
+            .into_iter()
+            .flat_map(|(_, jobs)| jobs.into_iter().map(|job| job.id))
+            .collect();
+        assert_eq!(grouped_ids, vec!["a1", "a2", "a3", "b1", "b2", "c1"]);
         let ordered_ids: Vec<String> = input
             .into_iter()
             .map(|j| j.id)

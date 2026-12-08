@@ -10584,6 +10584,23 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   font-size: 11px;
 }
 
+.qp-source-group-heading td {
+  padding: 7px 12px 5px;
+  border-top: 2px solid var(--border-strong, var(--border));
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+
+.qp-source-group-name {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.qp-source-group-count {
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
 
 
 
