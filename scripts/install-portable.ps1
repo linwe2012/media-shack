@@ -39,10 +39,6 @@ if (Test-Path $RecoverExe) {
     Copy-Item $RecoverExe (Join-Path $TargetDir "video-recover.exe") -Force
 }
 
-$WorkerSrc = Join-Path $RepoRoot "workers\ml_worker.py"
-if (Test-Path $WorkerSrc) {
-    Copy-Item $WorkerSrc (Join-Path $TargetDir "workers\ml_worker.py") -Force
-}
 
 # Copy FFmpeg / FFprobe sidecars if available from repo binaries, E:\bin, or PATH
 function Find-ToolExe([string]$name, [string[]]$extraCandidates) {
@@ -79,7 +75,7 @@ Media Shack (Portable Edition)
 
 - Executable: media-shack.exe
 - CLI Recovery Tool: video-recover.exe
-- Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe, workers\ml_worker.py
+- Bundled Sidecars: binaries\ffmpeg.exe, binaries\ffprobe.exe
 - Persistent Data & Cache: .\data\ (media_shack.db, analysis_cache\, previews\)
 
 Reinstalling / Upgrading:

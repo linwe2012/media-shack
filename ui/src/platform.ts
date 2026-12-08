@@ -2141,7 +2141,7 @@ export function startPlatform() {
   async function refreshSettingsView() {
     updateSettingsView({ cacheLoading: true });
     const [tools, ocrEngine, visionEngine, faceEngine, faceEnabled, llm, ocr, aliases, cacheOverview, recovery, resourceCatalog] = await Promise.all([
-      invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools"),
+      invoke<{ exiftool_path: string | null; par2_path: string | null }>("metadata_check_tools"),
       invoke<SettingsOcrEngineStatus>("ocr_get_engine_status").catch(() => null),
       invoke<SettingsVisionEngineStatus>("vision_get_engine_status").catch(() => null),
       invoke<SettingsFaceEngineStatus>("faces_get_engine_status").catch(() => null),
@@ -2570,7 +2570,7 @@ export function startPlatform() {
       window.dispatchEvent(new CustomEvent("ms-face-engine-changed", { detail: { status: faceEngine } }));
     })
     .catch(() => {});
-  invoke<{ exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null }>("metadata_check_tools")
+  invoke<{ exiftool_path: string | null; par2_path: string | null }>("metadata_check_tools")
     .then((tools) => updateSettingsView({ tools }))
     .catch(() => {});
   invoke<SettingsLlmConfig>("llm_get_config")

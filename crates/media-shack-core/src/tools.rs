@@ -770,10 +770,9 @@ fn run_smoke_encode(ffmpeg: &Path, args: &[&str], out_file: &Path) -> SmokeOutco
 pub struct OptionalToolsInfo {
     pub exiftool_path: Option<String>,
     pub par2_path: Option<String>,
-    pub ml_worker_path: Option<String>,
 }
 
-/// Cross-platform discovery for optional helper binaries (`exiftool`, `par2`, `ml_worker`).
+/// Cross-platform discovery for optional helper binaries (`exiftool`, `par2`).
 pub fn discover_optional_tools(db: &Database) -> OptionalToolsInfo {
     let et_setting: Option<String> = db.get_setting("exiftool_path").ok().flatten();
     let et_dirs = [
@@ -787,8 +786,6 @@ pub fn discover_optional_tools(db: &Database) -> OptionalToolsInfo {
         )
         .map(|p| p.to_string_lossy().to_string()),
         par2_path: crate::integrity::discover_par2_with_db(db)
-            .map(|p| p.to_string_lossy().to_string()),
-        ml_worker_path: crate::intelligence::discover_ml_worker()
             .map(|p| p.to_string_lossy().to_string()),
     }
 }

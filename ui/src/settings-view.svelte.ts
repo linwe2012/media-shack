@@ -45,7 +45,7 @@ export interface SettingsOcrDetection {
 export type ThemeMode = 'auto' | 'dark' | 'light' | 'high-contrast';
 export type WindowMaterialMode = 'opaque' | 'blur' | 'liquid_glass' | 'mica';
 export type WindowGlassStyle = 'regular' | 'clear';
-export type OcrEngineMode = 'auto' | 'rust_ai' | 'python_rapidocr' | 'heuristic_only';
+export type OcrEngineMode = 'auto' | 'rust_ai' | 'heuristic_only';
 
 export interface SettingsOcrEngineStatus {
   mode: OcrEngineMode;
@@ -54,8 +54,6 @@ export interface SettingsOcrEngineStatus {
   rust_models_ready: boolean;
   rust_models_dir: string;
   rust_models_bytes: number;
-  python_worker_path: string | null;
-  python_rapidocr_ready: boolean;
 }
 
 export type VisionEngineMode = 'auto' | 'rust_ai' | 'fast_rust';
@@ -191,7 +189,7 @@ export interface SettingsViewState {
   isDevBuild: boolean;
   devSandboxEnabled: boolean;
   tableFontSize: number;
-  tools: { exiftool_path: string | null; par2_path: string | null; ml_worker_path: string | null };
+  tools: { exiftool_path: string | null; par2_path: string | null };
   resourceCatalog: ResourceCatalogStatus | null;
   resourceDownloadingId: string | null;
   resourceDownloadError: string | null;
@@ -253,7 +251,7 @@ export const settingsView = $state<SettingsViewState>({
   isDevBuild: false,
   devSandboxEnabled: false,
   tableFontSize: 11,
-  tools: { exiftool_path: null, par2_path: null, ml_worker_path: null },
+  tools: { exiftool_path: null, par2_path: null },
   resourceCatalog: null,
   resourceDownloadingId: null,
   resourceDownloadError: null,

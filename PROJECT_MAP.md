@@ -11,8 +11,7 @@ Single Cargo workspace (`Cargo.toml`) with **one shared Rust core** and **two de
 | `crates/media-shack-core/` | Shared Rust engine: SQLite catalog, FFmpeg/ffprobe runner, planner, scheduler, file safety/cleanup, duplicate detection, MP4/MOV bitstream recovery, native ONNX OCR + SigLIP2 vision, in-app updater | `src/lib.rs` |
 | `src-tauri/` | Production Tauri 2 app (`media-shack`) + standalone CLI (`video-recover`) wrapping `media-shack-core` | `src/lib.rs`, `src/main.rs`, `src/bin/video_recover.rs` |
 | `ui/src/` | Svelte 5 (Runes) + TypeScript + Vite frontend for Tauri | `src/main.ts`, `src/App.svelte`, `src/app.ts` |
-| `crates/media-shack-gpui/` | Native Rust GPUI frontend (`media-shack-gpui`) with `libmpv` inline playback | `src/main.rs`, `src/backend.rs`, `src/ui/app_shell.rs` |
-| `workers/` | Optional Python ML worker (`ml_worker.py`) fallback for OCR/embeddings | `workers/ml_worker.py` |
+| `crates/media-shack-gpui/` | Native Rust GPUI frontend (`media-shack-gpui`) with `libmpv` inline playback | `src/main.rs`, `src/backend.rs`, `src/ui/app_shell/mod.rs` |
 | `scripts/` | Build, release (`release.sh`), host runner (`dev-executor.sh`), UI parity check (`check-ui-parity.py`), libmpv bundler | `scripts/` |
 
 ---
@@ -28,7 +27,7 @@ Single Cargo workspace (`Cargo.toml`) with **one shared Rust core** and **two de
 | Queue mutations | `queue_ops.rs`, `scanner.rs`, `analysis.rs` | Bulk enqueue/reorder/remove, folder scanning & ffprobe, collection stats |
 | File safety & cleanup | `cleanup.rs` | Protected-file guards, OS Trash, atomic replace/revert, staged output recovery |
 | Catalog & Organize | `catalog.rs`, `organize.rs`, `duplicates.rs`, `metadata_interop.rs` | Library roots/volumes, batch rename/move/undo, BLAKE3/perceptual dedupe, ExifTool/sidecars |
-| AI / OCR / Vision / Tags | `intelligence.rs` | Native Rust PP-OCRv6 (`pure-onnx-ocr`), SigLIP2 ONNX vision (`tract-onnx`), tag suggestions, face grouping, optional LLM |
+| AI / OCR / Vision / Tags | `intelligence/{mod,downloads,ocr,vision,faces,llm}.rs` | Native Rust PP-OCRv6 (`pure-onnx-ocr`), SigLIP2 ONNX vision (`tract-onnx`), tag suggestions, face grouping, optional LLM |
 | Video repair & integrity | `repair.rs`, `integrity.rs`, `recovery/{mod,isobmff,bitstream,reference,strategies,evaluator}.rs` | MP4/MOV atom inspection, bitstream recovery, PAR2/checksums |
 | Previews & caching | `preview.rs`, `cache.rs` | Storyboards, poster frames, 480p inline preview cache, disk budget eviction |
 | Tasks, tools, updater, OS | `tasks.rs`, `tools.rs`, `updater.rs`, `platform/{mod,common,macos,windows,linux}.rs` | Background task budgets, FFmpeg/ffprobe discovery, GitHub Releases updater, OS power/trash/vibrancy |
@@ -58,8 +57,10 @@ Single Cargo workspace (`Cargo.toml`) with **one shared Rust core** and **two de
 | --- | --- |
 | `main.rs`, `backend.rs`, `backend_ext.rs` | Window bootstrap, `media-shack-core` bridge, in-memory scalar row cache, background workers |
 | `mpv_player.rs` | Embedded `libmpv` video playback |
-| `ui/app_shell.rs` | Top tab strip, action bar, virtualized table, stats, settings, status bar |
-| `ui/{queue_view,job_details,organize_view,library_view,repair_view,tasks_view,preview_modal,palette,theme,slider}.rs` | Modular GPUI views, theming, command palette, custom slider |
+| `ui/app_shell/{mod,state,helpers,chrome,filters,import_ops,posters,encode_strip,workspace_views,inline_preview,sidebar,encode_setup,settings_view,tools_modal}.rs` | `MediaShackApp` shell, domain-scoped state structs (`FilterState`, `TranscodeState`, `PreviewState`, `SettingsState`, `PaletteState`), tab strip, filters, virtualized table, inline preview, encode setup, settings, and status bar |
+| `ui/queue_view/{mod,helpers,toolbar,telemetry,table_rows,grouped_view}.rs` | Queue page state, toolbar, live telemetry charts, virtualized rows, and grouped/multi-codec views |
+| `ui/organize_view/{mod,panes_media,panes_catalog,sidebar_panels}.rs` | Organize workspace, media/catalog panes, and contextual sidebar panels |
+| `ui/{job_details,library_view,repair_view,tasks_view,preview_modal,palette,theme,slider}.rs` | Modular GPUI views, theming, command palette, custom slider |
 
 ---
 

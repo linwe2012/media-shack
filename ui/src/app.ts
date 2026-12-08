@@ -5,78 +5,29 @@ import type { BatchResolveResult, CleanupCandidate, DedupeProgress, FileBatchPro
 import type { FrameComparison } from "./preview/preview-types";
 import type { EncodeRecipe, RecoveryProgress, TabDedupeGroup } from "./app-domain";
 import { MODES as MODE_META, isWorkspaceMode, type WorkspaceMode } from "./chrome/modes";
-import { flushSync, mount, unmount } from "svelte";
 import { chromeState, defaultActions, showToast, type ModalBody, type ModalButton } from "./chrome/chrome.svelte";
 import { settingsView, updateSettingsView, type SettingsModelDownloadProgress, type TagSuggestionRecord } from "./settings-view.svelte";
 import { formatBytes as fmtBytes, formatDuration as fmtDuration } from "./format-media";
 import type { AppSnapshot, QueueTab, JobRecord, JobProgressEvent, SpeedSample, PreflightReport, CommandArgs, JobDecision, TabOrganizeOverview, OutputConfig, VolumeSpaceInfo, TabWorkspaceMeta, TabJobsPage, TabDedupePage, JobListRow, TabJobRowsPage } from "./app-domain";
-import EncodeQueueRows from './EncodeQueueRows.svelte';
+import { encodeState, type ColFilterPopoverView } from './encode/encode-state.svelte';
+import { queuePageState } from './encode/queue-page-state.svelte';
+import { repairWorkspaceState } from './repair/repair-workspace.svelte';
+import { sidebarState } from './sidebar/sidebar-state.svelte';
+import { organizeState, type OrganizeLargestEntry, type OrganizePagerView, type OrganizeSentinelView, type OrganizeSideTabId, type OrganizeTagExtractProgress } from './organize/organize-state.svelte';
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-types';
 import { tasksView } from './tasks-view.svelte';
-import QueuePageRows from './QueuePageRows.svelte';
-import { renderEmptyMediaActionsHtml } from './components/mediaActionsHtml';
 import type { QueuePageGroupSummary, QueuePageRow, QueuePageViewState, QueuePageVisibleCols } from './queue-page-types';
 
 export function startApp() {
   const { core, event, dialog, window: tauriWindow } = window.__TAURI__;
   const invoke = core.invoke;
-  type AppControlMap = {
-    "enc-search-input": HTMLInputElement; "sel-explore-sort": HTMLSelectElement;
-    "fr-rule-val": HTMLInputElement; "fr-size-val": HTMLInputElement; "fr-mbps-val": HTMLInputElement; "fr-res-val": HTMLInputElement; "fr-dur-val": HTMLInputElement;
-    "col-pop-regex-inp": HTMLInputElement; "col-pop-sinv": HTMLInputElement; "col-pop-res-slider": HTMLInputElement;
-    "col-pop-search": HTMLInputElement; "col-pop-num-val": HTMLInputElement; "col-pop-num-unit": HTMLSelectElement; "col-pop-num-apply": HTMLButtonElement;
-    "fr-act-add": HTMLButtonElement; "fr-act-deselect": HTMLButtonElement;
-    "qp-sel-priority": HTMLSelectElement; "qp-chk-master": HTMLInputElement;
-    "mprev-img": HTMLImageElement; "mprev-status": HTMLElement; "mprev-seek": HTMLInputElement; "mprev-time": HTMLElement;
-    "org-batch-tag-input": HTMLInputElement; "org-move-tag": HTMLInputElement; "org-move-dest": HTMLInputElement;
-    "org-move-preview": HTMLButtonElement; "org-move-exec": HTMLButtonElement;
-    "org-move-copy": HTMLInputElement; "org-move-subfolders": HTMLInputElement; "org-move-collision": HTMLSelectElement;
-    "rp-deep": HTMLInputElement; "rp-vonly": HTMLInputElement; "rp-timeout": HTMLInputElement;
-    "org-ins-tag-inp": HTMLInputElement; "org-ins-preview": HTMLButtonElement;
-    "cfg-ded-sha": HTMLInputElement; "cfg-ded-perc": HTMLInputElement; "cfg-ded-perc-pct": HTMLInputElement; "cfg-ded-run": HTMLButtonElement; "cfg-clear-cache": HTMLButtonElement;
-    "rp-add-ref": HTMLButtonElement;
-    "sel-family": HTMLSelectElement; "sel-variant": HTMLSelectElement; "sel-codec": HTMLSelectElement; "sel-container": HTMLSelectElement;
-    "inp-crf": HTMLInputElement; "rng-crf": HTMLInputElement; "sel-tune": HTMLSelectElement; "sel-aq-mode": HTMLSelectElement;
-    "chk-ten-bit": HTMLInputElement; "sel-named-preset": HTMLSelectElement; "sel-replace-behavior": HTMLSelectElement;
-    "inp-out-template": HTMLInputElement; "inp-out-regex-find": HTMLInputElement; "inp-out-regex-replace": HTMLInputElement;
-    "chk-keep-original-later": HTMLInputElement; "sel-cleanup-policy": HTMLSelectElement; "chk-min-savings": HTMLInputElement;
-    "inp-min-savings-pct": HTMLInputElement; "inp-min-savings-mb": HTMLInputElement; "sel-priority": HTMLSelectElement;
-    "sel-error-policy": HTMLSelectElement; "chk-recursive": HTMLInputElement; "chk-keep-awake": HTMLInputElement; "chk-full-decode": HTMLInputElement;
-    "btn-side-review-originals": HTMLButtonElement;
-  };
-  type SelectorControlMap = { [K in keyof AppControlMap as `#${K}`]: AppControlMap[K] } & {
-    ".qp-row-chk": HTMLInputElement;
-    "[data-crop-path]": HTMLImageElement;
-    "#fr-act-select": HTMLButtonElement;
-    "#col-pop-search": HTMLInputElement;
-    "#jd-preview": HTMLButtonElement;
-    "#tab-inspector-preview": HTMLButtonElement;
-    "#rp-add-ref": HTMLButtonElement;
-    "#org-ins-tag-add": HTMLButtonElement;
-    "#org-ins-tag-inp": HTMLInputElement;
-    "#org-del-chk": HTMLInputElement;
-    ".org-del-chk": HTMLInputElement;
-    ".job-chk": HTMLInputElement;
-    "#fr-act-deselect": HTMLButtonElement;
-    "#qp-resume": HTMLButtonElement;
-    "#org-move-copy": HTMLInputElement;
-    "#org-move-subfolders": HTMLInputElement;
-    "#org-move-collision": HTMLSelectElement;
-    "[data-qp-flt]": HTMLButtonElement;
-    "[data-qp-act-sub]": HTMLButtonElement;
-    "[data-org-del-id]": HTMLInputElement;
-    "[data-ins-dec]": HTMLButtonElement;
-  };
-  type SelectorResult<S extends string> = S extends keyof SelectorControlMap ? SelectorControlMap[S] : HTMLElement;
-  function $<K extends keyof AppControlMap>(id: K): AppControlMap[K] | null;
-  function $<T extends HTMLElement = HTMLElement>(id: string): T | null;
-  function $(id: string): HTMLElement | null { return document.getElementById(id); }
-  const queryHtml = <S extends string>(root: ParentNode, selector: S): SelectorResult<S> | null =>
-    root.querySelector(selector) as SelectorResult<S> | null;
-  const queryHtmlAll = <S extends string>(root: ParentNode, selector: S): NodeListOf<SelectorResult<S>> =>
-    root.querySelectorAll(selector) as NodeListOf<SelectorResult<S>>;
-  const queryHtmlAs = <T extends HTMLElement>(root: ParentNode, selector: string): T | null =>
+  function $<T extends HTMLElement = HTMLElement>(id: string): T | null {
+    return document.getElementById(id) as T | null;
+  }
+  const queryHtml = <T extends HTMLElement = HTMLElement>(root: ParentNode, selector: string): T | null =>
     root.querySelector(selector) as T | null;
+  const queryHtmlAll = <T extends HTMLElement = HTMLElement>(root: ParentNode, selector: string): NodeListOf<T> =>
+    root.querySelectorAll(selector) as NodeListOf<T>;
   const removePendingJobs = (args: CommandArgs["remove_pending_jobs"]): Promise<void> =>
     invoke<void>("remove_pending_jobs", args);
   const deleteQueueTab = (args: CommandArgs["delete_queue_tab"]): Promise<void> =>
@@ -120,7 +71,7 @@ export function startApp() {
   let encodeJobsById = new Map<string, JobRecord>();
   let renderedEncodeJobs: JobRecord[] = [];
   let renderedEncodeAllJobs: JobRecord[] = [];
-  let encodeRowsController: { update: (next: EncodeQueueSurfaceState) => void; updateVisibility: (visibleIds: Set<string>, state: EncodeQueueSurfaceState) => void; updateSelection: (id: string, checked: boolean) => void; updateMasterSelection: (all: boolean, some: boolean) => void; updateSelected: (id: string) => void; updateRow: (id: string, patch: Partial<EncodeQueueRow>) => void; getTable: () => HTMLTableElement | null; updateProgress: (id: string, progress: EncodeQueueRow['progress']) => void } | null = null;
+  let filterDrawerOpen = false;
   let encodeRowsQueueId: string | null = null;
   let encodeRowsCompact: boolean | null = null;
   let encodeRowsIsVirtual = false;
@@ -197,7 +148,7 @@ export function startApp() {
     mode: "text",
     value: "",
   };
-  let activeColPopover: HTMLElement | null = null;
+  let encodeRowsMountSeq = 0;
   let dedupeAlsoSha256 = true;
   let dedupePerceptual = true;
   const DEFAULT_DEDUPE_PERCEPTUAL_PCT = 88;
@@ -658,23 +609,19 @@ export function startApp() {
     if (!q) return;
     const buf = bgBuffersByQueue.get(q.id);
     if (!buf) return;
-    const encMeta = $("encode-bg-meta");
-    if (encMeta) {
-      encMeta.textContent = buf.jobsDone
+    if (encodeState.loadMore) {
+      encodeState.loadMore.bgMetaText = buf.jobsDone
         ? `All ${buf.jobsLoadedCount.toLocaleString()} cached in memory`
         : `Loading in background: ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()}`;
     }
-    const orgMeta = $("org-bg-meta");
-    if (orgMeta) {
-      if (organizeSideTab === "duplicates") {
-        orgMeta.textContent = buf.dedupeDone
-          ? `All ${buf.dedupeGroups.length.toLocaleString()} cached in memory`
-          : `Loading in background: ${buf.dedupeGroups.length.toLocaleString()} / ${buf.totalDedupeGroups.toLocaleString()}`;
-      } else {
-        orgMeta.textContent = buf.jobsDone
-          ? `All ${buf.jobsLoadedCount.toLocaleString()} cached in memory`
-          : `Loading in background: ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()}`;
-      }
+    if (organizeState.activeSubtab === "duplicates") {
+      organizeState.bgMetaText = buf.dedupeDone
+        ? `All ${buf.dedupeGroups.length.toLocaleString()} cached in memory`
+        : `Loading in background: ${buf.dedupeGroups.length.toLocaleString()} / ${buf.totalDedupeGroups.toLocaleString()}`;
+    } else if (organizeState.activeSubtab === "watermarks" || organizeState.activeSubtab === "largest") {
+      organizeState.bgMetaText = buf.jobsDone
+        ? `All ${buf.jobsLoadedCount.toLocaleString()} cached in memory`
+        : `Loading in background: ${buf.jobsLoadedCount.toLocaleString()} / ${buf.totalCount.toLocaleString()}`;
     }
   }
 
@@ -1134,7 +1081,7 @@ export function startApp() {
     const nextRev = Math.max(posterRev, posterRevByJob.get(jobId) ?? 0) + 1;
     posterRevByJob.set(jobId, nextRev);
     encodeRowsCache = null;
-    encodeRowsController?.updateRow(jobId, { posterUrl: jobPosterUrl(jobId), posterError: null });
+    encodeState.rowsController?.updateRow(jobId, { posterUrl: jobPosterUrl(jobId), posterError: null });
     const q = activeQueue();
     if (q && activeMode(q) === "explore" && exploreViewMode !== "stats") {
       if (!explorePosterRefreshTimer) {
@@ -1171,10 +1118,10 @@ export function startApp() {
   let queuePageSameVideoPath: string | null = null;
   let queuePageHighlightedJobId: string | null = null;
   let queuePageHighlightTimer: ReturnType<typeof setTimeout> | null = null;
-  let queuePageRowsController: { update: (state: QueuePageViewState) => void; updateProgress: (id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression'], bitrateDiff?: QueuePageRow['bitrateDiff']) => void; updateSelected: (id: string | null) => void; getTable: () => HTMLTableElement | null; scrollToRow: (id: string) => void } | null = null;
-  let queuePageRowsMountTarget: HTMLDivElement | null = null;
   let queuePageRowsQueueId: string | null = null;
   let queuePageRowsColsSig: string | null = null;
+  let queuePageRowsMountSeq = 0;
+  let qpBatchBusy = false;
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
   let queueTableCols: QueuePageVisibleCols = (() => {
@@ -1401,15 +1348,28 @@ export function startApp() {
       return;
     }
     const totalBytes = targets.reduce((acc, j) => acc + deletableOutputBytes(j), 0);
-    const body = document.createElement("div");
-    body.innerHTML = `
-      <p style="margin:0 0 8px;font-size:12.5px;line-height:1.5;">
-        Remove <strong>${targets.length}</strong> unused encoded output file${targets.length === 1 ? "" : "s"}${totalBytes > 0 ? ` (${escapeHtml(fmtBytes(totalBytes))})` : ""} from disk? Your original or replaced video files will remain untouched.
-      </p>
-      <p class="muted" style="margin:0;font-size:11.5px;line-height:1.45;">
-        <strong>Move to Trash</strong> is recoverable. <strong>Delete Permanently</strong> immediately frees disk space (and works on network/external volumes without Trash).
-      </p>
-    `;
+    const body: ModalBody = {
+      kind: "message",
+      paragraphs: [
+        {
+          compact: true,
+          segments: [
+            { text: "Remove " },
+            { text: String(targets.length), bold: true },
+            { text: ` unused encoded output file${targets.length === 1 ? "" : "s"}${totalBytes > 0 ? ` (${fmtBytes(totalBytes)})` : ""} from disk? Your original or replaced video files will remain untouched.` },
+          ],
+        },
+        {
+          muted: true,
+          segments: [
+            { text: "Move to Trash", bold: true },
+            { text: " is recoverable. " },
+            { text: "Delete Permanently", bold: true },
+            { text: " immediately frees disk space (and works on network/external volumes without Trash)." },
+          ],
+        },
+      ],
+    };
     const runDelete = async (moveToTrash: boolean) => {
       closeModal();
       try {
@@ -1467,15 +1427,22 @@ export function startApp() {
       return;
     }
     const totalBytes = withOutputs.reduce((acc, j) => acc + deletableOutputBytes(j), 0);
-    const body = document.createElement("div");
-    body.innerHTML = `
-      <p style="margin:0 0 8px;font-size:12.5px;line-height:1.5;">
-        <strong>${withOutputs.length}</strong> of the ${ids.length} item${ids.length === 1 ? "" : "s"} you are removing still ${withOutputs.length === 1 ? "has" : "have"} an unused encoded or partial output file on disk${totalBytes > 0 ? ` (${escapeHtml(fmtBytes(totalBytes))})` : ""}.
-      </p>
-      <p class="muted" style="margin:0;font-size:11.5px;line-height:1.45;">
-        Choose whether to also clean up those output files or keep them on disk.
-      </p>
-    `;
+    const body: ModalBody = {
+      kind: "message",
+      paragraphs: [
+        {
+          compact: true,
+          segments: [
+            { text: String(withOutputs.length), bold: true },
+            { text: ` of the ${ids.length} item${ids.length === 1 ? "" : "s"} you are removing still ${withOutputs.length === 1 ? "has" : "have"} an unused encoded or partial output file on disk${totalBytes > 0 ? ` (${fmtBytes(totalBytes)})` : ""}.` },
+          ],
+        },
+        {
+          muted: true,
+          segments: [{ text: "Choose whether to also clean up those output files or keep them on disk." }],
+        },
+      ],
+    };
     openModalEl("Remove from Queue", body, [
       { label: "Cancel", cls: "btn", onClick: closeModal },
       { label: "Keep Files (Queue Only)", cls: "btn btn-secondary", onClick: () => { closeModal(); void runDequeue(null); } },
@@ -1505,55 +1472,19 @@ export function startApp() {
       const outBytes = knownJobOutputBytes(job);
       const pctLarger = Math.round(((outBytes - job.input_bytes) / job.input_bytes) * 100);
       const diffBytes = outBytes - job.input_bytes;
-      let dontAskAgain = false;
-      let scope: "session" | "forever" = "session";
       let submitting = false;
+      const rlState = {
+        srcName,
+        destName,
+        inputBytesLabel: fmtBytes(job.input_bytes),
+        outputBytesLabel: fmtBytes(outBytes),
+        pctLarger,
+        diffBytesLabel: fmtBytes(diffBytes),
+        dontAskAgain: false,
+        scope: "session" as "session" | "forever",
+      };
 
-      const bodyEl = document.createElement("div");
-      bodyEl.className = "replace-warn-summary";
-      bodyEl.innerHTML = `
-        <p style="margin:0;">The encoded output <strong>${escapeHtml(destName)}</strong> is larger than the original file <strong>${escapeHtml(srcName)}</strong>.</p>
-        <div class="replace-warn-callout">
-          <span class="tabular-nums">${escapeHtml(fmtBytes(job.input_bytes))} → ${escapeHtml(fmtBytes(outBytes))}</span>
-          <span class="replace-warn-delta">+${pctLarger}% larger (+${escapeHtml(fmtBytes(diffBytes))})</span>
-        </div>
-        <p class="muted" style="margin:0;font-size:12px;">If you continue, the original file will be moved to Trash and replaced by this larger output in the original folder.</p>
-        <div class="replace-warn-pref">
-          <label class="inline-row" style="gap:8px;cursor:pointer;font-size:12px;">
-            <input id="chk-replace-larger-dont-ask" type="checkbox" />
-            <span>Don't ask again when replacing with a larger output</span>
-          </label>
-          <div id="replace-larger-scope-row" class="replace-warn-scope-row hidden">
-            <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
-              <button type="button" class="tab-mode-btn active" data-replace-scope="session" aria-pressed="true">This session</button>
-              <button type="button" class="tab-mode-btn" data-replace-scope="forever" aria-pressed="false">Forever</button>
-            </div>
-            <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
-          </div>
-        </div>
-      `;
-
-      const chk = bodyEl.querySelector<HTMLInputElement>("#chk-replace-larger-dont-ask");
-      const scopeRow = bodyEl.querySelector<HTMLElement>("#replace-larger-scope-row");
-      const scopeBtns = Array.from(bodyEl.querySelectorAll<HTMLButtonElement>("[data-replace-scope]"));
-      chk?.addEventListener("change", () => {
-        dontAskAgain = Boolean(chk.checked);
-        scopeRow?.classList.toggle("hidden", !dontAskAgain);
-      });
-      scopeBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const val = btn.getAttribute("data-replace-scope");
-          if (val !== "session" && val !== "forever") return;
-          scope = val;
-          scopeBtns.forEach((b) => {
-            const active = b === btn;
-            b.classList.toggle("active", active);
-            b.setAttribute("aria-pressed", String(active));
-          });
-        });
-      });
-
-      openModalEl("Replace with larger output?", bodyEl, [
+      openModalEl("Replace with larger output?", { kind: "replaceLarger", state: rlState }, [
         { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
         {
           label: "Replace Anyway",
@@ -1561,6 +1492,7 @@ export function startApp() {
           onClick: async () => {
             if (submitting) return;
             submitting = true;
+            const { dontAskAgain, scope } = rlState;
             if (dontAskAgain) {
               if (scope === "forever") {
                 window.dispatchEvent(new CustomEvent("ms-settings-confirm-replace-larger", { detail: { enabled: false, sessionMuted: false } }));
@@ -2120,9 +2052,20 @@ export function startApp() {
     if (isBusy) {
       return showToast("Pause or cancel active work in this tab before closing it.", "warn");
     }
-    openModal(
+    openModalEl(
       `Delete "${q.name}" tab?`,
-      `<p>This ${(MODE_META[activeMode(q)] || MODE_META.encode).fullLabel} tab holds <strong>${count}</strong> item${count === 1 ? "" : "s"}. Deleting the tab removes its workspace list only — your original videos on disk are never touched.</p>`,
+      {
+        kind: "message",
+        paragraphs: [
+          {
+            segments: [
+              { text: `This ${(MODE_META[activeMode(q)] || MODE_META.encode).fullLabel} tab holds ` },
+              { text: String(count), bold: true },
+              { text: ` item${count === 1 ? "" : "s"}. Deleting the tab removes its workspace list only — your original videos on disk are never touched.` },
+            ],
+          },
+        ],
+      },
       [
         { label: "Cancel", cls: "btn", onClick: closeModal },
         {
@@ -2570,30 +2513,22 @@ export function startApp() {
   let lastDriveCheckSig = "";
 
   function renderDriveOfflineBanner(queueId: string) {
-    const banner = $("drive-offline-banner");
-    if (!banner) return;
     const st = tabDriveStatusByQueue.get(queueId);
     if (!st || !st.offline_mounts.length) {
-      banner.classList.add("hidden");
-      banner.innerHTML = "";
+      encodeState.driveOffline = null;
       return;
     }
     const mounts = st.offline_mounts.map((m) => m.mount_point).join(", ");
-    banner.classList.remove("hidden");
-    banner.innerHTML = `
-      <div class="drive-offline-copy">
-        <div class="drive-offline-title">Drive dismounted: ${escapeHtml(mounts)} (${st.offline_count.toLocaleString()}/${st.total_checked.toLocaleString()} files offline)</div>
-        <div class="drive-offline-sub">Most operations (encoding, previews, scans, moving, deleting) are unavailable until reconnected. Cached metadata remains viewable.</div>
-      </div>
-      <button type="button" id="btn-recheck-drive" class="btn btn-sm btn-warn-outline">Recheck Drive</button>
-    `;
-    const btn = queryHtml(banner, "#btn-recheck-drive");
-    if (btn) {
-      btn.onclick = () => {
-        btn.textContent = "Checking…";
+    encodeState.driveOffline = {
+      mounts,
+      offlineCount: st.offline_count,
+      totalChecked: st.total_checked,
+      checking: false,
+      recheck: () => {
+        if (encodeState.driveOffline) encodeState.driveOffline.checking = true;
         void refreshTabDriveStatus(queueId, true);
-      };
-    }
+      },
+    };
   }
 
   async function refreshTabDriveStatus(queueId: string, force = false) {
@@ -2671,7 +2606,7 @@ export function startApp() {
       if (subView === "queue") {
         renderTabQueueView(q, jobs);
       } else if (subView === "stats") {
-        renderStatsGraphView(statsView, q, jobs, { mode: "encode" });
+        renderStatsGraphView(q, jobs, { mode: "encode" });
       } else {
         renderBanners(q, jobs);
         renderQueueList(q, jobs);
@@ -2834,10 +2769,14 @@ export function startApp() {
         try { localStorage.setItem("ms_metric_bar_mode", metric); } catch {}
         renderExploreView(q, jobs);
       },
-      renderStats: (container) => renderStatsGraphView(container, q, sorted.map(({ job }) => job), { mode: "explore", totalUnfiltered: jobs.length }),
       rescanning: rescanningQueues.has(q.id),
       rescan: () => rescanTabFolders(q),
     };
+    if (exploreViewMode === "stats") {
+      renderStatsGraphView(q, sorted.map(({ job }) => job), { mode: "explore", totalUnfiltered: jobs.length });
+    } else {
+      encodeState.exploreStatsView = null;
+    }
     chromeState.forwardReady = exploreViewMode !== "stats" && (compress.length || repair.length) ? {
       compress: compress.length,
       repair: repair.length,
@@ -2964,124 +2903,35 @@ export function startApp() {
     };
   }
 
-  function buildDualProgressCardHtml(q, jobs, prog, opts: { inQueuePage?: boolean } = {}) {
-    const m = computeDualProgressMetrics(q, jobs, prog);
-    if (!m) return "";
-    const inQueuePage = Boolean(opts.inQueuePage);
-    return `
-      <div class="dual-progress-card ${inQueuePage ? "in-queue-page" : "is-clickable"}" data-dual-prog-card ${inQueuePage ? "" : `role="button" tabindex="0" title="Click to open Queue page"`}>
-        <div class="dual-prog-header">
-          <div class="inline-row" style="gap:8px;min-width:0;flex-wrap:wrap;">
-            <strong>${m.activeJob ? "Encoding Queue Active" : m.completedJobs.length > 0 ? "Queue Progress" : "Queue Ready"}</strong>
-            ${m.summaryText ? `<span class="muted tabular-nums" data-dual-summary>${escapeHtml(m.summaryText)}</span>` : ""}
-            ${inQueuePage ? "" : `<span class="dual-prog-open-hint">Open Queue →</span>`}
-          </div>
-          <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-            ${m.activeJob && !inQueuePage ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-live>Live</button>` : ""}
-            ${m.completedJobs.length > 0 ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-show>Show Output</button><button type="button" class="btn btn-sm btn-primary" data-dual-review>Manage Files…</button>` : ""}
-          </div>
-        </div>
-        <div class="dual-prog-bars">
-          ${inQueuePage && m.activeJob ? "" : `
-          <div class="dual-prog-item">
-            <div class="dual-prog-row">
-              <span class="truncate" style="min-width:0;" title="${escapeHtml(m.curTitle)}"><strong>Current Video:</strong> <span data-dual-cur-title>${escapeHtml(m.curTitle)}</span></span>
-              <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-cur-stat>${escapeHtml(m.curStat)}</span>
-            </div>
-            <div class="dual-prog-track"><div class="dual-prog-fill ${m.curTone}" data-dual-cur-fill style="width:${m.curPct.toFixed(1)}%"></div></div>
-          </div>`}
-          <div class="dual-prog-item">
-            <div class="dual-prog-row">
-              <span class="truncate" style="min-width:0;"><strong>Total Progress:</strong> <span data-dual-tot-title>${escapeHtml(m.totTitle)}</span></span>
-              <span class="tabular-nums muted" style="flex-shrink:0;font-weight:600;" data-dual-tot-stat>${escapeHtml(m.totStat)}</span>
-            </div>
-            <div class="dual-prog-track is-segmented"><div class="dual-prog-seg is-ok" data-dual-tot-ok style="width:${m.totOkPct.toFixed(2)}%"></div><div class="dual-prog-seg is-active" data-dual-tot-active style="width:${m.totActivePct.toFixed(2)}%"></div><div class="dual-prog-seg is-err" data-dual-tot-err style="width:${m.totErrPct.toFixed(2)}%"></div><div class="dual-prog-seg is-warn" data-dual-tot-warn style="width:${m.totWarnPct.toFixed(2)}%"></div></div>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  function wireDualProgressCardActions(rootEl, q, jobs, prog) {
-    if (!rootEl) return;
+  function updateDualProgressBarsDom(q: QueueTab, jobs: JobRecord[], prog: JobProgressEvent | null) {
     const m = computeDualProgressMetrics(q, jobs, prog);
     if (!m) return;
-    const card = queryHtml(rootEl, "[data-dual-prog-card]");
-    if (card && card.classList.contains("is-clickable")) {
-      const openQueuePage = () => {
-        setActiveEncodeSubView(q, "queue");
-        renderWorkspace();
-        renderActionBar();
-      };
-      card.addEventListener("click", (ev) => {
-        if (asElement(ev.target)?.closest("button, a, input, select")) return;
-        openQueuePage();
-      });
-      card.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" || ev.key === " ") {
-          if (asElement(ev.target)?.closest("button, a, input, select")) return;
-          ev.preventDefault();
-          openQueuePage();
-        }
-      });
+    if (queuePageState.view?.dualProgress) {
+      const dp = queuePageState.view.dualProgress;
+      dp.curTitle = m.curTitle;
+      dp.curStat = m.curStat;
+      dp.curPct = m.curPct;
+      dp.curTone = m.curTone;
+      dp.totTitle = m.totTitle;
+      dp.totStat = m.totStat;
+      dp.totOkPct = m.totOkPct;
+      dp.totActivePct = m.totActivePct;
+      dp.totErrPct = m.totErrPct;
+      dp.totWarnPct = m.totWarnPct;
     }
-    queryHtml(rootEl, "[data-dual-live]")?.addEventListener("click", () => {
-      if (m.activeJob) openLivePreviewModal(m.activeJob.id);
-    });
-    queryHtml(rootEl, "[data-dual-show]")?.addEventListener("click", () => {
-      if (m.completedJobs.length > 0) invoke("reveal_output", { path: m.completedJobs[0].destination_path });
-    });
-    queryHtml(rootEl, "[data-dual-review]")?.addEventListener("click", () => openReviewOriginalsModal(q.id));
-  }
-
-  function updateDualProgressBarsDom(q, jobs, prog) {
-    const m = computeDualProgressMetrics(q, jobs, prog);
-    if (!m) return;
-    queryHtmlAll(document, "[data-dual-prog-card]").forEach((card) => {
-      const cTitle = queryHtml(card, "[data-dual-cur-title]");
-      const cStat = queryHtml(card, "[data-dual-cur-stat]");
-      const cFill = queryHtml(card, "[data-dual-cur-fill]");
-      const tTitle = queryHtml(card, "[data-dual-tot-title]");
-      const tStat = queryHtml(card, "[data-dual-tot-stat]");
-      const tOk = queryHtml(card, "[data-dual-tot-ok]");
-      const tAct = queryHtml(card, "[data-dual-tot-active]");
-      const tErr = queryHtml(card, "[data-dual-tot-err]");
-      const tWarn = queryHtml(card, "[data-dual-tot-warn]");
-      if (cTitle) cTitle.textContent = m.curTitle;
-      if (cStat) cStat.textContent = m.curStat;
-      if (cFill) {
-        cFill.style.width = `${m.curPct.toFixed(1)}%`;
-        cFill.className = `dual-prog-fill ${m.curTone}`.trim();
-      }
-      if (tTitle) tTitle.textContent = m.totTitle;
-      if (tStat) tStat.textContent = m.totStat;
-      if (tOk) tOk.style.width = `${m.totOkPct.toFixed(2)}%`;
-      if (tAct) tAct.style.width = `${m.totActivePct.toFixed(2)}%`;
-      if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
-      if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
-    });
-    const curStripStat = m.activeJob
-      ? (["verifying", "publishing"].includes(m.activeJob.status) ? "99%" : `${m.curPct.toFixed(1)}%`)
-      : m.curStat;
-    queryHtmlAll(document, "[data-encode-strip-progress]").forEach((strip) => {
-      const cFill = queryHtml(strip, "[data-strip-cur-fill]");
-      const cStat = queryHtml(strip, "[data-strip-cur-stat]");
-      const tOk = queryHtml(strip, "[data-strip-tot-ok]");
-      const tAct = queryHtml(strip, "[data-strip-tot-active]");
-      const tErr = queryHtml(strip, "[data-strip-tot-err]");
-      const tWarn = queryHtml(strip, "[data-strip-tot-warn]");
-      const tStat = queryHtml(strip, "[data-strip-tot-stat]");
-      if (cFill) {
-        cFill.style.width = `${m.curPct.toFixed(1)}%`;
-        cFill.className = `encode-strip-fill ${m.curTone}`.trim();
-      }
-      if (cStat) cStat.textContent = curStripStat;
-      if (tOk) tOk.style.width = `${m.totOkPct.toFixed(2)}%`;
-      if (tAct) tAct.style.width = `${m.totActivePct.toFixed(2)}%`;
-      if (tErr) tErr.style.width = `${m.totErrPct.toFixed(2)}%`;
-      if (tWarn) tWarn.style.width = `${m.totWarnPct.toFixed(2)}%`;
-      if (tStat) tStat.textContent = m.totStat;
-    });
+    if (chromeState.encodeStrip) {
+      const es = chromeState.encodeStrip;
+      es.curPct = m.curPct;
+      es.curTone = m.curTone;
+      es.curStat = m.activeJob
+        ? (["verifying", "publishing"].includes(m.activeJob.status) ? "99%" : `${m.curPct.toFixed(1)}%`)
+        : m.curStat;
+      es.totOkPct = m.totOkPct;
+      es.totActivePct = m.totActivePct;
+      es.totErrPct = m.totErrPct;
+      es.totWarnPct = m.totWarnPct;
+      es.totStat = m.totStat;
+    }
   }
 
   let stripStopBusy = false;
@@ -3184,23 +3034,19 @@ export function startApp() {
     };
   }
 
-  function renderBanners(q, jobs) {
-    const area = $("banner-area");
-    area.innerHTML = "";
-
+  function renderBanners(q, _jobs) {
     const otherRunning = snapshot.queues.find((oq) =>
       oq.id !== q.id && oq.is_running && !oq.is_paused && snapshot.jobs.some((j) => j.queue_id === oq.id && ["encoding", "verifying"].includes(j.status))
     );
     if (q.waiting_reason || (otherRunning && q.is_running && !q.is_paused)) {
-      const w = document.createElement("div");
-      w.className = "banner-card warn";
       const txt = q.waiting_reason || `Waiting: "${otherRunning.name}" is using the single-encoder engine.`;
-      w.innerHTML = `
-        <span style="font-size:12px;">${escapeHtml(txt)}</span>
-        ${otherRunning ? `<span class="inline-row" style="gap:8px;"><button type="button" id="bn-jump-active" class="btn-link">View ${escapeHtml(otherRunning.name)} →</button></span>` : ""}
-      `;
-      queryHtml(w, "#bn-jump-active")?.addEventListener("click", () => invoke("select_queue_tab", { queueId: otherRunning.id }));
-      area.appendChild(w);
+      encodeState.waitingBanner = {
+        text: txt,
+        otherQueueName: otherRunning ? otherRunning.name : null,
+        jumpToOther: otherRunning ? () => { void invoke("select_queue_tab", { queueId: otherRunning.id }); } : null,
+      };
+    } else {
+      encodeState.waitingBanner = null;
     }
   }
 
@@ -3227,10 +3073,7 @@ export function startApp() {
   }
 
   function closeColFilterPopover() {
-    if (activeColPopover) {
-      activeColPopover.remove();
-      activeColPopover = null;
-    }
+    encodeState.colFilterPopover = null;
   }
 
   function serializeActiveTabFilters() {
@@ -3328,8 +3171,8 @@ export function startApp() {
       sortMode = isOneOf(saved.sortMode, ["manual", "largest", "bitrate"]) ? saved.sortMode : "manual";
     }
     lastSavedFilterSigByTab.set(queueId, JSON.stringify(serializeActiveTabFilters()));
-    if ($("enc-search-input") && document.activeElement !== $("enc-search-input")) {
-      $("enc-search-input").value = encodeFilters.search;
+    if ($<HTMLInputElement>("enc-search-input") && document.activeElement !== $<HTMLInputElement>("enc-search-input")) {
+      $<HTMLInputElement>("enc-search-input").value = encodeFilters.search;
     }
   }
 
@@ -3370,7 +3213,7 @@ export function startApp() {
     encodeFilters.minMbps = 0;
     encodeFilters.target = "all";
     encodeFilters.status = "all";
-    if ($("enc-search-input")) $("enc-search-input").value = "";
+    if ($<HTMLInputElement>("enc-search-input")) $<HTMLInputElement>("enc-search-input").value = "";
   }
 
   function canonicalCodecLabel(j) {
@@ -3605,7 +3448,7 @@ export function startApp() {
 
   function syncEncodeFilterControls(searchMatcher = null) {
     const sm = searchMatcher || compileEncodeSearchMatcher();
-    const inp = $("enc-search-input");
+    const inp = $<HTMLInputElement>("enc-search-input");
     if (inp) {
       if (document.activeElement !== inp) inp.value = encodeFilters.search;
       const ph = {
@@ -3663,83 +3506,60 @@ export function startApp() {
       chips.push({ key: "status", col: "status", label: `Status: ${m[encodeFilters.status] || encodeFilters.status}` });
     }
 
-    const chipsEl = $("enc-active-chips");
-    if (chipsEl) {
-      chipsEl.innerHTML = chips.map((c) => `
-        <span class="enc-chip ${c.tone === "exclude" ? "is-exclude" : c.tone === "error" ? "is-error" : ""}">
-          <button type="button" class="enc-chip-edit" data-edit-chip="${c.col}" title="Click to change filter">
-            <span>${escapeHtml(c.label)}</span>
-            <span class="enc-chip-caret" aria-hidden="true">▾</span>
-          </button>
-          <button type="button" class="enc-chip-clear" data-clear-chip="${c.key}" title="Remove filter">×</button>
-        </span>
-      `).join("") + (chips.length > 1 ? `<button type="button" id="enc-chips-clear-all" class="btn btn-sm btn-ghost" style="height:24px;padding:0 8px;font-size:11px;">Clear all</button>` : "");
-      queryHtmlAll(chipsEl, "[data-edit-chip]").forEach((btn) => {
-        btn.onclick = (e) => {
-          e.stopPropagation();
-          const col = btn.getAttribute("data-edit-chip");
-          if (col === "textRule") {
-            closeColFilterPopover();
-            const dr = $("encode-more-filter-drawer");
-            if (dr && dr.classList.contains("hidden")) {
-              dr.classList.remove("hidden");
-              $("btn-more-filters")?.setAttribute("aria-expanded", "true");
-              syncEncodeFilterControls();
-              renderFilterRulesDrawer();
-            }
-            $("fr-rule-val")?.focus();
-            return;
-          }
-          if (activeColPopover && activeColPopover.dataset?.chipCol === col) {
-            closeColFilterPopover();
-            return;
-          }
-          openColFilterPopover(col, btn);
-          if (activeColPopover) activeColPopover.dataset.chipCol = col;
-        };
-      });
-      queryHtmlAll(chipsEl, "[data-clear-chip]").forEach((btn) => {
-        btn.onclick = (e) => {
-          e.stopPropagation();
-          closeColFilterPopover();
-          const k = btn.getAttribute("data-clear-chip") || "";
-          if (k === "search") {
-            encodeFilters.search = "";
-            encodeFilters.searchInvert = false;
-          } else if (k.startsWith("textRule:")) {
-            const rid = k.slice("textRule:".length);
-            encodeFilters.textRules = encodeFilters.textRules.filter((r) => r.id !== rid);
-          } else if (k === "selectedCodecs") {
-            encodeFilters.selectedCodecs.clear();
-          } else if (k === "resHeight") {
-            encodeFilters.resHeight = 0;
-          } else if (k === "durSecs") {
-            encodeFilters.durSecs = 0;
-          } else if (k === "minMb") {
-            encodeFilters.minMb = 0;
-          } else if (k === "minMbps") {
-            encodeFilters.minMbps = 0;
-          } else encodeFilters[k] = "all";
-          renderQueueList(activeQueue(), activeQueueJobs());
-          renderActionBar();
-        };
-      });
-      queryHtml(chipsEl, "#enc-chips-clear-all")?.addEventListener("click", () => {
+    encodeState.activeChips = chips;
+    encodeState.onEditChip = (col, anchor) => {
+      if (col === "textRule") {
         closeColFilterPopover();
-        resetAllEncodeFilters();
-        renderQueueList(activeQueue(), activeQueueJobs());
-        renderActionBar();
-      });
-    }
+        if (!filterDrawerOpen) {
+          filterDrawerOpen = true;
+          syncEncodeFilterControls();
+          renderFilterRulesDrawer();
+        }
+        requestAnimationFrame(() => $("fr-rule-val")?.focus());
+        return;
+      }
+      if (encodeState.colFilterPopover?.sourceTag === `chip:${col}`) {
+        closeColFilterPopover();
+        return;
+      }
+      openColFilterPopover(col, anchor, `chip:${col}`);
+    };
+    encodeState.onClearChip = (k) => {
+      closeColFilterPopover();
+      if (k === "search") {
+        encodeFilters.search = "";
+        encodeFilters.searchInvert = false;
+      } else if (k.startsWith("textRule:")) {
+        const rid = k.slice("textRule:".length);
+        encodeFilters.textRules = encodeFilters.textRules.filter((r) => r.id !== rid);
+      } else if (k === "selectedCodecs") {
+        encodeFilters.selectedCodecs.clear();
+      } else if (k === "resHeight") {
+        encodeFilters.resHeight = 0;
+      } else if (k === "durSecs") {
+        encodeFilters.durSecs = 0;
+      } else if (k === "minMb") {
+        encodeFilters.minMb = 0;
+      } else if (k === "minMbps") {
+        encodeFilters.minMbps = 0;
+      } else encodeFilters[k] = "all";
+      renderQueueList(activeQueue(), activeQueueJobs());
+      renderActionBar();
+    };
+    encodeState.onClearAllChips = () => {
+      closeColFilterPopover();
+      resetAllEncodeFilters();
+      renderQueueList(activeQueue(), activeQueueJobs());
+      renderActionBar();
+    };
 
     const moreBtn = $("btn-more-filters");
     if (moreBtn) {
       const nonSearchCount = chips.filter((c) => c.key !== "search").length;
-      const isOpen = !$("encode-more-filter-drawer")?.classList.contains("hidden");
       const lbl = $("lbl-more-filters");
       if (lbl) lbl.textContent = nonSearchCount > 0 ? `Filters (${nonSearchCount})` : "Filters";
       else moreBtn.textContent = nonSearchCount > 0 ? `Filters (${nonSearchCount})` : "Filters";
-      moreBtn.classList.toggle("active", isOpen || nonSearchCount > 0);
+      moreBtn.classList.toggle("active", filterDrawerOpen || nonSearchCount > 0);
     }
     const resetSortBtn = $("btn-reset-col-sort");
     if (resetSortBtn) resetSortBtn.classList.toggle("hidden", !encodeSort.col);
@@ -3770,49 +3590,30 @@ export function startApp() {
   }
 
   function renderFilterRulesDrawer(allJobs = activeQueueJobs(), matchedJobs = null) {
-    const dr = $("encode-more-filter-drawer");
-    if (!dr || dr.classList.contains("hidden")) return;
+    if (!filterDrawerOpen) {
+      encodeState.filterDrawer = null;
+      return;
+    }
 
     const sm = compileEncodeSearchMatcher();
     const matched = matchedJobs || allJobs.filter((j) => encodeFilterColumnMatch(j, sm));
     const selectableMatches = matched.filter(isEncodeSelectableJob);
     const matchBytes = selectableMatches.reduce((a, b) => a + (b.input_bytes || 0), 0);
 
-    // Build dynamic codec counts in current tab
     const codecCounts = new Map([["H.264", 0], ["AV1", 0], ["HEVC", 0], ["ProRes", 0]]);
     for (const j of allJobs) {
       const c = canonicalCodecLabel(j);
       if (!c) continue;
       codecCounts.set(c, (codecCounts.get(c) || 0) + 1);
     }
-    const codecEntries = Array.from(codecCounts.entries()).filter(([name, cnt]) =>
-      cnt > 0 || ["H.264", "AV1", "HEVC", "ProRes"].includes(name)
-    );
+    const codecEntries = Array.from(codecCounts.entries())
+      .filter(([name, cnt]) => cnt > 0 || ["H.264", "AV1", "HEVC", "ProRes"].includes(name))
+      .map(([name, count]) => ({ name, count, active: encodeFilters.selectedCodecs.has(name) }));
 
     const bestSavingsActive = encodeFilters.codec === "non_modern" && encodeFilters.selectedCodecs.size === 0 && encodeFilters.sizeOp === "ge" && encodeFilters.minMb === 1024;
     const exclModernActive = encodeFilters.codec === "non_modern" && encodeFilters.selectedCodecs.size === 0;
     const bitrate20Active = encodeFilters.bitrateOp === "ge" && encodeFilters.minMbps === 20;
     const modernOnlyActive = encodeFilters.codec === "modern_only" && encodeFilters.selectedCodecs.size === 0;
-
-    // Preserve active input if user is currently typing inside the drawer
-    const activeId = document.activeElement && dr.contains(document.activeElement) ? document.activeElement.id : null;
-    if (activeId && ["fr-rule-val", "fr-size-val", "fr-mbps-val", "fr-res-val", "fr-dur-val"].includes(activeId)) {
-      const statEl = queryHtml(dr, "#fr-match-stat");
-      if (statEl) {
-        statEl.innerHTML = `<span class="fr-match-dot"></span><span><strong>${selectableMatches.length}</strong> match${selectableMatches.length === 1 ? "" : "es"} (${fmtBytes(matchBytes)})</span>` +
-          (matched.length !== selectableMatches.length ? `<span class="muted">· ${matched.length} total</span>` : "");
-      }
-      const selBtn = queryHtml(dr, "#fr-act-select");
-      if (selBtn) {
-        selBtn.textContent = `Select ${selectableMatches.length}`;
-        selBtn.disabled = selectableMatches.length === 0;
-      }
-      const addBtn = queryHtml(dr, "#fr-act-add");
-      if (addBtn) addBtn.disabled = selectableMatches.length === 0;
-      const deBtn = queryHtml(dr, "#fr-act-deselect");
-      if (deBtn) deBtn.disabled = selectableMatches.length === 0;
-      return;
-    }
 
     const includeCount = encodeFilters.textRules.filter((r) => r.action === "include").length;
     const ruleTargetLabel = frRuleDraft.target === "path" ? "Path" : frRuleDraft.target === "name" ? "File Name" : "Path & Name";
@@ -3824,197 +3625,27 @@ export function startApp() {
           ? `${frRuleDraft.action === "exclude" ? "Exclude" : "Include"} text in file name (e.g. 1080p, sample)…`
           : `${frRuleDraft.action === "exclude" ? "Exclude" : "Include"} path or text in video (Enter to add)…`;
 
-    const sizeUnit = encodeFilters.sizeUnit === "MB" ? "MB" : "GB";
+    const sizeUnit: "GB" | "MB" = encodeFilters.sizeUnit === "MB" ? "MB" : "GB";
     const sizeValStr = encodeFilters.minMb > 0
       ? String(+(encodeFilters.minMb / (sizeUnit === "GB" ? 1024 : 1)).toFixed(2))
       : "";
     const mbpsValStr = encodeFilters.minMbps > 0 ? String(+Number(encodeFilters.minMbps).toFixed(1)) : "";
     const resValStr = encodeFilters.resHeight > 0 ? String(encodeFilters.resHeight) : "";
-    const durUnit = ["s", "m", "h"].includes(encodeFilters.durUnit) ? encodeFilters.durUnit : "m";
+    const durUnit: "s" | "m" | "h" = ["s", "m", "h"].includes(encodeFilters.durUnit) ? encodeFilters.durUnit : "m";
     const durMult = durUnit === "h" ? 3600 : durUnit === "s" ? 1 : 60;
     const durValStr = encodeFilters.durSecs > 0 ? String(+(encodeFilters.durSecs / durMult).toFixed(2)) : "";
 
-    dr.innerHTML = `
-      <div class="fr-head">
-        <span class="fr-title">Filter &amp; Smart Selection Rules</span>
-        <div class="fr-head-actions">
-          <button type="button" id="fr-clear-all" class="fr-link-btn">Clear all</button>
-          <button type="button" id="fr-close" class="fr-close-btn" title="Close filter rules">×</button>
-        </div>
-      </div>
-
-      <div class="fr-smart-row">
-        <button type="button" class="fr-smart-pill ${bestSavingsActive ? "active" : ""}" data-fr-smart="best_savings">Best Savings (≥1 GB)</button>
-        <button type="button" class="fr-smart-pill ${exclModernActive ? "active" : ""}" data-fr-smart="non_modern">Exclude HEVC &amp; AV1</button>
-        <button type="button" class="fr-smart-pill ${bitrate20Active ? "active" : ""}" data-fr-smart="bitrate_20">Bitrate ≥20 Mbps</button>
-        <button type="button" class="fr-smart-pill is-amber ${modernOnlyActive ? "active" : ""}" data-fr-smart="modern_only">HEVC / AV1 Only</button>
-      </div>
-
-      <div class="fr-divider"></div>
-
-      <div>
-        <div class="fr-sec-head">
-          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><circle cx="11.5" cy="12.5" r="2.5"/><path d="m13.3 14.3 1.7 1.7"/></svg>Path &amp; Text Rules</span>
-          ${includeCount > 1 ? `
-            <div class="fr-quick-links">
-              <span>Include match:</span>
-              <button type="button" class="fr-qlink ${encodeFilters.textIncludeMatch === "all" ? "active" : ""}" data-fr-inc-match="all">All</button>
-              <span>·</span>
-              <button type="button" class="fr-qlink ${encodeFilters.textIncludeMatch === "any" ? "active" : ""}" data-fr-inc-match="any">Any</button>
-            </div>
-          ` : `<span class="muted" style="font-size:11px;">Stack multiple include &amp; exclude rules</span>`}
-        </div>
-        <div class="fr-rule-builder">
-          <div class="fr-compound-input fr-rule-input-bar">
-            <button type="button" id="fr-rule-action" class="fr-op-toggle fr-rule-action-btn ${frRuleDraft.action === "exclude" ? "is-exclude" : "is-include"}" title="Click to toggle Include / Exclude">${frRuleDraft.action === "exclude" ? "− Exclude" : "+ Include"}</button>
-            <button type="button" id="fr-rule-target" class="fr-unit-toggle fr-rule-target-btn" title="Click to switch Path &amp; Name / Path / File Name">${ruleTargetLabel}</button>
-            <input id="fr-rule-val" class="fr-num-input" type="text" autocomplete="off" placeholder="${escapeHtml(rulePlaceholder)}" value="${escapeHtml(frRuleDraft.value)}" />
-            <button type="button" id="fr-rule-regex" class="fr-unit-toggle fr-rule-regex-btn ${frRuleDraft.mode === "regex" ? "active" : ""}" title="Toggle Regular Expression mode">.*</button>
-          </div>
-          <button type="button" id="fr-rule-add" class="btn btn-sm btn-secondary fr-rule-add-btn">Add Rule</button>
-        </div>
-        ${encodeFilters.textRules.length > 0 ? `
-          <div class="fr-rule-list">
-            ${encodeFilters.textRules.map((r) => {
-              const scopeTxt = r.target === "path" ? "Path" : r.target === "name" ? "Name" : "Path & Name";
-              const valTxt = r.mode === "regex" ? `/${r.value}/` : `"${r.value}"`;
-              const errMsg = sm.ruleErrors?.get(r.id);
-              return `
-                <span class="fr-rule-pill ${r.action === "exclude" ? "is-exclude" : "is-include"} ${errMsg ? "is-error" : ""}" ${errMsg ? `title="Invalid regex: ${escapeHtml(errMsg)}"` : ""}>
-                  <button type="button" class="fr-rule-pill-flip" data-fr-rule-flip="${r.id}" title="Click to switch Include / Exclude">${r.action === "exclude" ? "− Exclude" : "+ Include"}</button>
-                  <span class="fr-rule-pill-scope">${scopeTxt}</span>
-                  <span class="fr-rule-pill-val">${escapeHtml(valTxt)}${errMsg ? " (invalid)" : ""}</span>
-                  <button type="button" class="fr-rule-pill-del" data-fr-rule-del="${r.id}" title="Remove rule">×</button>
-                </span>
-              `;
-            }).join("")}
-          </div>
-        ` : ""}
-      </div>
-
-      <div class="fr-divider"></div>
-
-      <div>
-        <div class="fr-sec-head">
-          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M17 3v18M3 7.5h4M3 12h18M3 16.5h4M17 7.5h4M17 16.5h4"/></svg>Encodings in Queue</span>
-          <div class="fr-quick-links">
-            <button type="button" class="fr-qlink ${encodeFilters.selectedCodecs.size === 0 && encodeFilters.codec === "all" ? "active" : ""}" data-fr-codec-quick="all">Any</button>
-            <span>·</span>
-            <button type="button" class="fr-qlink ${exclModernActive ? "active" : ""}" data-fr-codec-quick="non_modern">Non-HEVC/AV1</button>
-          </div>
-        </div>
-        <div class="fr-codec-grid">
-          ${codecEntries.map(([name, cnt]) => {
-            const active = encodeFilters.selectedCodecs.has(name);
-            return `
-              <button type="button" class="fr-codec-chip ${active ? "active" : ""} ${cnt === 0 && !active ? "is-empty" : ""}" data-fr-codec="${escapeHtml(name)}">
-                <span class="fr-chk-box" aria-hidden="true">${active ? "✓" : ""}</span>
-                <span>${escapeHtml(name)}</span>
-                <span class="fr-codec-cnt">(${cnt})</span>
-              </button>
-            `;
-          }).join("")}
-        </div>
-      </div>
-
-      <div class="fr-divider"></div>
-
-      <div>
-        <div class="fr-sec-head">
-          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>Job Status</span>
-        </div>
-        <div class="fr-preset-row">
-          ${([
-            ["all", "All", allJobs.length],
-            ["listed", "Ready", allJobs.filter((j) => !isQueuedJob(j) && j.status === "listed").length],
-            ["selected", "Selected", allJobs.filter((j) => isEncodeSelectableJob(j) && checkedJobIds.has(j.id)).length],
-            ["ready", "In Queue", allJobs.filter((j) => ["queued", "ready"].includes(j.status)).length],
-            ["completed", "Completed", allJobs.filter((j) => j.status === "completed").length],
-            ["needs_attention", "Needs Attention", allJobs.filter((j) => j.status === "needs_attention").length],
-            ["failed", "Failed / Interrupted", allJobs.filter((j) => ["failed", "interrupted", "canceled"].includes(j.status)).length],
-          ] as [string, string, number][])
-            .filter(([val, , cnt]) => val === "all" || cnt > 0 || encodeFilters.status === val)
-            .map(([val, lbl, cnt]) => `
-              <button type="button" class="fr-preset-btn ${val === "all" ? "is-any" : ""} ${encodeFilters.status === val ? "active" : ""}" data-fr-status="${val}">${lbl} <span class="fr-codec-cnt">(${cnt})</span></button>
-            `).join("")}
-        </div>
-      </div>
-
-      <div class="fr-divider"></div>
-
-      <div class="fr-thresh-grid">
-        <div class="fr-thresh-block">
-          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>File Size</span>
-          <div class="fr-compound-input">
-            <button type="button" id="fr-size-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.sizeOp)}</button>
-            <input id="fr-size-val" class="fr-num-input" type="number" min="0" step="any" placeholder="Any" value="${escapeHtml(sizeValStr)}" />
-            <button type="button" id="fr-size-unit" class="fr-unit-toggle" title="Click to switch GB / MB">${sizeUnit}</button>
-          </div>
-          <div class="fr-preset-row">
-            ${[[0, "Any"], [500, "500 MB"], [1024, "1 GB"], [2560, "2.5 GB"], [5120, "5 GB"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.minMb === v ? "active" : ""}" data-fr-size-preset="${v}">${lbl}</button>
-            `).join("")}
-          </div>
-        </div>
-
-        <div class="fr-thresh-block">
-          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>Bitrate</span>
-          <div class="fr-compound-input">
-            <button type="button" id="fr-mbps-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.bitrateOp)}</button>
-            <input id="fr-mbps-val" class="fr-num-input" type="number" min="0" step="any" placeholder="Any" value="${escapeHtml(mbpsValStr)}" />
-            <span class="fr-unit-toggle fr-unit-static">Mbps</span>
-          </div>
-          <div class="fr-preset-row">
-            ${[[0, "Any"], [10, "10M"], [20, "20M"], [40, "40M"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.minMbps === v ? "active" : ""}" data-fr-mbps-preset="${v}">${lbl}</button>
-            `).join("")}
-          </div>
-        </div>
-
-        <div class="fr-thresh-block">
-          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>Resolution</span>
-          <div class="fr-compound-input">
-            <button type="button" id="fr-res-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.resOp)}</button>
-            <input id="fr-res-val" class="fr-num-input" type="number" min="0" step="60" placeholder="Any" value="${escapeHtml(resValStr)}" />
-            <span class="fr-unit-toggle fr-unit-static">p</span>
-          </div>
-          <div class="fr-preset-row">
-            ${[[0, "Any"], [720, "720p"], [1080, "1080p"], [2160, "4K"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.resHeight === v ? "active" : ""}" data-fr-res-preset="${v}">${lbl}</button>
-            `).join("")}
-          </div>
-        </div>
-
-        <div class="fr-thresh-block">
-          <span class="fr-sec-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Duration</span>
-          <div class="fr-compound-input">
-            <button type="button" id="fr-dur-op" class="fr-op-toggle" title="Click to toggle ≥ / <">${opSym(encodeFilters.durOp)}</button>
-            <input id="fr-dur-val" class="fr-num-input" type="number" min="0" step="any" placeholder="Any" value="${escapeHtml(durValStr)}" />
-            <button type="button" id="fr-dur-unit" class="fr-unit-toggle" title="Click to switch min / sec / hr">${durUnit === "h" ? "hr" : durUnit === "s" ? "sec" : "min"}</button>
-          </div>
-          <div class="fr-preset-row">
-            ${[[0, "Any"], [60, "1m"], [300, "5m"], [900, "15m"], [3600, "1h"]].map(([v, lbl]) => `
-              <button type="button" class="fr-preset-btn ${v === 0 ? "is-any" : ""} ${encodeFilters.durSecs === v ? "active" : ""}" data-fr-dur-preset="${v}">${lbl}</button>
-            `).join("")}
-          </div>
-        </div>
-      </div>
-
-      <div class="fr-divider"></div>
-
-      <div class="fr-footer">
-        <div id="fr-match-stat" class="fr-match-stat">
-          <span class="fr-match-dot"></span>
-          <span><strong>${selectableMatches.length}</strong> match${selectableMatches.length === 1 ? "" : "es"} (${fmtBytes(matchBytes)})</span>
-          ${matched.length !== selectableMatches.length ? `<span class="muted">· ${matched.length} total</span>` : ""}
-        </div>
-        <div class="fr-footer-actions">
-          <button type="button" id="fr-act-deselect" class="btn btn-sm btn-secondary" ${selectableMatches.length === 0 ? "disabled" : ""}>− Deselect</button>
-          <button type="button" id="fr-act-add" class="btn btn-sm btn-secondary" ${selectableMatches.length === 0 ? "disabled" : ""}>+ Add</button>
-          <button type="button" id="fr-act-select" class="btn btn-sm fr-cta-select" ${selectableMatches.length === 0 ? "disabled" : ""}>Select ${selectableMatches.length}</button>
-        </div>
-      </div>
-    `;
+    const statusEntries = ([
+      ["all", "All", allJobs.length],
+      ["listed", "Ready", allJobs.filter((j) => !isQueuedJob(j) && j.status === "listed").length],
+      ["selected", "Selected", allJobs.filter((j) => isEncodeSelectableJob(j) && checkedJobIds.has(j.id)).length],
+      ["ready", "In Queue", allJobs.filter((j) => ["queued", "ready"].includes(j.status)).length],
+      ["completed", "Completed", allJobs.filter((j) => j.status === "completed").length],
+      ["needs_attention", "Needs Attention", allJobs.filter((j) => j.status === "needs_attention").length],
+      ["failed", "Failed / Interrupted", allJobs.filter((j) => ["failed", "interrupted", "canceled"].includes(j.status)).length],
+    ] as [string, string, number][])
+      .filter(([val, , cnt]) => val === "all" || cnt > 0 || encodeFilters.status === val)
+      .map(([value, label, count]) => ({ value, label, count, active: encodeFilters.status === value }));
 
     const refreshAll = () => {
       const q = activeQueue();
@@ -4023,95 +3654,57 @@ export function startApp() {
       renderActionBar();
     };
 
-    queryHtml(dr, "#fr-close")?.addEventListener("click", () => {
-      dr.classList.add("hidden");
-      $("btn-more-filters")?.setAttribute("aria-expanded", "false");
-      syncEncodeFilterControls();
-    });
-    queryHtml(dr, "#fr-clear-all")?.addEventListener("click", () => {
-      resetAllEncodeFilters();
-      refreshAll();
-    });
-
-    const addTextFilterRule = (refocus = false) => {
-      const val = (queryHtml(dr, "#fr-rule-val")?.value ?? frRuleDraft.value).trim();
-      if (!val) {
-        queryHtml(dr, "#fr-rule-val")?.focus();
-        return;
-      }
-      const dup = encodeFilters.textRules.some((r) =>
-        r.action === frRuleDraft.action && r.target === frRuleDraft.target && r.mode === frRuleDraft.mode && r.value.toLowerCase() === val.toLowerCase()
-      );
-      if (!dup) {
-        encodeFilters.textRules.push({
-          id: `tr_${nextTextRuleSeq++}`,
-          action: frRuleDraft.action,
-          target: frRuleDraft.target,
-          mode: frRuleDraft.mode,
-          value: val,
-        });
-      }
-      frRuleDraft.value = "";
-      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-      refreshAll();
-      if (refocus) $("fr-rule-val")?.focus();
-    };
-    queryHtml(dr, "#fr-rule-action")?.addEventListener("click", () => {
-      frRuleDraft.action = frRuleDraft.action === "include" ? "exclude" : "include";
-      renderFilterRulesDrawer();
-      $("fr-rule-val")?.focus();
-    });
-    queryHtml(dr, "#fr-rule-target")?.addEventListener("click", () => {
-      const order: ("any" | "path" | "name")[] = ["any", "path", "name"];
-      frRuleDraft.target = order[(order.indexOf(frRuleDraft.target) + 1) % order.length];
-      renderFilterRulesDrawer();
-      $("fr-rule-val")?.focus();
-    });
-    queryHtml(dr, "#fr-rule-regex")?.addEventListener("click", () => {
-      frRuleDraft.mode = frRuleDraft.mode === "regex" ? "text" : "regex";
-      renderFilterRulesDrawer();
-      $("fr-rule-val")?.focus();
-    });
-    queryHtml(dr, "#fr-rule-val")?.addEventListener("input", (e) => {
-      frRuleDraft.value = controlValue(e);
-    });
-    queryHtml(dr, "#fr-rule-val")?.addEventListener("keydown", (e: KeyboardEvent) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        addTextFilterRule(true);
-      }
-    });
-    queryHtml(dr, "#fr-rule-add")?.addEventListener("click", () => addTextFilterRule(true));
-    queryHtmlAll(dr, "[data-fr-inc-match]").forEach((btn) => {
-      btn.onclick = () => {
-        const m = btn.getAttribute("data-fr-inc-match");
-        if (m === "all" || m === "any") {
-          encodeFilters.textIncludeMatch = m;
-          refreshAll();
-        }
-      };
-    });
-    queryHtmlAll(dr, "[data-fr-rule-flip]").forEach((btn) => {
-      btn.onclick = () => {
-        const rid = btn.getAttribute("data-fr-rule-flip");
-        const rule = encodeFilters.textRules.find((r) => r.id === rid);
-        if (rule) {
-          rule.action = rule.action === "include" ? "exclude" : "include";
-          refreshAll();
-        }
-      };
-    });
-    queryHtmlAll(dr, "[data-fr-rule-del]").forEach((btn) => {
-      btn.onclick = () => {
-        const rid = btn.getAttribute("data-fr-rule-del");
-        encodeFilters.textRules = encodeFilters.textRules.filter((r) => r.id !== rid);
+    encodeState.filterDrawer = {
+      open: true,
+      bestSavingsActive,
+      exclModernActive,
+      bitrate20Active,
+      modernOnlyActive,
+      includeCount,
+      textIncludeMatch: encodeFilters.textIncludeMatch,
+      draftAction: frRuleDraft.action,
+      draftTarget: frRuleDraft.target,
+      draftMode: frRuleDraft.mode,
+      draftValue: frRuleDraft.value,
+      ruleTargetLabel,
+      rulePlaceholder,
+      textRules: encodeFilters.textRules.map((r) => ({
+        id: r.id,
+        action: r.action,
+        scopeText: r.target === "path" ? "Path" : r.target === "name" ? "Name" : "Path & Name",
+        valueText: r.mode === "regex" ? `/${r.value}/` : `"${r.value}"`,
+        error: sm.ruleErrors?.get(r.id) ?? null,
+      })),
+      codecAnyActive: encodeFilters.selectedCodecs.size === 0 && encodeFilters.codec === "all",
+      codecEntries,
+      statusEntries,
+      sizeOp: encodeFilters.sizeOp,
+      sizeValStr,
+      sizeUnit,
+      minMb: encodeFilters.minMb,
+      bitrateOp: encodeFilters.bitrateOp,
+      mbpsValStr,
+      minMbps: encodeFilters.minMbps,
+      resOp: encodeFilters.resOp,
+      resValStr,
+      resHeight: encodeFilters.resHeight,
+      durOp: encodeFilters.durOp,
+      durValStr,
+      durUnit,
+      durSecs: encodeFilters.durSecs,
+      selectableMatchCount: selectableMatches.length,
+      totalMatchCount: matched.length,
+      matchBytesLabel: fmtBytes(matchBytes),
+      onClose: () => {
+        filterDrawerOpen = false;
+        encodeState.filterDrawer = null;
+        syncEncodeFilterControls();
+      },
+      onClearAll: () => {
+        resetAllEncodeFilters();
         refreshAll();
-      };
-    });
-
-    queryHtmlAll(dr, "[data-fr-smart]").forEach((btn) => {
-      btn.onclick = () => {
-        const k = btn.getAttribute("data-fr-smart");
+      },
+      onSmartPreset: (k) => {
         encodeFilters.selectedCodecs.clear();
         if (k === "best_savings") {
           if (bestSavingsActive) {
@@ -4131,514 +3724,400 @@ export function startApp() {
           encodeFilters.codec = modernOnlyActive ? "all" : "modern_only";
         }
         refreshAll();
-      };
-    });
-
-    queryHtmlAll(dr, "[data-fr-codec-quick]").forEach((btn) => {
-      btn.onclick = () => {
-        const mode = btn.getAttribute("data-fr-codec-quick");
+      },
+      onToggleDraftAction: () => {
+        frRuleDraft.action = frRuleDraft.action === "include" ? "exclude" : "include";
+        renderFilterRulesDrawer();
+      },
+      onCycleDraftTarget: () => {
+        const order: ("any" | "path" | "name")[] = ["any", "path", "name"];
+        frRuleDraft.target = order[(order.indexOf(frRuleDraft.target) + 1) % order.length];
+        renderFilterRulesDrawer();
+      },
+      onToggleDraftRegex: () => {
+        frRuleDraft.mode = frRuleDraft.mode === "regex" ? "text" : "regex";
+        renderFilterRulesDrawer();
+      },
+      onDraftValueInput: (value) => {
+        frRuleDraft.value = value;
+        if (encodeState.filterDrawer) encodeState.filterDrawer.draftValue = value;
+      },
+      onAddTextRule: () => {
+        const val = frRuleDraft.value.trim();
+        if (!val) return;
+        const dup = encodeFilters.textRules.some((r) =>
+          r.action === frRuleDraft.action && r.target === frRuleDraft.target && r.mode === frRuleDraft.mode && r.value.toLowerCase() === val.toLowerCase()
+        );
+        if (!dup) {
+          encodeFilters.textRules.push({
+            id: `tr_${nextTextRuleSeq++}`,
+            action: frRuleDraft.action,
+            target: frRuleDraft.target,
+            mode: frRuleDraft.mode,
+            value: val,
+          });
+        }
+        frRuleDraft.value = "";
+        refreshAll();
+      },
+      onSetIncludeMatch: (m) => {
+        encodeFilters.textIncludeMatch = m;
+        refreshAll();
+      },
+      onFlipTextRule: (rid) => {
+        const rule = encodeFilters.textRules.find((r) => r.id === rid);
+        if (rule) {
+          rule.action = rule.action === "include" ? "exclude" : "include";
+          refreshAll();
+        }
+      },
+      onDeleteTextRule: (rid) => {
+        encodeFilters.textRules = encodeFilters.textRules.filter((r) => r.id !== rid);
+        refreshAll();
+      },
+      onCodecQuick: (mode) => {
         encodeFilters.selectedCodecs.clear();
         encodeFilters.codec = mode === "non_modern" ? "non_modern" : "all";
         refreshAll();
-      };
-    });
-
-    queryHtmlAll(dr, "[data-fr-codec]").forEach((btn) => {
-      btn.onclick = () => {
-        const c = btn.getAttribute("data-fr-codec");
+      },
+      onToggleCodec: (c) => {
         encodeFilters.codec = "all";
         if (encodeFilters.selectedCodecs.has(c)) encodeFilters.selectedCodecs.delete(c);
         else encodeFilters.selectedCodecs.add(c);
         refreshAll();
-      };
-    });
-
-    queryHtmlAll(dr, "[data-fr-status]").forEach((btn) => {
-      btn.onclick = () => {
-        const st = btn.getAttribute("data-fr-status") || "all";
+      },
+      onSelectStatus: (st) => {
         encodeFilters.status = encodeFilters.status === st && st !== "all" ? "all" : st;
         refreshAll();
-      };
-    });
-
-    // Clickable >= / < toggles (zero dropdowns)
-    queryHtml(dr, "#fr-size-op")?.addEventListener("click", () => {
-      encodeFilters.sizeOp = encodeFilters.sizeOp === "lt" ? "ge" : "lt";
-      refreshAll();
-    });
-    queryHtml(dr, "#fr-mbps-op")?.addEventListener("click", () => {
-      encodeFilters.bitrateOp = encodeFilters.bitrateOp === "lt" ? "ge" : "lt";
-      refreshAll();
-    });
-    queryHtml(dr, "#fr-res-op")?.addEventListener("click", () => {
-      encodeFilters.resOp = encodeFilters.resOp === "lt" ? "ge" : "lt";
-      refreshAll();
-    });
-    queryHtml(dr, "#fr-dur-op")?.addEventListener("click", () => {
-      encodeFilters.durOp = encodeFilters.durOp === "lt" ? "ge" : "lt";
-      refreshAll();
-    });
-
-    // Unit toggles & custom inputs
-    queryHtml(dr, "#fr-size-unit")?.addEventListener("click", () => {
-      encodeFilters.sizeUnit = encodeFilters.sizeUnit === "GB" ? "MB" : "GB";
-      const val = parseFloat(queryHtml(dr, "#fr-size-val")?.value || "");
-      if (Number.isFinite(val) && val > 0) {
-        encodeFilters.minMb = val * (encodeFilters.sizeUnit === "GB" ? 1024 : 1);
-      }
-      refreshAll();
-    });
-    queryHtml(dr, "#fr-size-val")?.addEventListener("input", (e) => {
-      const val = parseFloat(controlValue(e));
-      encodeFilters.minMb = Number.isFinite(val) && val > 0 ? val * (encodeFilters.sizeUnit === "GB" ? 1024 : 1) : 0;
-      refreshAll();
-    });
-    queryHtmlAll(dr, "[data-fr-size-preset]").forEach((btn) => {
-      btn.onclick = () => {
-        const v = Number(btn.getAttribute("data-fr-size-preset") || 0);
+      },
+      onToggleSizeOp: () => {
+        encodeFilters.sizeOp = encodeFilters.sizeOp === "lt" ? "ge" : "lt";
+        refreshAll();
+      },
+      onToggleSizeUnit: (currentInput) => {
+        encodeFilters.sizeUnit = encodeFilters.sizeUnit === "GB" ? "MB" : "GB";
+        const val = parseFloat(currentInput || "");
+        if (Number.isFinite(val) && val > 0) {
+          encodeFilters.minMb = val * (encodeFilters.sizeUnit === "GB" ? 1024 : 1);
+        }
+        refreshAll();
+      },
+      onSizeInput: (raw) => {
+        const val = parseFloat(raw);
+        encodeFilters.minMb = Number.isFinite(val) && val > 0 ? val * (encodeFilters.sizeUnit === "GB" ? 1024 : 1) : 0;
+        refreshAll();
+      },
+      onSizePreset: (v) => {
         encodeFilters.minMb = v;
         if (v >= 1024) encodeFilters.sizeUnit = "GB";
         else if (v > 0) encodeFilters.sizeUnit = "MB";
         refreshAll();
-      };
-    });
-
-    queryHtml(dr, "#fr-mbps-val")?.addEventListener("input", (e) => {
-      const val = parseFloat(controlValue(e));
-      encodeFilters.minMbps = Number.isFinite(val) && val > 0 ? val : 0;
-      refreshAll();
-    });
-    queryHtmlAll(dr, "[data-fr-mbps-preset]").forEach((btn) => {
-      btn.onclick = () => {
-        encodeFilters.minMbps = Number(btn.getAttribute("data-fr-mbps-preset") || 0);
+      },
+      onToggleBitrateOp: () => {
+        encodeFilters.bitrateOp = encodeFilters.bitrateOp === "lt" ? "ge" : "lt";
         refreshAll();
-      };
-    });
-
-    queryHtml(dr, "#fr-res-val")?.addEventListener("input", (e) => {
-      const val = parseFloat(controlValue(e));
-      encodeFilters.resHeight = Number.isFinite(val) && val > 0 ? Math.round(val) : 0;
-      refreshAll();
-    });
-    queryHtmlAll(dr, "[data-fr-res-preset]").forEach((btn) => {
-      btn.onclick = () => {
-        encodeFilters.resHeight = Number(btn.getAttribute("data-fr-res-preset") || 0);
+      },
+      onBitrateInput: (raw) => {
+        const val = parseFloat(raw);
+        encodeFilters.minMbps = Number.isFinite(val) && val > 0 ? val : 0;
         refreshAll();
-      };
-    });
-
-    queryHtml(dr, "#fr-dur-unit")?.addEventListener("click", () => {
-      const order: EncodeFilters["durUnit"][] = ["m", "s", "h"];
-      encodeFilters.durUnit = order[(order.indexOf(encodeFilters.durUnit) + 1) % order.length];
-      const mult = encodeFilters.durUnit === "h" ? 3600 : encodeFilters.durUnit === "s" ? 1 : 60;
-      const val = parseFloat(queryHtml(dr, "#fr-dur-val")?.value || "");
-      if (Number.isFinite(val) && val > 0) {
-        encodeFilters.durSecs = val * mult;
-      }
-      refreshAll();
-    });
-    queryHtml(dr, "#fr-dur-val")?.addEventListener("input", (e) => {
-      const val = parseFloat(controlValue(e));
-      const mult = encodeFilters.durUnit === "h" ? 3600 : encodeFilters.durUnit === "s" ? 1 : 60;
-      encodeFilters.durSecs = Number.isFinite(val) && val > 0 ? val * mult : 0;
-      refreshAll();
-    });
-    queryHtmlAll(dr, "[data-fr-dur-preset]").forEach((btn) => {
-      btn.onclick = () => {
-        const v = Number(btn.getAttribute("data-fr-dur-preset") || 0);
+      },
+      onBitratePreset: (v) => {
+        encodeFilters.minMbps = v;
+        refreshAll();
+      },
+      onToggleResOp: () => {
+        encodeFilters.resOp = encodeFilters.resOp === "lt" ? "ge" : "lt";
+        refreshAll();
+      },
+      onResInput: (raw) => {
+        const val = parseFloat(raw);
+        encodeFilters.resHeight = Number.isFinite(val) && val > 0 ? Math.round(val) : 0;
+        refreshAll();
+      },
+      onResPreset: (v) => {
+        encodeFilters.resHeight = v;
+        refreshAll();
+      },
+      onToggleDurOp: () => {
+        encodeFilters.durOp = encodeFilters.durOp === "lt" ? "ge" : "lt";
+        refreshAll();
+      },
+      onToggleDurUnit: (currentInput) => {
+        const order: EncodeFilters["durUnit"][] = ["m", "s", "h"];
+        encodeFilters.durUnit = order[(order.indexOf(encodeFilters.durUnit) + 1) % order.length];
+        const mult = encodeFilters.durUnit === "h" ? 3600 : encodeFilters.durUnit === "s" ? 1 : 60;
+        const val = parseFloat(currentInput || "");
+        if (Number.isFinite(val) && val > 0) {
+          encodeFilters.durSecs = val * mult;
+        }
+        refreshAll();
+      },
+      onDurInput: (raw) => {
+        const val = parseFloat(raw);
+        const mult = encodeFilters.durUnit === "h" ? 3600 : encodeFilters.durUnit === "s" ? 1 : 60;
+        encodeFilters.durSecs = Number.isFinite(val) && val > 0 ? val * mult : 0;
+        refreshAll();
+      },
+      onDurPreset: (v) => {
         encodeFilters.durSecs = v;
         if (v >= 3600) encodeFilters.durUnit = "h";
         else if (v > 0) encodeFilters.durUnit = "m";
         refreshAll();
-      };
-    });
-
-    // Footer batch selection actions
-    queryHtml(dr, "#fr-act-deselect")?.addEventListener("click", () => {
-      selectableMatches.forEach((j) => checkedJobIds.delete(j.id));
-      refreshAll();
-      renderSidebar();
-    });
-    queryHtml(dr, "#fr-act-add")?.addEventListener("click", () => {
-      selectableMatches.forEach((j) => checkedJobIds.add(j.id));
-      refreshAll();
-      renderSidebar();
-    });
-    queryHtml(dr, "#fr-act-select")?.addEventListener("click", () => {
-      checkedJobIds.clear();
-      selectableMatches.forEach((j) => checkedJobIds.add(j.id));
-      refreshAll();
-      renderSidebar();
-    });
-  }
-
-  function openColFilterPopover(colKey, anchorEl) {
-    closeColFilterPopover();
-    const pop = document.createElement("div");
-    pop.className = "col-filter-popover";
-
-    const specs = {
-      file: { title: "Filter by Name", type: "search" },
-      codec: {
-        title: "Filter Codec",
-        type: "codec_multi",
       },
-      res: {
-        title: "Filter Resolution",
-        type: "res_slider",
+      onDeselectMatches: () => {
+        selectableMatches.forEach((j) => checkedJobIds.delete(j.id));
+        refreshAll();
+        renderSidebar();
       },
-      duration: {
-        title: "Filter Duration",
-        type: "numeric_custom",
-        opField: "durOp",
-        valField: "durSecs",
-        options: [
-          [0, "Any Duration"],
-          [60, "1 min"],
-          [300, "5 min"],
-          [900, "15 min"],
-          [3600, "1 hour"],
-        ],
-        units: [["s", "sec", 1], ["m", "min", 60], ["h", "hr", 3600]],
-        placeholder: "e.g. 12",
+      onAddMatches: () => {
+        selectableMatches.forEach((j) => checkedJobIds.add(j.id));
+        refreshAll();
+        renderSidebar();
       },
-      size: {
-        title: "Filter File Size",
-        type: "numeric_custom",
-        opField: "sizeOp",
-        valField: "minMb",
-        options: [
-          [0, "Any Size"],
-          [100, "100 MB"],
-          [500, "500 MB"],
-          [1024, "1 GB"],
-          [2048, "2 GB"],
-          [5120, "5 GB"],
-        ],
-        units: [["MB", "MB", 1], ["GB", "GB", 1024]],
-        placeholder: "e.g. 250",
-      },
-      bitrate: {
-        title: "Filter Bitrate",
-        type: "numeric_custom",
-        opField: "bitrateOp",
-        valField: "minMbps",
-        options: [
-          [0, "Any Bitrate"],
-          [5, "5 Mbps"],
-          [10, "10 Mbps"],
-          [20, "20 Mbps"],
-          [50, "50 Mbps"],
-        ],
-        units: [["Mbps", "Mbps", 1]],
-        placeholder: "e.g. 8.5",
-      },
-      target: {
-        title: "Filter Target Recipe",
-        field: "target",
-        options: [
-          ["all", "All Recipes"],
-          ["hevc", "HEVC"],
-          ["av1", "AV1"],
-          ["remux", "Remux"],
-        ],
-      },
-      status: {
-        title: "Filter Status",
-        field: "status",
-        options: [
-          ["all", "All Statuses"],
-          ["listed", "Not Yet Queued"],
-          ["selected", "Checked"],
-          ["ready", "In Queue"],
-          ["completed", "Completed"],
-          ["needs_attention", "Needs Attention"],
-          ["failed", "Failed / Interrupted"],
-        ],
+      onSelectMatches: () => {
+        checkedJobIds.clear();
+        selectableMatches.forEach((j) => checkedJobIds.add(j.id));
+        refreshAll();
+        renderSidebar();
       },
     };
-    const cfg = specs[colKey];
-    if (!cfg) return;
+  }
 
-    if (cfg.type === "search") {
-      const sm = compileEncodeSearchMatcher();
-      pop.style.minWidth = "250px";
-      pop.innerHTML = `
-        <div class="col-filter-popover-title">${cfg.title}</div>
-        <input id="col-pop-search" class="full-input ${!sm.valid ? "has-error" : ""}" type="search" value="${escapeHtml(encodeFilters.search)}" placeholder="Pattern or substring…" style="height:28px;font-size:12px;" />
-        ${!sm.valid ? `<div id="col-pop-regex-err" style="font-size:11px;color:var(--danger,#e5484d);">${escapeHtml(sm.error)}</div>` : `<div id="col-pop-regex-err" class="hidden" style="font-size:11px;color:var(--danger,#e5484d);"></div>`}
-        <div class="col-filter-popover-title" style="margin-top:2px;">Match Scope</div>
-        <div class="inline-row" style="gap:4px;">
-          ${[
-            ["name", "File name"],
-            ["path", "Full path"],
-            ["regex", "Regex"],
-          ].map(([m, lbl]) => `<button type="button" class="pill-filter-btn ${encodeFilters.searchMode === m ? "active" : ""}" data-pop-smode="${m}" style="flex:1;justify-content:center;font-size:11px;padding:3px 6px;">${lbl}</button>`).join("")}
-        </div>
-        <label class="inline-row" style="gap:6px;font-size:11.5px;margin-top:2px;cursor:pointer;">
-          <input id="col-pop-sinv" type="checkbox" class="switch-chk" ${encodeFilters.searchInvert ? "checked" : ""} />
-          <span>Exclude matching files (invert)</span>
-        </label>
-      `;
-    } else if (cfg.type === "res_slider") {
-      pop.style.minWidth = "250px";
-      pop.innerHTML = `
-        <div class="col-filter-popover-title">${cfg.title}</div>
-        <div class="inline-row" style="gap:4px;">
-          <button type="button" class="pill-filter-btn ${encodeFilters.resOp === "ge" ? "active" : ""}" data-pop-res-op="ge" style="flex:1;justify-content:center;font-size:11px;padding:4px 6px;">At least (≥)</button>
-          <button type="button" class="pill-filter-btn ${encodeFilters.resOp === "lt" ? "active" : ""}" data-pop-res-op="lt" style="flex:1;justify-content:center;font-size:11px;padding:4px 6px;">Smaller than (&lt;)</button>
-        </div>
-        <div style="margin-top:4px;">
-          <div class="setup-row-between" style="font-size:12px;margin-bottom:3px;">
-            <span class="muted">Threshold</span>
-            <strong id="col-pop-res-readout">${escapeHtml(formatResFilterLabel(encodeFilters.resOp, encodeFilters.resHeight))}</strong>
-          </div>
-          <input id="col-pop-res-slider" type="range" min="0" max="2160" step="60" value="${encodeFilters.resHeight || 0}" style="width:100%;accent-color:var(--accent-solid);" />
-        </div>
-        <div class="inline-row" style="gap:4px;flex-wrap:wrap;margin-top:2px;">
-          ${[
-            [0, "Any"],
-            [480, "480p"],
-            [720, "720p"],
-            [1080, "1080p"],
-            [1440, "1440p"],
-            [2160, "4K"],
-          ].map(([rv, rlbl]) => `<button type="button" class="pill-filter-btn ${encodeFilters.resHeight === rv ? "active" : ""}" data-pop-res-snap="${rv}" style="font-size:11px;padding:2px 7px;">${rlbl}</button>`).join("")}
-        </div>
-      `;
-    } else if (cfg.type === "numeric_custom") {
-      const curOp = encodeFilters[cfg.opField] || "ge";
-      const curVal = encodeFilters[cfg.valField] || 0;
-      const opSign = opSym(curOp);
-      pop.style.minWidth = "235px";
-      pop.innerHTML = `
-        <div class="col-filter-popover-title">${cfg.title}</div>
-        <div class="inline-row" style="gap:4px;margin-bottom:2px;">
-          <button type="button" class="pill-filter-btn ${curOp === "ge" ? "active" : ""}" data-pop-num-op="ge" style="flex:1;justify-content:center;font-size:11px;padding:3px 6px;">At least (≥)</button>
-          <button type="button" class="pill-filter-btn ${curOp === "lt" ? "active" : ""}" data-pop-num-op="lt" style="flex:1;justify-content:center;font-size:11px;padding:3px 6px;">Smaller than (&lt;)</button>
-        </div>
-        ${cfg.options.map(([val, lbl]) => `
-          <button type="button" class="col-filter-opt ${curVal === val ? "active" : ""}" data-pop-val="${val}">
-            <span>${val === 0 ? escapeHtml(lbl) : `<span class="pop-op-txt">${opSign}</span> ${escapeHtml(lbl)}`}</span>
-            <span>${curVal === val ? "✓" : ""}</span>
-          </button>
-        `).join("")}
-        <div style="border-top:1px solid var(--border);margin-top:4px;padding-top:6px;">
-          <div class="col-filter-popover-title" style="margin-bottom:4px;">Custom Threshold (<span class="pop-op-txt">${opSign}</span>)</div>
-          <div class="inline-row" style="gap:4px;">
-            <input id="col-pop-num-val" class="full-input" type="number" min="0" step="any" placeholder="${escapeHtml(cfg.placeholder || "")}" style="width:74px;height:26px;font-size:12px;" />
-            ${cfg.units.length > 1 ? `
-              <select id="col-pop-num-unit" class="compact-sel" style="height:26px;">
-                ${cfg.units.map(([u, ul]) => `<option value="${u}">${ul}</option>`).join("")}
-              </select>
-            ` : `<span class="muted" style="font-size:11px;">${cfg.units[0][1]}</span>`}
-            <button id="col-pop-num-apply" class="btn btn-sm btn-primary" type="button" style="height:26px;padding:0 8px;">Apply</button>
-          </div>
-        </div>
-      `;
-    } else if (cfg.type === "codec_multi") {
-      const codecCounts = new Map<string, number>([["H.264", 0], ["AV1", 0], ["HEVC", 0], ["ProRes", 0]]);
-      for (const j of activeQueueJobs()) {
-        const c = canonicalCodecLabel(j);
-        if (!c) continue;
-        codecCounts.set(c, (codecCounts.get(c) || 0) + 1);
-      }
-      const entries = Array.from(codecCounts.entries())
-        .filter(([name, cnt]) => cnt > 0 || encodeFilters.selectedCodecs.has(name))
-        .sort((a, b) => b[1] - a[1]);
-      const presets: [string, string][] = [
-        ["all", "All Codecs"],
-        ["non_modern", "Exclude HEVC & AV1"],
-        ["modern_only", "HEVC / AV1 only"],
-      ];
-      pop.style.minWidth = "225px";
-      pop.innerHTML = `
-        <div class="col-filter-popover-title">Quick Presets</div>
-        ${presets.map(([val, lbl]) => {
-          const isAct = encodeFilters.selectedCodecs.size === 0 && encodeFilters.codec === val;
-          return `
-            <button type="button" class="col-filter-opt ${isAct ? "active" : ""}" data-pop-codec-preset="${val}">
-              <span>${escapeHtml(lbl)}</span>
-              <span>${isAct ? "✓" : ""}</span>
-            </button>
-          `;
-        }).join("")}
-        ${entries.length > 0 ? `
-          <div style="border-top:1px solid var(--border);margin:4px 0;padding-top:6px;">
-            <div class="col-filter-popover-title" style="margin-bottom:4px;">Encodings in Queue (Multi-Select)</div>
-            ${entries.map(([name, cnt]) => {
-              const checked = encodeFilters.selectedCodecs.has(name);
-              return `
-                <button type="button" class="col-filter-opt ${checked ? "active" : ""}" data-pop-codec-pick="${escapeHtml(name)}">
-                  <span class="inline-row" style="gap:7px;"><span class="fr-chk-box" aria-hidden="true">${checked ? "✓" : ""}</span><span>${escapeHtml(name)}</span></span>
-                  <span class="muted tabular-nums" style="font-size:11px;">(${cnt})</span>
-                </button>
-              `;
-            }).join("")}
-          </div>
-        ` : ""}
-      `;
-    } else {
-      const curVal = encodeFilters[cfg.field];
-      pop.innerHTML = `<div class="col-filter-popover-title">${cfg.title}</div>` +
-        cfg.options.map(([val, lbl]) => `
-          <button type="button" class="col-filter-opt ${curVal === val ? "active" : ""}" data-pop-val="${escapeHtml(String(val))}">
-            <span>${escapeHtml(lbl)}</span>
-            <span>${curVal === val ? "✓" : ""}</span>
-          </button>
-        `).join("");
+  function openColFilterPopover(colKey: string, anchorEl: HTMLElement, sourceTag = `col:${colKey}`) {
+    const rect = anchorEl.getBoundingClientRect();
+    const anchorLeft = rect.left;
+    const anchorBottom = rect.bottom;
+    const refreshList = () => {
+      renderQueueList(activeQueue(), activeQueueJobs());
+      renderActionBar();
+    };
+
+    if (colKey === "file") {
+      const buildSearch = (): ColFilterPopoverView => {
+        const sm = compileEncodeSearchMatcher();
+        return {
+          kind: "search",
+          colKey,
+          sourceTag,
+          title: "Filter by Name",
+          anchorLeft,
+          anchorBottom,
+          search: encodeFilters.search,
+          searchMode: encodeFilters.searchMode,
+          searchInvert: encodeFilters.searchInvert,
+          valid: sm.valid,
+          error: sm.error,
+          onSearchInput: (val) => {
+            encodeFilters.search = val;
+            encodeState.colFilterPopover = buildSearch();
+            renderQueueList(activeQueue(), activeQueueJobs());
+          },
+          onSearchMode: (mode) => {
+            encodeFilters.searchMode = mode;
+            encodeState.colFilterPopover = buildSearch();
+            renderQueueList(activeQueue(), activeQueueJobs());
+          },
+          onSearchInvert: (checked) => {
+            encodeFilters.searchInvert = checked;
+            encodeState.colFilterPopover = buildSearch();
+            renderQueueList(activeQueue(), activeQueueJobs());
+          },
+          onClose: closeColFilterPopover,
+        };
+      };
+      encodeState.colFilterPopover = buildSearch();
+      return;
     }
 
-    document.body.appendChild(pop);
-    activeColPopover = pop;
-    const rect = anchorEl.getBoundingClientRect();
-    const left = Math.min(window.innerWidth - pop.offsetWidth - 10, Math.max(8, rect.left - 8));
-    pop.style.left = `${left}px`;
-    pop.style.top = `${Math.min(window.innerHeight - pop.offsetHeight - 10, rect.bottom + 6)}px`;
+    if (colKey === "res") {
+      const buildRes = (): ColFilterPopoverView => ({
+        kind: "res_slider",
+        colKey,
+        sourceTag,
+        title: "Filter Resolution",
+        anchorLeft,
+        anchorBottom,
+        resOp: encodeFilters.resOp,
+        resHeight: encodeFilters.resHeight,
+        readout: formatResFilterLabel(encodeFilters.resOp, encodeFilters.resHeight),
+        onOp: (op) => {
+          encodeFilters.resOp = op;
+          encodeState.colFilterPopover = buildRes();
+          refreshList();
+        },
+        onHeight: (h) => {
+          encodeFilters.resHeight = h;
+          encodeState.colFilterPopover = buildRes();
+          refreshList();
+        },
+        onClose: closeColFilterPopover,
+      });
+      encodeState.colFilterPopover = buildRes();
+      return;
+    }
 
-    if (cfg.type === "search") {
-      const inp = queryHtml(pop, "#col-pop-search");
-      const errBox = queryHtml(pop, "#col-pop-regex-err");
-      inp.focus();
-      if (inp instanceof HTMLInputElement) inp.select();
-      const refreshRegexHint = () => {
-        const smNow = compileEncodeSearchMatcher();
-        inp.classList.toggle("has-error", !smNow.valid);
-        if (errBox) {
-          errBox.textContent = smNow.error || "";
-          errBox.classList.toggle("hidden", smNow.valid);
-        }
+    if (colKey === "duration" || colKey === "size" || colKey === "bitrate") {
+      const numericSpecs = {
+        duration: {
+          title: "Filter Duration",
+          opField: "durOp" as const,
+          valField: "durSecs" as const,
+          options: [[0, "Any Duration"], [60, "1 min"], [300, "5 min"], [900, "15 min"], [3600, "1 hour"]] as Array<[number, string]>,
+          units: [["s", "sec", 1], ["m", "min", 60], ["h", "hr", 3600]] as Array<[string, string, number]>,
+          placeholder: "e.g. 12",
+        },
+        size: {
+          title: "Filter File Size",
+          opField: "sizeOp" as const,
+          valField: "minMb" as const,
+          options: [[0, "Any Size"], [100, "100 MB"], [500, "500 MB"], [1024, "1 GB"], [2048, "2 GB"], [5120, "5 GB"]] as Array<[number, string]>,
+          units: [["MB", "MB", 1], ["GB", "GB", 1024]] as Array<[string, string, number]>,
+          placeholder: "e.g. 250",
+        },
+        bitrate: {
+          title: "Filter Bitrate",
+          opField: "bitrateOp" as const,
+          valField: "minMbps" as const,
+          options: [[0, "Any Bitrate"], [5, "5 Mbps"], [10, "10 Mbps"], [20, "20 Mbps"], [50, "50 Mbps"]] as Array<[number, string]>,
+          units: [["Mbps", "Mbps", 1]] as Array<[string, string, number]>,
+          placeholder: "e.g. 8.5",
+        },
       };
-      inp.addEventListener("input", () => {
-        encodeFilters.search = inp.value;
-        refreshRegexHint();
-        renderQueueList(activeQueue(), activeQueueJobs());
-      });
-      queryHtmlAll(pop, "[data-pop-smode]").forEach((mb) => {
-        mb.onclick = () => {
-          const mode = mb.getAttribute("data-pop-smode");
-          if (!isOneOf(mode, ["name", "path", "regex"])) return;
-          encodeFilters.searchMode = mode;
-          queryHtmlAll(pop, "[data-pop-smode]").forEach((x) => x.classList.toggle("active", x === mb));
-          refreshRegexHint();
-          renderQueueList(activeQueue(), activeQueueJobs());
-        };
-      });
-      queryHtml(pop, "#col-pop-sinv")?.addEventListener("change", (ev) => {
-        encodeFilters.searchInvert = controlChecked(ev);
-        renderQueueList(activeQueue(), activeQueueJobs());
-      });
-    } else if (cfg.type === "res_slider") {
-      const slider = queryHtml(pop, "#col-pop-res-slider");
-      const readout = queryHtml(pop, "#col-pop-res-readout");
-      const syncResPopUI = () => {
-        readout.textContent = formatResFilterLabel(encodeFilters.resOp, encodeFilters.resHeight);
-        slider.value = String(encodeFilters.resHeight || 0);
-        queryHtmlAll(pop, "[data-pop-res-op]").forEach((b) => b.classList.toggle("active", b.getAttribute("data-pop-res-op") === encodeFilters.resOp));
-        queryHtmlAll(pop, "[data-pop-res-snap]").forEach((b) => b.classList.toggle("active", Number(b.getAttribute("data-pop-res-snap")) === encodeFilters.resHeight));
-      };
-      queryHtmlAll(pop, "[data-pop-res-op]").forEach((b) => {
-        b.onclick = () => {
-          const nextOp = b.getAttribute("data-pop-res-op");
-          if (!isOneOf(nextOp, ["ge", "lt"])) return;
-          encodeFilters.resOp = nextOp;
-          syncResPopUI();
-          renderQueueList(activeQueue(), activeQueueJobs());
-          renderActionBar();
-        };
-      });
-      slider.addEventListener("input", () => {
-        encodeFilters.resHeight = Number(slider.value || 0);
-        syncResPopUI();
-        renderQueueList(activeQueue(), activeQueueJobs());
-        renderActionBar();
-      });
-      queryHtmlAll(pop, "[data-pop-res-snap]").forEach((b) => {
-        b.onclick = () => {
-          encodeFilters.resHeight = Number(b.getAttribute("data-pop-res-snap") || 0);
-          syncResPopUI();
-          renderQueueList(activeQueue(), activeQueueJobs());
-          renderActionBar();
-        };
-      });
-    } else if (cfg.type === "numeric_custom") {
-      const nVal = queryHtml(pop, "#col-pop-num-val");
-      const nUnit = queryHtml(pop, "#col-pop-num-unit");
-      const nApply = queryHtml(pop, "#col-pop-num-apply");
+      const cfg = numericSpecs[colKey];
       const curRaw = encodeFilters[cfg.valField] || 0;
-      if (curRaw > 0 && nVal) {
-        let picked = cfg.units[0];
+      let picked = cfg.units[0];
+      if (curRaw > 0) {
         for (let i = cfg.units.length - 1; i >= 0; i--) {
           if (curRaw >= cfg.units[i][2]) { picked = cfg.units[i]; break; }
         }
-        if (nUnit) nUnit.value = picked[0];
-        nVal.value = String(+(curRaw / picked[2]).toFixed(2));
       }
-      queryHtmlAll(pop, "[data-pop-num-op]").forEach((b) => {
-        b.onclick = () => {
-          const nextOp = b.getAttribute("data-pop-num-op");
-          encodeFilters[cfg.opField] = nextOp;
-          queryHtmlAll(pop, "[data-pop-num-op]").forEach((x) => x.classList.toggle("active", x === b));
-          queryHtmlAll(pop, ".pop-op-txt").forEach((s) => { s.textContent = opSym(nextOp); });
-          if (encodeFilters[cfg.valField] > 0) {
-            renderQueueList(activeQueue(), activeQueueJobs());
-            renderActionBar();
-          }
-        };
-      });
-      queryHtmlAll(pop, "[data-pop-val]").forEach((btn) => {
-        btn.onclick = () => {
-          encodeFilters[cfg.valField] = Number(btn.getAttribute("data-pop-val") || 0);
+      const initialInput = curRaw > 0 ? String(+(curRaw / picked[2]).toFixed(2)) : "";
+      const initialUnit = picked[0];
+
+      const buildNumeric = (): ColFilterPopoverView => ({
+        kind: "numeric_custom",
+        colKey,
+        sourceTag,
+        title: cfg.title,
+        anchorLeft,
+        anchorBottom,
+        op: encodeFilters[cfg.opField] || "ge",
+        currentVal: encodeFilters[cfg.valField] || 0,
+        options: cfg.options,
+        units: cfg.units,
+        placeholder: cfg.placeholder,
+        initialInput,
+        initialUnit,
+        onOp: (op) => {
+          encodeFilters[cfg.opField] = op;
+          encodeState.colFilterPopover = buildNumeric();
+          if (encodeFilters[cfg.valField] > 0) refreshList();
+        },
+        onSelectOption: (val) => {
+          encodeFilters[cfg.valField] = val;
           closeColFilterPopover();
-          renderQueueList(activeQueue(), activeQueueJobs());
-          renderActionBar();
-        };
+          refreshList();
+        },
+        onApplyCustom: (num, mult) => {
+          encodeFilters[cfg.valField] = Number.isFinite(num) && num > 0 ? num * mult : 0;
+          closeColFilterPopover();
+          refreshList();
+        },
+        onClose: closeColFilterPopover,
       });
-      const applyCustomNum = () => {
-        const num = parseFloat(nVal?.value || "");
-        const mult = nUnit
-          ? (cfg.units.find((u) => u[0] === nUnit.value)?.[2] || 1)
-          : cfg.units[0][2];
-        encodeFilters[cfg.valField] = Number.isFinite(num) && num > 0 ? num * mult : 0;
-        closeColFilterPopover();
-        renderQueueList(activeQueue(), activeQueueJobs());
-        renderActionBar();
+      encodeState.colFilterPopover = buildNumeric();
+      return;
+    }
+
+    if (colKey === "codec") {
+      const buildCodec = (): ColFilterPopoverView => {
+        const codecCounts = new Map<string, number>([["H.264", 0], ["AV1", 0], ["HEVC", 0], ["ProRes", 0]]);
+        for (const j of activeQueueJobs()) {
+          const c = canonicalCodecLabel(j);
+          if (!c) continue;
+          codecCounts.set(c, (codecCounts.get(c) || 0) + 1);
+        }
+        const entries = Array.from(codecCounts.entries())
+          .filter(([name, cnt]) => cnt > 0 || encodeFilters.selectedCodecs.has(name))
+          .sort((a, b) => b[1] - a[1])
+          .map(([name, count]) => ({ name, count, checked: encodeFilters.selectedCodecs.has(name) }));
+        const presets: Array<[string, string]> = [
+          ["all", "All Codecs"],
+          ["non_modern", "Exclude HEVC & AV1"],
+          ["modern_only", "HEVC / AV1 only"],
+        ];
+        return {
+          kind: "codec_multi",
+          colKey,
+          sourceTag,
+          title: "Filter Codec",
+          anchorLeft,
+          anchorBottom,
+          presets: presets.map(([value, label]) => ({
+            value,
+            label,
+            active: encodeFilters.selectedCodecs.size === 0 && encodeFilters.codec === value,
+          })),
+          entries,
+          onPreset: (val) => {
+            encodeFilters.selectedCodecs.clear();
+            encodeFilters.codec = val;
+            closeColFilterPopover();
+            refreshList();
+          },
+          onToggleCodec: (name) => {
+            encodeFilters.codec = "all";
+            if (encodeFilters.selectedCodecs.has(name)) encodeFilters.selectedCodecs.delete(name);
+            else encodeFilters.selectedCodecs.add(name);
+            refreshList();
+            encodeState.colFilterPopover = buildCodec();
+          },
+          onClose: closeColFilterPopover,
+        };
       };
-      nApply.onclick = applyCustomNum;
-      nVal?.addEventListener("keydown", (e: KeyboardEvent) => {
-        if (e.key === "Enter") { e.preventDefault(); applyCustomNum(); }
-      });
-    } else if (cfg.type === "codec_multi") {
-      queryHtmlAll(pop, "[data-pop-codec-preset]").forEach((btn) => {
-        btn.onclick = () => {
-          encodeFilters.selectedCodecs.clear();
-          encodeFilters.codec = btn.getAttribute("data-pop-codec-preset") || "all";
+      encodeState.colFilterPopover = buildCodec();
+      return;
+    }
+
+    if (colKey === "target" || colKey === "status") {
+      const listSpecs = {
+        target: {
+          title: "Filter Target Recipe",
+          field: "target" as const,
+          options: [["all", "All Recipes"], ["hevc", "HEVC"], ["av1", "AV1"], ["remux", "Remux"]] as Array<[string, string]>,
+        },
+        status: {
+          title: "Filter Status",
+          field: "status" as const,
+          options: [
+            ["all", "All Statuses"],
+            ["listed", "Not Yet Queued"],
+            ["selected", "Checked"],
+            ["ready", "In Queue"],
+            ["completed", "Completed"],
+            ["needs_attention", "Needs Attention"],
+            ["failed", "Failed / Interrupted"],
+          ] as Array<[string, string]>,
+        },
+      };
+      const cfg = listSpecs[colKey];
+      const curVal = encodeFilters[cfg.field];
+      encodeState.colFilterPopover = {
+        kind: "list",
+        colKey,
+        sourceTag,
+        title: cfg.title,
+        anchorLeft,
+        anchorBottom,
+        options: cfg.options.map(([value, label]) => ({ value, label, active: curVal === value })),
+        onSelect: (val) => {
+          encodeFilters[cfg.field] = val;
           closeColFilterPopover();
-          renderQueueList(activeQueue(), activeQueueJobs());
-          renderActionBar();
-        };
-      });
-      queryHtmlAll(pop, "[data-pop-codec-pick]").forEach((btn) => {
-        btn.onclick = () => {
-          const name = btn.getAttribute("data-pop-codec-pick");
-          if (!name) return;
-          encodeFilters.codec = "all";
-          if (encodeFilters.selectedCodecs.has(name)) encodeFilters.selectedCodecs.delete(name);
-          else encodeFilters.selectedCodecs.add(name);
-          renderQueueList(activeQueue(), activeQueueJobs());
-          renderActionBar();
-          openColFilterPopover("codec", anchorEl);
-        };
-      });
-    } else {
-      queryHtmlAll(pop, "[data-pop-val]").forEach((btn) => {
-        btn.onclick = () => {
-          encodeFilters[cfg.field] = btn.getAttribute("data-pop-val");
-          closeColFilterPopover();
-          renderQueueList(activeQueue(), activeQueueJobs());
-          renderActionBar();
-        };
-      });
+          refreshList();
+        },
+        onClose: closeColFilterPopover,
+      };
     }
   }
 
@@ -4653,10 +4132,9 @@ export function startApp() {
     if (!q) return;
     const jobs = activeQueueJobs();
     if (activeMode(q) === "encode" && activeEncodeSubView(q) === "stats") {
-      renderStatsGraphView($("tab-encode-stats-view"), q, jobs, { mode: "encode" });
+      renderStatsGraphView(q, jobs, { mode: "encode" });
     } else if (activeMode(q) === "explore" && exploreViewMode === "stats") {
-      const list = queryHtml(document, "#explore-rows-list");
-      if (list) renderStatsGraphView(list, q, jobs, { mode: "explore" });
+      renderStatsGraphView(q, jobs, { mode: "explore" });
     }
   }
   function flushDeferredStatsRedraw() {
@@ -4878,7 +4356,7 @@ export function startApp() {
       const badgeClass = statusBadgeClass(updatedJob.status);
       statusClass = badgeClass.includes("ok") ? "ok" : badgeClass.includes("warn") ? "warn" : badgeClass.includes("err") ? "err" : badgeClass.includes("active") ? "active" : "";
     }
-    encodeRowsController?.updateRow(updatedJob.id, {
+    encodeState.rowsController?.updateRow(updatedJob.id, {
       codec: info.codec,
       modernCodec: isModernCodec(info.codec),
       resolution: info.res,
@@ -4920,8 +4398,7 @@ export function startApp() {
 
   let statsTopMode: "largest" | "bitrate" = "largest";
 
-  function renderStatsGraphView(container: HTMLElement, q: QueueTab, rawJobs: JobRecord[], opts: { mode?: WorkspaceMode; totalUnfiltered?: number } = {}) {
-    if (!container) return;
+  function renderStatsGraphView(q: QueueTab, rawJobs: JobRecord[], opts: { mode?: WorkspaceMode; totalUnfiltered?: number } = {}) {
     const isEncodeMode = opts.mode !== "explore";
     const sm = isEncodeMode ? compileEncodeSearchMatcher() : null;
     const jobs = isEncodeMode ? rawJobs.filter((j) => encodeFilterColumnMatch(j, sm)) : rawJobs;
@@ -4943,19 +4420,17 @@ export function startApp() {
     const reencodeItems = infos.filter((x) => x.job.probe && !isModernCodec(x.info.codec));
     const reencodeBytes = reencodeItems.reduce((a, x) => a + (x.job.input_bytes || 0), 0);
 
-    // 1. Format / Codec distribution
-    const codecMap = new Map();
+    const codecMap = new Map<string, { label: string; count: number; bytes: number; isModern: boolean; pending: boolean }>();
     for (const x of infos) {
       const key = x.job.probe ? (x.canon || x.info.codec || "OTHER") : "Computing stats…";
-      const cur = codecMap.get(key) || { label: key, count: 0, bytes: 0, isModern: x.job.probe && isModernCodec(x.info.codec), pending: !x.job.probe };
+      const cur = codecMap.get(key) || { label: key, count: 0, bytes: 0, isModern: Boolean(x.job.probe && isModernCodec(x.info.codec)), pending: !x.job.probe };
       cur.count += 1;
       cur.bytes += x.job.input_bytes || 0;
       codecMap.set(key, cur);
     }
-    const codecBuckets = Array.from(codecMap.values()).sort((a, b) => b.bytes - a.bytes);
-    const maxCodecBytes = Math.max(1, ...codecBuckets.map((b) => b.bytes));
+    const rawCodecBuckets = Array.from(codecMap.values()).sort((a, b) => b.bytes - a.bytes);
+    const maxCodecBytes = Math.max(1, ...rawCodecBuckets.map((b) => b.bytes));
 
-    // 2. Size distribution histogram
     const MB = 1024 * 1024;
     const GB = 1024 * MB;
     const sizeDefs = [
@@ -4966,13 +4441,12 @@ export function startApp() {
       { label: "2 – 5 GB", min: 2 * GB, max: 5 * GB },
       { label: "5+ GB", min: 5 * GB, max: Infinity },
     ];
-    const sizeBuckets = sizeDefs.map((d) => {
+    const rawSizeBuckets = sizeDefs.map((d) => {
       const items = jobs.filter((j) => (j.input_bytes || 0) >= d.min && (j.input_bytes || 0) < d.max);
       return { label: d.label, count: items.length, bytes: items.reduce((a, j) => a + (j.input_bytes || 0), 0) };
     });
-    const maxSizeBytes = Math.max(1, ...sizeBuckets.map((b) => b.bytes));
+    const maxSizeBytes = Math.max(1, ...rawSizeBuckets.map((b) => b.bytes));
 
-    // 3. Resolution breakdown
     const resMap = new Map([
       ["4K (2160p+)", { label: "4K (2160p+)", count: 0, bytes: 0 }],
       ["1440p", { label: "1440p", count: 0, bytes: 0 }],
@@ -4986,28 +4460,26 @@ export function startApp() {
       const w = x.info.v?.width || 0;
       const effH = (h || w) ? Math.max(Math.min(w, h), Math.round(Math.max(w, h) * 9 / 16)) : 0;
       const key = effH >= 2000 ? "4K (2160p+)" : effH >= 1350 ? "1440p" : effH >= 1000 ? "1080p" : effH >= 680 ? "720p" : effH > 0 ? "SD (< 720p)" : "Unknown / Pending";
-      const cur = resMap.get(key);
+      const cur = resMap.get(key)!;
       cur.count += 1;
       cur.bytes += x.job.input_bytes || 0;
     }
-    const resBuckets = Array.from(resMap.values()).filter((b) => b.count > 0);
-    const maxResBytes = Math.max(1, ...resBuckets.map((b) => b.bytes));
+    const rawResBuckets = Array.from(resMap.values()).filter((b) => b.count > 0);
+    const maxResBytes = Math.max(1, ...rawResBuckets.map((b) => b.bytes));
 
-    // 4. Bitrate breakdown
     const brDefs = [
-      { label: "> 20 Mbps (Very High)", match: (m) => m > 20 },
-      { label: "10 – 20 Mbps (High)", match: (m) => m >= 10 && m <= 20 },
-      { label: "4 – 10 Mbps (Medium)", match: (m) => m >= 4 && m < 10 },
-      { label: "< 4 Mbps (Compact)", match: (m) => m > 0 && m < 4 },
-      { label: "Unknown / Pending", match: (m) => !m || m <= 0 },
+      { label: "> 20 Mbps (Very High)", match: (m: number) => m > 20 },
+      { label: "10 – 20 Mbps (High)", match: (m: number) => m >= 10 && m <= 20 },
+      { label: "4 – 10 Mbps (Medium)", match: (m: number) => m >= 4 && m < 10 },
+      { label: "< 4 Mbps (Compact)", match: (m: number) => m > 0 && m < 4 },
+      { label: "Unknown / Pending", match: (m: number) => !m || m <= 0 },
     ];
-    const brBuckets = brDefs.map((d) => {
+    const rawBrBuckets = brDefs.map((d) => {
       const items = infos.filter((x) => d.match(x.info.mbps));
       return { label: d.label, count: items.length, bytes: items.reduce((a, x) => a + (x.job.input_bytes || 0), 0) };
     }).filter((b) => b.count > 0);
-    const maxBrBytes = Math.max(1, ...brBuckets.map((b) => b.bytes));
+    const maxBrBytes = Math.max(1, ...rawBrBuckets.map((b) => b.bytes));
 
-    // 5. Duration distribution
     const durDefs = [
       { label: "< 1 min", min: 0.01, max: 60 },
       { label: "1 – 5 min", min: 60, max: 300 },
@@ -5015,13 +4487,12 @@ export function startApp() {
       { label: "15 – 60 min", min: 900, max: 3600 },
       { label: "1h+", min: 3600, max: Infinity },
     ];
-    const durBuckets = durDefs.map((d) => {
+    const rawDurBuckets = durDefs.map((d) => {
       const items = infos.filter((x) => (x.info.dur || 0) >= d.min && (x.info.dur || 0) < d.max);
       return { label: d.label, count: items.length, bytes: items.reduce((a, x) => a + (x.job.input_bytes || 0), 0) };
     }).filter((b) => b.count > 0);
-    const maxDurBytes = Math.max(1, ...durBuckets.map((b) => b.bytes));
+    const maxDurBytes = Math.max(1, ...rawDurBuckets.map((b) => b.bytes));
 
-    // 6. Containers & Technical Mix (10-bit/HDR, 60fps+, VFR, Audio codecs)
     const extMap = new Map<string, { label: string; count: number; bytes: number }>();
     const audioMap = new Map<string, number>();
     let tenBitCount = 0;
@@ -5060,320 +4531,174 @@ export function startApp() {
         audioMap.set(ac, (audioMap.get(ac) || 0) + 1);
       }
     }
-    const extBuckets = Array.from(extMap.values()).sort((a, b) => b.bytes - a.bytes).slice(0, 5);
-    const maxExtBytes = Math.max(1, ...extBuckets.map((b) => b.bytes));
+    const rawExtBuckets = Array.from(extMap.values()).sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+    const maxExtBytes = Math.max(1, ...rawExtBuckets.map((b) => b.bytes));
     const topAudio = Array.from(audioMap.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3);
 
-    const topItems = statsTopMode === "bitrate"
+    const rawTopItems = statsTopMode === "bitrate"
       ? [...infos].filter((x) => x.info.mbps > 0).sort((a, b) => (b.info.mbps || 0) - (a.info.mbps || 0)).slice(0, 8)
       : [...infos].sort((a, b) => (b.job.input_bytes || 0) - (a.job.input_bytes || 0)).slice(0, 8);
     const maxTopVal = statsTopMode === "bitrate"
-      ? Math.max(1, topItems[0]?.info?.mbps || 1)
-      : Math.max(1, topItems[0]?.job?.input_bytes || 1);
+      ? Math.max(1, rawTopItems[0]?.info?.mbps || 1)
+      : Math.max(1, rawTopItems[0]?.job?.input_bytes || 1);
 
-    container.innerHTML = `
-      <div class="stats-graph-wrap">
-        <div class="summary-hero-card">
-          <div>
-            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-              <strong style="font-size:14px;">Collection Distribution &amp; Media Statistics · ${escapeHtml(q.name)}</strong>
-              ${isFiltered ? `<span class="badge badge-active">Filtered · ${totalFiles} of ${unfilteredCount} files</span>` : ""}
-            </div>
-            <div class="muted" style="font-size:12px;margin-top:3px;">${probedJobs.length} / ${totalFiles} probed · Click any encoding format bar to filter &amp; inspect those files in Video List.</div>
-          </div>
-          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            ${isFiltered && isEncodeMode ? `<button type="button" id="st-clear-filters" class="btn btn-sm btn-secondary">Clear Filters</button>` : ""}
-            ${reencodeItems.length > 0 ? `<button type="button" id="st-sel-nonmodern" class="btn btn-sm btn-primary">Filter Non-HEVC/AV1 (${reencodeItems.length})</button>` : ""}
-            <button type="button" id="st-back-list" class="btn btn-sm btn-secondary">Back to List</button>
-          </div>
-        </div>
-
-        <div class="stats-kpi-grid">
-          <div class="stats-kpi-card">
-            <span class="stats-kpi-label">${isFiltered ? "Filtered Selection" : "Total Collection"}</span>
-            <span class="stats-kpi-val">${fmtBytes(totalBytes)}</span>
-            <span class="stats-kpi-sub">${totalFiles} file(s) · ${fmtDuration(totalDur)}${medianBytes > 0 ? ` · Med ${fmtBytes(medianBytes)}` : ""}</span>
-          </div>
-          <div class="stats-kpi-card">
-            <span class="stats-kpi-label">Re-encodable (H.264 / Legacy)</span>
-            <span class="stats-kpi-val" style="color:var(--accent-text);">${fmtBytes(reencodeBytes)}</span>
-            <span class="stats-kpi-sub">${reencodeItems.length} file(s) · ${totalBytes > 0 ? Math.round((reencodeBytes / totalBytes) * 100) : 0}% of size</span>
-          </div>
-          <div class="stats-kpi-card">
-            <span class="stats-kpi-label">Already HEVC / AV1</span>
-            <span class="stats-kpi-val" style="color:var(--ok);">${fmtBytes(modernBytes)}</span>
-            <span class="stats-kpi-sub">${modernItems.length} file(s) · ${totalBytes > 0 ? Math.round((modernBytes / totalBytes) * 100) : 0}% of size</span>
-          </div>
-          <div class="stats-kpi-card">
-            <span class="stats-kpi-label">Weighted Avg Bitrate</span>
-            <span class="stats-kpi-val">${avgBrMbps > 0 ? `${avgBrMbps} Mbps` : "—"}</span>
-            <span class="stats-kpi-sub">${peakBrMbps > 0 ? `Peak ${peakBrMbps} Mbps · ` : ""}${probedJobs.length}/${totalFiles} probed</span>
-          </div>
-        </div>
-
-        <div class="stats-chart-grid">
-          <section class="stats-chart-card">
-            <div class="inline-row" style="justify-content:space-between;">
-              <strong>Encoding Format Distribution</strong>
-              <span class="muted" style="font-size:11px;">By total size · Click to filter</span>
-            </div>
-            <div class="stats-bar-list">
-              ${codecBuckets.map((b) => {
-                const wPct = Math.max(2, Math.round((b.bytes / maxCodecBytes) * 100));
-                const sharePct = totalBytes > 0 ? ((b.bytes / totalBytes) * 100).toFixed(1) : "0.0";
-                const fillCls = b.isModern ? "is-ok" : b.pending ? "is-warn" : "";
-                return `
-                  <div class="stats-bar-row ${!b.pending ? "is-clickable" : ""}" ${!b.pending ? `data-st-codec="${escapeHtml(b.label)}"` : ""}>
-                    <div class="stats-bar-head">
-                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count} file${b.count === 1 ? "" : "s"})</span></span>
-                      <span class="tabular-nums"><strong>${fmtBytes(b.bytes)}</strong> <span class="muted">(${sharePct}%)</span></span>
-                    </div>
-                    <div class="stats-bar-track"><div class="stats-bar-fill ${fillCls}" style="width:${wPct}%"></div></div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-          </section>
-
-          <section class="stats-chart-card">
-            <div class="inline-row" style="justify-content:space-between;">
-              <strong>File Size Distribution</strong>
-              <span class="muted" style="font-size:11px;">Count &amp; storage per bucket</span>
-            </div>
-            <div class="stats-bar-list">
-              ${sizeBuckets.map((b) => {
-                const wPct = b.bytes > 0 ? Math.max(2, Math.round((b.bytes / maxSizeBytes) * 100)) : 0;
-                const sharePct = totalBytes > 0 ? ((b.bytes / totalBytes) * 100).toFixed(1) : "0.0";
-                return `
-                  <div class="stats-bar-row">
-                    <div class="stats-bar-head">
-                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count} file${b.count === 1 ? "" : "s"})</span></span>
-                      <span class="tabular-nums"><strong>${fmtBytes(b.bytes)}</strong> <span class="muted">(${sharePct}%)</span></span>
-                    </div>
-                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-          </section>
-
-          <section class="stats-chart-card">
-            <div class="inline-row" style="justify-content:space-between;">
-              <strong>Resolution Tiers</strong>
-              <span class="muted" style="font-size:11px;">Storage by height</span>
-            </div>
-            <div class="stats-bar-list">
-              ${resBuckets.map((b) => {
-                const wPct = Math.max(2, Math.round((b.bytes / maxResBytes) * 100));
-                return `
-                  <div class="stats-bar-row">
-                    <div class="stats-bar-head">
-                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
-                      <span class="tabular-nums">${fmtBytes(b.bytes)}</span>
-                    </div>
-                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-          </section>
-
-          <section class="stats-chart-card">
-            <div class="inline-row" style="justify-content:space-between;">
-              <strong>Bitrate Distribution</strong>
-              <span class="muted" style="font-size:11px;">Best targets for savings are &gt;10 Mbps</span>
-            </div>
-            <div class="stats-bar-list">
-              ${brBuckets.map((b) => {
-                const wPct = Math.max(2, Math.round((b.bytes / maxBrBytes) * 100));
-                return `
-                  <div class="stats-bar-row">
-                    <div class="stats-bar-head">
-                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
-                      <span class="tabular-nums">${fmtBytes(b.bytes)}</span>
-                    </div>
-                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-          </section>
-
-          <section class="stats-chart-card">
-            <div class="inline-row" style="justify-content:space-between;">
-              <strong>Duration Distribution</strong>
-              <span class="muted" style="font-size:11px;">Clip length &amp; storage</span>
-            </div>
-            <div class="stats-bar-list">
-              ${durBuckets.length > 0 ? durBuckets.map((b) => {
-                const wPct = Math.max(2, Math.round((b.bytes / maxDurBytes) * 100));
-                const sharePct = totalBytes > 0 ? ((b.bytes / totalBytes) * 100).toFixed(1) : "0.0";
-                return `
-                  <div class="stats-bar-row">
-                    <div class="stats-bar-head">
-                      <span><strong>${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
-                      <span class="tabular-nums"><strong>${fmtBytes(b.bytes)}</strong> <span class="muted">(${sharePct}%)</span></span>
-                    </div>
-                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
-                  </div>
-                `;
-              }).join("") : `<div class="muted" style="font-size:12px;">No duration data available.</div>`}
-            </div>
-          </section>
-
-          <section class="stats-chart-card">
-            <div class="inline-row" style="justify-content:space-between;">
-              <strong>Containers &amp; Technical Mix</strong>
-              <span class="muted" style="font-size:11px;">Format &amp; stream traits</span>
-            </div>
-            <div class="stats-bar-list">
-              ${extBuckets.map((b) => {
-                const wPct = Math.max(2, Math.round((b.bytes / maxExtBytes) * 100));
-                return `
-                  <div class="stats-bar-row">
-                    <div class="stats-bar-head">
-                      <span><strong>.${escapeHtml(b.label)}</strong> <span class="muted">(${b.count})</span></span>
-                      <span class="tabular-nums">${fmtBytes(b.bytes)}</span>
-                    </div>
-                    <div class="stats-bar-track"><div class="stats-bar-fill" style="width:${wPct}%"></div></div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-            <div class="inline-row" style="gap:5px;flex-wrap:wrap;margin-top:auto;padding-top:4px;border-top:1px solid var(--border);">
-              <span class="badge">10-bit: ${tenBitCount}</span>
-              ${hdrCount > 0 ? `<span class="badge badge-active">HDR: ${hdrCount}</span>` : ""}
-              ${highFpsCount > 0 ? `<span class="badge">50fps+: ${highFpsCount}</span>` : ""}
-              ${vfrCount > 0 ? `<span class="badge badge-warn">VFR: ${vfrCount}</span>` : ""}
-              ${topAudio.map(([ac, cnt]) => `<span class="badge">${escapeHtml(ac)}: ${cnt}</span>`).join("")}
-            </div>
-          </section>
-        </div>
-
-        <section class="stats-chart-card">
-          <div class="inline-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
-            <div class="inline-row" style="gap:8px;">
-              <strong>Top ${topItems.length} ${statsTopMode === "bitrate" ? "Highest-Bitrate" : "Largest"} Files</strong>
-              <div class="qp-metric-seg" role="group" aria-label="Top files ranking">
-                <button type="button" class="qp-metric-btn ${statsTopMode === "largest" ? "active" : ""}" data-st-top-mode="largest">By Size</button>
-                <button type="button" class="qp-metric-btn ${statsTopMode === "bitrate" ? "active" : ""}" data-st-top-mode="bitrate">By Bitrate</button>
-              </div>
-            </div>
-            <span class="muted" style="font-size:11px;">Click a row to inspect in sidebar</span>
-          </div>
-          <div class="stats-bar-list">
-            ${topItems.map((x, idx) => {
-              const val = statsTopMode === "bitrate" ? (x.info.mbps || 0) : (x.job.input_bytes || 0);
-              const wPct = Math.max(2, Math.round((val / maxTopVal) * 100));
-              return `
-                <div class="stats-bar-row is-clickable" data-st-job="${escapeHtml(x.job.id)}">
-                  <div class="stats-bar-head">
-                    <span class="truncate" style="min-width:0;flex:1;">#${idx + 1} <strong>${escapeHtml(jobFileName(x.job))}</strong> <span class="badge">${escapeHtml(x.info.codec)}</span> <span class="muted">${escapeHtml(x.info.res)}${x.info.mbps > 0 ? ` · ${x.info.mbps} Mbps` : ""}</span></span>
-                    <span class="tabular-nums" style="flex-shrink:0;"><strong>${statsTopMode === "bitrate" ? `${x.info.mbps} Mbps` : fmtBytes(x.job.input_bytes)}</strong>${statsTopMode === "bitrate" ? ` <span class="muted">(${fmtBytes(x.job.input_bytes)})</span>` : ""}</span>
-                  </div>
-                  <div class="stats-bar-track"><div class="stats-bar-fill ${isModernCodec(x.info.codec) ? "is-ok" : ""}" style="width:${wPct}%"></div></div>
-                </div>
-              `;
-            }).join("")}
-          </div>
-        </section>
-      </div>
-    `;
-
-    const statsWrap = queryHtml(container, ".stats-graph-wrap");
-    if (statsWrap) {
-      statsWrap.addEventListener("mouseenter", () => { isChartInteracting = true; });
-      statsWrap.addEventListener("mouseleave", () => {
-        isChartInteracting = false;
-        flushDeferredRender();
-        flushDeferredStatsRedraw();
-      });
-    }
-
-    queryHtml(container, "#st-clear-filters")?.addEventListener("click", () => {
-      isChartInteracting = false;
-      resetAllEncodeFilters();
-      renderStatsGraphView(container, q, rawJobs, opts);
-      renderActionBar();
-    });
-    queryHtml(container, "#st-back-list")?.addEventListener("click", () => {
-      isChartInteracting = false;
-      if (opts.mode === "explore") {
-        exploreViewMode = "list";
-        renderExploreView(q, rawJobs);
-      } else {
-        setActiveEncodeSubView(q, "list");
-        renderWorkspace();
-        renderActionBar();
-      }
-    });
-    queryHtml(container, "#st-sel-nonmodern")?.addEventListener("click", async () => {
-      isChartInteracting = false;
-      if (activeMode(q) !== "encode") {
-        await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
-      }
-      resetAllEncodeFilters();
-      encodeFilters.codec = "non_modern";
-      setActiveEncodeSubView(q, "list");
-      renderWorkspace();
-      renderActionBar();
-    });
-    queryHtmlAll(container, "[data-st-top-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const nextMode = btn.getAttribute("data-st-top-mode");
-        if (nextMode === "largest" || nextMode === "bitrate") {
-          statsTopMode = nextMode;
-          renderStatsGraphView(container, q, rawJobs, opts);
+    const pctShare = (bytes: number) => (totalBytes > 0 ? ((bytes / totalBytes) * 100).toFixed(1) : "0.0");
+    const view = {
+      queueName: q.name,
+      isEncodeMode,
+      isFiltered,
+      totalFiles,
+      unfilteredCount,
+      probedCount: probedJobs.length,
+      totalBytesLabel: fmtBytes(totalBytes),
+      totalDurationLabel: fmtDuration(totalDur),
+      medianBytesLabel: medianBytes > 0 ? fmtBytes(medianBytes) : "",
+      reencodeBytesLabel: fmtBytes(reencodeBytes),
+      reencodeCount: reencodeItems.length,
+      reencodeSharePct: totalBytes > 0 ? Math.round((reencodeBytes / totalBytes) * 100) : 0,
+      modernBytesLabel: fmtBytes(modernBytes),
+      modernCount: modernItems.length,
+      modernSharePct: totalBytes > 0 ? Math.round((modernBytes / totalBytes) * 100) : 0,
+      avgBrMbps,
+      peakBrMbps,
+      codecBuckets: rawCodecBuckets.map((b) => ({
+        label: b.label,
+        count: b.count,
+        bytesLabel: fmtBytes(b.bytes),
+        sharePct: pctShare(b.bytes),
+        widthPct: Math.max(2, Math.round((b.bytes / maxCodecBytes) * 100)),
+        isModern: b.isModern,
+        pending: b.pending,
+      })),
+      sizeBuckets: rawSizeBuckets.map((b) => ({
+        label: b.label,
+        count: b.count,
+        bytesLabel: fmtBytes(b.bytes),
+        sharePct: pctShare(b.bytes),
+        widthPct: b.bytes > 0 ? Math.max(2, Math.round((b.bytes / maxSizeBytes) * 100)) : 0,
+      })),
+      resBuckets: rawResBuckets.map((b) => ({
+        label: b.label,
+        count: b.count,
+        bytesLabel: fmtBytes(b.bytes),
+        sharePct: pctShare(b.bytes),
+        widthPct: Math.max(2, Math.round((b.bytes / maxResBytes) * 100)),
+      })),
+      brBuckets: rawBrBuckets.map((b) => ({
+        label: b.label,
+        count: b.count,
+        bytesLabel: fmtBytes(b.bytes),
+        sharePct: pctShare(b.bytes),
+        widthPct: Math.max(2, Math.round((b.bytes / maxBrBytes) * 100)),
+      })),
+      durBuckets: rawDurBuckets.map((b) => ({
+        label: b.label,
+        count: b.count,
+        bytesLabel: fmtBytes(b.bytes),
+        sharePct: pctShare(b.bytes),
+        widthPct: Math.max(2, Math.round((b.bytes / maxDurBytes) * 100)),
+      })),
+      extBuckets: rawExtBuckets.map((b) => ({
+        label: b.label,
+        count: b.count,
+        bytesLabel: fmtBytes(b.bytes),
+        sharePct: pctShare(b.bytes),
+        widthPct: Math.max(2, Math.round((b.bytes / maxExtBytes) * 100)),
+      })),
+      tenBitCount,
+      hdrCount,
+      highFpsCount,
+      vfrCount,
+      topAudio,
+      topMode: statsTopMode,
+      topItems: rawTopItems.map((x) => {
+        const val = statsTopMode === "bitrate" ? (x.info.mbps || 0) : (x.job.input_bytes || 0);
+        return {
+          id: x.job.id,
+          fileName: jobFileName(x.job),
+          codec: x.info.codec,
+          res: x.info.res,
+          mbps: x.info.mbps,
+          bytesLabel: fmtBytes(x.job.input_bytes),
+          isModern: isModernCodec(x.info.codec),
+          widthPct: Math.max(2, Math.round((val / maxTopVal) * 100)),
+        };
+      }),
+      onHoverChange: (hovering: boolean) => {
+        isChartInteracting = hovering;
+        if (!hovering) {
+          flushDeferredRender();
+          flushDeferredStatsRedraw();
         }
-      });
-    });
-    queryHtmlAll(container, "[data-st-codec]").forEach((row) => {
-      row.addEventListener("click", async () => {
-        const codecName = row.getAttribute("data-st-codec");
-        if (!codecName) return;
+      },
+      onClearFilters: () => {
         isChartInteracting = false;
-        if (activeMode(q) !== "encode") {
-          await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
-        }
         resetAllEncodeFilters();
-        encodeFilters.selectedCodecs.add(codecName);
-        setActiveEncodeSubView(q, "list");
-        renderWorkspace();
+        renderStatsGraphView(q, rawJobs, opts);
         renderActionBar();
-      });
-    });
-    queryHtmlAll(container, "[data-st-job]").forEach((row) => {
-      row.addEventListener("click", () => {
-        selectedJobId = row.getAttribute("data-st-job");
+      },
+      onFilterNonModern: () => {
+        isChartInteracting = false;
+        void (async () => {
+          if (activeMode(q) !== "encode") {
+            await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
+          }
+          resetAllEncodeFilters();
+          encodeFilters.codec = "non_modern";
+          setActiveEncodeSubView(q, "list");
+          renderWorkspace();
+          renderActionBar();
+        })();
+      },
+      onBackToList: () => {
+        isChartInteracting = false;
+        if (opts.mode === "explore") {
+          exploreViewMode = "list";
+          renderExploreView(q, rawJobs);
+        } else {
+          setActiveEncodeSubView(q, "list");
+          renderWorkspace();
+          renderActionBar();
+        }
+      },
+      onChangeTopMode: (nextMode: "largest" | "bitrate") => {
+        statsTopMode = nextMode;
+        renderStatsGraphView(q, rawJobs, opts);
+      },
+      onSelectCodec: (codecName: string) => {
+        isChartInteracting = false;
+        void (async () => {
+          if (activeMode(q) !== "encode") {
+            await invoke("set_queue_tab_type", { queueId: q.id, tabType: "encode" });
+          }
+          resetAllEncodeFilters();
+          encodeFilters.selectedCodecs.add(codecName);
+          setActiveEncodeSubView(q, "list");
+          renderWorkspace();
+          renderActionBar();
+        })();
+      },
+      onSelectJob: (jobId: string) => {
+        selectedJobId = jobId;
         sidebarMode = "job";
         sidebarOpen = true;
         renderSidebar();
-      });
-    });
+      },
+    };
+    if (opts.mode === "explore") {
+      encodeState.exploreStatsView = view;
+    } else {
+      encodeState.statsView = view;
+    }
   }
 
   function renderEncodeLoadMoreBar(q: QueueTab, cache: PagedJobsCache | null, bgInfo?: { buf: BgTabBuffer; limitKey: string; shown: number } | null) {
-    const existing = $("encode-load-more-bar");
     const shownCount = bgInfo ? bgInfo.shown : (cache ? cache.items.length : 0);
     const totalCount = bgInfo ? bgInfo.buf.totalCount : (cache ? cache.totalCount : 0);
     const totalBytes = bgInfo ? bgInfo.buf.totalBytes : (cache ? cache.totalBytes : 0);
     if ((!bgInfo && !cache) || shownCount >= totalCount) {
-      if (existing) existing.remove();
-      if (encodeLoadMoreObserver) {
-        encodeLoadMoreObserver.disconnect();
-        encodeLoadMoreObserver = null;
-      }
+      encodeState.loadMore = null;
       return;
-    }
-    const rowsEl = $("queue-rows");
-    if (!rowsEl || !rowsEl.parentElement) return;
-    let bar = existing;
-    if (!bar) {
-      bar = document.createElement("div");
-      bar.id = "encode-load-more-bar";
-      bar.className = "inline-row";
-      bar.style.cssText = "justify-content:space-between;padding:8px 12px;margin-top:8px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:12px;";
-      rowsEl.parentElement.appendChild(bar);
     }
     const remaining = Math.max(0, totalCount - shownCount);
     const step = Math.min(200, remaining);
@@ -5383,10 +4708,6 @@ export function startApp() {
           ? `All ${bgInfo.buf.jobs.length.toLocaleString()} cached in memory`
           : `Loading in background: ${bgInfo.buf.jobs.length.toLocaleString()} / ${bgInfo.buf.totalCount.toLocaleString()}`)
       : "from SQLite cache";
-    bar.innerHTML = `
-      <span class="muted tabular-nums">Showing <strong>${shownCount.toLocaleString()}</strong> of <strong>${totalCount.toLocaleString()}</strong> videos (${fmtBytes(totalBytes)}) · <span id="encode-bg-meta">${bgMetaText}</span></span>
-      <button type="button" id="btn-encode-load-more" class="btn btn-sm btn-secondary" ${isLoading ? "disabled" : ""}>${isLoading ? "Loading…" : `Show +${step} more`}</button>
-    `;
     const loadNext = async () => {
       if (bgInfo) {
         const { buf, limitKey } = bgInfo;
@@ -5401,8 +4722,7 @@ export function startApp() {
           return;
         }
         if (buf.jobsDone) return;
-        const btnEl = queryHtml(bar, "#btn-encode-load-more") as HTMLButtonElement | null;
-        if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+        if (encodeState.loadMore) encodeState.loadMore.loading = true;
         try {
           const page = await invoke<TabJobsPage>("get_tab_jobs_page", {
             queueId: q.id,
@@ -5472,8 +4792,15 @@ export function startApp() {
         }
       }
     };
-    queryHtml(bar, "#btn-encode-load-more")?.addEventListener("click", () => { void loadNext(); });
-    attachLoadMoreObserver(bar, () => { void loadNext(); }, true);
+    encodeState.loadMore = {
+      shownCount,
+      totalCount,
+      totalBytesLabel: fmtBytes(totalBytes),
+      bgMetaText,
+      step,
+      loading: isLoading,
+      onLoadMore: () => { void loadNext(); },
+    };
   }
 
   function hasActiveEncodeFilterOrSort(): boolean {
@@ -6007,177 +5334,177 @@ export function startApp() {
     };
     const encCols = getVisibleEncodeColKeys();
     const colsSig = encCols.join(",");
-    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol || encodeRowsColsSig !== colsSig) {
-      if (encodeRowsController) unmount(encodeRowsController);
-      rowsEl.replaceChildren();
-      encodeRowsController = mount(EncodeQueueRows, {
-        renderer: undefined,
-        target: rowsEl,
-        props: {
-          ...surfaceState,
-          onRetryPoster: (id) => {
-            posterErrorByJob.delete(id);
-            void getJobPosterForJob(id).then(() => bumpJobPoster(id)).catch(() => {});
-          },
-          onClearFilters: () => {
-            resetAllEncodeFilters();
-            const aq = activeQueue();
-            if (aq) {
-              persistActiveTabFiltersIfChanged(aq);
-              renderQueueList(aq, activeQueueJobs());
-            }
-          },
-          onToggleSelection: (id, checked, shiftKey) => {
-            if (shiftKey) {
-              const anchor = lastEncodeCheckedId ?? selectedJobId;
-              const selectable = renderedEncodeJobs.filter(isEncodeSelectableJob);
-              const aIdx = anchor ? selectable.findIndex((j) => j.id === anchor) : -1;
-              const tIdx = selectable.findIndex((j) => j.id === id);
-              if (aIdx >= 0 && tIdx >= 0) {
-                const targetChecked = anchor && checkedJobIds.has(anchor) ? true : checked;
-                const lo = Math.min(aIdx, tIdx);
-                const hi = Math.max(aIdx, tIdx);
-                for (let i = lo; i <= hi; i++) {
-                  const jid = selectable[i].id;
-                  targetChecked ? checkedJobIds.add(jid) : checkedJobIds.delete(jid);
-                  encodeRowsController?.updateSelection(jid, targetChecked);
-                }
-                lastEncodeCheckedId = id;
-                syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
-                return;
-              }
-            }
-            checked ? checkedJobIds.add(id) : checkedJobIds.delete(id);
-            lastEncodeCheckedId = id;
-            encodeRowsController?.updateSelection(id, checked);
-            syncEncodeSelectionUi(id); renderActionBar(); renderSidebar();
-          },
-          onToggleAll: (checked) => {
-            renderedEncodeJobs.filter(isEncodeSelectableJob).forEach((job) => {
-              checked ? checkedJobIds.add(job.id) : checkedJobIds.delete(job.id);
-              encodeRowsController?.updateSelection(job.id, checked);
-            });
-            if (!checked) lastEncodeCheckedId = null;
-            syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
-          },
-          onSelect: (id) => {
-            selectedJobId = id; sidebarMode = "job"; sidebarOpen = true;
-            encodeRowsController?.updateSelected(id); renderSidebar();
-            void ensureFullJobDetailLoaded(id);
-          },
-          onSort: (col) => {
-            if (Date.now() < suppressSortClickUntil) return;
-            const numFirst = ["res", "duration", "size", "bitrate"].includes(col);
-            const sortCol = col as NonNullable<typeof encodeSort.col>;
-            if (encodeSort.col !== sortCol) encodeSort = { col: sortCol, dir: numFirst ? "desc" : "asc" };
-            else if (encodeSort.dir === (numFirst ? "desc" : "asc")) encodeSort = { col: sortCol, dir: numFirst ? "asc" : "desc" };
-            else encodeSort = { col: null, dir: "desc" };
-            renderQueueList(activeQueue(), activeQueueJobs());
-          },
-          onFilter: (col, button) => {
-            if (activeColPopover && activeColPopover.dataset?.col === col) closeColFilterPopover();
-            else { openColFilterPopover(col, button); if (activeColPopover) activeColPopover.dataset.col = col; }
-          },
-          onBatchAction: async (ids, action) => {
-            if (!ids.length) return;
-            const aq = activeQueue();
-            if (!aq) return;
-            if (action === "batch-clear-selection") {
-              for (const id of ids) {
-                checkedJobIds.delete(id);
-                encodeRowsController?.updateSelection(id, false);
-              }
-              syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
-              return;
-            }
-            if (action === "batch-reload-probe") {
-              await reloadFfprobeData({ jobIds: ids, label: `${ids.length} selected videos` });
-              return;
-            }
-            if (action === "batch-forward") {
-              openForwardModal(ids);
-              return;
-            }
-            if (action === "batch-start") {
-              await invoke("start_queue", { queueId: aq.id, selectedJobIds: ids }).catch((error) => showToast(String(error), "warn"));
-              await refreshSnapshot();
-              return;
-            }
-            if (action === "batch-remove") {
-              await Promise.all(ids.map((jid) => invoke("remove_job", { jobId: jid }).catch(() => {})));
-              for (const id of ids) checkedJobIds.delete(id);
-              showToast(`Removed ${ids.length} videos from tab.`, "info");
-              await refreshSnapshot();
-              return;
-            }
-          },
-          onAction: (id, action) => {
-            const job = encodeJobsById.get(id);
-            if (!job) return;
-            if (action === "enqueue-single") {
-              const aq = activeQueue();
-              if (aq) {
-                void invoke("start_queue", { queueId: aq.id, selectedJobIds: [id] })
-                  .then(() => refreshSnapshot())
-                  .catch((error) => showToast(String(error), "warn"));
-              }
-              return;
-            }
-            if (action === "forward-single") {
-              openForwardModal([id]);
-              return;
-            }
-            if (action === "details") {
-              expandedJobIds.has(id) ? expandedJobIds.delete(id) : expandedJobIds.add(id);
-              encodeRowsCache = null;
-              renderQueueList(activeQueue(), activeQueueJobs());
-              if (expandedJobIds.has(id)) void ensureFullJobDetailLoaded(id);
-              return;
-            }
-            if (action === "live") { openLivePreviewModal(id); return; }
-            if (action === "show") { invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
-            if (action === "reveal-source") { invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
-            if (action === "reload-probe") { void reloadFfprobeData({ jobIds: [id], label: jobFileName(job) }); return; }
-            if (action === "requeue") { void requeueJobsWithCurrentSetup(q, [id]); return; }
-            if (action === "replace-orig") { void replaceOriginalWithCompletedJob(job); return; }
-            if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn")); return; }
-            if (action === "retry-tolerant") {
-              invoke("retry_jobs_tolerant", { jobIds: [id] })
-                .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
-                .catch((error) => showToast(String(error), "warn"));
-              return;
-            }
-            if (action === "resolve") { openResolveStagedModal(id); return; }
-            if (action === "repair") { openForwardModal([id] as never, "repair", "file needing repair", false); return; }
-            if (action === "fix-mkv") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, container: "mkv" } } }).then(() => void refreshSnapshot()).catch((e) => showToast(String(e), "warn")); return; }
-            if (action === "fix-remux") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, family: "remux" } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-            if (action === "fix-deinterlace") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_deinterlace: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-            if (action === "fix-pix-fmt") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-            if (action === "fix-hdr") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_hdr_encode: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
-            if (action === "open-staged") { invoke("reveal_staged_file", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
-            if (action === "resolve-same") {
-              const ids = renderedEncodeAllJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).map((candidate) => candidate.id);
-              openBatchResolveModal(ids); return;
-            }
-            if (action === "remove") {
-              checkedJobIds.delete(id);
-              void removePendingJobs({ jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
-            }
-          },
-        },
-      });
+    const needsRemount = !encodeState.rowsSurface || encodeRowsQueueId !== q.id || encodeRowsCompact !== compact || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol || encodeRowsColsSig !== colsSig;
+    if (needsRemount) {
       encodeRowsQueueId = q.id;
       encodeRowsCompact = compact;
       encodeRowsViewMode = encodeViewMode;
       encodeRowsShowPreview = showEncodePreviewCol;
       encodeRowsColsSig = colsSig;
       encodeRowsIsVirtual = false;
-      encodeRowsController.update(surfaceState);
-      const table = encodeRowsController.getTable();
-      if (table && !compact && encodeViewMode === "list") initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v8", (next) => { encodeColWidths = next; }, true);
-    } else {
-      if (cacheMatches && !encodeRowsIsVirtual) encodeRowsController.updateVisibility(visibleIds, surfaceState);
-      else encodeRowsController.update(surfaceState);
+      const currentViewMode = encodeViewMode;
+      encodeState.rowsSurface = {
+        mountKey: `${q.id}:${compact}:${currentViewMode}:${showEncodePreviewCol}:${colsSig}:${++encodeRowsMountSeq}`,
+        initialState: surfaceState,
+        onRetryPoster: (id) => {
+          posterErrorByJob.delete(id);
+          void getJobPosterForJob(id).then(() => bumpJobPoster(id)).catch(() => {});
+        },
+        onClearFilters: () => {
+          resetAllEncodeFilters();
+          const aq = activeQueue();
+          if (aq) {
+            persistActiveTabFiltersIfChanged(aq);
+            renderQueueList(aq, activeQueueJobs());
+          }
+        },
+        onToggleSelection: (id, checked, shiftKey) => {
+          if (shiftKey) {
+            const anchor = lastEncodeCheckedId ?? selectedJobId;
+            const selectable = renderedEncodeJobs.filter(isEncodeSelectableJob);
+            const aIdx = anchor ? selectable.findIndex((j) => j.id === anchor) : -1;
+            const tIdx = selectable.findIndex((j) => j.id === id);
+            if (aIdx >= 0 && tIdx >= 0) {
+              const targetChecked = anchor && checkedJobIds.has(anchor) ? true : checked;
+              const lo = Math.min(aIdx, tIdx);
+              const hi = Math.max(aIdx, tIdx);
+              for (let i = lo; i <= hi; i++) {
+                const jid = selectable[i].id;
+                targetChecked ? checkedJobIds.add(jid) : checkedJobIds.delete(jid);
+                encodeState.rowsController?.updateSelection(jid, targetChecked);
+              }
+              lastEncodeCheckedId = id;
+              syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
+              return;
+            }
+          }
+          checked ? checkedJobIds.add(id) : checkedJobIds.delete(id);
+          lastEncodeCheckedId = id;
+          encodeState.rowsController?.updateSelection(id, checked);
+          syncEncodeSelectionUi(id); renderActionBar(); renderSidebar();
+        },
+        onToggleAll: (checked) => {
+          renderedEncodeJobs.filter(isEncodeSelectableJob).forEach((job) => {
+            checked ? checkedJobIds.add(job.id) : checkedJobIds.delete(job.id);
+            encodeState.rowsController?.updateSelection(job.id, checked);
+          });
+          if (!checked) lastEncodeCheckedId = null;
+          syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
+        },
+        onSelect: (id) => {
+          selectedJobId = id; sidebarMode = "job"; sidebarOpen = true;
+          encodeState.rowsController?.updateSelected(id); renderSidebar();
+          void ensureFullJobDetailLoaded(id);
+        },
+        onSort: (col) => {
+          if (Date.now() < suppressSortClickUntil) return;
+          const numFirst = ["res", "duration", "size", "bitrate"].includes(col);
+          const sortCol = col as NonNullable<typeof encodeSort.col>;
+          if (encodeSort.col !== sortCol) encodeSort = { col: sortCol, dir: numFirst ? "desc" : "asc" };
+          else if (encodeSort.dir === (numFirst ? "desc" : "asc")) encodeSort = { col: sortCol, dir: numFirst ? "asc" : "desc" };
+          else encodeSort = { col: null, dir: "desc" };
+          renderQueueList(activeQueue(), activeQueueJobs());
+        },
+        onFilter: (col, button) => {
+          if (encodeState.colFilterPopover?.sourceTag === `col:${col}`) closeColFilterPopover();
+          else openColFilterPopover(col, button, `col:${col}`);
+        },
+        onBatchAction: async (ids, action) => {
+          if (!ids.length) return;
+          const aq = activeQueue();
+          if (!aq) return;
+          if (action === "batch-clear-selection") {
+            for (const id of ids) {
+              checkedJobIds.delete(id);
+              encodeState.rowsController?.updateSelection(id, false);
+            }
+            syncEncodeSelectionUi(); renderActionBar(); renderSidebar();
+            return;
+          }
+          if (action === "batch-reload-probe") {
+            await reloadFfprobeData({ jobIds: ids, label: `${ids.length} selected videos` });
+            return;
+          }
+          if (action === "batch-forward") {
+            openForwardModal(ids);
+            return;
+          }
+          if (action === "batch-start") {
+            await invoke("start_queue", { queueId: aq.id, selectedJobIds: ids }).catch((error) => showToast(String(error), "warn"));
+            await refreshSnapshot();
+            return;
+          }
+          if (action === "batch-remove") {
+            await Promise.all(ids.map((jid) => invoke("remove_job", { jobId: jid }).catch(() => {})));
+            for (const id of ids) checkedJobIds.delete(id);
+            showToast(`Removed ${ids.length} videos from tab.`, "info");
+            await refreshSnapshot();
+            return;
+          }
+        },
+        onAction: (id, action) => {
+          const job = encodeJobsById.get(id);
+          if (!job) return;
+          if (action === "enqueue-single") {
+            const aq = activeQueue();
+            if (aq) {
+              void invoke("start_queue", { queueId: aq.id, selectedJobIds: [id] })
+                .then(() => refreshSnapshot())
+                .catch((error) => showToast(String(error), "warn"));
+            }
+            return;
+          }
+          if (action === "forward-single") {
+            openForwardModal([id]);
+            return;
+          }
+          if (action === "details") {
+            expandedJobIds.has(id) ? expandedJobIds.delete(id) : expandedJobIds.add(id);
+            encodeRowsCache = null;
+            renderQueueList(activeQueue(), activeQueueJobs());
+            if (expandedJobIds.has(id)) void ensureFullJobDetailLoaded(id);
+            return;
+          }
+          if (action === "live") { openLivePreviewModal(id); return; }
+          if (action === "show") { invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "reveal-source") { invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "reload-probe") { void reloadFfprobeData({ jobIds: [id], label: jobFileName(job) }); return; }
+          if (action === "requeue") { void requeueJobsWithCurrentSetup(q, [id]); return; }
+          if (action === "replace-orig") { void replaceOriginalWithCompletedJob(job); return; }
+          if (action === "retry") { invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "retry-tolerant") {
+            invoke("retry_jobs_tolerant", { jobIds: [id] })
+              .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
+              .catch((error) => showToast(String(error), "warn"));
+            return;
+          }
+          if (action === "resolve") { openResolveStagedModal(id); return; }
+          if (action === "repair") { openForwardModal([id] as never, "repair", "file needing repair", false); return; }
+          if (action === "fix-mkv") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, container: "mkv" } } }).then(() => void refreshSnapshot()).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-remux") { invoke("update_pending_job", { jobId: id, patch: { recipe: { ...job.recipe, family: "remux" } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-deinterlace") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_deinterlace: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-pix-fmt") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_pix_fmt_convert: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "fix-hdr") { invoke("update_pending_job", { jobId: id, patch: { compat_overrides: { ...job.compat_overrides, allow_hdr_encode: true } } }).then(() => { checkedJobIds.add(id); void refreshSnapshot(); }).catch((e) => showToast(String(e), "warn")); return; }
+          if (action === "open-staged") { invoke("reveal_staged_file", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "resolve-same") {
+            const ids = renderedEncodeAllJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).map((candidate) => candidate.id);
+            openBatchResolveModal(ids); return;
+          }
+          if (action === "remove") {
+            checkedJobIds.delete(id);
+            void removePendingJobs({ jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
+          }
+        },
+        onMounted: (ctrl) => {
+          const table = ctrl.getTable();
+          if (table && !compact && currentViewMode === "list") {
+            initResizableTable(table, encCols, encodeColWidths, ENCODE_COL_DEFAULTS, "ms_encode_col_widths_v8", (next) => { encodeColWidths = next; }, true);
+          }
+        },
+      };
+    } else if (encodeState.rowsController) {
+      if (cacheMatches && !encodeRowsIsVirtual) encodeState.rowsController.updateVisibility(visibleIds, surfaceState);
+      else encodeState.rowsController.update(surfaceState);
       encodeRowsIsVirtual = false;
     }
   }
@@ -6213,12 +5540,12 @@ export function startApp() {
       galleryCols,
     };
     const virtualColsSig = getVisibleEncodeColKeys().join(",");
-    if (!encodeRowsController || encodeRowsQueueId !== q.id || encodeRowsCompact !== false || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol || encodeRowsColsSig !== virtualColsSig) {
+    if (!encodeState.rowsSurface || encodeRowsQueueId !== q.id || encodeRowsCompact !== false || encodeRowsViewMode !== encodeViewMode || encodeRowsShowPreview !== showEncodePreviewCol || encodeRowsColsSig !== virtualColsSig) {
       renderEncodeRowsSurface(q, loadedJobs, loadedJobs, false);
     }
     encodeRowsCache = null;
     encodeRowsIsVirtual = true;
-    encodeRowsController?.update(surfaceState);
+    encodeState.rowsController?.update(surfaceState);
   }
 
   function syncEncodeSelectionUi(changedId?: string) {
@@ -6237,7 +5564,7 @@ export function startApp() {
       selectableVisible++;
       const checked = checkedJobIds.has(job.id);
       if (checked) checkedVisible++;
-      if (!changedId || job.id === changedId) encodeRowsController?.updateSelection(job.id, checked);
+      if (!changedId || job.id === changedId) encodeState.rowsController?.updateSelection(job.id, checked);
     }
     const pill = $("lbl-encode-sel-pill");
     if (pill) {
@@ -6245,14 +5572,14 @@ export function startApp() {
       pill.classList.toggle("hidden", checkedCount === 0);
     }
     $("btn-desel-all")?.classList.toggle("hidden", checkedCount === 0);
-    encodeRowsController?.updateMasterSelection(
+    encodeState.rowsController?.updateMasterSelection(
       selectableVisible > 0 && checkedVisible === selectableVisible,
       checkedVisible > 0 && checkedVisible < selectableVisible,
     );
   }
 
   function updateEncodeProgressRow(id, prog, _detailed) {
-    encodeRowsController?.updateProgress(id, buildProgressSummary(prog, _detailed));
+    encodeState.rowsController?.updateProgress(id, buildProgressSummary(prog, _detailed));
   }
 
   function buildProgressSummary(prog, forQueueTable) {
@@ -6729,99 +6056,6 @@ export function startApp() {
     };
   }
 
-  function buildQueueTelemetryShellHtml(job, state) {
-    if (!job) return "";
-    const s = state || {
-      pct: 0,
-      elapsedText: "Elapsed —",
-      ratioIsLarger: false,
-      ratioMain: "Estimating…",
-      ratioSub: "",
-      outMain: "0 B",
-      outSub: "",
-      speedMain: "—",
-      speedSub: "Measuring speed…",
-      progMain: "0.0%",
-      progSub: "—",
-      chartTitle: "",
-      chartLegend: "",
-      chartBody: "",
-    };
-    const runningJobs = getOrderedActiveQueueJobs(job.queue_id);
-    const extraCount = Math.max(0, runningJobs.length - 1);
-    const summaryParts = [s.progMain];
-    if (s.speedMain && s.speedMain !== "—") summaryParts.push(s.speedMain);
-    const etaMatch = s.progSub.match(/ETA\s+[^·]+/);
-    if (etaMatch) summaryParts.push(etaMatch[0].trim());
-    if (s.ratioMain && s.ratioMain !== "Estimating…") summaryParts.push(`Est. ${s.ratioMain}`);
-    const oneLineStats = summaryParts.join(" · ");
-    const runningRowsHtml = runningJobs.length > 1
-      ? buildTelemetryRunningListHtml(runningJobs, job.id)
-      : "";
-    return `
-      <div class="qp-telemetry-card ${telemetryDetailsExpanded ? "is-expanded" : "is-compact"}" data-tel-job-id="${escapeHtml(job.id)}" data-tel-running-count="${runningJobs.length}">
-        <div class="qp-tel-oneliner" data-tel-toggle-details role="button" tabindex="0" aria-expanded="${telemetryDetailsExpanded ? "true" : "false"}" title="${telemetryDetailsExpanded ? "Collapse encoding details" : "Expand encoding details and live chart"}">
-          <div class="qp-tel-oneliner-left">
-            <span class="badge badge-active" data-tel-status>${escapeHtml(statusLabel(job.status))}</span>
-            <strong class="truncate qp-tel-name" title="${escapeHtml(job.source_path)}">${escapeHtml(jobFileName(job))}</strong>
-            <span class="qp-tel-inline-stats tabular-nums truncate" data-tel-oneliner-stats>${escapeHtml(oneLineStats)}</span>
-            ${extraCount > 0 ? `<span class="qp-tel-more-badge tabular-nums" data-tel-more-badge title="${runningJobs.length} concurrent encodes running">+${extraCount}</span>` : `<span class="qp-tel-more-badge tabular-nums hidden" data-tel-more-badge></span>`}
-          </div>
-          <div class="qp-tel-oneliner-right">
-            <span class="muted tabular-nums qp-tel-elapsed-inline" data-tel-elapsed>${escapeHtml(s.elapsedText)}</span>
-            <button type="button" class="btn btn-sm btn-ghost qp-chart-toggle" data-tel-toggle-details aria-expanded="${telemetryDetailsExpanded ? "true" : "false"}">${telemetryDetailsExpanded ? "Hide ▴" : "Details ▾"}</button>
-          </div>
-        </div>
-
-        <div class="qp-tel-details-body ${telemetryDetailsExpanded ? "" : "hidden"}" data-tel-details-body>
-          <div class="qp-tel-running-list ${runningJobs.length > 1 ? "" : "hidden"}" data-tel-running-list>${runningRowsHtml}</div>
-
-          <div class="qp-tel-grid">
-            <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "ratio" ? "is-active" : ""}" data-tel-metric="ratio" title="Click to inspect Est. Output Size (%) chart & file distribution (original = 100%)">
-              <div class="qp-tel-label">Est. Output Size</div>
-              <div class="qp-tel-value ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-main>${escapeHtml(s.ratioMain)}</div>
-              <div class="qp-tel-sub ${s.ratioIsLarger ? "is-warn" : ""}" data-tel-ratio-sub title="${escapeHtml(s.ratioSub)}">${escapeHtml(s.ratioSub)}</div>
-            </button>
-            <div class="qp-tel-kpi">
-              <div class="qp-tel-label">Current Output Size</div>
-              <div class="qp-tel-value" data-tel-out-main>${escapeHtml(s.outMain)}</div>
-              <div class="qp-tel-sub" data-tel-out-sub title="${escapeHtml(s.outSub)}">${escapeHtml(s.outSub)}</div>
-            </div>
-            <button type="button" class="qp-tel-kpi qp-tel-kpi-btn ${telemetryChartExpanded && telemetryChartMetric === "speed" ? "is-active" : ""}" data-tel-metric="speed" title="Click to inspect Encode Speed chart">
-              <div class="qp-tel-label">Encode Speed</div>
-              <div class="qp-tel-value" data-tel-speed-main>${escapeHtml(s.speedMain)}</div>
-              <div class="qp-tel-sub" data-tel-speed-sub>${escapeHtml(s.speedSub)}</div>
-            </button>
-            <div class="qp-tel-kpi">
-              <div class="qp-tel-label">Progress &amp; ETA</div>
-              <div class="qp-tel-value" data-tel-prog-main>${escapeHtml(s.progMain)}</div>
-              <div class="qp-tel-sub" data-tel-prog-sub>${escapeHtml(s.progSub)}</div>
-            </div>
-          </div>
-
-          <div class="qp-tel-chart-bar">
-            <button type="button" class="btn btn-sm btn-ghost qp-chart-toggle" data-tel-toggle-chart aria-expanded="${telemetryChartExpanded ? "true" : "false"}">${telemetryChartExpanded ? "Hide Chart ▴" : "Live Chart ▾"}</button>
-          </div>
-
-          <div class="qp-chart-box ${telemetryChartExpanded ? "" : "hidden"}" data-tel-chart-box>
-            <div class="qp-chart-head">
-              <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-                <strong data-tel-chart-title>${escapeHtml(s.chartTitle)}</strong>
-                <div class="qp-metric-seg" role="group" aria-label="Telemetry chart metric">
-                  <button type="button" class="qp-metric-btn ${telemetryChartMetric === "speed" ? "active" : ""}" data-tel-metric="speed">Speed</button>
-                  <button type="button" class="qp-metric-btn ${telemetryChartMetric === "ratio" ? "active" : ""}" data-tel-metric="ratio">Est. Size % + Files</button>
-                  <button type="button" class="qp-metric-btn ${telemetryChartMetric === "compare" ? "active" : ""}" data-tel-metric="compare">Speed vs Size %</button>
-                </div>
-              </div>
-              <span class="muted tabular-nums" data-tel-chart-legend>${s.chartLegend}</span>
-            </div>
-            <div data-tel-chart-body>${s.chartBody}</div>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
   function getJobLiveProgress(jobId: string, fallbackProg?: JobProgressEvent | null): JobProgressEvent | null {
     if (fallbackProg && fallbackProg.job_id === jobId) return fallbackProg;
     if (Array.isArray(snapshot?.active_progresses)) {
@@ -6864,153 +6098,97 @@ export function startApp() {
     return running[0];
   }
 
-  function buildTelemetryRunningListHtml(runningJobs: JobRecord[], selectedId: string): string {
-    return runningJobs.map((rj) => {
-      const rp = getJobLiveProgress(rj.id);
-      const dur = rp?.duration_secs || rj.probe?.format?.duration_secs || 0;
-      const pct = ["verifying", "publishing"].includes(rj.status)
-        ? 99
-        : (dur > 0 && rp ? Math.min(100, Math.max(0, (rp.out_time_secs / dur) * 100)) : 0);
-      const spd = rp?.speed && rp.speed > 0 ? `${rp.speed.toFixed(2)}x` : "";
-      const eta = rp?.eta_secs && rp.eta_secs > 0 ? `ETA ${fmtDuration(rp.eta_secs)}` : "";
-      const meta = [`${pct.toFixed(1)}%`, spd, eta].filter(Boolean).join(" · ");
-      const activeCls = rj.id === selectedId ? "is-active" : "";
-      return `<button type="button" class="qp-tel-running-item ${activeCls}" data-tel-pick-job="${escapeHtml(rj.id)}" title="Inspect ${escapeHtml(jobFileName(rj))}">
-        <span class="qp-tel-running-name truncate">${escapeHtml(jobFileName(rj))}</span>
-        <span class="qp-tel-running-bar"><span class="qp-tel-running-fill" style="width:${Math.max(3, Math.min(100, pct)).toFixed(1)}%"></span></span>
-        <span class="qp-tel-running-meta tabular-nums">${escapeHtml(meta)}</span>
-      </button>`;
-    }).join("");
-  }
-
-  function buildQueueTelemetryHtml(job, prog, history) {
-    const targetProg = getJobLiveProgress(job.id, prog);
-    const s = computeQueueTelemetryState(job, targetProg, history);
-    return s ? buildQueueTelemetryShellHtml(job, s) : "";
-  }
-
-  // Keep interactive buttons/KPI cards mounted during live progress ticks so clicks never get dropped mid-flight.
-  function patchQueueTelemetryCard(wrap, job, prog, history) {
-    if (!wrap || !job) return;
-    const targetProg = getJobLiveProgress(job.id, prog);
-    const s = computeQueueTelemetryState(job, targetProg, history);
-    if (!s) return;
-    wrap.classList.remove("hidden");
-
-    const card = wrap.firstElementChild;
-    if (!card || card.getAttribute("data-tel-job-id") !== job.id) {
-      wrap.innerHTML = buildQueueTelemetryShellHtml(job, s);
+  function syncQueueTelemetry(job: JobRecord | null, prog: JobProgressEvent | null, history: SpeedSample[]) {
+    if (!job) {
+      queuePageState.telemetry = null;
       return;
     }
-
+    const targetProg = getJobLiveProgress(job.id, prog);
+    const s = computeQueueTelemetryState(job, targetProg, history);
+    if (!s) {
+      queuePageState.telemetry = null;
+      return;
+    }
     const runningJobs = getOrderedActiveQueueJobs(job.queue_id);
     const extraCount = Math.max(0, runningJobs.length - 1);
-    card.classList.toggle("is-expanded", telemetryDetailsExpanded);
-    card.classList.toggle("is-compact", !telemetryDetailsExpanded);
-    card.setAttribute("data-tel-running-count", String(runningJobs.length));
-
-    const setText = (sel, text) => {
-      const n = queryHtml(card, sel);
-      if (n && n.textContent !== text) n.textContent = text;
-    };
-    setText("[data-tel-status]", statusLabel(job.status));
-    setText("[data-tel-elapsed]", s.elapsedText);
-
     const summaryParts = [s.progMain];
     if (s.speedMain && s.speedMain !== "—") summaryParts.push(s.speedMain);
     const etaMatch = s.progSub.match(/ETA\s+[^·]+/);
     if (etaMatch) summaryParts.push(etaMatch[0].trim());
     if (s.ratioMain && s.ratioMain !== "Estimating…") summaryParts.push(`Est. ${s.ratioMain}`);
-    setText("[data-tel-oneliner-stats]", summaryParts.join(" · "));
-
-    const moreBadge = queryHtml(card, "[data-tel-more-badge]");
-    if (moreBadge) {
-      moreBadge.classList.toggle("hidden", extraCount === 0);
-      if (extraCount > 0) {
-        const txt = `+${extraCount}`;
-        if (moreBadge.textContent !== txt) moreBadge.textContent = txt;
-      }
-    }
-
-    queryHtmlAll(card, "[data-tel-toggle-details]").forEach((btn) => {
-      btn.setAttribute("aria-expanded", telemetryDetailsExpanded ? "true" : "false");
-      if (btn.tagName === "BUTTON") {
-        const lbl = telemetryDetailsExpanded ? "Hide ▴" : "Details ▾";
-        if (btn.textContent !== lbl) btn.textContent = lbl;
-      }
-    });
-    queryHtml(card, "[data-tel-details-body]")?.classList.toggle("hidden", !telemetryDetailsExpanded);
-
-    const runningListEl = queryHtml(card, "[data-tel-running-list]");
-    if (runningListEl) {
-      runningListEl.classList.toggle("hidden", runningJobs.length <= 1);
-      if (telemetryDetailsExpanded && runningJobs.length > 1) {
-        const nextHtml = buildTelemetryRunningListHtml(runningJobs, job.id);
-        if (runningListEl.innerHTML !== nextHtml) runningListEl.innerHTML = nextHtml;
-      }
-    }
-
-    const toggleBtn = queryHtml(card, "[data-tel-toggle-chart]");
-    if (toggleBtn) {
-      const label = telemetryChartExpanded ? "Hide Chart ▴" : "Live Chart ▾";
-      if (toggleBtn.textContent !== label) toggleBtn.textContent = label;
-      toggleBtn.setAttribute("aria-expanded", telemetryChartExpanded ? "true" : "false");
-    }
-    queryHtml(card, "[data-tel-chart-box]")?.classList.toggle("hidden", !telemetryChartExpanded);
-
-    const ratioMainEl = queryHtml(card, "[data-tel-ratio-main]");
-    if (ratioMainEl) {
-      if (ratioMainEl.textContent !== s.ratioMain) ratioMainEl.textContent = s.ratioMain;
-      ratioMainEl.classList.toggle("is-warn", Boolean(s.ratioIsLarger));
-    }
-    const ratioSubEl = queryHtml(card, "[data-tel-ratio-sub]");
-    if (ratioSubEl) {
-      if (ratioSubEl.textContent !== s.ratioSub) ratioSubEl.textContent = s.ratioSub;
-      if (ratioSubEl.title !== s.ratioSub) ratioSubEl.title = s.ratioSub;
-      ratioSubEl.classList.toggle("is-warn", Boolean(s.ratioIsLarger));
-    }
-    setText("[data-tel-out-main]", s.outMain);
-    const outSubEl = queryHtml(card, "[data-tel-out-sub]");
-    if (outSubEl) {
-      if (outSubEl.textContent !== s.outSub) outSubEl.textContent = s.outSub;
-      if (outSubEl.title !== s.outSub) outSubEl.title = s.outSub;
-    }
-    setText("[data-tel-speed-main]", s.speedMain);
-    setText("[data-tel-speed-sub]", s.speedSub);
-    setText("[data-tel-prog-main]", s.progMain);
-    setText("[data-tel-prog-sub]", s.progSub);
-
-    queryHtmlAll(card, ".qp-tel-kpi-btn[data-tel-metric]").forEach((btn) => {
-      btn.classList.toggle("is-active", telemetryChartExpanded && btn.getAttribute("data-tel-metric") === telemetryChartMetric);
-    });
-    queryHtmlAll(card, ".qp-metric-btn[data-tel-metric]").forEach((btn) => {
-      btn.classList.toggle("active", btn.getAttribute("data-tel-metric") === telemetryChartMetric);
-    });
-
-    setText("[data-tel-chart-title]", s.chartTitle);
-    const legendEl = queryHtml(card, "[data-tel-chart-legend]");
-    if (legendEl && legendEl.innerHTML !== s.chartLegend) {
-      legendEl.innerHTML = s.chartLegend;
-    }
-
-    const bodyEl = queryHtml(card, "[data-tel-chart-body]");
-    if (bodyEl && bodyEl.innerHTML !== s.chartBody) {
-      const prevDistScroll = queryHtml(bodyEl, ".qp-dist-list")?.scrollTop || 0;
-      bodyEl.innerHTML = s.chartBody;
-      if (prevDistScroll > 0) {
-        const nextDist = queryHtml(bodyEl, ".qp-dist-list");
-        if (nextDist) nextDist.scrollTop = prevDistScroll;
-      }
-    }
+    const runningItems = runningJobs.length > 1
+      ? runningJobs.map((rj) => {
+          const rp = getJobLiveProgress(rj.id);
+          const dur = rp?.duration_secs || rj.probe?.format?.duration_secs || 0;
+          const pct = ["verifying", "publishing"].includes(rj.status)
+            ? 99
+            : (dur > 0 && rp ? Math.min(100, Math.max(0, (rp.out_time_secs / dur) * 100)) : 0);
+          const spd = rp?.speed && rp.speed > 0 ? `${rp.speed.toFixed(2)}x` : "";
+          const eta = rp?.eta_secs && rp.eta_secs > 0 ? `ETA ${fmtDuration(rp.eta_secs)}` : "";
+          const meta = [`${pct.toFixed(1)}%`, spd, eta].filter(Boolean).join(" · ");
+          return { id: rj.id, fileName: jobFileName(rj), pct, meta, active: rj.id === job.id };
+        })
+      : [];
+    const refreshTelemetry = () => {
+      const aq = activeQueue();
+      const aJob = aq ? resolveTelemetryTargetJob(aq.id) : null;
+      syncQueueTelemetry(aJob, aJob ? getJobLiveProgress(aJob.id) : null, liveSpeedHistory);
+    };
+    queuePageState.telemetry = {
+      jobId: job.id,
+      statusLabel: statusLabel(job.status),
+      fileName: jobFileName(job),
+      sourcePath: job.source_path,
+      oneLineStats: summaryParts.join(" · "),
+      extraCount,
+      runningCount: runningJobs.length,
+      elapsedText: s.elapsedText,
+      detailsExpanded: telemetryDetailsExpanded,
+      chartExpanded: telemetryChartExpanded,
+      chartMetric: telemetryChartMetric,
+      runningItems,
+      ratioIsLarger: s.ratioIsLarger,
+      ratioMain: s.ratioMain,
+      ratioSub: s.ratioSub,
+      outMain: s.outMain,
+      outSub: s.outSub,
+      speedMain: s.speedMain,
+      speedSub: s.speedSub,
+      progMain: s.progMain,
+      progSub: s.progSub,
+      chartTitle: s.chartTitle,
+      chartLegendHtml: s.chartLegend,
+      chartBodyHtml: s.chartBody,
+      onToggleDetails: () => {
+        telemetryDetailsExpanded = !telemetryDetailsExpanded;
+        refreshTelemetry();
+      },
+      onPickJob: (jid) => {
+        telemetrySelectedJobId = jid;
+        refreshTelemetry();
+      },
+      onToggleChart: () => {
+        telemetryChartExpanded = !telemetryChartExpanded;
+        refreshTelemetry();
+      },
+      onSelectMetric: (nextMetric, fromKpi) => {
+        if (fromKpi && telemetryChartExpanded && telemetryChartMetric === nextMetric) {
+          telemetryChartExpanded = false;
+        } else {
+          telemetryChartMetric = nextMetric;
+          telemetryChartExpanded = true;
+        }
+        refreshTelemetry();
+      },
+    };
   }
 
   function updateQueueTelemetryDom(prog) {
-    const wrap = $("qp-telemetry-wrap");
     const aq = activeQueue();
-    if (!wrap || !aq || !prog?.queue_id || prog.queue_id !== aq.id) return;
+    if (!aq || !prog?.queue_id || prog.queue_id !== aq.id) return;
     const targetJob = resolveTelemetryTargetJob(aq.id);
     if (!targetJob) return;
-    patchQueueTelemetryCard(wrap, targetJob, getJobLiveProgress(targetJob.id, prog), liveSpeedHistory);
+    syncQueueTelemetry(targetJob, getJobLiveProgress(targetJob.id, prog), liveSpeedHistory);
   }
 
   function updateEncodeProgressDom(progress) {
@@ -7033,13 +6211,23 @@ export function startApp() {
     if (!progress?.job_id) return;
     const job = queueJobsById.get(progress.job_id);
     if (!job || job.status !== "encoding") return;
-    queuePageRowsController?.updateProgress(job.id, buildProgressSummary(progress, true), buildQueueCompressionView(job, progress), buildQueueBitrateDiffView(job, progress));
+    queuePageState.rowsController?.updateProgress(job.id, buildProgressSummary(progress, true), buildQueueCompressionView(job, progress), buildQueueBitrateDiffView(job, progress));
   }
 
   function openEnqueueConsentModal(q, resp, jobIds) {
-    openModal(
+    openModalEl(
       "Confirm Batch Source Cleanup",
-      `<p><strong>Automatic Trash is enabled for "${escapeHtml(q.name)}".</strong> Move ${resp.consent_jobs.length} verified originals (${fmtBytes(resp.consent_total_bytes)}) to OS Trash after full decode verification?</p>`,
+      {
+        kind: "message",
+        paragraphs: [
+          {
+            segments: [
+              { text: `Automatic Trash is enabled for "${q.name}".`, bold: true },
+              { text: ` Move ${resp.consent_jobs.length} verified originals (${fmtBytes(resp.consent_total_bytes)}) to OS Trash after full decode verification?` },
+            ],
+          },
+        ],
+      },
       [
         {
           label: "Cancel",
@@ -7075,9 +6263,19 @@ export function startApp() {
   }
 
   function openResumeQueueConsentModal(resp) {
-    openModal(
+    openModalEl(
       "Confirm Automatic Cleanup to Resume Queue",
-      `<p><strong>Trash after verification is enabled</strong> on ${resp.consent_jobs.length} queued file(s) (${fmtBytes(resp.consent_total_bytes)}).</p>`,
+      {
+        kind: "message",
+        paragraphs: [
+          {
+            segments: [
+              { text: "Trash after verification is enabled", bold: true },
+              { text: ` on ${resp.consent_jobs.length} queued file(s) (${fmtBytes(resp.consent_total_bytes)}).` },
+            ],
+          },
+        ],
+      },
       [
         {
           label: "Cancel",
@@ -7338,32 +6536,7 @@ export function startApp() {
   }
 
   function renderTabQueueView(q, tabJobs) {
-    const el = $("tab-encode-queue-view");
-    if (!el || !q || !snapshot) return;
-    const existingTableWrap = queryHtmlAs<HTMLDivElement>(el, "#qp-table-wrap");
-    const sameQueueTab = queuePageRowsQueueId === q.id;
-    const prevElScrollTop = sameQueueTab ? el.scrollTop : 0;
-    const prevElScrollLeft = sameQueueTab ? el.scrollLeft : 0;
-    const prevWrapScrollTop = sameQueueTab && existingTableWrap ? existingTableWrap.scrollTop : 0;
-    const prevWrapScrollLeft = sameQueueTab && existingTableWrap ? existingTableWrap.scrollLeft : 0;
-    const existingTableCount = existingTableWrap ? existingTableWrap.querySelectorAll(":scope > table").length : 0;
-    const canPreserveMountedTable = Boolean(
-      queuePageRowsController &&
-      existingTableWrap &&
-      queuePageRowsMountTarget === existingTableWrap &&
-      queuePageRowsQueueId === q.id &&
-      existingTableCount === 1
-    );
-    if (queuePageRowsController && !canPreserveMountedTable) {
-      unmount(queuePageRowsController);
-      queuePageRowsController = null;
-      queuePageRowsMountTarget = null;
-      queuePageRowsQueueId = null;
-    }
-    // Keep the Svelte target and its mounted component intact only when reusing the exact live mount.
-    if (canPreserveMountedTable) {
-      existingTableWrap?.remove();
-    }
+    if (!q || !snapshot) return;
     persistActiveTabFiltersIfChanged(q);
 
     const allQueued = (tabJobs || [])
@@ -7455,10 +6628,6 @@ export function startApp() {
     const allChecked = removableVisible.length > 0 && removableVisible.every((j) => queueCheckedIds.has(j.id));
     const someChecked = removableVisible.some((j) => queueCheckedIds.has(j.id)) && !allChecked;
 
-    const isEncodingNow = allQueued.find((j) => ["encoding", "verifying", "publishing"].includes(j.status));
-    const hasPausedWaiting = Boolean(q.is_paused) && allQueued.some((j) =>
-      ["ready", "queued", "interrupted"].includes(j.status)
-    );
     const retryableIds = allQueued.filter((j) => ["failed", "interrupted", "canceled", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)).map((j) => j.id);
     const allRecoverable = allQueued.filter(isPublishRecoverableJob);
     const checkedRecoverable = checkedRemovable.filter(isPublishRecoverableJob);
@@ -7478,515 +6647,248 @@ export function startApp() {
     }
     const curParallelLabel = `${curParallel} parallel`;
     const prioShortLabel = q.priority === "normal" ? "Normal CPU" : q.priority === "below_normal" ? "Quiet CPU" : "Low CPU";
+    const decidedUnusedJobs = allMultiCodecGroups
+      .filter((g) => g.decided)
+      .flatMap((g) => g.jobs.filter(jobHasDeletableOutput));
 
-    el.innerHTML = `
-      <div class="queue-page-header">
-        <div class="queue-page-header-left">
-          <div class="qp-filter-tabs" role="tablist" aria-label="Filter queued jobs">
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "all" ? "active" : ""}" data-qp-flt="all">All <span class="qp-filter-cnt tabular-nums">${scopedQueued.length}</span></button>
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "active" ? "active" : ""}" data-qp-flt="active">Active <span class="qp-filter-cnt tabular-nums">${activeList.length}</span></button>
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "completed" ? "active" : ""}" data-qp-flt="completed">Done <span class="qp-filter-cnt tabular-nums">${completedList.length}</span></button>
-            <button type="button" class="qp-filter-tab ${isActionableView ? "active" : ""}" data-qp-flt="actionable" title="Items awaiting your keep/replace decision or multi-codec comparison">Actionable <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
-            <button type="button" class="qp-filter-tab ${queuePageFilter === "failed" ? "active" : ""}" data-qp-flt="failed">Stopped <span class="qp-filter-cnt tabular-nums ${failedList.length > 0 ? "is-warn" : ""}">${failedList.length}</span></button>
-          </div>
-          ${queuePageSameVideoPath ? `<button type="button" id="qp-clear-same-video" class="qp-same-video-chip" title="Showing only encodes of ${escapeHtml(sameVideoName)} — click to show all"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg><span class="truncate">${escapeHtml(sameVideoName)}</span><span class="tabular-nums">(${scopedQueued.length})</span><span class="qp-same-video-chip-x" aria-hidden="true">×</span></button>` : ""}
-        </div>
-        <div class="queue-page-header-right">
-          <button type="button" id="qp-group-source-btn" class="btn btn-sm btn-secondary ${queuePageGroupBySource ? "active" : ""}" aria-pressed="${queuePageGroupBySource}" title="Group queue rows by full source file path; ranks keep execution order">Group by file</button>
-          <div class="qp-row-menu-wrap">
-            <button type="button" id="qp-perf-btn" class="btn btn-sm btn-secondary qp-perf-trigger ${qpPerfMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpPerfMenuOpen}" title="Parallel encodes and CPU priority">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
-              <span class="tabular-nums" style="font-weight:600;">${curParallelLabel}</span>
-              <span class="qp-perf-dot" aria-hidden="true">·</span>
-              <span class="muted">${prioShortLabel}</span>
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-            </button>
-            <div id="qp-perf-menu" class="qp-row-menu qp-perf-menu ${qpPerfMenuOpen ? "" : "hidden"}" role="menu">
-              <div class="qp-perf-section-label">Parallel Encodes</div>
-              <div class="qp-perf-section-hint">Each encode uses multiple CPU cores</div>
-              ${parallelOpts.map((count) => {
-                const active = curParallel === count;
-                const lbl = count === 1 ? "1 parallel (Default)" : `${count} in parallel`;
-                return `<button type="button" class="qp-row-menu-item qp-prio-opt ${active ? "active" : ""}" data-qp-par="${count}" role="menuitemradio" aria-checked="${active}"><span>${lbl}</span><span class="qp-prio-chk">${active ? "✓" : ""}</span></button>`;
-              }).join("")}
-              <div class="enc-actions-menu-sep" role="separator"></div>
-              <div class="qp-perf-section-label">CPU Priority</div>
-              <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "background" ? "active" : ""}" data-qp-prio="background" role="menuitemradio" aria-checked="${q.priority === "background"}"><span>Low CPU (Background)</span><span class="qp-prio-chk">${q.priority === "background" ? "✓" : ""}</span></button>
-              <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "below_normal" ? "active" : ""}" data-qp-prio="below_normal" role="menuitemradio" aria-checked="${q.priority === "below_normal"}"><span>Quiet CPU (Below Normal)</span><span class="qp-prio-chk">${q.priority === "below_normal" ? "✓" : ""}</span></button>
-              <button type="button" class="qp-row-menu-item qp-prio-opt ${q.priority === "normal" ? "active" : ""}" data-qp-prio="normal" role="menuitemradio" aria-checked="${q.priority === "normal"}"><span>Normal CPU (Full Speed)</span><span class="qp-prio-chk">${q.priority === "normal" ? "✓" : ""}</span></button>
-            </div>
-          </div>
-          <div class="qp-row-menu-wrap">
-            <button type="button" id="qp-cols-btn" class="btn btn-sm btn-secondary metric-bar-trigger ${qpColsMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpColsMenuOpen}" aria-label="Configure visible queue table columns" title="Configure visible queue table columns"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
-            <div id="qp-cols-menu" class="qp-row-menu ${qpColsMenuOpen ? "" : "hidden"}" role="menu">
-              <button type="button" class="qp-row-menu-item ${queueTableCols.rank ? "active" : ""}" data-qp-col="rank" role="menuitemcheckbox" aria-checked="${queueTableCols.rank}">${queueTableCols.rank ? "✓ " : "   "}Row #</button>
-              <button type="button" class="qp-row-menu-item ${queueTableCols.recipe ? "active" : ""}" data-qp-col="recipe" role="menuitemcheckbox" aria-checked="${queueTableCols.recipe}">${queueTableCols.recipe ? "✓ " : "   "}Target Recipe</button>
-              <button type="button" class="qp-row-menu-item ${queueTableCols.source ? "active" : ""}" data-qp-col="source" role="menuitemcheckbox" aria-checked="${queueTableCols.source}">${queueTableCols.source ? "✓ " : "   "}Source</button>
-              <button type="button" class="qp-row-menu-item ${queueTableCols.compression ? "active" : ""}" data-qp-col="compression" role="menuitemcheckbox" aria-checked="${queueTableCols.compression}">${queueTableCols.compression ? "✓ " : "   "}Compression &amp; Output</button>
-              <button type="button" class="qp-row-menu-item ${queueTableCols.bitrate ? "active" : ""}" data-qp-col="bitrate" role="menuitemcheckbox" aria-checked="${queueTableCols.bitrate}">${queueTableCols.bitrate ? "✓ " : "   "}Bitrate Δ</button>
-              <button type="button" class="qp-row-menu-item ${queueTableCols.status ? "active" : ""}" data-qp-col="status" role="menuitemcheckbox" aria-checked="${queueTableCols.status}">${queueTableCols.status ? "✓ " : "   "}Status</button>
-              <div class="enc-actions-menu-sep" role="separator"></div>
-              <button type="button" id="qp-reset-col-widths" class="qp-row-menu-item" role="menuitem">Reset Column Widths</button>
-            </div>
-          </div>
-          ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? `<button type="button" id="qp-resolve-all" class="btn btn-sm btn-primary">Resolve All (${allRecoverable.length})…</button>` : ""}
-          ${retryableIds.length > 0 ? `<button type="button" id="qp-retry-all" class="btn btn-sm ${checkedRecoverable.length === 0 && allRecoverable.length > 1 ? "btn-secondary" : "btn-primary"}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>Retry Failed (${retryableIds.length})</span></button>` : ""}
-          <div class="qp-row-menu-wrap">
-            <button type="button" id="qp-more-btn" class="btn btn-sm btn-secondary qp-hamburger-btn ${qpMoreMenuOpen ? "active" : ""}" aria-haspopup="menu" aria-expanded="${qpMoreMenuOpen}" aria-label="Queue actions" title="Queue actions">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
-            </button>
-            <div id="qp-more-menu" class="qp-row-menu ${qpMoreMenuOpen ? "" : "hidden"}" role="menu">
-              <button type="button" id="qp-clear-finished" class="qp-row-menu-item" role="menuitem" ${finishedIds.length === 0 ? 'disabled title="No finished jobs to clear"' : 'title="Remove finished jobs from Queue"'}>Clear Finished (${finishedIds.length})</button>
-            </div>
-          </div>
-        </div>
-      </div>
+    const telJob = resolveTelemetryTargetJob(q.id, allQueued);
+    syncQueueTelemetry(telJob, telJob ? getJobLiveProgress(telJob.id, activeProg) : null, liveSpeedHistory);
 
-      ${isActionableView ? (() => {
-        const decidedUnusedJobs = allMultiCodecGroups
-          .filter((g) => g.decided)
-          .flatMap((g) => g.jobs.filter(jobHasDeletableOutput));
-        return `
-        <div class="qp-actionable-subbar" role="group" aria-label="Actionable filter">
-          <div class="qp-actionable-seg" role="tablist" aria-label="Actionable view">
-            <button type="button" class="qp-actionable-pill ${!isMultiCodecView ? "active" : ""}" data-qp-act-sub="undecided" role="tab" aria-selected="${!isMultiCodecView}" title="Completed encodes awaiting your keep/replace decision">Undecided <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
-            <button type="button" class="qp-actionable-pill ${isMultiCodecView ? "active" : ""}" data-qp-act-sub="multi_codec" role="tab" aria-selected="${isMultiCodecView}" title="Compare multiple encoding presets for the same file and pick one to replace">Multiple Codec <span class="qp-filter-cnt tabular-nums">${visibleMultiCodecGroups.length}</span></button>
-          </div>
-          ${isMultiCodecView ? `<div class="inline-row" style="gap:10px;align-items:center;">${decidedUnusedJobs.length > 0 ? `<button type="button" id="qp-mc-clean-all-unused" class="btn btn-sm btn-danger-outline" title="Delete all unused sibling outputs for videos that already have a decided replacement">Clean Up Unused Outputs (${decidedUnusedJobs.length})…</button>` : ""}<label class="qp-mc-toggle" title="Show or hide files that have already been replaced"><input type="checkbox" id="qp-mc-include-decided" class="switch-chk" ${multiCodecIncludeDecided ? "checked" : ""} /><span>Include decided</span></label></div>` : ""}
-        </div>
-      `;
-      })() : ""}
+    const multiCodecGroupsView = isMultiCodecView
+      ? visibleMultiCodecGroups.map((group) => {
+          const first = group.jobs[0];
+          const info = jobVideoInfo(first);
+          const srcMetaParts = [info.codec, info.res !== "—" ? info.res : "", fmtBytes(first.input_bytes)].filter(Boolean);
+          const unusedInGroup = group.decided ? group.jobs.filter(jobHasDeletableOutput) : [];
+          const unusedBytes = unusedInGroup.reduce((acc, j) => acc + deletableOutputBytes(j), 0);
+          return {
+            sourcePath: group.sourcePath,
+            fileName: jobFileName(first),
+            srcMeta: srcMetaParts.join(" · "),
+            decided: group.decided,
+            unusedCount: unusedInGroup.length,
+            unusedBytesLabel: fmtBytes(unusedBytes),
+            rows: group.jobs.map((job) => {
+              const hasPendingSibling = group.jobs.some((candidate) => candidate.id !== job.id && ["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(candidate.status));
+              const rec = job.recipe || q.recipe;
+              const recipeBase = rec.family === "remux"
+                ? `Remux · ${(rec.container || "mp4").toUpperCase()}`
+                : `${(rec.codec || "hevc").toUpperCase()} CRF ${rec.crf ?? 24} · ${rec.variant || "balanced"} · ${rec.effort || "default"}${rec.max_height ? ` · ≤${rec.max_height}p` : ""} · ${(rec.container || "mp4").toUpperCase()}`;
+              const recipeLabel = rec.preset_name ? `${recipeBase} · ${rec.preset_name}` : recipeBase;
+              const destName = (job.destination_path || "").split(/[\\/]/).pop() || "";
+              const outBytes = knownJobOutputBytes(job);
+              const isLarger = isJobOutputLargerThanOriginal(job);
+              const timeStr = fmtEncodeTime(job);
+              const isThisReplaced = job.status === "completed" && (job.cleanup_outcome === "trashed" || job.output_mode === "replace_original" || job.destination_path === job.source_path);
+              const canReplace = job.status === "completed" && !isThisReplaced && Boolean(job.destination_path) && job.destination_path !== job.source_path;
+              let replaceBtnKind: "none" | "done" | "pending_sibling" | "active" = "none";
+              if (job.status === "completed") {
+                if (isThisReplaced) replaceBtnKind = "done";
+                else if (canReplace && hasPendingSibling) replaceBtnKind = "pending_sibling";
+                else if (canReplace) replaceBtnKind = "active";
+              }
+              return {
+                jobId: job.id,
+                selected: job.id === selectedJobId,
+                orderLabel: String(runOrderByJobId.get(job.id) ?? "—"),
+                recipeLabel,
+                destName,
+                completedWithOut: job.status === "completed" && outBytes > 0,
+                isLarger,
+                ratioLabel: fmtRatio(job.input_bytes, outBytes),
+                outSubLabel: `Out ${fmtBytes(outBytes)}${timeStr ? ` · ${timeStr}` : ""}`,
+                statusLabel: statusLabel(job.status),
+                statusBadgeClass: statusBadgeClass(job.status),
+                showOutputBtn: job.status === "completed" && Boolean(job.destination_path),
+                replaceBtnKind,
+                replaceBtnClass: isLarger ? "btn-replace-warn" : group.decided ? "btn-secondary" : "btn-replace-active",
+                replaceBtnLabel: group.decided ? "Use This" : "Replace",
+                replaceBtnTitle: isLarger
+                  ? "Output is larger than the original file — click to confirm replacing original"
+                  : group.decided
+                    ? "Replace with this version instead"
+                    : "Replace original file with this output (moves original to Trash)",
+              };
+            }),
+          };
+        })
+      : [];
 
-      ${(() => { const telJob = resolveTelemetryTargetJob(q.id, allQueued); return telJob ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(telJob, getJobLiveProgress(telJob.id, activeProg), liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`; })()}
-
-      ${checkedRemovable.length > 0 ? `
-        <div class="qp-selection-bar">
-          <span class="tabular-nums" style="font-size:12px;font-weight:600;">${checkedRemovable.length} selected</span>
-          <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-            ${sameIssueExpandable.length > 0 ? `<button type="button" id="qp-sel-same-err" class="btn btn-sm btn-secondary">Select +${sameIssueExpandable.length} Same Error</button>` : ""}
-            ${checkedRecoverable.length > 0 ? `<button type="button" id="qp-batch-resolve" class="btn btn-sm btn-primary">Batch Resolve (${checkedRecoverable.length})…</button>` : ""}
-            ${checkedRetryable.length > 0 ? `<button type="button" id="qp-retry-checked" class="btn btn-sm ${checkedRecoverable.length > 0 ? "btn-secondary" : "btn-primary"}" title="Retry checked failed/interrupted items">Retry Failed (${checkedRetryable.length})</button>` : ""}
-            ${checkedRequeueable.length > 0 ? `<button type="button" id="qp-requeue-checked" class="btn btn-sm btn-secondary" title="Restart checked items using the current Queue Setup">Restart (${checkedRequeueable.length})</button>` : ""}
-            <button type="button" id="qp-remove-checked" class="btn btn-sm btn-danger-outline">Remove ${checkedRemovable.length} from Queue</button>
-            <button type="button" id="qp-clear-checked" class="btn btn-sm btn-ghost">Clear</button>
-          </div>
-        </div>
-      ` : ""}
-
-      ${isMultiCodecView ? (visibleMultiCodecGroups.length === 0 ? `
-        <div class="queue-empty-box">
-          <strong>${allMultiCodecGroups.length === 0 ? "No files with multiple codecs yet" : "All multiple-codec files are decided"}</strong>
-          <p class="muted" style="font-size:12px;margin:6px 0 12px;">${allMultiCodecGroups.length === 0 ? "Re-queue a video with a different encoding setup to compare its outputs side-by-side here." : "Turn on \"Include decided\" above to view files you have already replaced."}</p>
-          ${allMultiCodecGroups.length > 0 && !multiCodecIncludeDecided ? `<button type="button" id="qp-mc-show-decided" class="btn btn-sm btn-secondary">Include decided (${allMultiCodecGroups.length})</button>` : ""}
-        </div>
-      ` : `<div id="qp-mc-list" class="mc-groups-list">${visibleMultiCodecGroups.map((group) => {
-        const first = group.jobs[0];
-        const info = jobVideoInfo(first);
-        const srcMetaParts = [info.codec, info.res !== "—" ? info.res : "", fmtBytes(first.input_bytes)].filter(Boolean);
-        const rowsHtml = group.jobs.map((job) => {
-          const hasPendingSibling = group.jobs.some((candidate) => candidate.id !== job.id && ["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(candidate.status));
-          const rec = job.recipe || q.recipe;
-          const recipeBase = rec.family === "remux"
-            ? `Remux · ${(rec.container || "mp4").toUpperCase()}`
-            : `${(rec.codec || "hevc").toUpperCase()} CRF ${rec.crf ?? 24} · ${rec.variant || "balanced"} · ${rec.effort || "default"}${rec.max_height ? ` · ≤${rec.max_height}p` : ""} · ${(rec.container || "mp4").toUpperCase()}`;
-          const recipeLabel = rec.preset_name ? `${recipeBase} · ${rec.preset_name}` : recipeBase;
-          const destName = (job.destination_path || "").split(/[\\/]/).pop() || "";
-          const outBytes = knownJobOutputBytes(job);
-          const isLarger = isJobOutputLargerThanOriginal(job);
-          const timeStr = fmtEncodeTime(job);
-          const isThisReplaced = job.status === "completed" && (job.cleanup_outcome === "trashed" || job.output_mode === "replace_original" || job.destination_path === job.source_path);
-          const canReplace = job.status === "completed" && !isThisReplaced && Boolean(job.destination_path) && job.destination_path !== job.source_path;
-          const outHtml = job.status === "completed" && outBytes > 0
-            ? `<div class="mc-format-out tabular-nums ${isLarger ? "is-warn" : "is-ok"}">Done · ${escapeHtml(fmtRatio(job.input_bytes, outBytes))}</div><div class="mc-format-sub tabular-nums">Out ${escapeHtml(fmtBytes(outBytes))}${timeStr ? ` · ${escapeHtml(timeStr)}` : ""}</div>`
-            : `<span class="badge ${statusBadgeClass(job.status)}">${escapeHtml(statusLabel(job.status))}</span>`;
-          const replaceBtnHtml = job.status !== "completed"
-            ? ""
-            : isThisReplaced
-              ? `<button type="button" class="btn btn-sm btn-replace-done" disabled title="This version replaced the original">Replaced</button>`
-              : canReplace && hasPendingSibling
-                ? `<button type="button" class="btn btn-sm btn-secondary" disabled title="Finish or stop queued variants before replacing the source">Replace after variants finish</button>`
-              : canReplace
-                ? `<button type="button" class="btn btn-sm ${isLarger ? "btn-replace-warn" : group.decided ? "btn-secondary" : "btn-replace-active"}" data-mc-act="replace" data-mc-job="${escapeHtml(job.id)}" title="${isLarger ? "Output is larger than the original file — click to confirm replacing original" : group.decided ? "Replace with this version instead" : "Replace original file with this output (moves original to Trash)"}">${group.decided ? "Use This" : "Replace"}</button>`
-                : "";
-          const showBtnHtml = job.status === "completed" && job.destination_path
-            ? `<button type="button" class="btn btn-sm btn-secondary" data-mc-act="show" data-mc-job="${escapeHtml(job.id)}" title="Reveal encoded output in file manager">Show Output</button>`
-            : "";
-          return `
-            <div class="mc-format-row ${job.id === selectedJobId ? "selected" : ""}" data-mc-select="${escapeHtml(job.id)}">
-              <div class="mc-format-col">
-                <div class="mc-format-recipe truncate"><span class="mc-format-order tabular-nums">#${runOrderByJobId.get(job.id) ?? "—"}</span> ${escapeHtml(recipeLabel)}</div>
-                ${destName ? `<div class="mc-format-sub truncate" title="${escapeHtml(destName)}">→ ${escapeHtml(destName)}</div>` : ""}
-              </div>
-              <div class="mc-format-col">${outHtml}</div>
-              <div class="mc-format-actions">${showBtnHtml}${replaceBtnHtml}</div>
-            </div>
-          `;
-        }).join("");
-        const unusedInGroup = group.decided ? group.jobs.filter(jobHasDeletableOutput) : [];
-        const unusedBytes = unusedInGroup.reduce((acc, j) => acc + deletableOutputBytes(j), 0);
-        return `
-          <div class="mc-group-box">
-            <div class="mc-group-head">
-              <div class="mc-group-title-wrap">
-                <span class="mc-group-title truncate" title="${escapeHtml(first.source_path)}">${escapeHtml(jobFileName(first))}</span>
-                <span class="mc-group-meta tabular-nums">${escapeHtml(srcMetaParts.join(" · "))}</span>
-              </div>
-              <div class="inline-row" style="gap:6px;align-items:center;">
-                ${unusedInGroup.length > 0 ? `<button type="button" class="btn btn-sm btn-danger-outline" data-mc-clean-group="${escapeHtml(group.sourcePath)}" title="Delete ${unusedInGroup.length} unused sibling output(s) (${escapeHtml(fmtBytes(unusedBytes))}) while keeping your decided replacement">Clean Up ${unusedInGroup.length} Unused (${escapeHtml(fmtBytes(unusedBytes))})…</button>` : ""}
-                ${group.decided ? `<span class="badge badge-ok">Decided</span>` : ""}
-              </div>
-            </div>
-            ${rowsHtml}
-          </div>
-        `;
-      }).join("")}</div>`) : `
-      ${visible.length === 0 ? `
-        <div class="queue-empty-box">
-          <strong>${allQueued.length === 0 ? "This tab's Queue is empty" : "No queued items match this filter"}</strong>
-          <p class="muted" style="font-size:12px;margin:6px 0 12px;">${allQueued.length === 0 ? "Select videos in this tab's Video List and click \"Add to Queue\" — they enter here and begin processing right away." : "Switch filter pills above to inspect other queued items."}</p>
-          ${allQueued.length === 0 ? `<button type="button" id="qp-empty-back" class="btn btn-sm btn-primary">Browse Videos in This Tab</button>` : ""}
-        </div>
-      ` : ""}
-      ${visible.length > 0 ? `<div id="qp-table-wrap" class="transcode-table-wrap"></div>` : ""}`}
-    `;
-
-    const tableWrapSlot = queryHtmlAs<HTMLDivElement>(el, "#qp-table-wrap");
-    if (canPreserveMountedTable && existingTableWrap && tableWrapSlot) {
-      tableWrapSlot.replaceWith(existingTableWrap);
-    }
-    const wrap = tableWrapSlot ? (canPreserveMountedTable && existingTableWrap ? existingTableWrap : tableWrapSlot) : null;
-
-    if (!el.dataset.telBound) {
-      el.dataset.telBound = "1";
-      el.addEventListener("click", (ev) => {
-        const detailsBtn = asElement(ev.target)?.closest("[data-tel-toggle-details]");
-        const pickBtn = asElement(ev.target)?.closest("[data-tel-pick-job]");
-        const toggleBtn = asElement(ev.target)?.closest("[data-tel-toggle-chart]");
-        const metricBtn = asElement(ev.target)?.closest("[data-tel-metric]");
-        if (!detailsBtn && !pickBtn && !toggleBtn && !metricBtn) return;
-        if (pickBtn) {
-          const jid = pickBtn.getAttribute("data-tel-pick-job");
-          if (jid) telemetrySelectedJobId = jid;
-        } else if (detailsBtn) {
-          telemetryDetailsExpanded = !telemetryDetailsExpanded;
-        } else if (toggleBtn) {
-          telemetryChartExpanded = !telemetryChartExpanded;
-        } else if (metricBtn) {
-          const nextMetric = metricBtn.getAttribute("data-tel-metric");
-          if (!nextMetric || !["speed", "ratio", "compare"].includes(nextMetric)) return;
-          if (metricBtn.classList.contains("qp-tel-kpi-btn") && telemetryChartExpanded && telemetryChartMetric === nextMetric) {
-            telemetryChartExpanded = false;
-          } else {
-            telemetryChartMetric = nextMetric;
-            telemetryChartExpanded = true;
-          }
-        }
-        const aq = activeQueue();
-        const aJob = aq ? resolveTelemetryTargetJob(aq.id) : null;
-        if (aJob) {
-          const wrap = $("qp-telemetry-wrap");
-          if (wrap) patchQueueTelemetryCard(wrap, aJob, getJobLiveProgress(aJob.id), liveSpeedHistory);
-        }
-      });
-    }
-
-    wireDualProgressCardActions(el, q, tabJobs, activeProg);
-
-    queryHtml(el, "#qp-back-videos")?.addEventListener("click", () => {
-      setActiveEncodeSubView(q, "list");
-      renderWorkspace();
-      renderActionBar();
-    });
-    queryHtml(el, "#qp-empty-back")?.addEventListener("click", () => {
-      setActiveEncodeSubView(q, "list");
-      renderWorkspace();
-      renderActionBar();
-    });
-    queryHtmlAll(el, "[data-qp-flt]").forEach((b) => {
-      b.onclick = () => {
-        const nextFilter = b.getAttribute("data-qp-flt");
-        if (!isOneOf(nextFilter, ["all", "active", "completed", "actionable", "failed"])) return;
+    const jobById = new Map<string, JobRecord>(allQueued.map((j) => [j.id, j]));
+    queuePageState.view = {
+      queueId: q.id,
+      filter: queuePageFilter,
+      counts: {
+        all: scopedQueued.length,
+        active: activeList.length,
+        completed: completedList.length,
+        actionable: undecidedList.length,
+        failed: failedList.length,
+      },
+      sameVideoPath: queuePageSameVideoPath,
+      sameVideoName,
+      groupBySource: queuePageGroupBySource,
+      curParallel,
+      parallelOpts,
+      curParallelLabel,
+      prioShortLabel,
+      priority: (q.priority === "normal" || q.priority === "below_normal" ? q.priority : "background"),
+      visibleCols: { ...queueTableCols },
+      allRecoverableCount: allRecoverable.length,
+      checkedRecoverableCount: checkedRecoverable.length,
+      retryableCount: retryableIds.length,
+      finishedCount: finishedIds.length,
+      isActionableView,
+      isMultiCodecView,
+      undecidedCount: undecidedList.length,
+      visibleMultiCodecCount: visibleMultiCodecGroups.length,
+      allMultiCodecCount: allMultiCodecGroups.length,
+      decidedUnusedCount: decidedUnusedJobs.length,
+      multiCodecIncludeDecided,
+      checkedRemovableCount: checkedRemovable.length,
+      sameIssueExpandableCount: sameIssueExpandable.length,
+      checkedRetryableCount: checkedRetryable.length,
+      checkedRequeueableCount: checkedRequeueable.length,
+      multiCodecGroups: multiCodecGroupsView,
+      allQueuedCount: allQueued.length,
+      visibleCount: visible.length,
+      onSelectFilter: (nextFilter) => {
         queuePageFilter = nextFilter;
         persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
-      };
-    });
-    queryHtml(el, "#qp-group-source-btn")?.addEventListener("click", () => {
-      queuePageGroupBySource = !queuePageGroupBySource;
-      persistActiveTabFiltersIfChanged(q);
-      renderTabQueueView(q, tabJobs);
-    });
-    queryHtmlAll(el, "[data-qp-act-sub]").forEach((b) => {
-      b.onclick = () => {
-        const nextSub = b.getAttribute("data-qp-act-sub");
-        if (!isOneOf(nextSub, ["undecided", "multi_codec"])) return;
-        queuePageActionableSubFilter = nextSub;
+      },
+      onClearSameVideo: () => {
+        queuePageSameVideoPath = null;
+        renderTabQueueView(q, tabJobs);
+      },
+      onToggleGroupBySource: () => {
+        queuePageGroupBySource = !queuePageGroupBySource;
         persistActiveTabFiltersIfChanged(q);
         renderTabQueueView(q, tabJobs);
-      };
-    });
-    queryHtml(el, "#qp-mc-include-decided")?.addEventListener("change", (ev) => {
-      multiCodecIncludeDecided = controlChecked(ev);
-      renderTabQueueView(q, tabJobs);
-    });
-    queryHtml(el, "#qp-mc-show-decided")?.addEventListener("click", () => {
-      multiCodecIncludeDecided = true;
-      renderTabQueueView(q, tabJobs);
-    });
-    queryHtml(el, "#qp-mc-clean-all-unused")?.addEventListener("click", () => {
-      const unusedAll = allMultiCodecGroups
-        .filter((g) => g.decided)
-        .flatMap((g) => g.jobs.filter(jobHasDeletableOutput));
-      confirmAndDeleteJobOutputs(unusedAll, "Clean Up All Unused Outputs");
-    });
-    const mcListEl = queryHtml(el, "#qp-mc-list");
-    if (mcListEl) {
-      const byId = new Map<string, JobRecord>(allQueued.map((j) => [j.id, j]));
-      mcListEl.addEventListener("click", (ev) => {
-        const target = asElement(ev.target);
-        const cleanGroupBtn = target?.closest<HTMLButtonElement>("[data-mc-clean-group]");
-        if (cleanGroupBtn) {
-          ev.stopPropagation();
-          const srcKey = cleanGroupBtn.getAttribute("data-mc-clean-group") || "";
-          const grp = allMultiCodecGroups.find((g) => g.sourcePath === srcKey);
-          if (grp) {
-            confirmAndDeleteJobOutputs(grp.jobs.filter(jobHasDeletableOutput), "Clean Up Unused Outputs");
-          }
-          return;
-        }
-        const actBtn = target?.closest<HTMLButtonElement>("[data-mc-act]");
-        if (actBtn) {
-          ev.stopPropagation();
-          const act = actBtn.getAttribute("data-mc-act");
-          const jid = actBtn.getAttribute("data-mc-job") || "";
-          const job = byId.get(jid);
-          if (!job) return;
-          if (act === "show") {
-            void invoke("reveal_output", { path: job.destination_path });
-          } else if (act === "replace") {
-            void replaceOriginalWithCompletedJob(job);
-          }
-          return;
-        }
-        const rowEl = target?.closest<HTMLElement>("[data-mc-select]");
-        if (rowEl) {
-          const jid = rowEl.getAttribute("data-mc-select");
-          if (jid) {
-            selectedJobId = jid;
-            sidebarMode = "job";
-            sidebarOpen = true;
-            renderSidebar();
-            renderTabQueueView(q, tabJobs);
-          }
-        }
-      });
-    }
-    queryHtml(el, "#qp-clear-same-video")?.addEventListener("click", () => {
-      queuePageSameVideoPath = null;
-      renderTabQueueView(q, tabJobs);
-    });
-    const closeAllQpMenus = () => {
-      qpPerfMenuOpen = false;
-      qpColsMenuOpen = false;
-      qpMoreMenuOpen = false;
-      queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
-      queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
-      queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
-      queryHtml(el, "#qp-cols-menu")?.classList.add("hidden");
-      queryHtml(el, "#qp-cols-btn")?.classList.remove("active");
-      queryHtml(el, "#qp-cols-btn")?.setAttribute("aria-expanded", "false");
-      queryHtml(el, "#qp-more-menu")?.classList.add("hidden");
-      queryHtml(el, "#qp-more-btn")?.classList.remove("active");
-      queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", "false");
-    };
-    if (!el.dataset.qpMenuBound) {
-      el.dataset.qpMenuBound = "1";
-      document.addEventListener("click", (ev) => {
-        if (!qpPerfMenuOpen && !qpColsMenuOpen && !qpMoreMenuOpen) return;
-        const t = asElement(ev.target);
-        if (t?.closest("#qp-perf-btn, #qp-perf-menu, #qp-cols-btn, #qp-cols-menu, #qp-more-btn, #qp-more-menu")) return;
-        closeAllQpMenus();
-      });
-      document.addEventListener("keydown", (ev) => {
-        if (ev.key !== "Escape" || (!qpPerfMenuOpen && !qpColsMenuOpen && !qpMoreMenuOpen)) return;
-        closeAllQpMenus();
-      });
-    }
-    queryHtml(el, "#qp-perf-btn")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      const next = !qpPerfMenuOpen;
-      closeAllQpMenus();
-      qpPerfMenuOpen = next;
-      queryHtml(el, "#qp-perf-menu")?.classList.toggle("hidden", !qpPerfMenuOpen);
-      queryHtml(el, "#qp-perf-btn")?.classList.toggle("active", qpPerfMenuOpen);
-      queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", String(qpPerfMenuOpen));
-    });
-    queryHtml(el, "#qp-cols-btn")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      const next = !qpColsMenuOpen;
-      closeAllQpMenus();
-      qpColsMenuOpen = next;
-      queryHtml(el, "#qp-cols-menu")?.classList.toggle("hidden", !qpColsMenuOpen);
-      queryHtml(el, "#qp-cols-btn")?.classList.toggle("active", qpColsMenuOpen);
-      queryHtml(el, "#qp-cols-btn")?.setAttribute("aria-expanded", String(qpColsMenuOpen));
-    });
-    queryHtmlAll(el, "[data-qp-col]").forEach((btn) => {
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const key = btn.getAttribute("data-qp-col") as keyof QueuePageVisibleCols | null;
-        if (!key) return;
+      },
+      onSelectParallel: (limit) => {
+        if (!Number.isFinite(limit) || limit < 1 || limit > 8 || limit === curParallel) return;
+        void (async () => {
+          await invoke("set_parallel_encode_limit", { limit });
+          await refreshSnapshot();
+          showToast(limit === 1 ? "Parallel encodes set to 1." : `Parallel encodes set to ${limit}.`, "success");
+        })();
+      },
+      onSelectPriority: (nextPrio) => {
+        void (async () => {
+          await patchActiveQueueSettings((p) => { p.priority = nextPrio; });
+          const labels = { background: "Low CPU (Background)", below_normal: "Quiet CPU (Below Normal)", normal: "Normal CPU (Full Speed)" };
+          showToast(`Queue CPU priority set to ${labels[nextPrio] || nextPrio}.`, "info");
+        })();
+      },
+      onToggleCol: (key) => {
         queueTableCols = { ...queueTableCols, [key]: !queueTableCols[key] };
         try { localStorage.setItem("ms_queue_table_cols", JSON.stringify(queueTableCols)); } catch {}
         renderTabQueueView(q, tabJobs);
-      });
-    });
-    queryHtml(el, "#qp-reset-col-widths")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      queueColWidths = { ...QUEUE_COL_DEFAULTS };
-      saveColWidths("ms_queue_col_widths_v8", queueColWidths);
-      queuePageRowsColsSig = null;
-      closeAllQpMenus();
-      renderTabQueueView(q, tabJobs);
-    });
-    queryHtml(el, "#qp-more-btn")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      const next = !qpMoreMenuOpen;
-      closeAllQpMenus();
-      qpMoreMenuOpen = next;
-      queryHtml(el, "#qp-more-menu")?.classList.toggle("hidden", !qpMoreMenuOpen);
-      queryHtml(el, "#qp-more-btn")?.classList.toggle("active", qpMoreMenuOpen);
-      queryHtml(el, "#qp-more-btn")?.setAttribute("aria-expanded", String(qpMoreMenuOpen));
-    });
-    queryHtmlAll(el, "[data-qp-par]").forEach((btn) => {
-      btn.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        const limit = Number(btn.getAttribute("data-qp-par"));
-        if (!Number.isFinite(limit) || limit < 1 || limit > 8) return;
-        qpPerfMenuOpen = false;
-        if (limit === curParallel) {
-          queryHtml(el, "#qp-perf-menu")?.classList.add("hidden");
-          queryHtml(el, "#qp-perf-btn")?.classList.remove("active");
-          queryHtml(el, "#qp-perf-btn")?.setAttribute("aria-expanded", "false");
-          return;
-        }
-        await invoke("set_parallel_encode_limit", { limit });
-        await refreshSnapshot();
-        showToast(
-          limit === 1 ? "Parallel encodes set to 1." : `Parallel encodes set to ${limit}.`,
-          "success"
-        );
-      });
-    });
-    queryHtmlAll(el, "[data-qp-prio]").forEach((btn) => {
-      btn.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        const nextPrio = btn.getAttribute("data-qp-prio");
-        if (!isOneOf(nextPrio, ["background", "below_normal", "normal"])) return;
-        qpPerfMenuOpen = false;
-        await patchActiveQueueSettings((p) => { p.priority = nextPrio; });
-        const labels = { background: "Low CPU (Background)", below_normal: "Quiet CPU (Below Normal)", normal: "Normal CPU (Full Speed)" };
-        showToast(`Queue CPU priority set to ${labels[nextPrio] || nextPrio}.`, "info");
-      });
-    });
-    queryHtml(el, "#qp-resume")?.addEventListener("click", () => {
-      void resumeQueueWithConsent(q);
-    });
-    let qpBatchBusy = false;
-    queryHtml(el, "#qp-pause")?.addEventListener("click", () => {
-      if (isEncodingNow) invoke("pause_after_current", { queueId: isEncodingNow.queue_id }).catch((e) => showToast(String(e), "warn"));
-    });
-    queryHtml(el, "#qp-stop-all")?.addEventListener("click", async () => {
-      if (qpBatchBusy) return;
-      qpBatchBusy = true;
-      try {
-        const stopped = await invoke<number>("stop_all_queue_jobs", { queueId: q.id });
-        showToast(stopped > 0 ? `Stopped ${stopped} job(s).` : "No active or queued jobs to stop.", "info");
-      } catch (error) {
-        showToast(String(error), "warn");
-      } finally {
-        qpBatchBusy = false;
-      }
-    });
-    queryHtml(el, "#qp-sel-same-err")?.addEventListener("click", () => {
-      sameIssueExpandable.forEach((x) => queueCheckedIds.add(x.id));
-      renderTabQueueView(q, tabJobs);
-      renderSidebar();
-    });
-    queryHtml(el, "#qp-batch-resolve")?.addEventListener("click", () => {
-      openBatchResolveModal(checkedRecoverable.map((x) => x.id));
-    });
-    queryHtml(el, "#qp-resolve-all")?.addEventListener("click", () => {
-      openBatchResolveModal(allRecoverable.map((x) => x.id));
-    });
-    queryHtml(el, "#qp-retry-all")?.addEventListener("click", async () => {
-      if (qpBatchBusy || retryableIds.length === 0) return;
-      qpBatchBusy = true;
-      try {
-        await invoke("retry_jobs", { jobIds: retryableIds });
-        retryableIds.forEach((id) => queueCheckedIds.delete(id));
-      } catch (error) {
-        showToast(String(error), "warn");
-      } finally {
-        qpBatchBusy = false;
-      }
-    });
-    queryHtml(el, "#qp-retry-checked")?.addEventListener("click", async () => {
-      const ids = checkedRetryable.map((j) => j.id);
-      if (qpBatchBusy || !ids.length) return;
-      qpBatchBusy = true;
-      try {
-        await invoke("retry_jobs", { jobIds: ids });
-        ids.forEach((id) => queueCheckedIds.delete(id));
-        showToast(`Retried ${ids.length} failed item(s).`, "success");
-      } catch (error) {
-        showToast(String(error), "warn");
-      } finally {
-        qpBatchBusy = false;
-      }
-    });
-    queryHtml(el, "#qp-requeue-checked")?.addEventListener("click", async () => {
-      const ids = checkedRequeueable.map((j) => j.id);
-      if (qpBatchBusy || !ids.length) return;
-      qpBatchBusy = true;
-      try {
-        await requeueJobsWithCurrentSetup(q, ids);
-      } catch (error) {
-        showToast(String(error), "warn");
-      } finally {
-        qpBatchBusy = false;
-      }
-    });
-    queryHtml(el, "#qp-remove-checked")?.addEventListener("click", async () => {
-      if (qpBatchBusy || !checkedRemovable.length) return;
-      qpBatchBusy = true;
-      try {
-        await confirmAndDequeueJobs(checkedRemovable);
-      } finally {
-        qpBatchBusy = false;
-      }
-    });
-    queryHtml(el, "#qp-clear-checked")?.addEventListener("click", () => {
-      queueCheckedIds.clear();
-      renderTabQueueView(q, tabJobs);
-      renderSidebar();
-    });
-    queryHtml(el, "#qp-clear-finished")?.addEventListener("click", async () => {
-      qpMoreMenuOpen = false;
-      const finishedJobs = allQueued.filter((j) => finishedIds.includes(j.id));
-      if (qpBatchBusy || !finishedJobs.length) return;
-      qpBatchBusy = true;
-      try {
-        await confirmAndDequeueJobs(finishedJobs);
-      } finally {
-        qpBatchBusy = false;
-      }
-    });
+      },
+      onResetColWidths: () => {
+        queueColWidths = { ...QUEUE_COL_DEFAULTS };
+        saveColWidths("ms_queue_col_widths_v8", queueColWidths);
+        queuePageRowsColsSig = null;
+        renderTabQueueView(q, tabJobs);
+      },
+      onResolveAll: () => openBatchResolveModal(allRecoverable.map((x) => x.id)),
+      onRetryAll: () => {
+        if (qpBatchBusy || retryableIds.length === 0) return;
+        qpBatchBusy = true;
+        void invoke("retry_jobs", { jobIds: retryableIds })
+          .then(() => { retryableIds.forEach((id) => queueCheckedIds.delete(id)); })
+          .catch((error) => showToast(String(error), "warn"))
+          .finally(() => { qpBatchBusy = false; });
+      },
+      onClearFinished: () => {
+        const finishedJobs = allQueued.filter((j) => finishedIds.includes(j.id));
+        if (qpBatchBusy || !finishedJobs.length) return;
+        qpBatchBusy = true;
+        void confirmAndDequeueJobs(finishedJobs).finally(() => { qpBatchBusy = false; });
+      },
+      onSelectActionableSub: (nextSub) => {
+        queuePageActionableSubFilter = nextSub;
+        persistActiveTabFiltersIfChanged(q);
+        renderTabQueueView(q, tabJobs);
+      },
+      onCleanAllUnused: () => {
+        confirmAndDeleteJobOutputs(decidedUnusedJobs, "Clean Up All Unused Outputs");
+      },
+      onToggleIncludeDecided: (checked) => {
+        multiCodecIncludeDecided = checked;
+        renderTabQueueView(q, tabJobs);
+      },
+      onShowDecided: () => {
+        multiCodecIncludeDecided = true;
+        renderTabQueueView(q, tabJobs);
+      },
+      onCleanGroupUnused: (srcKey) => {
+        const grp = allMultiCodecGroups.find((g) => g.sourcePath === srcKey);
+        if (grp) confirmAndDeleteJobOutputs(grp.jobs.filter(jobHasDeletableOutput), "Clean Up Unused Outputs");
+      },
+      onMcShowOutput: (jid) => {
+        const job = jobById.get(jid);
+        if (job) void invoke("reveal_output", { path: job.destination_path });
+      },
+      onMcReplace: (jid) => {
+        const job = jobById.get(jid);
+        if (job) void replaceOriginalWithCompletedJob(job);
+      },
+      onMcSelectJob: (jid) => {
+        selectedJobId = jid;
+        sidebarMode = "job";
+        sidebarOpen = true;
+        renderSidebar();
+        renderTabQueueView(q, tabJobs);
+      },
+      onSelectSameError: () => {
+        sameIssueExpandable.forEach((x) => queueCheckedIds.add(x.id));
+        renderTabQueueView(q, tabJobs);
+        renderSidebar();
+      },
+      onBatchResolve: () => openBatchResolveModal(checkedRecoverable.map((x) => x.id)),
+      onRetryChecked: () => {
+        const ids = checkedRetryable.map((j) => j.id);
+        if (qpBatchBusy || !ids.length) return;
+        qpBatchBusy = true;
+        void invoke("retry_jobs", { jobIds: ids })
+          .then(() => {
+            ids.forEach((id) => queueCheckedIds.delete(id));
+            showToast(`Retried ${ids.length} failed item(s).`, "success");
+          })
+          .catch((error) => showToast(String(error), "warn"))
+          .finally(() => { qpBatchBusy = false; });
+      },
+      onRequeueChecked: () => {
+        const ids = checkedRequeueable.map((j) => j.id);
+        if (qpBatchBusy || !ids.length) return;
+        qpBatchBusy = true;
+        void requeueJobsWithCurrentSetup(q, ids)
+          .catch((error) => showToast(String(error), "warn"))
+          .finally(() => { qpBatchBusy = false; });
+      },
+      onRemoveChecked: () => {
+        if (qpBatchBusy || !checkedRemovable.length) return;
+        qpBatchBusy = true;
+        void confirmAndDequeueJobs(checkedRemovable).finally(() => { qpBatchBusy = false; });
+      },
+      onClearChecked: () => {
+        queueCheckedIds.clear();
+        renderTabQueueView(q, tabJobs);
+        renderSidebar();
+      },
+      onEmptyBack: () => {
+        setActiveEncodeSubView(q, "list");
+        renderWorkspace();
+        renderActionBar();
+      },
+    };
 
-    if (!wrap) {
-      if (queuePageRowsController) unmount(queuePageRowsController);
-      queuePageRowsController = null;
-      queuePageRowsMountTarget = null;
+    if (isMultiCodecView || visible.length === 0) {
+      queuePageState.rowsMount = null;
       queuePageRowsQueueId = null;
+      queuePageRowsColsSig = null;
       return;
     }
 
@@ -8094,246 +6996,253 @@ export function startApp() {
       someChecked,
       visibleCols: { ...queueTableCols },
     };
-    const props = {
-      ...tableState,
-      onToggle: (id: string, checked: boolean) => {
-        checked ? queueCheckedIds.add(id) : queueCheckedIds.delete(id);
-        renderTabQueueView(activeQueue(), activeQueueJobs());
-        renderSidebar();
-      },
-      onToggleAll: (checked: boolean) => {
-        for (const job of queuePageAllJobs) {
-          if (!queuePageVisibleIds.has(job.id) || ["probing", "encoding", "verifying", "publishing"].includes(job.status)) continue;
-          checked ? queueCheckedIds.add(job.id) : queueCheckedIds.delete(job.id);
-        }
-        renderTabQueueView(activeQueue(), activeQueueJobs());
-        renderSidebar();
-      },
-      onSelect: (id: string) => {
-        selectedJobId = id;
-        sidebarMode = "job";
-        sidebarOpen = true;
-        queuePageRowsController?.updateSelected(id);
-        renderSidebar();
-        void ensureFullJobDetailLoaded(id);
-      },
-      onBatchAction: async (ids: string[], action: string) => {
-        if (!ids.length) return;
-        if (action === "batch-select") {
-          for (const id of ids) queueCheckedIds.add(id);
+    const qpCols = getVisibleQueueColKeys();
+    const qpColsSig = qpCols.join(",");
+    const needsRemount = !queuePageState.rowsMount || queuePageRowsQueueId !== q.id;
+    if (needsRemount) {
+      queuePageRowsQueueId = q.id;
+      queuePageRowsColsSig = qpColsSig;
+      queuePageState.rowsMount = {
+        mountKey: `${q.id}:${++queuePageRowsMountSeq}`,
+        initialState: tableState,
+        onToggle: (id: string, checked: boolean) => {
+          checked ? queueCheckedIds.add(id) : queueCheckedIds.delete(id);
           renderTabQueueView(activeQueue(), activeQueueJobs());
           renderSidebar();
-          return;
-        }
-        if (action === "batch-deselect" || action === "batch-clear-selection") {
-          for (const id of ids) queueCheckedIds.delete(id);
+        },
+        onToggleAll: (checked: boolean) => {
+          for (const job of queuePageAllJobs) {
+            if (!queuePageVisibleIds.has(job.id) || ["probing", "encoding", "verifying", "publishing"].includes(job.status)) continue;
+            checked ? queueCheckedIds.add(job.id) : queueCheckedIds.delete(job.id);
+          }
           renderTabQueueView(activeQueue(), activeQueueJobs());
           renderSidebar();
-          return;
-        }
-        if (action === "batch-retry") {
-          await Promise.all(ids.map((jid) => invoke("retry_job", { jobId: jid }).catch(() => {})));
-          showToast(`Retried ${ids.length} queued jobs.`, "ok");
-          await refreshSnapshot();
-          return;
-        }
-        if (action === "batch-stop") {
-          await Promise.all(ids.map((jid) => invoke("stop_job", { jobId: jid }).catch(() => {})));
-          showToast(`Stopped ${ids.length} queued jobs.`, "info");
-          await refreshSnapshot();
-          return;
-        }
-        if (action === "batch-remove") {
-          await Promise.all(ids.map((jid) => invoke("remove_job", { jobId: jid }).catch(() => {})));
-          for (const id of ids) queueCheckedIds.delete(id);
-          showToast(`Removed ${ids.length} jobs from queue.`, "info");
-          await refreshSnapshot();
-          return;
-        }
-      },
-      onAction: async (id: string, action: string) => {
-        const currentQueue = activeQueue();
-        if (!currentQueue || currentQueue.id !== q.id) return;
-        const job = queueJobsById.get(id);
-        if (!job) return;
-        if (action === "filter-same-video") {
-          const sp = (job.source_path || "").trim();
-          if (!sp) return;
-          if (queuePageSameVideoPath === sp) {
-            queuePageSameVideoPath = null;
-          } else {
-            queuePageSameVideoPath = sp;
-            queuePageFilter = "all";
-          }
-          renderTabQueueView(currentQueue, activeQueueJobs());
-          return;
-        }
-        if (action === "compare-group") {
-          const sp = (job.source_path || "").trim();
-          if (!sp) return;
-          queuePageSameVideoPath = sp;
-          multiCodecIncludeDecided = true;
-          queuePageFilter = "actionable";
-          queuePageActionableSubFilter = "multi_codec";
-          persistActiveTabFiltersIfChanged(currentQueue);
-          renderTabQueueView(currentQueue, activeQueueJobs());
-          return;
-        }
-        if (action === "live") { openLivePreviewModal(id); return; }
-        if (action === "suspend-encode") { await invoke("suspend_job_encode", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
-        if (action === "resume-encode") { await invoke("resume_job_encode", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
-        if (action === "stop") { await invoke("stop_job", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
-        if (action === "show") { await invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
-        if (action === "reveal-source") { await invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
-        if (action === "requeue") { await requeueJobsWithCurrentSetup(currentQueue, [id]); return; }
-        if (action.startsWith("jump-replaced:")) {
-          const targetId = action.slice("jump-replaced:".length);
-          if (!targetId) return;
-          if (!queuePageVisibleIds.has(targetId)) {
-            queuePageFilter = "all";
-          }
-          selectedJobId = targetId;
+        },
+        onSelect: (id: string) => {
+          selectedJobId = id;
           sidebarMode = "job";
-          queuePageHighlightedJobId = targetId;
-          if (queuePageHighlightTimer) clearTimeout(queuePageHighlightTimer);
-          renderTabQueueView(currentQueue, activeQueueJobs());
+          sidebarOpen = true;
+          queuePageState.rowsController?.updateSelected(id);
           renderSidebar();
-          requestAnimationFrame(() => {
-            queuePageRowsController?.scrollToRow(targetId);
-          });
-          queuePageHighlightTimer = setTimeout(() => {
-            queuePageHighlightTimer = null;
-            if (queuePageHighlightedJobId === targetId) {
-              queuePageHighlightedJobId = null;
-              const aq = activeQueue();
-              if (aq && activeMode(aq) === "encode" && activeEncodeSubView(aq) === "queue") {
-                renderTabQueueView(aq, activeQueueJobs());
-              }
-            }
-          }, 2400);
-          return;
-        }
-        if (action === "replace-orig") { await replaceOriginalWithCompletedJob(job); return; }
-        if (action === "resolve") { openResolveStagedModal(id); return; }
-        if (action === "retry") {
-          queueCheckedIds.delete(id);
-          await invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
-          return;
-        }
-        if (action === "retry-tolerant") {
-          queueCheckedIds.delete(id);
-          await invoke("retry_jobs_tolerant", { jobIds: [id] })
-            .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
-            .catch((error) => showToast(String(error), "warn"));
-          return;
-        }
-        if (action.startsWith("retry-preset:")) {
-          const [, presetKind, presetId] = action.split(":");
-          if (presetId) {
-            queueCheckedIds.delete(id);
-            await invoke("retry_job_with_preset", { jobId: id, presetId, presetKind: presetKind || null })
-              .then(() => showToast("Retrying with saved preset", "ok"))
-              .catch((error) => showToast(String(error), "warn"));
+          void ensureFullJobDetailLoaded(id);
+        },
+        onBatchAction: async (ids: string[], action: string) => {
+          if (!ids.length) return;
+          if (action === "batch-select") {
+            for (const id of ids) queueCheckedIds.add(id);
+            renderTabQueueView(activeQueue(), activeQueueJobs());
+            renderSidebar();
+            return;
           }
-          return;
-        }
-        if (action === "retry-preset-pick") {
-          const allSaved = [
-            ...(snapshot?.named_presets || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
-              id: p.id, kind: "preset", name: p.name,
-              summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
-            })),
-            ...(snapshot?.profiles || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
-              id: p.id, kind: "profile", name: p.name,
-              summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
-            })),
-          ];
-          if (!allSaved.length) {
-            openModal(
+          if (action === "batch-deselect" || action === "batch-clear-selection") {
+            for (const id of ids) queueCheckedIds.delete(id);
+            renderTabQueueView(activeQueue(), activeQueueJobs());
+            renderSidebar();
+            return;
+          }
+          if (action === "batch-retry") {
+            await Promise.all(ids.map((jid) => invoke("retry_job", { jobId: jid }).catch(() => {})));
+            showToast(`Retried ${ids.length} queued jobs.`, "ok");
+            await refreshSnapshot();
+            return;
+          }
+          if (action === "batch-stop") {
+            await Promise.all(ids.map((jid) => invoke("stop_job", { jobId: jid }).catch(() => {})));
+            showToast(`Stopped ${ids.length} queued jobs.`, "info");
+            await refreshSnapshot();
+            return;
+          }
+          if (action === "batch-remove") {
+            await Promise.all(ids.map((jid) => invoke("remove_job", { jobId: jid }).catch(() => {})));
+            for (const id of ids) queueCheckedIds.delete(id);
+            showToast(`Removed ${ids.length} jobs from queue.`, "info");
+            await refreshSnapshot();
+            return;
+          }
+        },
+        onAction: async (id: string, action: string) => {
+          const currentQueue = activeQueue();
+          if (!currentQueue || currentQueue.id !== q.id) return;
+          const job = queueJobsById.get(id);
+          if (!job) return;
+          if (action === "filter-same-video") {
+            const sp = (job.source_path || "").trim();
+            if (!sp) return;
+            if (queuePageSameVideoPath === sp) {
+              queuePageSameVideoPath = null;
+            } else {
+              queuePageSameVideoPath = sp;
+              queuePageFilter = "all";
+            }
+            renderTabQueueView(currentQueue, activeQueueJobs());
+            return;
+          }
+          if (action === "compare-group") {
+            const sp = (job.source_path || "").trim();
+            if (!sp) return;
+            queuePageSameVideoPath = sp;
+            multiCodecIncludeDecided = true;
+            queuePageFilter = "actionable";
+            queuePageActionableSubFilter = "multi_codec";
+            persistActiveTabFiltersIfChanged(currentQueue);
+            renderTabQueueView(currentQueue, activeQueueJobs());
+            return;
+          }
+          if (action === "live") { openLivePreviewModal(id); return; }
+          if (action === "suspend-encode") { await invoke("suspend_job_encode", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "resume-encode") { await invoke("resume_job_encode", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "stop") { await invoke("stop_job", { jobId: id }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "show") { await invoke("reveal_output", { path: job.destination_path }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "reveal-source") { await invoke("reveal_output", { path: job.source_path }).catch((error) => showToast(String(error), "warn")); return; }
+          if (action === "requeue") { await requeueJobsWithCurrentSetup(currentQueue, [id]); return; }
+          if (action.startsWith("jump-replaced:")) {
+            const targetId = action.slice("jump-replaced:".length);
+            if (!targetId) return;
+            if (!queuePageVisibleIds.has(targetId)) {
+              queuePageFilter = "all";
+            }
+            selectedJobId = targetId;
+            sidebarMode = "job";
+            queuePageHighlightedJobId = targetId;
+            if (queuePageHighlightTimer) clearTimeout(queuePageHighlightTimer);
+            renderTabQueueView(currentQueue, activeQueueJobs());
+            renderSidebar();
+            requestAnimationFrame(() => {
+              queuePageState.rowsController?.scrollToRow(targetId);
+            });
+            queuePageHighlightTimer = setTimeout(() => {
+              queuePageHighlightTimer = null;
+              if (queuePageHighlightedJobId === targetId) {
+                queuePageHighlightedJobId = null;
+                const aq = activeQueue();
+                if (aq && activeMode(aq) === "encode" && activeEncodeSubView(aq) === "queue") {
+                  renderTabQueueView(aq, activeQueueJobs());
+                }
+              }
+            }, 2400);
+            return;
+          }
+          if (action === "replace-orig") { await replaceOriginalWithCompletedJob(job); return; }
+          if (action === "resolve") { openResolveStagedModal(id); return; }
+          if (action === "retry") {
+            queueCheckedIds.delete(id);
+            await invoke("retry_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
+            return;
+          }
+          if (action === "retry-tolerant") {
+            queueCheckedIds.delete(id);
+            await invoke("retry_jobs_tolerant", { jobIds: [id] })
+              .then(() => showToast("Retrying with tolerant decode (ignoring corrupt input frames)", "ok"))
+              .catch((error) => showToast(String(error), "warn"));
+            return;
+          }
+          if (action.startsWith("retry-preset:")) {
+            const [, presetKind, presetId] = action.split(":");
+            if (presetId) {
+              queueCheckedIds.delete(id);
+              await invoke("retry_job_with_preset", { jobId: id, presetId, presetKind: presetKind || null })
+                .then(() => showToast("Retrying with saved preset", "ok"))
+                .catch((error) => showToast(String(error), "warn"));
+            }
+            return;
+          }
+          if (action === "retry-preset-pick") {
+            const allSaved = [
+              ...(snapshot?.named_presets || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+                id: p.id, kind: "preset", name: p.name,
+                summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
+              })),
+              ...(snapshot?.profiles || []).filter((p) => JSON.stringify(p.recipe) !== JSON.stringify(job.recipe)).map((p) => ({
+                id: p.id, kind: "profile", name: p.name,
+                summary: p.recipe.family === "remux" ? `Remux · ${p.recipe.container.toUpperCase()}` : `${p.recipe.codec.toUpperCase()} CRF ${p.recipe.crf} · ${p.recipe.container.toUpperCase()}`,
+              })),
+            ];
+            if (!allSaved.length) {
+              openModalEl(
+                "Retry with Saved Preset",
+                {
+                  kind: "message",
+                  paragraphs: [
+                    { segments: [{ text: "You don't have another saved preset yet." }] },
+                    {
+                      muted: true,
+                      segments: [
+                        { text: "Save your encode settings using " },
+                        { text: "+ Save Preset", bold: true },
+                        { text: " in Queue Setup first, then retry this job with it." },
+                      ],
+                    },
+                  ],
+                },
+                [{ label: "OK", cls: "btn btn-primary", onClick: closeModal }],
+              );
+              return;
+            }
+            openModalEl(
               "Retry with Saved Preset",
-              `<p>You don't have another saved preset yet.</p><p class="muted">Save your encode settings using <strong>+ Save Preset</strong> in Queue Setup first, then retry this job with it.</p>`,
-              [{ label: "OK", cls: "btn btn-primary", onClick: closeModal }],
+              {
+                kind: "retryPreset",
+                state: {
+                  fileName: jobFileName(job),
+                  presets: allSaved,
+                  onPick: async (kind, pid) => {
+                    closeModal();
+                    if (!pid) return;
+                    queueCheckedIds.delete(id);
+                    await invoke("retry_job_with_preset", { jobId: id, presetId: pid, presetKind: kind || null })
+                      .then(() => showToast("Retrying with saved preset", "ok"))
+                      .catch((error) => showToast(String(error), "warn"));
+                  },
+                },
+              },
+              [{ label: "Cancel", cls: "btn", onClick: closeModal }],
             );
             return;
           }
-          const html = `<p class="muted" style="margin-bottom:10px;">Choose a saved preset to retry <strong>${escapeHtml(jobFileName(job))}</strong>:</p><div class="col-list" style="display:flex;flex-direction:column;gap:6px;">${allSaved.map((p) => `<button type="button" class="btn btn-secondary" data-pick-preset="${escapeHtml(p.kind)}:${escapeHtml(p.id)}" style="justify-content:space-between;"><strong>${escapeHtml(p.name)}</strong><span class="muted mono">${escapeHtml(p.summary)}</span></button>`).join("")}</div>`;
-          openModal("Retry with Saved Preset", html, [{ label: "Cancel", cls: "btn", onClick: closeModal }]);
-          setTimeout(() => {
-            document.querySelectorAll<HTMLButtonElement>("[data-pick-preset]").forEach((btn) => {
-              btn.onclick = async () => {
-                const raw = btn.dataset.pickPreset || "";
-                const [kind, pid] = raw.split(":");
-                closeModal();
-                if (!pid) return;
-                queueCheckedIds.delete(id);
-                await invoke("retry_job_with_preset", { jobId: id, presetId: pid, presetKind: kind || null })
-                  .then(() => showToast("Retrying with saved preset", "ok"))
-                  .catch((error) => showToast(String(error), "warn"));
-              };
-            });
-          }, 0);
-          return;
-        }
-        if (action === "delete-output") {
-          confirmAndDeleteJobOutputs([job], job.staged_path ? "Delete Partial Output" : "Delete Encoded Output");
-          return;
-        }
-        if (action === "remove") {
-          await confirmAndDequeueJobs([job]);
-          return;
-        }
-        if (action === "open-staged") {
-          await invoke("reveal_staged_file", { jobId: id }).catch((error) => showToast(String(error), "warn"));
-          return;
-        }
-        if (action === "resolve-same") {
-          const ids = queuePageAllJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).map((candidate) => candidate.id);
-          openBatchResolveModal(ids); return;
-        }
-        if (action === "compare") {
-          try {
-            const info = await invoke<StagedOutputInfo>("get_staged_output_info", { jobId: id });
-            openStagedCompareModal(info);
-          } catch (error) { showToast(String(error), "warn"); }
-          return;
-        }
-        if (action === "move-up" || action === "move-down") {
-          const ids = (snapshot?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id).map((candidate) => candidate.id);
-          const waiting = (snapshot?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id && ["ready", "queued"].includes(candidate.status)).map((candidate) => candidate.id);
-          const pos = waiting.indexOf(id);
-          const neighbor = waiting[pos + (action === "move-up" ? -1 : 1)];
-          const a = ids.indexOf(id), b = ids.indexOf(neighbor);
-          if (a >= 0 && b >= 0) { [ids[a], ids[b]] = [ids[b], ids[a]]; await invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: ids }); }
-        }
-      },
-    };
-
-    const qpCols = getVisibleQueueColKeys();
-    const qpColsSig = qpCols.join(",");
-    if (!queuePageRowsController) {
-      wrap.replaceChildren();
-      queuePageRowsController = mount(QueuePageRows, { renderer: undefined, target: wrap, props });
-      queuePageRowsController.update(tableState);
-      queuePageRowsMountTarget = wrap;
-      queuePageRowsQueueId = q.id;
-      queuePageRowsColsSig = qpColsSig;
-      const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
-      if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
-    } else {
-      queuePageRowsController.update(tableState);
+          if (action === "delete-output") {
+            confirmAndDeleteJobOutputs([job], job.staged_path ? "Delete Partial Output" : "Delete Encoded Output");
+            return;
+          }
+          if (action === "remove") {
+            await confirmAndDequeueJobs([job]);
+            return;
+          }
+          if (action === "open-staged") {
+            await invoke("reveal_staged_file", { jobId: id }).catch((error) => showToast(String(error), "warn"));
+            return;
+          }
+          if (action === "resolve-same") {
+            const ids = queuePageAllJobs.filter((candidate) => isPublishRecoverableJob(candidate) && errorGroupKey(candidate) === errorGroupKey(job)).map((candidate) => candidate.id);
+            openBatchResolveModal(ids); return;
+          }
+          if (action === "compare") {
+            try {
+              const info = await invoke<StagedOutputInfo>("get_staged_output_info", { jobId: id });
+              openStagedCompareModal(info);
+            } catch (error) { showToast(String(error), "warn"); }
+            return;
+          }
+          if (action === "move-up" || action === "move-down") {
+            const ids = (snapshot?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id).map((candidate) => candidate.id);
+            const waiting = (snapshot?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id && ["ready", "queued"].includes(candidate.status)).map((candidate) => candidate.id);
+            const pos = waiting.indexOf(id);
+            const neighbor = waiting[pos + (action === "move-up" ? -1 : 1)];
+            const a = ids.indexOf(id), b = ids.indexOf(neighbor);
+            if (a >= 0 && b >= 0) { [ids[a], ids[b]] = [ids[b], ids[a]]; await invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: ids }); }
+          }
+        },
+        onMounted: (ctrl) => {
+          const table = ctrl.getTable();
+          if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
+        },
+      };
+    } else if (queuePageState.rowsController) {
+      queuePageState.rowsController.update(tableState);
       if (queuePageRowsColsSig !== qpColsSig) {
         queuePageRowsColsSig = qpColsSig;
-        const table = queuePageRowsController.getTable() || wrap.querySelector<HTMLTableElement>("table");
+        const table = queuePageState.rowsController.getTable();
         if (table) initResizableTable(table, qpCols, queueColWidths, QUEUE_COL_DEFAULTS, "ms_queue_col_widths_v8", (next) => { queueColWidths = next; }, true);
       }
-    }
-    if (sameQueueTab) {
-      if (wrap) {
-        wrap.scrollTop = prevWrapScrollTop;
-        wrap.scrollLeft = prevWrapScrollLeft;
-      }
-      el.scrollTop = prevElScrollTop;
-      el.scrollLeft = prevElScrollLeft;
     }
   }
 
@@ -8368,14 +7277,14 @@ export function startApp() {
     if (!jobId || !errMsg || errMsg.includes("__POSTER_PREEMPTED__")) return;
     posterErrorByJob.set(jobId, errMsg);
     encodeRowsCache = null;
-    encodeRowsController?.updateRow(jobId, { posterError: errMsg });
+    encodeState.rowsController?.updateRow(jobId, { posterError: errMsg });
   }
 
   async function getJobPosterForJob(jobId: string): Promise<{ url: string; sizeBytes: number; cached: boolean }> {
     try {
       const res = await invoke<{ rel_path: string; size_bytes: number; cached: boolean }>("get_job_poster_preview", { jobId });
       posterErrorByJob.delete(jobId);
-      encodeRowsController?.updateRow(jobId, { posterError: null });
+      encodeState.rowsController?.updateRow(jobId, { posterError: null });
       return {
         url: previewCacheStreamUrl(res.rel_path),
         sizeBytes: res.size_bytes,
@@ -8418,89 +7327,85 @@ export function startApp() {
     }
   }
 
-  function renderJobTagsHtml(jobId: string, tags: string[], inline = false) {
-    const list = tags;
-    return `
-      <div class="${inline ? "org-largest-tags" : "inline-row"}" style="${inline ? "" : "gap:4px;flex-wrap:wrap;margin-top:4px;"}">
-        ${list.map((t) => `<span class="tag-chip">${escapeHtml(t)}<button type="button" class="tag-chip-x" data-untag="${escapeHtml(jobId)}::${escapeHtml(t)}" title="Remove tag">×</button></span>`).join("")}
-        <button type="button" class="btn-link" style="font-size:11px;white-space:nowrap;" data-add-tag-job="${escapeHtml(jobId)}">+ Tag</button>
-      </div>
-    `;
-  }
-
-  function renderOrgLargestCardHtml(j: JobRecord, rank: number, maxBytes: number, orgSel: Set<string>, jobTags: Record<string, string[]>): string {
-    const name = jobFileName(j);
-    const info = jobVideoInfo(j);
+  function buildOrgLargestRow(
+    j: JobRecord,
+    rank: number,
+    maxBytes: number,
+    orgSel: Set<string>,
+    jobTags: Record<string, string[]>
+  ): OrganizeLargestEntry {
     const isImg = isImagePath(j.source_path);
-    const prot = isProtectedSource(j.source_path);
-    const tags = jobTags?.[j.id] || [];
-    const pct = Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100));
-    const formatBadge = isImg ? "Image" : (info.codec || "MEDIA");
+    const info = jobVideoInfo(j);
     const subParts = isImg
       ? ["Photo / Image"]
       : [info.res && info.res !== "—" ? info.res : "", info.dur > 0 ? fmtDuration(info.dur) : "", info.mbps > 0 ? `${info.mbps} Mbps` : ""].filter(Boolean);
-    const subLine = subParts.join(" · ");
-    return `
-      <article class="org-largest-row ${selectedJobId === j.id ? "selected" : ""}" data-org-job-card="${escapeHtml(j.id)}">
-        <div class="org-size-fill" style="width:${pct}%"></div>
-        <div class="org-largest-inner">
-          <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} ${prot ? "disabled" : ""} />
-          <span class="muted tabular-nums org-largest-rank">#${rank.toLocaleString()}</span>
-          <div class="org-largest-meta">
-            <div class="org-largest-line1">
-              <div class="org-largest-title-group">
-                <strong style="font-size:13px;" class="truncate">${escapeHtml(name)}</strong>
-                ${prot ? `<span class="badge badge-warn" style="flex-shrink:0;">Protected ★</span>` : ""}
-                ${renderJobTagsHtml(j.id, tags, true)}
-              </div>
-              <span class="badge org-largest-format-badge">${escapeHtml(formatBadge)}</span>
-            </div>
-            <div class="org-largest-line2">
-              <div class="mono muted truncate" style="font-size:11px;flex:1;min-width:0;" title="${escapeHtml(j.source_path)}">${escapeHtml(j.source_path)}</div>
-              ${subLine ? `<div class="muted tabular-nums" style="font-size:11px;flex-shrink:0;">${escapeHtml(subLine)}</div>` : ""}
-            </div>
-          </div>
-          <div class="org-largest-right">
-            <div class="org-largest-size tabular-nums">${fmtBytes(j.input_bytes)}</div>
-          </div>
-        </div>
-      </article>
-    `;
+    return {
+      kind: "item",
+      id: j.id,
+      rank,
+      name: jobFileName(j),
+      sourcePath: j.source_path,
+      sizeLabel: fmtBytes(j.input_bytes),
+      inputBytes: j.input_bytes || 0,
+      pct: Math.max(3, Math.round(((j.input_bytes || 0) / maxBytes) * 100)),
+      formatBadge: isImg ? "Image" : (info.codec || "MEDIA"),
+      subLine: subParts.join(" · "),
+      protected: isProtectedSource(j.source_path),
+      selected: selectedJobId === j.id,
+      checked: orgSel.has(j.id),
+      tags: jobTags?.[j.id] || [],
+    };
   }
 
-  function renderOrgLargestPlaceholderHtml(rank: number): string {
-    return `
-      <article class="org-largest-row is-placeholder" aria-hidden="true">
-        <div class="org-largest-inner">
-          <span class="ms-skel-box"></span>
-          <div class="org-largest-meta">
-            <div class="org-largest-line1" style="gap:8px;">
-              <span class="muted tabular-nums" style="font-size:11px;font-weight:700;min-width:44px;">#${rank.toLocaleString()}</span>
-              <span class="ms-skel-bar" style="width:46%;height:12px;"></span>
-              <span class="ms-skel-bar" style="width:44px;height:14px;"></span>
-            </div>
-            <span class="ms-skel-bar" style="width:68%;height:10px;margin-top:4px;"></span>
-          </div>
-          <div class="org-largest-right">
-            <div class="org-largest-stats" style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
-              <span class="ms-skel-bar" style="width:58px;height:12px;"></span>
-              <span class="ms-skel-bar" style="width:72px;height:10px;"></span>
-            </div>
-            <span class="ms-skel-bar" style="width:56px;height:24px;border-radius:6px;"></span>
-          </div>
-        </div>
-      </article>
-    `;
+  function applyOrgSelectionToggle(
+    q: QueueTab,
+    jid: string,
+    checked: boolean,
+    shiftKey: boolean,
+    orderedIds: string[],
+    lookupBytes: (id: string) => number
+  ) {
+    const s = getOrgSelectedSet(q.id);
+    const itemBytesMap = getOrgItemBytesMap(q.id);
+    const bytesFor = (id: string): number => {
+      const kb = lookupBytes(id) || (itemBytesMap.get(id) || 0);
+      if (kb > 0) itemBytesMap.set(id, kb);
+      return kb;
+    };
+    const setOne = (id: string, next: boolean) => {
+      const had = s.has(id);
+      if (had === next) return;
+      const kb = bytesFor(id);
+      const curBulk = orgBulkBytesByQueue.get(q.id);
+      if (next) {
+        s.add(id);
+        if (curBulk !== undefined && kb > 0) orgBulkBytesByQueue.set(q.id, curBulk + kb);
+      } else {
+        s.delete(id);
+        if (curBulk !== undefined && kb > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - kb));
+      }
+    };
+    const anchor = lastOrgCheckedIdByQueue.get(q.id) ?? selectedJobId;
+    const aIdx = shiftKey && anchor ? orderedIds.indexOf(anchor) : -1;
+    const tIdx = orderedIds.indexOf(jid);
+    if (shiftKey && aIdx >= 0 && tIdx >= 0) {
+      const targetChecked = anchor && s.has(anchor) ? true : checked;
+      for (let i = Math.min(aIdx, tIdx); i <= Math.max(aIdx, tIdx); i++) {
+        setOne(orderedIds[i], targetChecked);
+      }
+    } else {
+      setOne(jid, checked);
+    }
+    lastOrgCheckedIdByQueue.set(q.id, jid);
+    if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
+    renderOrganizeView(q, activeQueueJobs());
+    renderActionBar();
   }
 
   function renderOrgLargestVirtualWindow(q: QueueTab, buf: BgTabBuffer, force = false): void {
     const listEl = $("org-largest-virtual");
-    const vtop = $("org-largest-vtop");
-    const vitems = $("org-largest-vitems");
-    const vbottom = $("org-largest-vbottom");
-    if (!listEl || !vtop || !vitems || !vbottom) return;
     const wsMain = document.querySelector<HTMLElement>(".ws-main");
-    const listOffsetTop = wsMain
+    const listOffsetTop = listEl && wsMain
       ? Math.max(0, listEl.getBoundingClientRect().top - wsMain.getBoundingClientRect().top + wsMain.scrollTop)
       : 0;
     const relScrollTop = Math.max(0, (wsMain?.scrollTop || 0) - listOffsetTop);
@@ -8512,137 +7417,49 @@ export function startApp() {
       return;
     }
     lastOrgLargestVirtualRange = { queueId: q.id, start, end, total };
-    vtop.style.height = `${start * ORG_LARGEST_ROW_H}px`;
-    vbottom.style.height = `${Math.max(0, (total - end) * ORG_LARGEST_ROW_H)}px`;
 
     const orgSel = getOrgSelectedSet(q.id);
     const jobTags = (organizeOverview && organizeOverviewQueueId === q.id ? organizeOverview.job_tags : {}) || {};
     const maxBytes = buf.largestSlots[0]?.input_bytes || 1;
-    const localJobById = new Map<string, JobRecord>();
     let hasMissing = false;
-    const parts: string[] = [];
+    const rows: OrganizeLargestEntry[] = [];
     for (let i = start; i < end; i++) {
       const j = buf.largestSlots[i];
       if (j) {
-        localJobById.set(j.id, j);
-        parts.push(renderOrgLargestCardHtml(j, i + 1, maxBytes, orgSel, jobTags));
+        rows.push(buildOrgLargestRow(j, i + 1, maxBytes, orgSel, jobTags));
       } else {
         hasMissing = true;
-        parts.push(renderOrgLargestPlaceholderHtml(i + 1));
+        rows.push({ kind: "placeholder", rank: i + 1 });
       }
     }
-    vitems.innerHTML = parts.join("");
-
-    const applyLargestToggle = (jid: string, checked: boolean, shiftKey: boolean) => {
-      const s = getOrgSelectedSet(q.id);
-      const itemBytesMap = getOrgItemBytesMap(q.id);
-      const orderedChks = Array.from(queryHtmlAll(vitems, ".org-del-chk"));
-      const orderedIds = orderedChks.map((c) => c.getAttribute("data-org-del-id") || "").filter(Boolean);
-      const bytesFor = (id: string): number => {
-        const elChk = orderedChks.find((c) => c.getAttribute("data-org-del-id") === id);
-        const rawBytes = Number(elChk?.getAttribute("data-org-del-bytes") || 0);
-        const kb = localJobById.get(id)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(id) || 0));
-        if (kb > 0) itemBytesMap.set(id, kb);
-        return kb;
-      };
-      const setOne = (id: string, next: boolean) => {
-        const had = s.has(id);
-        if (had === next) return;
-        const kb = bytesFor(id);
-        const curBulk = orgBulkBytesByQueue.get(q.id);
-        if (next) {
-          s.add(id);
-          if (curBulk !== undefined && kb > 0) orgBulkBytesByQueue.set(q.id, curBulk + kb);
-        } else {
-          s.delete(id);
-          if (curBulk !== undefined && kb > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - kb));
-        }
-      };
-      const anchor = lastOrgCheckedIdByQueue.get(q.id) ?? selectedJobId;
-      const aIdx = shiftKey && anchor ? orderedIds.indexOf(anchor) : -1;
-      const tIdx = orderedIds.indexOf(jid);
-      if (shiftKey && aIdx >= 0 && tIdx >= 0) {
-        const targetChecked = anchor && s.has(anchor) ? true : checked;
-        for (let i = Math.min(aIdx, tIdx); i <= Math.max(aIdx, tIdx); i++) {
-          setOne(orderedIds[i], targetChecked);
-        }
-      } else {
-        setOne(jid, checked);
-      }
-      lastOrgCheckedIdByQueue.set(q.id, jid);
-      if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
-      renderOrganizeView(q, activeQueueJobs());
-      renderActionBar();
-    };
-    queryHtmlAll(vitems, ".org-del-chk").forEach((chk) => {
-      let lastShift = false;
-      chk.onclick = (ev) => { lastShift = ev.shiftKey; };
-      chk.onchange = () => {
-        const jid = chk.getAttribute("data-org-del-id");
-        const shift = lastShift;
-        lastShift = false;
-        if (!jid) return;
-        applyLargestToggle(jid, chk.checked, shift);
-      };
-    });
-    queryHtmlAll(vitems, "[data-org-job-card]").forEach((card) => {
-      card.onclick = (ev) => {
-        if (asElement(ev.target)?.closest("button, input")) return;
-        const jid = card.getAttribute("data-org-job-card");
-        if (ev.shiftKey && jid) {
-          window.getSelection()?.removeAllRanges();
-          const s = getOrgSelectedSet(q.id);
-          applyLargestToggle(jid, !s.has(jid), true);
-        }
-        selectedJobId = jid;
-        renderOrgLargestVirtualWindow(q, buf, true);
-        renderSidebar();
-        if (jid) void ensureFullJobDetailLoaded(jid);
-      };
-    });
-    queryHtmlAll(vitems, "[data-untag]").forEach((btn) => {
-      btn.onclick = async (ev) => {
-        ev.stopPropagation();
-        const [jobId, ...rest] = (btn.getAttribute("data-untag") || "").split("::");
-        const tag = rest.join("::");
-        if (!jobId || !tag) return;
-        try {
-          await invoke("tab_untag_resource", { jobId, tagName: tag });
-          await loadOrganizeOverview(q.id, true);
-        } catch (err) {
-          showToast(String(err), "warn");
-        }
-      };
-    });
-    queryHtmlAll(vitems, "[data-add-tag-job]").forEach((btn) => {
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const jobId = btn.getAttribute("data-add-tag-job");
-        if (!jobId) return;
-        openPromptModal("Add Tag", "Tag name (e.g. creator, vacation, favorite):", "", async (tag: string) => {
-          const val = tag.trim();
-          if (!val) return;
-          try {
-            await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [val] });
-            await loadOrganizeOverview(q.id, true);
-          } catch (err) {
-            showToast(String(err), "warn");
-          }
-        });
-      };
-    });
+    if (organizeState.largest && organizeState.largest.virtual) {
+      organizeState.largest.vTopPx = start * ORG_LARGEST_ROW_H;
+      organizeState.largest.vBottomPx = Math.max(0, (total - end) * ORG_LARGEST_ROW_H);
+      organizeState.largest.rows = rows;
+    }
 
     if (hasMissing) {
       void ensureLargestWindowLoaded(buf, start, end);
     }
   }
 
+  function buildTagExtractProgressView(p: TabTagExtractProgress | null): OrganizeTagExtractProgress | null {
+    if (!p) return null;
+    const pct = p.total ? Math.max(2, Math.min(100, p.percent || 0)) : 5;
+    const countStr = p.total ? `${p.done.toLocaleString()}/${p.total.toLocaleString()}` : "";
+    const spd = p.speed_per_sec ? formatExtractSpeed(p.speed_per_sec) : "";
+    const eta = p.eta_secs != null ? formatExtractEta(p.eta_secs) : "";
+    return {
+      pct,
+      metaText: [countStr, spd, eta].filter(Boolean).join(" · "),
+      currentFile: p.current_file || "Preparing files…",
+      feed: p.feed || [],
+    };
+  }
+
   function renderOrganizeView(q: QueueTab, jobs: JobRecord[]) {
-    const el = $("mode-view-organize");
-    const sideRail = $("org-side-rail");
-    const tabPane = $("org-tab-pane");
     const embeddedHost = $("org-embedded-tools");
-    if (!el || !sideRail || !tabPane || !embeddedHost) return;
+    if (!embeddedHost) return;
 
     const currentSnapshot = snapshot;
     if (!currentSnapshot) return;
@@ -8706,78 +7523,30 @@ export function startApp() {
           ? { text: `${catalogDupStatus.count ?? 0} grp`, cls: "is-done" }
           : { text: "Not started", cls: "is-idle" };
 
-    const tabSideItems = [
-      { id: "largest", label: "Largest", statusText: `${totalTabCount.toLocaleString()}`, statusCls: "is-idle" },
-      { id: "duplicates", label: "Duplicates", statusText: dedupeStatus.text, statusCls: dedupeStatus.cls },
-      { id: "watermarks", label: "Watermarks", statusText: ocrStatus.text, statusCls: ocrStatus.cls },
-      { id: "faces", label: "People", statusText: faceStatus.text, statusCls: faceStatus.cls },
-      { id: "folder", label: "Sort Folder", statusText: tagCount > 0 ? `${tagCount} tags` : "No tags", statusCls: tagCount > 0 ? "is-done" : "is-idle" },
-    ];
-    const toolSideItems = [
-      { id: "library", label: "Library", statusText: null, statusCls: "" },
-      { id: "catalog_dups", label: "Catalog Duplicates", statusText: catDupBadge.text, statusCls: catDupBadge.cls },
-      { id: "batch", label: "Batch Rename", statusText: null, statusCls: "" },
-      ...(catalogFacesEnabled ? [{ id: "catalog_people", label: "People", statusText: null, statusCls: "" }] : []),
-      { id: "integrity", label: "Integrity", statusText: null, statusCls: "" },
-      { id: "tasks", label: "Tasks", statusText: latestTasksCount > 0 ? `Running ${latestTasksCount}` : "Idle", statusCls: latestTasksCount > 0 ? "is-running" : "is-idle" },
-    ];
-
-    const orgSideIcons: Record<OrganizeSideTab, string> = {
-      largest: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>`,
-      duplicates: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`,
-      watermarks: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>`,
-      faces: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
-      folder: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>`,
-      library: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`,
-      catalog_dups: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>`,
-      batch: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>`,
-      catalog_people: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
-      integrity: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>`,
-      tasks: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>`,
-    };
-    const toggleSvg = organizeSidebarCollapsed
-      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>`
-      : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>`;
-
-    sideRail.classList.toggle("is-collapsed", organizeSidebarCollapsed);
-    const renderSideBtn = (s: { id: OrganizeSideTab; label: string; statusText: string | null; statusCls: string }) => {
-      const tip = s.statusText ? `${s.label} · ${s.statusText}` : s.label;
-      const showDot = organizeSidebarCollapsed && (s.statusCls === "is-running" || s.statusCls === "is-done" || s.statusCls === "is-err");
-      return `
-      <button type="button" class="org-side-tab ${organizeSideTab === s.id ? "active" : ""}" data-org-side="${s.id}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">
-        <span class="org-side-main">
-          <span class="org-side-icon">${orgSideIcons[s.id]}</span>
-          <span class="org-side-label truncate">${escapeHtml(s.label)}</span>
-        </span>
-        ${s.statusText !== null && s.statusText !== undefined ? `<span class="org-side-status ${s.statusCls}">${escapeHtml(s.statusText)}</span>` : ""}
-        ${showDot ? `<span class="org-side-dot ${s.statusCls}"></span>` : ""}
-      </button>
-    `;
-    };
-    sideRail.innerHTML = `
-      ${organizeSidebarCollapsed
-        ? `<button type="button" class="org-side-toggle is-collapsed" data-org-side-toggle title="Expand sidebar" aria-label="Expand sidebar">${toggleSvg}</button>`
-        : `<div class="org-side-group-row"><div class="org-side-group-label">This Tab</div><button type="button" class="org-side-toggle" data-org-side-toggle title="Collapse sidebar" aria-label="Collapse sidebar">${toggleSvg}</button></div>`}
-      ${tabSideItems.map((s) => renderSideBtn(s as { id: OrganizeSideTab; label: string; statusText: string | null; statusCls: string })).join("")}
-      ${organizeSidebarCollapsed
-        ? `<div class="org-side-divider"></div>`
-        : `<div class="org-side-group-label" style="margin-top:6px;">Library &amp; Tools</div>`}
-      ${toolSideItems.map((s) => renderSideBtn(s as { id: OrganizeSideTab; label: string; statusText: string | null; statusCls: string })).join("")}
-    `;
-
-    const toggleBtn = queryHtml(sideRail, "[data-org-side-toggle]");
-    if (toggleBtn) {
-      toggleBtn.onclick = () => {
+    organizeState.sideRail = {
+      collapsed: organizeSidebarCollapsed,
+      activeTab: organizeSideTab as OrganizeSideTabId,
+      tabItems: [
+        { id: "largest", label: "Largest", statusText: `${totalTabCount.toLocaleString()}`, statusCls: "is-idle" },
+        { id: "duplicates", label: "Duplicates", statusText: dedupeStatus.text, statusCls: dedupeStatus.cls },
+        { id: "watermarks", label: "Watermarks", statusText: ocrStatus.text, statusCls: ocrStatus.cls },
+        { id: "faces", label: "People", statusText: faceStatus.text, statusCls: faceStatus.cls },
+        { id: "folder", label: "Sort Folder", statusText: tagCount > 0 ? `${tagCount} tags` : "No tags", statusCls: tagCount > 0 ? "is-done" : "is-idle" },
+      ],
+      toolItems: [
+        { id: "library", label: "Library", statusText: null, statusCls: "" },
+        { id: "catalog_dups", label: "Catalog Duplicates", statusText: catDupBadge.text, statusCls: catDupBadge.cls },
+        { id: "batch", label: "Batch Rename", statusText: null, statusCls: "" },
+        ...(catalogFacesEnabled ? [{ id: "catalog_people" as const, label: "People", statusText: null, statusCls: "" }] : []),
+        { id: "integrity", label: "Integrity", statusText: null, statusCls: "" },
+        { id: "tasks", label: "Tasks", statusText: latestTasksCount > 0 ? `Running ${latestTasksCount}` : "Idle", statusCls: latestTasksCount > 0 ? "is-running" : "is-idle" },
+      ],
+      onToggleCollapse: () => {
         organizeSidebarCollapsed = !organizeSidebarCollapsed;
         try { localStorage.setItem("ms_org_sidebar_collapsed", organizeSidebarCollapsed ? "1" : "0"); } catch {}
         renderOrganizeView(q, jobs);
-      };
-    }
-
-    queryHtmlAll(sideRail, "[data-org-side]").forEach((btn) => {
-      btn.onclick = () => {
-        const nextTool = btn.getAttribute("data-org-side");
-        if (!isOneOf(nextTool, ["largest", "duplicates", "watermarks", "faces", "folder", "library", "catalog_dups", "batch", "catalog_people", "integrity", "tasks"])) return;
+      },
+      onSelectTab: (nextTool) => {
         saveCurrentSubtabScroll();
         if (nextTool === organizeSideTab && EMBEDDED_ORG_PANELS[nextTool]) {
           activeEmbeddedTool = null;
@@ -8787,13 +7556,14 @@ export function startApp() {
         renderOrganizeView(q, jobs);
         renderActionBar();
         renderSidebar();
-      };
-    });
+      },
+    };
 
     const embeddedPanelId = EMBEDDED_ORG_PANELS[organizeSideTab];
     if (embeddedPanelId) {
-      tabPane.classList.add("hidden");
-      tabPane.innerHTML = "";
+      organizeState.tabPaneHidden = true;
+      organizeState.empty = null;
+      organizeState.activeSubtab = null;
       embeddedHost.classList.remove("hidden");
       Object.values(EMBEDDED_ORG_PANELS).forEach((pid) => {
         const panel = $(pid);
@@ -8814,21 +7584,20 @@ export function startApp() {
     }
 
     embeddedHost.classList.add("hidden");
-    tabPane.classList.remove("hidden");
+    organizeState.tabPaneHidden = false;
+    organizeState.bgMetaText = null;
 
     if (jobs.length === 0) {
-      tabPane.innerHTML = `
-        <div class="queue-empty-box">
-          <strong>No files attached to "${escapeHtml(q.name)}" yet</strong>
-          <p class="muted" style="font-size:12px;margin:6px 0 12px;">Attach videos or a folder to analyze largest files, duplicates, watermarks, faces, and tag sorting in this tab — or browse global tools on the left.</p>
-          ${renderEmptyMediaActionsHtml('org-empty-folder', 'org-empty-files')}
-        </div>
-      `;
-      queryHtml(tabPane, "#org-empty-folder")?.addEventListener("click", () => $("btn-add-folder")?.click());
-      queryHtml(tabPane, "#org-empty-files")?.addEventListener("click", () => $("btn-add-files")?.click());
+      organizeState.empty = {
+        queueName: q.name,
+        onAddFolder: () => $("btn-add-folder")?.click(),
+        onAddFiles: () => $("btn-add-files")?.click(),
+      };
+      organizeState.activeSubtab = null;
       restoreSubtabScrollIfChanged(q);
       return;
     }
+    organizeState.empty = null;
 
     const orgSel = getOrgSelectedSet(q.id);
     if (orgPageQueueId !== q.id) {
@@ -8837,31 +7606,41 @@ export function startApp() {
       orgPageByTab.duplicates = 0;
       orgPageByTab.watermarks = 0;
     }
-    const renderOrgPager = (tabKey: string, totalItems: number, pageSize: number, unit: string) => {
+    const buildOrgPager = (tabKey: string, totalItems: number, pageSize: number, unit: string): { start: number; end: number; pager: OrganizePagerView | null } => {
       const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
       const curPage = Math.max(0, Math.min(totalPages - 1, orgPageByTab[tabKey] || 0));
       orgPageByTab[tabKey] = curPage;
       const start = curPage * pageSize;
       const end = Math.min(totalItems, start + pageSize);
-      const html = totalPages > 1 ? `
-        <div class="inline-row" style="justify-content:space-between;padding:6px 10px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:11.5px;">
-          <span class="muted tabular-nums">Showing ${(start + 1).toLocaleString()}–${end.toLocaleString()} of ${totalItems.toLocaleString()} ${unit} (Page ${curPage + 1} / ${totalPages})</span>
-          <div class="inline-row" style="gap:6px;">
-            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:0" ${curPage === 0 ? "disabled" : ""}>First</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:${curPage - 1}" ${curPage === 0 ? "disabled" : ""}>Prev</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:${curPage + 1}" ${curPage >= totalPages - 1 ? "disabled" : ""}>Next</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-org-page="${tabKey}:${totalPages - 1}" ${curPage >= totalPages - 1 ? "disabled" : ""}>Last</button>
-          </div>
-        </div>
-      ` : "";
-      return { start, end, html };
+      const pager: OrganizePagerView | null = totalPages > 1 ? {
+        tabKey,
+        startLabel: (start + 1).toLocaleString(),
+        endLabel: end.toLocaleString(),
+        totalLabel: totalItems.toLocaleString(),
+        unit,
+        curPage,
+        totalPages,
+        onGoPage: (nextPage) => {
+          orgPageByTab[tabKey] = Math.max(0, Math.floor(nextPage));
+          renderOrganizeView(q, jobs);
+          const wsMain = document.querySelector<HTMLElement>(".ws-main");
+          if (wsMain) wsMain.scrollTop = 0;
+        },
+      } : null;
+      return { start, end, pager };
     };
-    let mainHtml = "";
-    let onOrgLoadMore: (() => Promise<void>) | null = null;
+
     const bgBuf = isPaged ? (bgBuffersByQueue.get(q.id) ?? null) : null;
-    const renderLoadMoreSentinel = (loaded: number, total: number, step: number, unit: string, loading: boolean, isDedupe = false) => {
-      if (loaded >= total) return "";
-      const nextStep = Math.min(step, total - loaded);
+    const buildSentinel = (
+      loaded: number,
+      total: number,
+      step: number,
+      unit: string,
+      loading: boolean,
+      isDedupe: boolean,
+      onLoadMore: () => Promise<void>
+    ): OrganizeSentinelView | null => {
+      if (loaded >= total) return null;
       const bgMetaText = bgBuf
         ? (isDedupe
             ? (bgBuf.dedupeDone
@@ -8871,28 +7650,46 @@ export function startApp() {
                 ? `All ${bgBuf.jobs.length.toLocaleString()} cached in memory`
                 : `Loading in background: ${bgBuf.jobs.length.toLocaleString()} / ${bgBuf.totalCount.toLocaleString()}`))
         : "from SQLite cache";
-      return `
-        <div id="org-load-more-sentinel" class="inline-row" style="justify-content:space-between;padding:8px 12px;border-radius:9px;background:var(--surface);border:1px solid var(--border);font-size:12px;">
-          <span class="muted tabular-nums">Showing <strong>${loaded.toLocaleString()}</strong> of <strong>${total.toLocaleString()}</strong> ${unit} · <span id="org-bg-meta">${bgMetaText}</span></span>
-          <button type="button" id="org-load-more-btn" class="btn btn-sm btn-secondary" ${loading ? "disabled" : ""}>${loading ? "Loading…" : `Show +${nextStep} more`}</button>
-        </div>
-      `;
+      return {
+        loadedLabel: loaded.toLocaleString(),
+        totalLabel: total.toLocaleString(),
+        unit,
+        bgMetaText,
+        loading,
+        nextStep: Math.min(step, total - loaded),
+        onLoadMore,
+      };
     };
 
-    let useVirtualOrgLargest = false;
-    if (organizeSideTab === "largest") {
-      let visibleSorted: JobRecord[] = [];
-      let totalFilesCount = jobs.length;
-      let totalBytes = 0;
-      let maxBytes = 1;
-      let rankOffset = 0;
-      let pagerHtml = "";
-      let sentinelHtml = "";
+    const onUntag = async (jobId: string, tag: string) => {
+      try {
+        await invoke("tab_untag_resource", { jobId, tagName: tag });
+        await loadOrganizeOverview(q.id, true);
+      } catch (err) {
+        showToast(String(err), "warn");
+      }
+    };
+    const onAddTag = (jobId: string) => {
+      openPromptModal("Add Tag", "Tag name (e.g. creator, vacation, favorite):", "", async (tag: string) => {
+        const val = tag.trim();
+        if (!val) return;
+        try {
+          await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [val] });
+          await loadOrganizeOverview(q.id, true);
+        } catch (err) {
+          showToast(String(err), "warn");
+        }
+      });
+    };
 
-      if (isPaged && bgBuf && bgBuf.totalCount > 0) {
-        useVirtualOrgLargest = true;
-        totalFilesCount = bgBuf.totalCount;
-        totalBytes = bgBuf.totalBytes;
+    if (organizeSideTab === "largest") {
+      organizeState.activeSubtab = "largest";
+      const selectedTrashBytes = computeOrgSelectedBytes(q.id, orgSel, jobById);
+      const useVirtual = Boolean(isPaged && bgBuf && bgBuf.totalCount > 0);
+      let pager: OrganizePagerView | null = null;
+      let rows: OrganizeLargestEntry[] = [];
+
+      if (useVirtual && bgBuf) {
         if (bgBuf.jobsDone && bgBuf.largestLoadedCount < bgBuf.totalCount) {
           const sorted = getLoadedJobsFromBuffer(bgBuf).sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
           bgBuf.largestSorted = sorted;
@@ -8902,49 +7699,73 @@ export function startApp() {
       } else {
         lastOrgLargestVirtualRange = null;
         const sorted = [...jobs].sort((a, b) => (b.input_bytes || 0) - (a.input_bytes || 0));
-        maxBytes = sorted[0]?.input_bytes || 1;
-        totalBytes = sorted.reduce((a, b) => a + (b.input_bytes || 0), 0);
-        const page = sorted.length > 200 ? renderOrgPager("largest", sorted.length, 100, "files") : { start: 0, end: sorted.length, html: "" };
-        visibleSorted = sorted.slice(page.start, page.end);
-        rankOffset = page.start;
-        pagerHtml = page.html;
+        const maxBytes = sorted[0]?.input_bytes || 1;
+        const page = sorted.length > 200 ? buildOrgPager("largest", sorted.length, 100, "files") : { start: 0, end: sorted.length, pager: null };
+        pager = page.pager;
+        rows = sorted.slice(page.start, page.end).map((j, idx) =>
+          buildOrgLargestRow(j, page.start + idx + 1, maxBytes, orgSel, ov.job_tags || {})
+        );
       }
 
-      const selectedTrashBytes = computeOrgSelectedBytes(q.id, orgSel, jobById);
+      const lookupBytes = (id: string) =>
+        jobById.get(id)?.input_bytes ?? bgBuf?.jobsById.get(id)?.input_bytes ?? 0;
 
-      mainHtml = `
-        ${orgSel.size > 0 ? `
-          <div class="org-largest-sel-bar">
-            <strong class="tabular-nums" style="font-size:12.5px;">${orgSel.size.toLocaleString()} selected · ${fmtBytes(selectedTrashBytes)}</strong>
-            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-              <button type="button" id="org-fwd-largest" class="btn btn-sm btn-primary">Forward Selected to Transcode</button>
-              <button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Delete Selected…</button>
-            </div>
-          </div>
-        ` : ""}
-        ${pagerHtml}
-        ${useVirtualOrgLargest ? `
-          <div id="org-largest-virtual" class="org-largest-list">
-            <div id="org-largest-vtop" style="height:0px;"></div>
-            <div id="org-largest-vitems" class="org-largest-list-items"></div>
-            <div id="org-largest-vbottom" style="height:0px;"></div>
-          </div>
-        ` : `
-          <div class="org-largest-list">
-            ${visibleSorted.map((j, idx) => renderOrgLargestCardHtml(j, rankOffset + idx + 1, maxBytes, orgSel, ov.job_tags || {})).join("")}
-          </div>
-        `}
-        ${pagerHtml}
-        ${sentinelHtml}
-      `;
+      organizeState.largest = {
+        selectedCount: orgSel.size,
+        selectedBytesLabel: fmtBytes(selectedTrashBytes),
+        pager,
+        virtual: useVirtual,
+        vTopPx: 0,
+        vBottomPx: 0,
+        rows,
+        sentinel: null,
+        onForwardSelected: () => {
+          const selIds = Array.from(getOrgSelectedSet(q.id));
+          const bufById = bgBuffersByQueue.get(q.id)?.jobsById;
+          const selectedVideoIds = selIds.filter((id) => {
+            const j = jobById.get(id) ?? bufById?.get(id);
+            return !j || !isImagePath(j.source_path);
+          });
+          if (selectedVideoIds.length === 0) {
+            showToast("Select at least one video to forward to Transcode.", "info");
+            return;
+          }
+          openForwardModal(selectedVideoIds, "encode", "selected videos from Organize", false);
+        },
+        onTrashSelected: () => trashOrgSelected(q),
+        onToggleCheck: (jid, checked, shiftKey, orderedIds) => {
+          applyOrgSelectionToggle(q, jid, checked, shiftKey, orderedIds, lookupBytes);
+        },
+        onSelectCard: (jid, shiftKey, orderedIds) => {
+          if (shiftKey) {
+            window.getSelection()?.removeAllRanges();
+            const s = getOrgSelectedSet(q.id);
+            applyOrgSelectionToggle(q, jid, !s.has(jid), true, orderedIds, lookupBytes);
+          }
+          selectedJobId = jid;
+          if (useVirtual && bgBuf) {
+            renderOrgLargestVirtualWindow(q, bgBuf, true);
+          } else {
+            renderOrganizeView(q, jobs);
+          }
+          renderSidebar();
+          void ensureFullJobDetailLoaded(jid);
+        },
+        onUntag,
+        onAddTag,
+      };
+      if (useVirtual && bgBuf) {
+        renderOrgLargestVirtualWindow(q, bgBuf, true);
+      }
     } else if (organizeSideTab === "duplicates") {
+      organizeState.activeSubtab = "duplicates";
       let activeGroups = groups;
       let totalGroupsCount = groups.length;
       let recommendedCount = groups
         .filter((g) => String(g.match_type || "").startsWith("Exact"))
         .flatMap((g) => g.items)
         .filter((i) => i.role === "trash" && !i.trashed).length;
-      let sentinelHtml = "";
+      let sentinel: OrganizeSentinelView | null = null;
 
       if (isPaged) {
         const key = `org_dedupe:${q.id}`;
@@ -8953,8 +7774,7 @@ export function startApp() {
           activeGroups = bgBuf.dedupeGroups.slice(0, limit);
           totalGroupsCount = bgBuf.totalDedupeGroups;
           recommendedCount = bgBuf.dedupeRecommendedCount;
-          sentinelHtml = renderLoadMoreSentinel(activeGroups.length, totalGroupsCount, 50, "duplicate groups", false, true);
-          onOrgLoadMore = async () => {
+          sentinel = buildSentinel(activeGroups.length, totalGroupsCount, 50, "duplicate groups", false, true, async () => {
             if (activeGroups.length < bgBuf.dedupeGroups.length) {
               bumpDisplayLimit(key, 50, 50, bgBuf.totalDedupeGroups);
               const aq = activeQueue();
@@ -8964,8 +7784,6 @@ export function startApp() {
               return;
             }
             if (bgBuf.dedupeDone) return;
-            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
-            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
             try {
               const pageRes = await invoke<TabDedupePage>("get_tab_dedupe_page", {
                 queueId: q.id,
@@ -8994,7 +7812,7 @@ export function startApp() {
                 renderOrganizeView(aq, activeQueueJobs());
               }
             }
-          };
+          });
         } else {
           if (!pagedDedupeCache || pagedDedupeCache.queueId !== q.id) {
             pagedDedupeCache = {
@@ -9011,11 +7829,10 @@ export function startApp() {
           activeGroups = dCache.groups;
           totalGroupsCount = dCache.totalGroups;
           recommendedCount = dCache.recommendedCount;
-          const fetchNextDedupe = async () => {
+          sentinel = buildSentinel(dCache.groups.length, dCache.totalGroups, 50, "duplicate groups", dCache.loading, true, async () => {
             if (dCache.loading || dCache.exhausted) return;
             dCache.loading = true;
-            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
-            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+            renderOrganizeView(q, activeQueueJobs());
             try {
               const pageRes = await invoke<TabDedupePage>("get_tab_dedupe_page", {
                 queueId: q.id,
@@ -9044,115 +7861,119 @@ export function startApp() {
                 renderOrganizeView(aq, activeQueueJobs());
               }
             }
-          };
-          sentinelHtml = renderLoadMoreSentinel(dCache.groups.length, dCache.totalGroups, 50, "duplicate groups", dCache.loading, true);
-          onOrgLoadMore = fetchNextDedupe;
+          });
         }
       }
 
-      const selectedCount = orgSel.size;
-      const selectedBytes = computeOrgSelectedBytes(q.id, orgSel, jobById);
+      const dupPage = !isPaged && activeGroups.length > 100
+        ? buildOrgPager("duplicates", activeGroups.length, 50, "groups")
+        : { start: 0, end: activeGroups.length, pager: null };
+      const visibleGroups = activeGroups.slice(dupPage.start, dupPage.end);
+      const itemBytesByJobId = new Map<string, number>();
+      for (const g of visibleGroups) {
+        for (const it of g.items) itemBytesByJobId.set(it.job_id, it.input_bytes || 0);
+      }
 
-      mainHtml = `
-        <div class="org-cache-bar">
-          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            <strong>SQLite Hash Cache:</strong>
-            <span class="tabular-nums">${(cacheStats.entry_count || 0).toLocaleString()} files cached · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed · ${fmtBytes(cacheStats.cache_bytes_estimate || 0)} cache DB</span>
-          </div>
-          <div class="inline-row" style="gap:8px;">
-            <button type="button" id="org-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""} title="${(cacheStats.entry_count || 0) === 0 ? "Hash cache is already empty" : ""}">Delete Hash Cache</button>
-          </div>
-        </div>
-        <div class="summary-hero-card">
-          <div>
-            <strong style="font-size:14px;">${totalGroupsCount.toLocaleString()} Exact / Similar Group${totalGroupsCount === 1 ? "" : "s"}</strong>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Uses cached BLAKE3/SHA-256 + perceptual frame/image hashes in SQLite. Exact copies can be bulk-selected safely; visually similar clips require manual review before Trashing.</div>
-          </div>
-          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            ${totalGroupsCount === 0 ? `<button type="button" id="btn-tab-dedupe-scan" class="btn btn-sm btn-primary" ${qDedupeScanning || totalTabCount < 2 ? "disabled" : ""} title="${totalTabCount < 2 ? "Attach at least 2 files to scan for duplicates" : ""}">${qDedupeScanning ? `Scanning (${Math.round(dedupeProg?.pct || 0)}%)…` : "Scan Duplicates & Similar"}</button>` : ""}
-            ${recommendedCount > 0 ? `<button type="button" id="org-select-redundant" class="btn btn-sm btn-secondary">Select Recommended (${recommendedCount.toLocaleString()})</button>` : ""}
-            ${selectedCount > 0 ? `<button type="button" id="org-trash-selected" class="btn btn-sm btn-danger">Review Trash (${selectedCount.toLocaleString()} · ${fmtBytes(selectedBytes)})</button>` : ""}
-          </div>
-        </div>
-        ${qDedupeScanning ? `
-          <div id="org-dedupe-progress" class="setup-card" style="padding:10px 14px;">
-            <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-              <strong id="org-dedupe-prog-title">${escapeHtml(dedupeProg?.phase || "Scanning files…")}${dedupeProg?.total ? ` (${dedupeProg.done || 0}/${dedupeProg.total})` : ""}</strong>
-              <span id="org-dedupe-prog-pct" class="muted tabular-nums">${Math.round(dedupeProg?.pct || 0)}%</span>
-            </div>
-            <div style="height:5px;border-radius:999px;background:var(--surface-2);overflow:hidden;margin:6px 0;">
-              <div id="org-dedupe-prog-fill" style="height:100%;width:${Math.max(2, Math.min(100, Math.round(dedupeProg?.pct || 0)))}%;background:var(--accent-solid);transition:width .15s ease;"></div>
-            </div>
-            <div id="org-dedupe-prog-file" class="mono muted truncate" style="font-size:11px;">${escapeHtml(dedupeProg?.current_file || "Preparing…")}</div>
-          </div>
-        ` : ""}
-        ${totalGroupsCount === 0 ? `
-          <div class="setup-card" style="padding:24px;text-align:center;">
-            <strong style="font-size:13px;">${totalTabCount < 2 ? "Attach at least 2 videos or images to find duplicates" : "No exact or similar duplicates computed yet (or every file is unique)"}</strong>
-            <p class="muted" style="font-size:12px;margin:4px 0 0;">Click <strong>Scan Duplicates &amp; Similar</strong> above. File hashes are stored in SQLite so future scans skip re-hashing unchanged files.</p>
-          </div>
-        ` : (() => {
-          const dupPage = !isPaged && activeGroups.length > 100
-            ? renderOrgPager("duplicates", activeGroups.length, 50, "groups")
-            : { start: 0, end: activeGroups.length, html: "" };
-          const visibleGroups = activeGroups.slice(dupPage.start, dupPage.end);
-          return `${dupPage.html}<div class="sidebar-panel-stack">
-          ${visibleGroups.map((g) => {
-            const isExact = String(g.match_type || "").startsWith("Exact");
-            return `
-            <section class="dedupe-group-box">
-              <div class="dedupe-group-head">
-                <strong>${escapeHtml(g.match_type)}</strong>
-                <span class="muted tabular-nums">${isExact ? `${g.items.length} copies` : `${g.items.length} clips · Visual Review (check audio &amp; ending)`}</span>
-              </div>
-              <div>
-                ${g.items.map((it) => {
-                  const j = jobById.get(it.job_id);
-                  const prot = j ? isProtectedSource(j.source_path) : false;
-                  const checked = orgSel.has(it.job_id);
-                  const roleLabel = it.trashed ? "In OS Trash" : it.role === "keep" ? "Master Copy" : isExact ? "Exact Duplicate" : "Visual Review";
-                  const roleCls = it.trashed ? "" : it.role === "keep" ? "badge-ok" : isExact ? "badge-warn" : "";
-                  return `
-                    <div class="dedupe-member-row ${it.trashed ? "trashed" : ""}">
-                      <div class="inline-row min-w-0" style="gap:10px;flex:1;">
-                        <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(it.job_id)}" data-org-del-bytes="${it.input_bytes || 0}" ${checked ? "checked" : ""} ${it.trashed || prot ? "disabled" : ""} />
-                        <div class="min-w-0" style="flex:1;">
-                          <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-                            <strong style="font-size:12.5px;">${escapeHtml(it.name)}</strong>
-                            <span class="badge ${roleCls}">${roleLabel}</span>
-                            ${prot ? `<span class="badge badge-warn">Protected ★</span>` : ""}
-                          </div>
-                          <div class="mono muted truncate" style="font-size:11px;margin-top:2px;">${escapeHtml(it.rel_path)}</div>
-                        </div>
-                      </div>
-                      <div class="inline-row tabular-nums" style="gap:8px;">
-                        <div style="text-align:right;">
-                          <div style="font-size:12px;font-weight:600;">${fmtBytes(it.input_bytes)}</div>
-                          <div class="muted" style="font-size:10.5px;">${escapeHtml(it.resolution)} · ${it.bitrate_mbps} Mbps</div>
-                        </div>
-                      </div>
-                    </div>
-                  `;
-                }).join("")}
-              </div>
-            </section>
-          `;
-          }).join("")}
-        </div>${dupPage.html}${sentinelHtml}`;
-        })()}
-      `;
+      organizeState.dedupeProgress = qDedupeScanning ? {
+        title: `${dedupeProg?.phase || "Scanning files…"}${dedupeProg?.total ? ` (${dedupeProg.done || 0}/${dedupeProg.total})` : ""}`,
+        pct: Math.round(dedupeProg?.pct || 0),
+        currentFile: dedupeProg?.current_file || "Preparing…",
+      } : null;
+
+      const selectedBytes = computeOrgSelectedBytes(q.id, orgSel, jobById);
+      organizeState.duplicates = {
+        cacheEntryCount: cacheStats.entry_count || 0,
+        cacheSummaryLabel: `${(cacheStats.entry_count || 0).toLocaleString()} files cached · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed · ${fmtBytes(cacheStats.cache_bytes_estimate || 0)} cache DB`,
+        totalGroupsCount,
+        totalTabCount,
+        recommendedCount,
+        selectedCount: orgSel.size,
+        selectedBytesLabel: fmtBytes(selectedBytes),
+        scanning: qDedupeScanning,
+        scanPct: Math.round(dedupeProg?.pct || 0),
+        pager: dupPage.pager,
+        groups: visibleGroups.map((g) => {
+          const isExact = String(g.match_type || "").startsWith("Exact");
+          return {
+            id: g.id,
+            matchType: g.match_type,
+            isExact,
+            countLabel: isExact ? `${g.items.length} copies` : `${g.items.length} clips · Visual Review (check audio & ending)`,
+            items: g.items.map((it) => {
+              const j = jobById.get(it.job_id);
+              const prot = j ? isProtectedSource(j.source_path) : false;
+              return {
+                jobId: it.job_id,
+                name: it.name,
+                relPath: it.rel_path,
+                sizeLabel: fmtBytes(it.input_bytes),
+                inputBytes: it.input_bytes || 0,
+                resolution: it.resolution,
+                bitrateMbps: it.bitrate_mbps,
+                trashed: Boolean(it.trashed),
+                protected: prot,
+                checked: orgSel.has(it.job_id),
+                roleLabel: it.trashed ? "In OS Trash" : it.role === "keep" ? "Master Copy" : isExact ? "Exact Duplicate" : "Visual Review",
+                roleCls: it.trashed ? "" : it.role === "keep" ? "badge-ok" : isExact ? "badge-warn" : "",
+              };
+            }),
+          };
+        }),
+        sentinel,
+        onClearCache: async () => {
+          try {
+            const removed = await invoke("clear_hash_cache");
+            showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
+            await loadOrganizeOverview(q.id, true);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
+        },
+        onScan: () => triggerTabDedupeScan(q),
+        onSelectRecommended: async () => {
+          const s = getOrgSelectedSet(q.id);
+          if (isPaged) {
+            try {
+              const [ids, totalBytes] = await invoke<[string[], number]>("get_tab_dedupe_recommended_ids", { queueId: q.id });
+              s.clear();
+              ids.forEach((id) => s.add(id));
+              orgBulkBytesByQueue.set(q.id, totalBytes);
+            } catch (err) {
+              showToast(String(err), "warn");
+              return;
+            }
+          } else {
+            groups
+              .filter((g) => String(g.match_type || "").startsWith("Exact"))
+              .flatMap((g) => g.items)
+              .filter((i) => i.role === "trash" && !i.trashed)
+              .forEach((i) => {
+                const j = jobById.get(i.job_id);
+                if (j && !isProtectedSource(j.source_path)) s.add(i.job_id);
+              });
+          }
+          renderOrganizeView(q, jobs);
+          renderActionBar();
+        },
+        onTrashSelected: () => trashOrgSelected(q),
+        onToggleCheck: (jid, checked, shiftKey, orderedIds) => {
+          applyOrgSelectionToggle(q, jid, checked, shiftKey, orderedIds, (id) =>
+            jobById.get(id)?.input_bytes ?? itemBytesByJobId.get(id) ?? 0
+          );
+        },
+      };
     } else if (organizeSideTab === "watermarks") {
+      organizeState.activeSubtab = "watermarks";
       const hits = ov.ocr_detections || [];
       let wmSourceJobs = jobs;
-      let wmSentinelHtml = "";
+      let sentinel: OrganizeSentinelView | null = null;
       if (isPaged) {
         const key = `org_watermarks:${q.id}`;
         if (bgBuf && bgBuf.jobs.length > 0) {
           const limit = getDisplayLimit(key, 100);
           wmSourceJobs = bgBuf.jobs.slice(0, limit);
           for (const it of wmSourceJobs) jobById.set(it.id, it);
-          wmSentinelHtml = renderLoadMoreSentinel(wmSourceJobs.length, bgBuf.totalCount, 100, "files", false, false);
-          onOrgLoadMore = async () => {
+          sentinel = buildSentinel(wmSourceJobs.length, bgBuf.totalCount, 100, "files", false, false, async () => {
             if (wmSourceJobs.length < bgBuf.jobs.length) {
               bumpDisplayLimit(key, 100, 100, bgBuf.totalCount);
               const aq = activeQueue();
@@ -9162,8 +7983,6 @@ export function startApp() {
               return;
             }
             if (bgBuf.jobsDone) return;
-            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
-            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
             try {
               const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
                 queueId: q.id,
@@ -9194,7 +8013,7 @@ export function startApp() {
                 renderOrganizeView(aq, activeQueueJobs());
               }
             }
-          };
+          });
         } else {
           let wmCache = pagedJobsByKey.get(key);
           if (!wmCache) {
@@ -9213,11 +8032,10 @@ export function startApp() {
           }
           for (const it of wmCache.items) jobById.set(it.id, it);
           wmSourceJobs = wmCache.items;
-          const fetchNextWm = async () => {
+          sentinel = buildSentinel(wmCache.items.length, wmCache.totalCount, 100, "files", wmCache.loading, false, async () => {
             if (wmCache!.loading || wmCache!.exhausted) return;
             wmCache!.loading = true;
-            const btnEl = document.getElementById("org-load-more-btn") as HTMLButtonElement | null;
-            if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Loading…"; }
+            renderOrganizeView(q, activeQueueJobs());
             try {
               const pageRes = await invoke<TabJobsPage>("get_tab_jobs_page", {
                 queueId: q.id,
@@ -9247,717 +8065,315 @@ export function startApp() {
                 renderOrganizeView(aq, activeQueueJobs());
               }
             }
-          };
-          wmSentinelHtml = renderLoadMoreSentinel(wmCache.items.length, wmCache.totalCount, 100, "files", wmCache.loading, false);
-          onOrgLoadMore = fetchNextWm;
+          });
         }
       }
-      const jobByPath = new Map();
+      const jobByPath = new Map<string, JobRecord>();
       for (const j of wmSourceJobs) jobByPath.set(j.source_path, j);
-
       const ocrEng = settingsView.ocrEngine;
-      const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
       const visionEng = settingsView.visionEngine;
-      const visionAiActive = visionEng && visionEng.active_engine === "rust_ai";
-      const qTagSuggesting = tagSuggestingQueues.has(q.id);
       const tagSuggestions = tabTagSuggestionsByQueue.get(q.id) || [];
-      mainHtml = `
-        <div class="summary-hero-card">
-          <div>
-            <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-              <strong style="font-size:14px;">Watermark Extraction &amp; Tagging</strong>
-              ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}">${escapeHtml(ocrEng.active_engine_label)}</span>` : ""}
-              ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}">${escapeHtml(visionEng.active_engine_label)}</span>` : ""}
-            </div>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Scans watermarks &amp; learns from tags you assign to suggest matching tags for visually similar, co-tagged, or related videos.</div>
-          </div>
-          <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
-            ${ocrEng && !ocrEng.rust_models_ready ? `<button type="button" id="org-ocr-download" class="btn btn-sm btn-secondary" ${settingsView.ocrDownloading ? "disabled" : ""}>${settingsView.ocrDownloading ? "Downloading AI OCR…" : "Download AI OCR Models"}</button>` : ""}
-            <button type="button" id="org-suggest-tags" class="btn btn-sm btn-secondary" ${qTagSuggesting || totalTabCount === 0 ? "disabled" : ""}>${qTagSuggesting ? "Suggesting Tags…" : "Suggest Tags"}</button>
-            <button type="button" id="org-ocr-scan" class="btn btn-sm btn-primary" ${qOcrScanning || totalTabCount === 0 ? "disabled" : ""}>${qOcrScanning ? "Extracting Watermarks…" : "Extract Watermarks"}</button>
-          </div>
-        </div>
-        ${qOcrScanning ? renderTabTagExtractProgressBannerHtml(tabTagExtractProgressByQueue.get(q.id) || null) : ""}
-        ${tagSuggestions.length > 0 ? `
-          <div class="setup-card">
-            <span class="setup-kicker">Suggested Tags · Learned from Your Tags (${tagSuggestions.length})</span>
-            <div class="sidebar-panel-stack" style="gap:8px;">
-              ${tagSuggestions.map((s) => {
-                const matchedJob = jobByPath.get(s.path) || wmSourceJobs.find((x) => s.path.endsWith("/" + jobFileName(x)));
-                return `
-                  <div class="dedupe-member-row">
-                    <div class="min-w-0" style="flex:1;">
-                      <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-                        <strong style="font-size:12.5px;">${escapeHtml(s.tag_name)}</strong>
-                        <span class="badge badge-ok">${Math.round((s.score || 0) * 100)}%</span>
-                        <span class="muted" style="font-size:11.5px;">${escapeHtml(s.filename)}</span>
-                      </div>
-                      <div class="muted truncate" style="font-size:11px;margin-top:2px;" title="${escapeHtml(s.reason)}">${escapeHtml(s.reason)}</div>
-                    </div>
-                    <div class="inline-row" style="gap:6px;">
-                      ${matchedJob ? `<button type="button" class="btn btn-sm btn-primary" data-accept-tab-sug="${escapeHtml(matchedJob.id)}::${escapeHtml(s.asset_id)}::${escapeHtml(s.tag_name)}">Accept</button>` : ""}
-                      <button type="button" class="btn btn-sm btn-ghost" data-dismiss-tab-sug="${escapeHtml(s.asset_id)}::${escapeHtml(s.tag_name)}">Dismiss</button>
-                    </div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-          </div>
-        ` : ""}
-        ${hits.length > 0 ? `
-          <div class="setup-card">
-            <span class="setup-kicker">Detected Watermarks &amp; Text (${hits.length})</span>
-            <div class="sidebar-panel-stack" style="gap:8px;">
-              ${hits.map((h) => {
-                const matchedJob = jobByPath.get(h.path) || wmSourceJobs.find((x) => h.path.endsWith("/" + jobFileName(x)));
-                const suggested = h.suggested_creator_tag || h.normalized_text || h.raw_text;
-                return `
-                  <div class="dedupe-member-row">
-                    <div class="min-w-0" style="flex:1;">
-                      <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-                        <strong style="font-size:12.5px;">${escapeHtml(h.normalized_text || h.raw_text)}</strong>
-                        <span class="badge badge-ok">${Math.round((h.confidence || 0) * 100)}% conf</span>
-                        <span class="badge">${escapeHtml(h.classification || "watermark")}</span>
-                      </div>
-                      <div class="mono muted truncate" style="font-size:11px;margin-top:2px;">${escapeHtml(h.path)} @ ${fmtDuration(h.timestamp_secs || 0)}</div>
-                    </div>
-                    <div class="inline-row" style="gap:6px;">
-                      ${matchedJob && suggested ? `<button type="button" class="btn btn-sm btn-primary" data-apply-wm-tag="${escapeHtml(matchedJob.id)}::${escapeHtml(suggested)}">Tag "${escapeHtml(suggested)}"</button>` : ""}
-                    </div>
-                  </div>
-                `;
-              }).join("")}
-            </div>
-          </div>
-        ` : `
-          <div class="setup-card" style="padding:20px;text-align:center;">
-            <strong style="font-size:13px;">No watermarks extracted for these files yet</strong>
-            <p class="muted" style="font-size:12px;margin:4px 0 0;">Click <strong>Extract Watermarks</strong> above, or apply custom tags directly to any file below.</p>
-          </div>
-        `}
-        <div class="setup-card">
-          <div class="setup-row-between" style="flex-wrap:wrap;gap:8px;">
-            <span class="setup-kicker" style="margin:0;">Collection Files &amp; Tags (${totalTabCount.toLocaleString()})</span>
-            <div class="inline-row" style="gap:6px;">
-              <input type="text" id="org-batch-tag-input" class="compact-sel" placeholder="Tag all / selected…" style="min-width:160px;" />
-              <button type="button" id="org-batch-tag-btn" class="btn btn-sm btn-secondary">Apply Tag</button>
-            </div>
-          </div>
-          ${(() => {
-            const wmPage = !isPaged && wmSourceJobs.length > 200
-              ? renderOrgPager("watermarks", wmSourceJobs.length, 100, "files")
-              : { start: 0, end: wmSourceJobs.length, html: "" };
-            const visibleWmJobs = wmSourceJobs.slice(wmPage.start, wmPage.end);
-            return `${wmPage.html}<div class="sidebar-panel-stack" style="gap:6px;margin-top:8px;">
-            ${visibleWmJobs.map((j) => `
-              <div class="inline-row" data-org-job-card="${escapeHtml(j.id)}" style="justify-content:space-between;padding:8px 10px;border-radius:9px;background:var(--surface-2);border:1px solid ${selectedJobId === j.id ? "var(--accent-border)" : "var(--border)"};gap:10px;cursor:pointer;">
-                <div class="min-w-0" style="flex:1;">
-                  <div class="inline-row" style="gap:6px;">
-                    <input type="checkbox" class="org-del-chk" data-org-del-id="${escapeHtml(j.id)}" data-org-del-bytes="${j.input_bytes || 0}" ${orgSel.has(j.id) ? "checked" : ""} />
-                    <strong style="font-size:12.5px;" class="truncate">${escapeHtml(jobFileName(j))}</strong>
-                  </div>
-                  ${renderJobTagsHtml(j.id, ov.job_tags?.[j.id] || [])}
-                </div>
-              </div>
-            `).join("")}
-          </div>${wmPage.html}${wmSentinelHtml}`;
-          })()}
-        </div>
-      `;
+      const wmPage = !isPaged && wmSourceJobs.length > 200
+        ? buildOrgPager("watermarks", wmSourceJobs.length, 100, "files")
+        : { start: 0, end: wmSourceJobs.length, pager: null };
+      const visibleWmJobs = wmSourceJobs.slice(wmPage.start, wmPage.end);
+
+      organizeState.tagExtractProgress = qOcrScanning ? buildTagExtractProgressView(tabTagExtractProgressByQueue.get(q.id) || null) : null;
+      organizeState.watermarks = {
+        ocrEngineLabel: ocrEng?.active_engine_label || null,
+        ocrAiActive: Boolean(ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr")),
+        visionEngineLabel: visionEng?.active_engine_label || null,
+        visionAiActive: Boolean(visionEng && visionEng.active_engine === "rust_ai"),
+        showOcrDownload: Boolean(ocrEng && !ocrEng.rust_models_ready),
+        ocrDownloading: settingsView.ocrDownloading,
+        totalTabCount,
+        scanning: qOcrScanning,
+        tagSuggesting: tagSuggestingQueues.has(q.id),
+        tagSuggestions: tagSuggestions.map((s) => {
+          const matchedJob = jobByPath.get(s.path) || wmSourceJobs.find((x) => s.path.endsWith("/" + jobFileName(x)));
+          return {
+            assetId: s.asset_id,
+            jobId: matchedJob?.id ?? null,
+            tagName: s.tag_name,
+            scorePct: Math.round((s.score || 0) * 100),
+            filename: s.filename,
+            reason: s.reason,
+          };
+        }),
+        hits: hits.map((h) => {
+          const matchedJob = jobByPath.get(h.path) || wmSourceJobs.find((x) => h.path.endsWith("/" + jobFileName(x)));
+          return {
+            jobId: matchedJob?.id ?? null,
+            displayText: h.normalized_text || h.raw_text,
+            confidencePct: Math.round((h.confidence || 0) * 100),
+            classification: h.classification || "watermark",
+            path: h.path,
+            timestampLabel: fmtDuration(h.timestamp_secs || 0),
+            suggestedTag: h.suggested_creator_tag || h.normalized_text || h.raw_text || "",
+          };
+        }),
+        pager: wmPage.pager,
+        files: visibleWmJobs.map((j) => ({
+          id: j.id,
+          name: jobFileName(j),
+          inputBytes: j.input_bytes || 0,
+          selected: selectedJobId === j.id,
+          checked: orgSel.has(j.id),
+          tags: ov.job_tags?.[j.id] || [],
+        })),
+        sentinel,
+        onOcrDownload: () => {
+          window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
+        },
+        onSuggestTags: () => triggerTabTagSuggestions(q),
+        onOcrScan: () => triggerTabWatermarkScan(q),
+        onAcceptSuggestion: async (jobId, assetId, tag) => {
+          try {
+            await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
+            const cur = tabTagSuggestionsByQueue.get(q.id) || [];
+            tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
+            showToast(`Applied tag "${tag}"`, "success");
+            await loadOrganizeOverview(q.id, true);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
+        },
+        onDismissSuggestion: async (assetId, tag) => {
+          try {
+            await invoke("tags_dismiss_suggestion", { assetId, tagName: tag });
+            const cur = tabTagSuggestionsByQueue.get(q.id) || [];
+            tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
+            renderOrganizeView(q, jobs);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
+        },
+        onApplyWatermarkTag: async (jobId, tag) => {
+          try {
+            await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
+            showToast(`Tagged file with "${tag}"`, "success");
+            await loadOrganizeOverview(q.id, true);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
+        },
+        onBatchTag: async (val) => {
+          if (!val) {
+            showToast("Enter a tag name first.", "warn");
+            return;
+          }
+          const s = getOrgSelectedSet(q.id);
+          const targets = s.size > 0 ? Array.from(s) : jobs.map((j) => j.id);
+          try {
+            const count = await invoke("tab_tag_resources", { jobIds: targets, tagNames: [val] });
+            showToast(`Tagged ${count} item(s) with "${val}".`, "success");
+            await loadOrganizeOverview(q.id, true);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
+        },
+        onToggleCheck: (jid, checked, shiftKey, orderedIds) => {
+          applyOrgSelectionToggle(q, jid, checked, shiftKey, orderedIds, (id) => jobById.get(id)?.input_bytes ?? 0);
+        },
+        onSelectCard: (jid) => {
+          selectedJobId = jid;
+          renderOrganizeView(q, jobs);
+          renderSidebar();
+          void ensureFullJobDetailLoaded(jid);
+        },
+        onUntag,
+        onAddTag,
+      };
     } else if (organizeSideTab === "faces") {
+      organizeState.activeSubtab = "faces";
       const clusters = ov.face_groups || [];
-      mainHtml = `
-        <div class="summary-hero-card">
-          <div>
-            <strong style="font-size:14px;">People &amp; Face Grouping</strong>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Detects &amp; clusters faces locally on your Mac. Name a person once to automatically apply their <code class="mono">person:Name</code> tag to all matching clips.</div>
-          </div>
-          <div class="inline-row" style="gap:8px;">
-            <button type="button" id="org-face-scan" class="btn btn-sm btn-primary" ${qFaceScanning || jobs.length === 0 || !settingsView.facesEnabled ? "disabled" : ""} title="${!settingsView.facesEnabled ? "Enable Anonymous Face Grouping in the Rules sidebar first" : jobs.length === 0 ? "Attach videos or images first" : ""}">${qFaceScanning ? "Detecting Faces…" : "Detect People"}</button>
-          </div>
-        </div>
-        ${clusters.length === 0 ? `
-          <div class="setup-card" style="padding:24px;text-align:center;">
-            <strong style="font-size:13px;">${!settingsView.facesEnabled ? "Anonymous Face Grouping is currently disabled" : "No face clusters detected in this tab yet"}</strong>
-            <p class="muted" style="font-size:12px;margin:4px 0 0;">${!settingsView.facesEnabled ? "Enable <strong>Anonymous Face Grouping</strong> in the Rules sidebar on the right to detect and group recurring faces locally." : "Click <strong>Detect People</strong> above to sample frames &amp; group recurring faces privately offline."}</p>
-          </div>
-        ` : `
-          <div class="face-cluster-grid">
-            ${clusters.map((grp) => `
-              <div class="face-cluster-card">
-                <div class="inline-row" style="gap:10px;">
-                  <img class="face-crop-thumb" data-crop-path="${escapeHtml(grp.sample_crop_path || "")}" alt="Face sample" />
-                  <div class="min-w-0" style="flex:1;">
-                    <div style="font-size:12.5px;font-weight:700;">${escapeHtml(grp.label || "Unnamed Person")}</div>
-                    <div class="muted tabular-nums" style="font-size:11px;">${grp.observation_count} sighting${grp.observation_count === 1 ? "" : "s"} · ${grp.matched_job_ids.length} file${grp.matched_job_ids.length === 1 ? "" : "s"}</div>
-                  </div>
-                </div>
-                <div class="inline-row" style="gap:6px;">
-                  <input type="text" class="full-input" id="face-name-${escapeHtml(grp.group_id)}" placeholder="Enter person name…" value="${escapeHtml(grp.label || "")}" />
-                  <button type="button" class="btn btn-sm btn-primary" data-label-face="${escapeHtml(grp.group_id)}">Name &amp; Tag</button>
-                </div>
-                <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
-                  ${grp.matched_job_ids.slice(0, 5).map((jid) => {
-                    const mj = jobById.get(jid);
-                    return mj ? `<button type="button" class="tag-chip" style="cursor:pointer;" data-preview-job="${escapeHtml(mj.id)}">${escapeHtml(jobFileName(mj))}</button>` : "";
-                  }).join("")}
-                </div>
-              </div>
-            `).join("")}
-          </div>
-        `}
-      `;
+      organizeState.faces = {
+        facesEnabled: settingsView.facesEnabled,
+        scanning: qFaceScanning,
+        hasJobs: jobs.length > 0,
+        clusters: clusters.map((grp) => ({
+          groupId: grp.group_id,
+          label: grp.label || "",
+          cropPath: grp.sample_crop_path || "",
+          observationCount: grp.observation_count,
+          matchedCount: grp.matched_job_ids.length,
+          sampleJobs: grp.matched_job_ids
+            .slice(0, 5)
+            .map((jid) => jobById.get(jid))
+            .filter((mj): mj is JobRecord => Boolean(mj))
+            .map((mj) => ({ id: mj.id, name: jobFileName(mj) })),
+        })),
+        loadCropUrl: (cp) => loadLocalImageUrl(cp),
+        onScan: () => triggerTabFaceScan(q),
+        onLabelFace: async (gid, label) => {
+          if (!label) {
+            showToast("Enter a person name first.", "warn");
+            return;
+          }
+          try {
+            const tagged = await invoke("tab_label_face_and_tag", { queueId: q.id, groupId: gid, label });
+            showToast(`Named "${label}" and tagged ${tagged} matching file(s).`, "success");
+            await loadOrganizeOverview(q.id, true);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
+        },
+        onPreviewJob: (jid) => {
+          selectedJobId = jid;
+          renderSidebar();
+          void ensureFullJobDetailLoaded(jid);
+        },
+      };
     } else if (organizeSideTab === "folder") {
+      organizeState.activeSubtab = "folder";
       const availTags = ov.available_tags || [];
       if (!moveFolderTargetDir && q.destination_root) {
         moveFolderTargetDir = q.destination_root;
       }
       const prevRes = movePreviewResult && movePreviewResult._queueId === q.id ? movePreviewResult : null;
       const validMoveCount = prevRes?.items?.filter((x) => x.valid).length || 0;
-
-      mainHtml = `
-        <div class="summary-hero-card">
-          <div>
-            <strong style="font-size:14px;">Sort Files Into Folder by Tag</strong>
-            <div class="muted" style="font-size:12px;margin-top:3px;">Pick any watermark, person, or custom tag and move (or copy) matching files into a target folder using a reviewed, atomic plan.</div>
-          </div>
-        </div>
-        <div class="setup-card">
-          <span class="setup-kicker">1. Pick Tag &amp; Destination Folder</span>
-          ${availTags.length > 0 ? `
-            <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
-              ${availTags.map((t) => `<button type="button" class="pill-filter-btn ${moveSelectedTag === t ? "active" : ""}" data-pick-move-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`).join("")}
-            </div>
-          ` : `<p class="muted" style="font-size:12px;margin:0;">No tags found on files in this tab yet. Add tags in Largest, Watermarks, or People first.</p>`}
-          <div class="seg-pair-grid">
-            <div class="field-block">
-              <label class="field-label" for="org-move-tag">Selected Tag</label>
-              <input id="org-move-tag" class="full-input" type="text" value="${escapeHtml(moveSelectedTag)}" placeholder="e.g. person:Alex or channel..." />
-            </div>
-            <div class="field-block">
-              <label class="field-label" for="org-move-dest">Destination Folder</label>
-              <div class="inline-row" style="gap:6px;">
-                <input id="org-move-dest" class="full-input mono" type="text" value="${escapeHtml(moveFolderTargetDir)}" placeholder="/path/to/target/folder" />
-                <button type="button" id="org-move-browse" class="btn btn-sm btn-secondary">Browse…</button>
-              </div>
-            </div>
-          </div>
-          <div class="seg-pair-grid" style="margin-top:4px;">
-            <label class="check-row" style="gap:8px;"><input type="checkbox" id="org-move-subfolders" class="switch-chk" ${movePreserveSubfolders ? "checked" : ""} /><span>Preserve original subfolders inside target</span></label>
-            <div class="field-block">
-              <label class="field-label" for="org-move-collision">Filename Collisions</label>
-              <select id="org-move-collision" class="compact-sel" style="width:100%;">
-                <option value="keep_existing" ${moveCollisionPolicy === "keep_existing" ? "selected" : ""}>Keep existing (skip &amp; warn — safest)</option>
-                <option value="number" ${moveCollisionPolicy === "number" ? "selected" : ""}>Auto-number duplicates (e.g. clip (1).mp4)</option>
-                <option value="skip" ${moveCollisionPolicy === "skip" ? "selected" : ""}>Skip conflicting files silently</option>
-              </select>
-            </div>
-          </div>
-          <div class="setup-row-between" style="flex-wrap:wrap;gap:8px;">
-            <label class="check-row" style="gap:8px;"><input type="checkbox" id="org-move-copy" class="switch-chk" ${moveCopyOnly ? "checked" : ""} /><span>Copy files instead of moving them</span></label>
-            <div class="inline-row" style="gap:8px;">
-              <button type="button" id="org-move-preview" class="btn btn-sm btn-secondary" ${moveByTagRunning || !moveSelectedTag || !moveFolderTargetDir ? "disabled" : ""} title="${!moveSelectedTag || !moveFolderTargetDir ? "Select a tag and destination folder first" : ""}">${moveByTagRunning ? "Working…" : "Preview Matching Files"}</button>
-              ${prevRes && validMoveCount > 0 && prevRes.plan_id ? `<button type="button" id="org-move-exec" class="btn btn-sm btn-primary" ${moveByTagRunning ? "disabled" : ""}>${moveByTagRunning ? (moveCopyOnly ? "Copying…" : "Moving…") : `${moveCopyOnly ? "Copy" : "Move"} ${validMoveCount} Matching File(s)`}</button>` : ""}
-            </div>
-          </div>
-        </div>
-        ${prevRes ? `
-          <div class="setup-card">
-            <span class="setup-kicker">Preview (${prevRes.items.length} file${prevRes.items.length === 1 ? "" : "s"} matched "${escapeHtml(prevRes.tag)}")</span>
-            ${prevRes.items.length === 0 ? `<p class="muted" style="font-size:12px;margin:0;">No files in this tab carry the tag "${escapeHtml(prevRes.tag)}".</p>` : `
-              <table class="table-simple">
-                <thead><tr><th>File</th><th>Destination</th><th>Size</th><th>Status</th></tr></thead>
-                <tbody>
-                  ${prevRes.items.map((it) => `
-                    <tr>
-                      <td><strong>${escapeHtml(it.filename)}</strong>${it.cross_volume ? ` <span class="badge">Cross-vol</span>` : ""}</td>
-                      <td class="mono muted truncate" style="max-width:260px;">${escapeHtml(it.new_path)}</td>
-                      <td class="tabular-nums">${fmtBytes(it.size_bytes)}</td>
-                      <td>${it.copied_original_retained ? `<span class="badge badge-warn">Copied; original retained</span>` : it.valid ? `<span class="badge badge-ok">Ready</span>` : `<span class="badge badge-err">${escapeHtml(it.error || "Skipped")}</span>`}</td>
-                    </tr>
-                  `).join("")}
-                </tbody>
-              </table>
-            `}
-          </div>
-        ` : ""}
-      `;
-    }
-
-    tabPane.innerHTML = mainHtml;
-
-    if (useVirtualOrgLargest && bgBuf) {
-      renderOrgLargestVirtualWindow(q, bgBuf, true);
-    }
-
-    const orgSentinel = queryHtml(tabPane, "#org-load-more-sentinel");
-    if (orgSentinel && onOrgLoadMore) {
-      const triggerMore = onOrgLoadMore;
-      queryHtml(tabPane, "#org-load-more-btn")?.addEventListener("click", () => { void triggerMore(); });
-      attachLoadMoreObserver(orgSentinel, () => { void triggerMore(); }, false);
-    } else if (activeLoadMoreObserver) {
-      activeLoadMoreObserver.disconnect();
-      activeLoadMoreObserver = null;
-    }
-    restoreSubtabScrollIfChanged(q);
-
-    queryHtmlAll(tabPane, "[data-org-page]").forEach((btn) => {
-      btn.onclick = () => {
-        const spec = btn.getAttribute("data-org-page") || "";
-        const [tabKey, rawPage] = spec.split(":");
-        const nextPage = Number(rawPage);
-        if (!tabKey || !Number.isFinite(nextPage)) return;
-        orgPageByTab[tabKey] = Math.max(0, Math.floor(nextPage));
-        renderOrganizeView(q, jobs);
-        const wsMain = document.querySelector<HTMLElement>(".ws-main");
-        if (wsMain) wsMain.scrollTop = 0;
-      };
-    });
-
-    // Wire selection checkboxes (with Shift+Click range selection)
-    const orgChks = Array.from(queryHtmlAll(el, ".org-del-chk"));
-    const orgOrderedIds = orgChks.map((c) => c.getAttribute("data-org-del-id") || "").filter(Boolean);
-    orgChks.forEach((chk) => {
-      let lastShift = false;
-      chk.onclick = (ev) => { lastShift = ev.shiftKey; };
-      chk.onchange = () => {
-        const jid = chk.getAttribute("data-org-del-id");
-        const shift = lastShift;
-        lastShift = false;
-        if (!jid) return;
-        const s = getOrgSelectedSet(q.id);
-        const itemBytesMap = getOrgItemBytesMap(q.id);
-        const setOne = (id: string, next: boolean) => {
-          const had = s.has(id);
-          if (had === next) return;
-          const targetChk = orgChks.find((c) => c.getAttribute("data-org-del-id") === id);
-          const rawBytes = Number(targetChk?.getAttribute("data-org-del-bytes") || 0);
-          const knownBytes = jobById.get(id)?.input_bytes ?? (Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : (itemBytesMap.get(id) || 0));
-          if (knownBytes > 0) itemBytesMap.set(id, knownBytes);
-          const curBulk = orgBulkBytesByQueue.get(q.id);
-          if (next) {
-            s.add(id);
-            if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, curBulk + knownBytes);
-          } else {
-            s.delete(id);
-            if (curBulk !== undefined && knownBytes > 0) orgBulkBytesByQueue.set(q.id, Math.max(0, curBulk - knownBytes));
-          }
-        };
-        const anchor = lastOrgCheckedIdByQueue.get(q.id) ?? selectedJobId;
-        const aIdx = shift && anchor ? orgOrderedIds.indexOf(anchor) : -1;
-        const tIdx = orgOrderedIds.indexOf(jid);
-        if (shift && aIdx >= 0 && tIdx >= 0) {
-          const targetChecked = anchor && s.has(anchor) ? true : chk.checked;
-          for (let i = Math.min(aIdx, tIdx); i <= Math.max(aIdx, tIdx); i++) {
-            setOne(orgOrderedIds[i], targetChecked);
-          }
-        } else {
-          setOne(jid, chk.checked);
-        }
-        lastOrgCheckedIdByQueue.set(q.id, jid);
-        if (s.size === 0) orgBulkBytesByQueue.delete(q.id);
-        renderOrganizeView(q, jobs);
-        renderActionBar();
-      };
-    });
-
-    // Select job and show inline preview in sidebar (no popup modal)
-    queryHtmlAll(el, "[data-preview-job]").forEach((btn) => {
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const jid = btn.getAttribute("data-preview-job");
-        if (jid) {
-          selectedJobId = jid;
-          sidebarMode = "job";
-          sidebarOpen = true;
-          renderSidebar();
-        }
-      };
-    });
-
-    // Wire selecting a job card in Largest view
-    queryHtmlAll(el, "[data-org-job-card]").forEach((card) => {
-      card.onclick = (ev) => {
-        if (asElement(ev.target)?.closest("button, input")) return;
-        const jid = card.getAttribute("data-org-job-card");
-        selectedJobId = jid;
-        renderOrganizeView(q, jobs);
-        renderSidebar();
-        if (jid) void ensureFullJobDetailLoaded(jid);
-      };
-    });
-
-    // Wire untag / add-tag
-    queryHtmlAll(el, "[data-untag]").forEach((btn) => {
-      btn.onclick = async (ev) => {
-        ev.stopPropagation();
-        const [jobId, ...rest] = btn.getAttribute("data-untag").split("::");
-        await invoke("tab_untag_resource", { jobId, tagName: rest.join("::") });
-        await loadOrganizeOverview(q.id, true);
-      };
-    });
-    queryHtmlAll(el, "[data-add-tag-job]").forEach((btn) => {
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const jobId = btn.getAttribute("data-add-tag-job");
-        openPromptModal("Add Tag", "Tag name:", "", async (val) => {
-          await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [val] });
-          await loadOrganizeOverview(q.id, true);
-        });
-      };
-    });
-
-    // Side-tab-specific handlers
-    queryHtml(el, "#org-fwd-largest")?.addEventListener("click", () => {
-      const selIds = Array.from(getOrgSelectedSet(q.id));
-      const bufById = bgBuffersByQueue.get(q.id)?.jobsById;
-      const selectedVideoIds = selIds.filter((id) => {
-        const j = jobById.get(id) ?? bufById?.get(id);
-        return !j || !isImagePath(j.source_path);
-      });
-      if (selectedVideoIds.length === 0) {
-        showToast("Select at least one video to forward to Transcode.", "info");
-        return;
-      }
-      openForwardModal(selectedVideoIds, "encode", "selected videos from Organize", false);
-    });
-
-    queryHtml(el, "#org-trash-selected")?.addEventListener("click", () => trashOrgSelected(q));
-
-    queryHtml(el, "#org-select-redundant")?.addEventListener("click", async () => {
-      const s = getOrgSelectedSet(q.id);
-      if (isPaged) {
-        try {
-          const [ids, totalBytes] = await invoke<[string[], number]>("get_tab_dedupe_recommended_ids", { queueId: q.id });
-          s.clear();
-          ids.forEach((id) => s.add(id));
-          orgBulkBytesByQueue.set(q.id, totalBytes);
-        } catch (err) {
-          showToast(String(err), "warn");
-          return;
-        }
-      } else {
-        groups
-          .filter((g) => String(g.match_type || "").startsWith("Exact"))
-          .flatMap((g) => g.items)
-          .filter((i) => i.role === "trash" && !i.trashed)
-          .forEach((i) => {
-            const j = jobById.get(i.job_id);
-            if (j && !isProtectedSource(j.source_path)) s.add(i.job_id);
-          });
-      }
-      renderOrganizeView(q, jobs);
-      renderActionBar();
-    });
-
-    queryHtml(el, "#btn-tab-dedupe-scan")?.addEventListener("click", () => triggerTabDedupeScan(q));
-
-    queryHtml(el, "#org-clear-cache")?.addEventListener("click", async (ev) => {
-      const btn = ev.currentTarget as HTMLButtonElement | null;
-      if (btn?.disabled) return;
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "Deleting…";
-      }
-      try {
-        const removed = await invoke("clear_hash_cache");
-        showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
-        await loadOrganizeOverview(q.id, true);
-      } catch (err) {
-        showToast(String(err), "warn");
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "Delete Hash Cache";
-        }
-      }
-    });
-
-    queryHtml(el, "#org-ocr-scan")?.addEventListener("click", () => triggerTabWatermarkScan(q));
-    queryHtml(el, "#org-suggest-tags")?.addEventListener("click", () => triggerTabTagSuggestions(q));
-    queryHtml(el, "#org-ocr-download")?.addEventListener("click", () => {
-      window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
-    });
-    queryHtmlAll(el, "[data-accept-tab-sug]").forEach((btn) => {
-      btn.onclick = async () => {
-        if ((btn as HTMLButtonElement).disabled) return;
-        const raw = btn.getAttribute("data-accept-tab-sug") || "";
-        const parts = raw.split("::");
-        const jobId = parts[0];
-        const assetId = parts[1];
-        const tag = parts.slice(2).join("::");
-        if (!jobId || !tag) return;
-        (btn as HTMLButtonElement).disabled = true;
-        try {
-          await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
-          const cur = tabTagSuggestionsByQueue.get(q.id) || [];
-          tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
-          showToast(`Applied tag "${tag}"`, "success");
-          await loadOrganizeOverview(q.id, true);
-        } catch (err) {
-          showToast(String(err), "warn");
-          (btn as HTMLButtonElement).disabled = false;
-        }
-      };
-    });
-    queryHtmlAll(el, "[data-dismiss-tab-sug]").forEach((btn) => {
-      btn.onclick = async () => {
-        if ((btn as HTMLButtonElement).disabled) return;
-        const raw = btn.getAttribute("data-dismiss-tab-sug") || "";
-        const parts = raw.split("::");
-        const assetId = parts[0];
-        const tag = parts.slice(1).join("::");
-        if (!assetId || !tag) return;
-        (btn as HTMLButtonElement).disabled = true;
-        try {
-          await invoke("tags_dismiss_suggestion", { assetId, tagName: tag });
-          const cur = tabTagSuggestionsByQueue.get(q.id) || [];
-          tabTagSuggestionsByQueue.set(q.id, cur.filter((x) => !(x.asset_id === assetId && x.tag_name === tag)));
+      organizeState.folder = {
+        availTags,
+        selectedTag: moveSelectedTag || "",
+        targetDir: moveFolderTargetDir || "",
+        preserveSubfolders: movePreserveSubfolders,
+        collisionPolicy: moveCollisionPolicy,
+        copyOnly: moveCopyOnly,
+        running: moveByTagRunning,
+        preview: prevRes ? {
+          tag: prevRes.tag,
+          planId: prevRes.plan_id ?? null,
+          validCount: validMoveCount,
+          items: prevRes.items.map((it) => ({
+            filename: it.filename,
+            crossVolume: Boolean(it.cross_volume),
+            newPath: it.new_path,
+            sizeLabel: fmtBytes(it.size_bytes),
+            copiedOriginalRetained: Boolean(it.copied_original_retained),
+            valid: Boolean(it.valid),
+            error: it.error || null,
+          })),
+        } : null,
+        onPickTag: (tag) => {
+          moveSelectedTag = tag;
+          movePreviewResult = null;
           renderOrganizeView(q, jobs);
-        } catch (err) {
-          showToast(String(err), "warn");
-          (btn as HTMLButtonElement).disabled = false;
-        }
+        },
+        onTagInput: (val) => {
+          moveSelectedTag = val;
+          movePreviewResult = null;
+          if (organizeState.folder) {
+            organizeState.folder.selectedTag = val;
+            organizeState.folder.preview = null;
+          }
+        },
+        onDestInput: (val) => {
+          moveFolderTargetDir = val;
+          movePreviewResult = null;
+          if (organizeState.folder) {
+            organizeState.folder.targetDir = val;
+            organizeState.folder.preview = null;
+          }
+        },
+        onBrowse: async () => {
+          const dir = await dialog.open({ directory: true, defaultPath: moveFolderTargetDir || q.destination_root || undefined });
+          if (dir) {
+            moveFolderTargetDir = Array.isArray(dir) ? dir[0] : dir;
+            movePreviewResult = null;
+            renderOrganizeView(q, jobs);
+          }
+        },
+        onToggleSubfolders: (checked) => {
+          movePreserveSubfolders = checked;
+          movePreviewResult = null;
+          renderOrganizeView(q, jobs);
+        },
+        onCollisionChange: (policy) => {
+          moveCollisionPolicy = policy;
+          movePreviewResult = null;
+          renderOrganizeView(q, jobs);
+        },
+        onToggleCopy: (checked) => {
+          moveCopyOnly = checked;
+          movePreviewResult = null;
+          renderOrganizeView(q, jobs);
+        },
+        onPreview: () => runMoveByTag(q, true),
+        onExecute: () => runMoveByTag(q, false),
       };
-    });
+    }
 
-    queryHtmlAll(el, "[data-apply-wm-tag]").forEach((btn) => {
-      btn.onclick = async () => {
-        if ((btn as HTMLButtonElement).disabled) return;
-        const [jobId, ...rest] = btn.getAttribute("data-apply-wm-tag").split("::");
-        const tag = rest.join("::");
-        (btn as HTMLButtonElement).disabled = true;
-        try {
-          await invoke("tab_tag_resources", { jobIds: [jobId], tagNames: [tag] });
-          showToast(`Tagged file with "${tag}"`, "success");
-          await loadOrganizeOverview(q.id, true);
-        } catch (err) {
-          showToast(String(err), "warn");
-          (btn as HTMLButtonElement).disabled = false;
-        }
-      };
-    });
-
-    queryHtml(el, "#org-batch-tag-btn")?.addEventListener("click", async (ev) => {
-      const btn = ev.currentTarget as HTMLButtonElement | null;
-      if (btn?.disabled) return;
-      const val = queryHtml(el, "#org-batch-tag-input")?.value.trim();
-      if (!val) return showToast("Enter a tag name first.", "warn");
-      const s = getOrgSelectedSet(q.id);
-      const targets = s.size > 0 ? Array.from(s) : jobs.map((j) => j.id);
-      if (btn) btn.disabled = true;
-      try {
-        const count = await invoke("tab_tag_resources", { jobIds: targets, tagNames: [val] });
-        showToast(`Tagged ${count} item(s) with "${val}".`, "success");
-        await loadOrganizeOverview(q.id, true);
-      } catch (err) {
-        showToast(String(err), "warn");
-        if (btn) btn.disabled = false;
-      }
-    });
-
-    queryHtml(el, "#org-face-scan")?.addEventListener("click", () => triggerTabFaceScan(q));
-
-    queryHtmlAll(el, "[data-crop-path]").forEach((imgEl) => {
-      const cp = imgEl.getAttribute("data-crop-path");
-      if (!cp) return;
-      loadLocalImageUrl(cp).then((url) => { imgEl.src = url; }).catch(() => {});
-    });
-
-    queryHtmlAll(el, "[data-label-face]").forEach((btn) => {
-      btn.onclick = async () => {
-        if ((btn as HTMLButtonElement).disabled) return;
-        const gid = btn.getAttribute("data-label-face");
-        if (!gid) return;
-        const inp = queryHtmlAs<HTMLInputElement>(el, `#face-name-${CSS.escape(gid)}`);
-        const label = inp?.value.trim();
-        if (!label) return showToast("Enter a person name first.", "warn");
-        (btn as HTMLButtonElement).disabled = true;
-        try {
-          const tagged = await invoke("tab_label_face_and_tag", { queueId: q.id, groupId: gid, label });
-          showToast(`Named "${label}" and tagged ${tagged} matching file(s).`, "success");
-          await loadOrganizeOverview(q.id, true);
-        } catch (err) {
-          showToast(String(err), "warn");
-          (btn as HTMLButtonElement).disabled = false;
-        }
-      };
-    });
-
-    queryHtmlAll(el, "[data-pick-move-tag]").forEach((btn) => {
-      btn.onclick = () => {
-        moveSelectedTag = btn.getAttribute("data-pick-move-tag");
-        movePreviewResult = null;
-        renderOrganizeView(q, jobs);
-      };
-    });
-
-    queryHtml(el, "#org-move-tag")?.addEventListener("input", (e) => {
-      moveSelectedTag = controlValue(e);
-      movePreviewResult = null;
-      const prevBtn = queryHtml(el, "#org-move-preview");
-      if (prevBtn) prevBtn.disabled = !moveSelectedTag.trim() || !moveFolderTargetDir.trim();
-      const execBtn = queryHtml(el, "#org-move-exec");
-      if (execBtn) execBtn.disabled = true;
-    });
-
-    queryHtml(el, "#org-move-dest")?.addEventListener("input", (e) => {
-      moveFolderTargetDir = controlValue(e);
-      movePreviewResult = null;
-      const prevBtn = queryHtml(el, "#org-move-preview");
-      if (prevBtn) prevBtn.disabled = !moveSelectedTag.trim() || !moveFolderTargetDir.trim();
-      const execBtn = queryHtml(el, "#org-move-exec");
-      if (execBtn) execBtn.disabled = true;
-    });
-
-    queryHtml(el, "#org-move-browse")?.addEventListener("click", async () => {
-      const dir = await dialog.open({ directory: true, defaultPath: moveFolderTargetDir || q.destination_root || undefined });
-      if (dir) {
-        moveFolderTargetDir = Array.isArray(dir) ? dir[0] : dir;
-        movePreviewResult = null;
-        renderOrganizeView(q, jobs);
-      }
-    });
-
-    queryHtml(el, "#org-move-copy")?.addEventListener("change", (e) => {
-      moveCopyOnly = controlChecked(e);
-      movePreviewResult = null;
-      renderOrganizeView(q, jobs);
-    });
-
-    queryHtml(el, "#org-move-subfolders")?.addEventListener("change", (e) => {
-      movePreserveSubfolders = controlChecked(e);
-      movePreviewResult = null;
-      renderOrganizeView(q, jobs);
-    });
-
-    queryHtml(el, "#org-move-collision")?.addEventListener("change", (e) => {
-      const nextPolicy = controlValue(e);
-      if (!isOneOf(nextPolicy, ["keep_existing", "number", "skip"])) return;
-      moveCollisionPolicy = nextPolicy;
-      movePreviewResult = null;
-      renderOrganizeView(q, jobs);
-    });
-
-    queryHtml(el, "#org-move-preview")?.addEventListener("click", () => runMoveByTag(q, true));
-    queryHtml(el, "#org-move-exec")?.addEventListener("click", () => runMoveByTag(q, false));
+    restoreSubtabScrollIfChanged(q);
   }
 
   function renderRepairView(q, jobs) {
-    const el = $("mode-view-repair");
     const repairedJobs = jobs.filter((j) => {
       const r = snapshot.tab_repair_items?.[j.id];
       return r && ["recovered", "partial_recovery"].includes(r.status) && r.output_path;
     });
-
-    el.innerHTML = `
-      <div class="summary-hero-card">
-        <div>
-          <strong style="font-size:14px;">Non-Destructive Video Diagnosis &amp; Bitstream Recovery</strong>
-          <div class="muted" style="font-size:12px;margin-top:3px;">Inspects MP4/MOV atoms, matches reference parameters, and writes a fresh recovered file without altering damaged originals.</div>
-        </div>
-        ${repairedJobs.length > 0 ? `<button type="button" id="btn-repair-fwd-all" class="btn btn-sm btn-primary">Forward ${repairedJobs.length} Repaired → Transcode</button>` : ""}
-      </div>
-      <div id="repair-cards-list" class="sidebar-panel-stack"></div>
-    `;
-
-    queryHtml(el, "#btn-repair-fwd-all")?.addEventListener("click", () => {
-      openForwardModal(repairedJobs.map((j) => j.id), "encode", "verified repaired outputs", true);
-    });
-
-    const list = queryHtml(el, "#repair-cards-list");
-    for (const j of jobs) {
-      const rState = snapshot.tab_repair_items?.[j.id];
-      const st = rState?.status || "idle";
-      const isDone = ["recovered", "partial_recovery"].includes(st);
-      const isBusy = st === "diagnosing" || st === "recovering";
-      const lp = repairLiveProgress.get(j.id);
-      const repairProgressPct = lp && lp.total_bytes > 0 ? Math.min(100, Math.round((lp.bytes_scanned / lp.total_bytes) * 100)) : 0;
-
-      const badgeCls = isDone ? "badge-ok" : isBusy ? "badge-active" : st === "failed" || st === "unrecoverable" ? "badge-err" : "badge-warn";
-      const stText = {
-        idle: "Ready to Diagnose / Repair",
-        diagnosing: "Diagnosing container…",
-        diagnosed: "Diagnosed",
-        recovering: "Recovering streams…",
-        recovered: "Repaired & Verified",
-        partial_recovery: "Partial Recovery",
-        failed: "Recovery Failed",
-        unrecoverable: "Unrecoverable",
-      }[st] || st;
-
-      const diagSummary = rState?.diagnosis
-        ? `${rState.diagnosis.anomalies[0] || rState.diagnosis.summary_lines[0] || "Container analyzed"} · Size: ${fmtBytes(rState.diagnosis.file_size)}`
-        : (j.error_message || "Click Diagnose or Run Repair to analyze MP4/MOV atoms and streams");
-
-      const card = document.createElement("article");
-      card.className = `repair-item-card ${j.id === selectedJobId ? "selected" : ""}`;
-      card.innerHTML = `
-        <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;">
-          <div class="min-w-0" style="flex:1;">
-            <div class="inline-row" style="gap:7px;flex-wrap:wrap;">
-              <strong style="font-size:13px;">${escapeHtml(jobFileName(j))}</strong>
-              <span class="badge ${badgeCls}">${escapeHtml(stText)}</span>
-            </div>
-            <div class="muted" style="font-size:11.5px;margin-top:4px;">${escapeHtml(diagSummary)}</div>
-            ${rState?.output_path ? `<div style="font-size:11px;color:var(--ok);margin-top:4px;" class="mono truncate">Output: ${escapeHtml(rState.output_path)} (${fmtBytes(rState.output_bytes || 0)})</div>` : ""}
-            ${rState?.error ? `<div style="font-size:11px;color:var(--danger);margin-top:4px;">${escapeHtml(rState.error)}</div>` : ""}
-          </div>
-          <div class="inline-row" style="gap:6px;flex-shrink:0;">
-            ${isDone && rState?.output_path ? `
-              <button type="button" class="btn btn-sm btn-secondary" data-show-rep="${j.id}">Show</button>
-              <button type="button" class="accent-pill-btn" data-fwd-rep="${j.id}">Forward Output →</button>
-            ` : `
-              <button type="button" class="btn btn-sm btn-secondary" data-diag="${j.id}" ${isBusy ? "disabled" : ""}>Diagnose</button>
-              <button type="button" class="btn btn-sm btn-primary" data-run-rep="${j.id}" ${isBusy ? "disabled" : ""}>Run Repair</button>
-            `}
-            <button type="button" class="btn btn-ghost btn-sm" data-rm="${j.id}" title="Remove from tab">×</button>
-          </div>
-        </div>
-        ${isBusy && lp ? `
-          <div class="progress-wrap" style="margin-top:8px;">
-            <div class="inline-row" style="justify-content:space-between;font-size:11px;margin-bottom:3px;">
-              <span>${escapeHtml(lp.stage || "Working…")}</span>
-              <span class="mono muted">${repairProgressPct}%</span>
-            </div>
-            <div class="progress-track"><div class="progress-fill" style="width:${repairProgressPct}%"></div></div>
-          </div>
-        ` : ""}
-      `;
-
-      card.addEventListener("click", (e) => {
-        if (asElement(e.target)?.closest("button")) return;
-        selectedJobId = j.id;
+    const statusTextMap: Record<string, string> = {
+      idle: "Ready to Diagnose / Repair",
+      diagnosing: "Diagnosing container…",
+      diagnosed: "Diagnosed",
+      recovering: "Recovering streams…",
+      recovered: "Repaired & Verified",
+      partial_recovery: "Partial Recovery",
+      failed: "Recovery Failed",
+      unrecoverable: "Unrecoverable",
+    };
+    repairWorkspaceState.view = {
+      repairedCount: repairedJobs.length,
+      items: jobs.map((j) => {
+        const rState = snapshot.tab_repair_items?.[j.id];
+        const st = rState?.status || "idle";
+        const isDone = ["recovered", "partial_recovery"].includes(st);
+        const isBusy = st === "diagnosing" || st === "recovering";
+        const lp = repairLiveProgress.get(j.id);
+        const progressPct = lp && lp.total_bytes > 0 ? Math.min(100, Math.round((lp.bytes_scanned / lp.total_bytes) * 100)) : 0;
+        const badgeClass = isDone ? "badge-ok" : isBusy ? "badge-active" : st === "failed" || st === "unrecoverable" ? "badge-err" : "badge-warn";
+        const diagSummary = rState?.diagnosis
+          ? `${rState.diagnosis.anomalies[0] || rState.diagnosis.summary_lines[0] || "Container analyzed"} · Size: ${fmtBytes(rState.diagnosis.file_size)}`
+          : (j.error_message || "Click Diagnose or Run Repair to analyze MP4/MOV atoms and streams");
+        return {
+          id: j.id,
+          fileName: jobFileName(j),
+          selected: j.id === selectedJobId,
+          badgeClass,
+          statusText: statusTextMap[st] || st,
+          diagSummary,
+          outputPath: rState?.output_path || null,
+          outputBytesLabel: fmtBytes(rState?.output_bytes || 0),
+          error: rState?.error || null,
+          isDone,
+          isBusy,
+          progressStage: isBusy && lp ? (lp.stage || "Working…") : null,
+          progressPct,
+        };
+      }),
+      onForwardAllRepaired: () => openForwardModal(repairedJobs.map((j) => j.id), "encode", "verified repaired outputs", true),
+      onSelect: (id) => {
+        selectedJobId = id;
         sidebarMode = "job";
         sidebarOpen = true;
         renderAll();
-      });
-      queryHtml(card, "[data-diag]")?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        selectedJobId = j.id;
+      },
+      onDiagnose: (id) => {
+        selectedJobId = id;
         sidebarMode = "job";
-        invoke("run_tab_repair_diagnosis", { queueId: q.id, jobId: j.id });
-      });
-      queryHtml(card, "[data-run-rep]")?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        selectedJobId = j.id;
+        void invoke("run_tab_repair_diagnosis", { queueId: q.id, jobId: id });
+      },
+      onRunRepair: (id) => {
+        selectedJobId = id;
         sidebarMode = "job";
-        invoke("run_tab_repair_execute", { queueId: q.id, jobIds: [j.id] });
-      });
-      queryHtml(card, "[data-show-rep]")?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (rState?.output_path) invoke("reveal_output", { path: rState.output_path });
-      });
-      queryHtml(card, "[data-fwd-rep]")?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openForwardModal([j.id], "encode", "repaired output", true);
-      });
-      queryHtml(card, "[data-rm]").onclick = (e) => {
-        e.stopPropagation();
-        removePendingJobs({ jobIds: [j.id] });
-      };
-
-      list.appendChild(card);
-    }
+        void invoke("run_tab_repair_execute", { queueId: q.id, jobIds: [id] });
+      },
+      onShowOutput: (id) => {
+        const outPath = snapshot.tab_repair_items?.[id]?.output_path;
+        if (outPath) void invoke("reveal_output", { path: outPath });
+      },
+      onForwardItem: (id) => openForwardModal([id], "encode", "repaired output", true),
+      onRemove: (id) => { void removePendingJobs({ jobIds: [id] }); },
+    };
   }
 
   // =========================================================================
@@ -10086,9 +8502,20 @@ export function startApp() {
       deletePreset: async (id) => {
         const target = presets.find((entry) => entry.id === id);
         if (!target) return;
-        openModal(
+        openModalEl(
           "Delete Saved Preset",
-          `<p>Delete saved preset <strong>${escapeHtml(target.name)}</strong>? This cannot be undone.</p>`,
+          {
+            kind: "message",
+            paragraphs: [
+              {
+                segments: [
+                  { text: "Delete saved preset " },
+                  { text: target.name, bold: true },
+                  { text: "? This cannot be undone." },
+                ],
+              },
+            ],
+          },
           [
             { label: "Cancel", cls: "btn btn-secondary", onClick: closeModal },
             {
@@ -10175,525 +8602,157 @@ export function startApp() {
   }
 
   function renderModeConfigPanel(q, mode, jobs) {
-    const el = $("panel-mode-config");
     const meta = activeTabMeta(q);
-
     if (mode === "explore") {
       const totalB = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
       const protB = jobs.filter((j) => jobDecision(j) === "protected").reduce((a, b) => a + (b.input_bytes || 0), 0);
       const compB = jobs.filter((j) => ["compress_balanced", "compress_compact"].includes(jobDecision(j))).reduce((a, b) => a + (b.input_bytes || 0), 0);
-      el.innerHTML = `
-        <div class="setup-card">
-          <span class="setup-kicker">Resource Bundle Summary</span>
-          <div class="mono muted" style="font-size:11px;word-break:break-all;background:var(--surface);padding:7px;border-radius:7px;border:1px solid var(--border);">${escapeHtml(meta.resource_source || `${jobs.length} files attached`)}</div>
-          <div class="seg-pair-grid tabular-nums">
-            <div style="padding:7px;border-radius:8px;background:var(--surface);border:1px solid var(--border);">
-              <div class="muted" style="font-size:10px;">Total Scanned</div>
-              <div style="font-size:12.5px;font-weight:700;">${fmtBytes(totalB)}</div>
-            </div>
-            <div style="padding:7px;border-radius:8px;background:var(--surface);border:1px solid var(--border);">
-              <div style="font-size:10px;color:var(--warn);">Protected ★</div>
-              <div style="font-size:12.5px;font-weight:700;">${fmtBytes(protB)}</div>
-            </div>
-          </div>
-          <div style="padding:8px;border-radius:8px;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.28);">
-            <div style="font-size:10px;color:var(--ok);">Tagged for Compression</div>
-            <div style="font-size:12px;font-weight:600;">${fmtBytes(compB)} selected</div>
-          </div>
-        </div>
-        <div class="setup-card">
-          <span class="setup-kicker">Pipeline Tip</span>
-          <p class="muted" style="font-size:11.5px;line-height:1.45;margin:0;">Click any video to load real extracted storyboard frames in <strong>Inspect &amp; Decide</strong>. Mark key masters <strong>★ Keep</strong>, tag the rest <strong>Balanced</strong> or <strong>Compact</strong>, then click <strong>Forward →</strong> to send them straight to a Transcode tab.</p>
-        </div>
-      `;
+      sidebarState.modeConfig = {
+        mode: "explore",
+        resourceSource: meta.resource_source || `${jobs.length} files attached`,
+        totalBytesLabel: fmtBytes(totalB),
+        protectedBytesLabel: fmtBytes(protB),
+        compressBytesLabel: fmtBytes(compB),
+      };
     } else if (mode === "organize") {
       const sideTab = organizeSideTab;
       const ov = organizeOverview && organizeOverviewQueueId === q.id ? organizeOverview : null;
       const cacheStats = ov?.hash_cache || snapshot.hash_cache_stats || { entry_count: 0, total_hashed_bytes: 0, cache_bytes_estimate: 0 };
       const tags = ov?.available_tags || [];
-      const ocrEng = settingsView.ocrEngine;
-      const ocrAiActive = ocrEng && (ocrEng.active_engine === "rust_ai" || ocrEng.active_engine === "python_rapidocr");
-      const visionEng = settingsView.visionEngine;
-      const visionAiActive = visionEng && visionEng.active_engine === "rust_ai";
-
-      let bodyHtml = "";
-
-      if (sideTab === "duplicates" || sideTab === "catalog_dups") {
-        const pctRange = Math.max(0, Math.min(100, Math.round(((dedupePerceptualPct - 60) / (99 - 60)) * 100)));
-        bodyHtml = `
-          <div class="setup-card">
-            <span class="setup-kicker">Duplicate &amp; Similar Scan Rules</span>
-            <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Exact BLAKE3 + SHA-256 hash</span><input type="checkbox" id="cfg-ded-sha" class="switch-chk" ${dedupeAlsoSha256 ? "checked" : ""} /></label>
-            <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Perceptual match</span><input type="checkbox" id="cfg-ded-perc" class="switch-chk" ${dedupePerceptual ? "checked" : ""} /></label>
-            <div class="field-block" style="margin-top:6px;${dedupePerceptual ? "" : "opacity:0.5;pointer-events:none;"}">
-              <div class="setup-row-between">
-                <span class="field-label">Perceptual Match Threshold</span>
-                <div class="inline-row" style="gap:6px;">
-                  <span id="cfg-ded-perc-val" class="mono" style="font-size:11.5px;font-weight:600;">≥${dedupePerceptualPct}%</span>
-                  ${dedupePerceptualPct !== DEFAULT_DEDUPE_PERCEPTUAL_PCT ? `<button type="button" id="cfg-ded-perc-reset" class="btn-link" style="font-size:10.5px;">Reset ${DEFAULT_DEDUPE_PERCEPTUAL_PCT}%</button>` : ""}
-                </div>
-              </div>
-              <input type="range" id="cfg-ded-perc-pct" min="60" max="99" step="1" value="${dedupePerceptualPct}" class="crf-range-full" style="--range-pct:${pctRange}%" aria-label="Perceptual match similarity percentage" ${dedupePerceptual ? "" : "disabled"} />
-              <div class="setup-row-between muted" style="font-size:10px;"><span>60% (Broader)</span><span>Default ${DEFAULT_DEDUPE_PERCEPTUAL_PCT}%</span><span>99% (Strict)</span></div>
-            </div>
-            ${sideTab === "duplicates" ? `<button type="button" id="cfg-ded-run" class="btn btn-sm btn-secondary" style="margin-top:8px;" ${dedupeScanningQueues.has(q.id) || jobs.length < 2 ? "disabled" : ""} title="${jobs.length < 2 ? "Attach at least 2 files to scan for duplicates" : ""}">Run Duplicate Scan</button>` : ""}
-          </div>
-          <div class="setup-card">
-            <span class="setup-kicker">SQLite Hash Cache</span>
-            <div class="muted tabular-nums" style="font-size:11.5px;">${cacheStats.entry_count || 0} cached files · ${fmtBytes(cacheStats.total_hashed_bytes || 0)} indexed (${fmtBytes(cacheStats.cache_bytes_estimate || 0)})</div>
-            <button type="button" id="cfg-clear-cache" class="btn btn-sm btn-secondary" ${(cacheStats.entry_count || 0) === 0 ? "disabled" : ""} title="${(cacheStats.entry_count || 0) === 0 ? "Hash cache is already empty" : ""}">Delete Hash Cache</button>
-          </div>
-        `;
-      } else if (sideTab === "largest") {
-        const summary = snapshot?.tab_job_summaries?.[q.id];
-        const totalCnt = summary ? summary.total_count : jobs.length;
-        const totalB = summary ? summary.total_bytes : jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
-        const orgSel = getOrgSelectedSet(q.id);
-        bodyHtml = `
-          <div class="setup-card">
-            <span class="setup-kicker">Storage Summary</span>
-            <div class="muted tabular-nums" style="font-size:11.5px;">${totalCnt.toLocaleString()} item${totalCnt === 1 ? "" : "s"} · ${fmtBytes(totalB)} total${orgSel.size > 0 ? ` · ${orgSel.size} selected` : ""}</div>
-          </div>
-          <div class="setup-card">
-            <span class="setup-kicker">Media Tools (Global)</span>
-            <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}" title="${settingsView.tools.exiftool_path ? escapeHtml(settingsView.tools.exiftool_path) : "ExifTool not detected"}">${settingsView.tools.exiftool_path ? "Installed" : "Not installed"}</span></div>
-              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}" title="${settingsView.tools.par2_path ? escapeHtml(settingsView.tools.par2_path) : "PAR2 not detected"}">${settingsView.tools.par2_path ? "Installed" : "Not installed"}</span></div>
-            </div>
-            <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-              <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
-            </div>
-          </div>
-        `;
-      } else if (sideTab === "watermarks") {
-        const ocrIsAi = !ocrEng || ocrEng.mode !== "heuristic_only";
-        const visionIsAi = !visionEng || visionEng.mode !== "fast_rust";
-        bodyHtml = `
-          <div class="setup-card">
-            <div class="setup-row-between">
-              <span class="setup-kicker" style="margin:0;">OCR Engine (Global)</span>
-              ${ocrEng ? `<span class="badge ${ocrAiActive ? "badge-ok" : ""}" title="${escapeHtml(ocrEng.active_engine_label)}">${escapeHtml(ocrEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
-            </div>
-            <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust AI OCR (PP-OCRv6, 50+ languages) or fast classical corner-overlay heuristics.</div>
-            <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="OCR Engine Method">
-              <button type="button" class="tab-mode-btn ${ocrIsAi ? "active" : ""}" data-side-ocr-mode="rust_ai">AI (PP-OCRv6)</button>
-              <button type="button" class="tab-mode-btn ${!ocrIsAi ? "active" : ""}" data-side-ocr-mode="heuristic_only">Classical</button>
-            </div>
-            ${ocrIsAi ? `
-              <div style="margin-top:8px;">
-                ${ocrEng && !ocrEng.rust_models_ready
-                  ? renderSideModelDownloadBtnHtml("side-set-ocr-dl", "ocr", settingsView.ocrDownloading, "Download AI OCR Models", "Downloading PP-OCRv6…", settingsView.ocrDownloadProgress)
-                  : ocrEng?.rust_models_ready
-                    ? `<span class="muted mono" style="font-size:11px;">PP-OCRv6 ready (${fmtBytes(ocrEng.rust_models_bytes)})</span>`
-                    : ""}
-              </div>
-            ` : ""}
-            ${settingsView.ocrDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.ocrDownloadError)}</div>` : ""}
-          </div>
-          <div class="setup-card">
-            <div class="setup-row-between">
-              <span class="setup-kicker" style="margin:0;">Visual Tagging Engine (Global)</span>
-              ${visionEng ? `<span class="badge ${visionAiActive ? "badge-ok" : ""}" title="${escapeHtml(visionEng.active_engine_label)}">${escapeHtml(visionEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
-            </div>
-            <div class="muted" style="font-size:11.5px;margin-top:4px;">Native Rust SigLIP 2 ONNX embeddings or fast zero-download classical vectors.</div>
-            <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Vision Engine Method">
-              <button type="button" class="tab-mode-btn ${visionIsAi ? "active" : ""}" data-side-vision-mode="rust_ai">AI (SigLIP 2)</button>
-              <button type="button" class="tab-mode-btn ${!visionIsAi ? "active" : ""}" data-side-vision-mode="fast_rust">Classical</button>
-            </div>
-            ${visionIsAi ? `
-              <div style="margin-top:8px;">
-                ${visionEng && !visionEng.rust_model_ready
-                  ? renderSideModelDownloadBtnHtml("side-set-vision-dl", "vision", settingsView.visionDownloading, "Download Vision Model", "Downloading SigLIP 2…", settingsView.visionDownloadProgress)
-                  : visionEng?.rust_model_ready
-                    ? `<span class="muted mono" style="font-size:11px;">SigLIP 2 ready (${fmtBytes(visionEng.rust_model_bytes)})</span>`
-                    : ""}
-              </div>
-            ` : ""}
-            ${settingsView.visionDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.visionDownloadError)}</div>` : ""}
-          </div>
-          <div class="setup-card">
-            <span class="setup-kicker">Tags in This Tab (${tags.length})</span>
-            <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
-              ${tags.length > 0 ? tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:11px;">No tags yet — extract watermarks, group faces, or add tags manually.</span>`}
-            </div>
-          </div>
-        `;
-      } else if (sideTab === "faces" || sideTab === "catalog_people") {
-        const faceEng = settingsView.faceEngine;
-        const faceIsAi = !faceEng || faceEng.mode !== "classical";
-        const faceIsQuality = faceEng?.mode === "ai_quality";
-        const faceSelectedReady = faceIsQuality ? Boolean(faceEng?.quality_models_ready) : Boolean(faceEng?.fast_models_ready);
-        const faceSelectedBytes = faceIsQuality ? (faceEng?.quality_models_bytes ?? 0) : (faceEng?.fast_models_bytes ?? 0);
-        const faceAiActive = faceEng?.active_engine === "ai_fast" || faceEng?.active_engine === "ai_quality";
-        bodyHtml = `
-          <div class="setup-card">
-            <div class="setup-row-between">
-              <span class="setup-kicker" style="margin:0;">People &amp; Face Grouping (Global)</span>
-              ${faceEng ? `<span class="badge ${faceAiActive ? "badge-ok" : ""}" title="${escapeHtml(faceEng.active_engine_label)}">${escapeHtml(faceEng.active_engine_label)}</span>` : `<span class="badge">Checking…</span>`}
-            </div>
-            <label class="check-row-card" style="cursor:pointer;margin-top:6px;">
-              <div class="min-w-0">
-                <div class="check-title" style="font-size:12px;">Anonymous Face Grouping</div>
-                <div class="check-sub" style="font-size:11px;">Enable opt-in local face clustering across all tabs</div>
-              </div>
-              <input type="checkbox" id="side-set-faces-enabled" class="switch-chk" ${settingsView.facesEnabled ? "checked" : ""} />
-            </label>
-            <div class="mode-switcher settings-seg" style="margin-top:8px;" role="group" aria-label="Face Grouping Method">
-              <button type="button" class="tab-mode-btn ${faceIsAi ? "active" : ""}" data-side-face-mode="${faceIsQuality ? "ai_quality" : "ai_fast"}">AI</button>
-              <button type="button" class="tab-mode-btn ${!faceIsAi ? "active" : ""}" data-side-face-mode="classical">Classical</button>
-            </div>
-            ${faceIsAi ? `
-              <div class="mode-switcher settings-seg" style="margin-top:6px;" role="group" aria-label="Face AI Model Tier">
-                <button type="button" class="tab-mode-btn ${!faceIsQuality ? "active" : ""}" data-side-face-mode="ai_fast">Fast (MobileFaceNet)</button>
-                <button type="button" class="tab-mode-btn ${faceIsQuality ? "active" : ""}" data-side-face-mode="ai_quality">Best (ArcFace)</button>
-              </div>
-              <div style="margin-top:8px;">
-                ${faceEng && !faceSelectedReady
-                  ? renderSideModelDownloadBtnHtml("side-set-face-dl", "face", settingsView.faceDownloading, faceIsQuality ? "Download ArcFace Models" : "Download Fast Face Models", faceIsQuality ? "Downloading ArcFace…" : "Downloading Face Models…", settingsView.faceDownloadProgress)
-                  : faceEng && faceSelectedReady
-                    ? `<span class="muted mono" style="font-size:11px;">${faceIsQuality ? "YuNet + ArcFace" : "YuNet + MobileFaceNet"} ready (${fmtBytes(faceSelectedBytes)})</span>`
-                    : ""}
-              </div>
-            ` : ""}
-            ${settingsView.faceDownloadError ? `<div style="color:var(--err);font-size:11px;margin-top:6px;">${escapeHtml(settingsView.faceDownloadError)}</div>` : ""}
-            <div class="muted" style="font-size:11px;margin-top:6px;">Face embeddings stay strictly on your device. You can purge biometric data anytime from Settings → Privacy &amp; Biometrics.</div>
-          </div>
-        `;
-      } else if (sideTab === "folder" || sideTab === "batch" || sideTab === "library") {
-        bodyHtml = `
-          <div class="setup-card">
-            <span class="setup-kicker">Metadata &amp; Local AI (Global)</span>
-            <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-              <div class="setup-row-between"><span>ExifTool Metadata</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}" title="${settingsView.tools.exiftool_path ? escapeHtml(settingsView.tools.exiftool_path) : "ExifTool not detected"}">${settingsView.tools.exiftool_path ? "Installed" : "Not installed"}</span></div>
-              <div class="setup-row-between"><span>Local LLM Assistant</span><span class="badge ${settingsView.llm.enabled ? "badge-ok" : ""}" title="${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Local LLM disabled"}">${settingsView.llm.enabled ? escapeHtml(settingsView.llm.model_name || settingsView.llm.provider) : "Disabled"}</span></div>
-              <div class="setup-row-between"><span>AI OCR Engine</span><span class="badge ${ocrAiActive ? "badge-ok" : ""}" title="${escapeHtml(ocrEng?.active_engine_label || "Checking…")}">${escapeHtml(ocrEng?.active_engine_label || "Checking…")}</span></div>
-              <div class="setup-row-between"><span>Visual Tagging</span><span class="badge ${visionAiActive ? "badge-ok" : ""}" title="${escapeHtml(visionEng?.active_engine_label || "Checking…")}">${escapeHtml(visionEng?.active_engine_label || "Checking…")}</span></div>
-            </div>
-          </div>
-          ${sideTab === "folder" ? `
-            <div class="setup-card">
-              <span class="setup-kicker">Tags in This Tab (${tags.length})</span>
-              <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
-                ${tags.length > 0 ? tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:11px;">No tags yet.</span>`}
-              </div>
-            </div>
-          ` : ""}
-        `;
-      } else {
-        bodyHtml = `
-          <div class="setup-card">
-            <span class="setup-kicker">Archival Tools (Global)</span>
-            <div class="sidebar-panel-stack" style="gap:6px;margin-top:6px;font-size:11.5px;">
-              <div class="setup-row-between"><span>ExifTool</span><span class="badge ${settingsView.tools.exiftool_path ? "badge-ok" : ""}" title="${settingsView.tools.exiftool_path ? escapeHtml(settingsView.tools.exiftool_path) : "ExifTool not detected"}">${settingsView.tools.exiftool_path ? "Installed" : "Not installed"}</span></div>
-              <div class="setup-row-between"><span>PAR2 Parity</span><span class="badge ${settingsView.tools.par2_path ? "badge-ok" : ""}" title="${settingsView.tools.par2_path ? escapeHtml(settingsView.tools.par2_path) : "PAR2 not detected"}">${settingsView.tools.par2_path ? "Installed" : "Not installed"}</span></div>
-            </div>
-            <div class="inline-row" style="gap:6px;margin-top:10px;flex-wrap:wrap;">
-              <button type="button" id="side-set-ffmpeg" class="btn btn-sm btn-secondary">Configure FFmpeg…</button>
-              <button type="button" id="side-set-backup" class="btn btn-sm btn-ghost">Backup Catalog…</button>
-            </div>
-          </div>
-        `;
-      }
-
-      el.innerHTML = `
-        ${bodyHtml}
-        <div class="setup-card">
-          <button type="button" id="side-set-open-all" class="btn btn-sm btn-secondary" style="width:100%;">Open All Global Settings…</button>
-        </div>
-      `;
-
-      const dedSha = queryHtmlAs<HTMLInputElement>(el, "#cfg-ded-sha");
+      const summary = snapshot?.tab_job_summaries?.[q.id];
+      const totalCount = summary ? summary.total_count : jobs.length;
+      const totalBytes = summary ? summary.total_bytes : jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
       const catSha = document.getElementById("chk-dup-sha256") as HTMLInputElement | null;
-      if (dedSha) {
-        if (sideTab === "catalog_dups" && catSha) dedSha.checked = catSha.checked;
-        dedSha.onchange = (e) => {
-          dedupeAlsoSha256 = controlChecked(e);
-          if (catSha) catSha.checked = dedupeAlsoSha256;
-        };
-      }
-      const dedPerc = queryHtmlAs<HTMLInputElement>(el, "#cfg-ded-perc");
       const catPerc = document.getElementById("chk-dup-perceptual") as HTMLInputElement | null;
-      if (dedPerc) {
-        if (sideTab === "catalog_dups" && catPerc) dedPerc.checked = catPerc.checked;
-        dedPerc.onchange = (e) => {
-          dedupePerceptual = controlChecked(e);
-          if (catPerc) catPerc.checked = dedupePerceptual;
+      sidebarState.modeConfig = {
+        mode: "organize",
+        sideTab,
+        dedupeAlsoSha256: sideTab === "catalog_dups" && catSha ? catSha.checked : dedupeAlsoSha256,
+        dedupePerceptual: sideTab === "catalog_dups" && catPerc ? catPerc.checked : dedupePerceptual,
+        dedupePerceptualPct,
+        defaultPerceptualPct: DEFAULT_DEDUPE_PERCEPTUAL_PCT,
+        dedupeBusy: dedupeScanningQueues.has(q.id),
+        jobsCount: jobs.length,
+        cacheEntryCount: cacheStats.entry_count || 0,
+        cacheTotalBytesLabel: fmtBytes(cacheStats.total_hashed_bytes || 0),
+        cacheEstimateLabel: fmtBytes(cacheStats.cache_bytes_estimate || 0),
+        totalCount,
+        totalBytesLabel: fmtBytes(totalBytes),
+        orgSelectedCount: getOrgSelectedSet(q.id).size,
+        tags,
+        onToggleSha256: (checked) => {
+          dedupeAlsoSha256 = checked;
+          if (catSha) catSha.checked = checked;
+          renderModeConfigPanel(q, mode, jobs);
+        },
+        onTogglePerceptual: (checked) => {
+          dedupePerceptual = checked;
+          if (catPerc) catPerc.checked = checked;
           renderSidebar();
-        };
-      }
-      const dedPercRange = queryHtml(el, "#cfg-ded-perc-pct");
-      if (dedPercRange) {
-        dedPercRange.oninput = (e) => {
-          const val = Math.max(60, Math.min(99, Math.round(Number(controlValue(e)) || DEFAULT_DEDUPE_PERCEPTUAL_PCT)));
+        },
+        onPerceptualPctInput: (raw) => {
+          const val = Math.max(60, Math.min(99, Math.round(raw || DEFAULT_DEDUPE_PERCEPTUAL_PCT)));
           dedupePerceptualPct = val;
           localStorage.setItem("ms_dedupe_perceptual_pct", String(val));
-          const lbl = queryHtml(el, "#cfg-ded-perc-val");
-          if (lbl) lbl.textContent = `≥${val}%`;
-          const pct = Math.max(0, Math.min(100, Math.round(((val - 60) / (99 - 60)) * 100)));
-          dedPercRange.style.setProperty("--range-pct", `${pct}%`);
-        };
-        dedPercRange.onchange = () => { renderSidebar(); };
-      }
-      queryHtml(el, "#cfg-ded-perc-reset")?.addEventListener("click", () => {
-        dedupePerceptualPct = DEFAULT_DEDUPE_PERCEPTUAL_PCT;
-        localStorage.setItem("ms_dedupe_perceptual_pct", String(DEFAULT_DEDUPE_PERCEPTUAL_PCT));
-        renderSidebar();
-      });
-      const dedRun = queryHtml(el, "#cfg-ded-run");
-      if (dedRun) dedRun.onclick = () => triggerTabDedupeScan(q);
-      const clearCache = queryHtmlAs<HTMLButtonElement>(el, "#cfg-clear-cache");
-      if (clearCache) clearCache.onclick = async () => {
-        if (clearCache.disabled) return;
-        clearCache.disabled = true;
-        clearCache.textContent = "Deleting…";
-        try {
-          const removed = await invoke("clear_hash_cache");
-          showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
-          await loadOrganizeOverview(q.id, true);
-        } catch (err) {
-          showToast(String(err), "warn");
-          clearCache.disabled = false;
-          clearCache.textContent = "Delete Hash Cache";
-        }
+          if (sidebarState.modeConfig?.mode === "organize") {
+            sidebarState.modeConfig.dedupePerceptualPct = val;
+          }
+        },
+        onPerceptualPctReset: () => {
+          dedupePerceptualPct = DEFAULT_DEDUPE_PERCEPTUAL_PCT;
+          localStorage.setItem("ms_dedupe_perceptual_pct", String(DEFAULT_DEDUPE_PERCEPTUAL_PCT));
+          renderSidebar();
+        },
+        onRunDedupe: () => { void triggerTabDedupeScan(q); },
+        onClearHashCache: async () => {
+          try {
+            const removed = await invoke("clear_hash_cache");
+            showToast(`Deleted ${removed} cached SQLite file hash entr${removed === 1 ? "y" : "ies"}.`, "info");
+            await loadOrganizeOverview(q.id, true);
+          } catch (err) {
+            showToast(String(err), "warn");
+          }
+        },
       };
-      queryHtmlAll(el, "[data-side-ocr-mode]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const m = btn.getAttribute("data-side-ocr-mode");
-          if (m) window.dispatchEvent(new CustomEvent("ms-settings-ocr-mode", { detail: { mode: m } }));
-        });
-      });
-      queryHtml(el, "#side-set-ocr-dl")?.addEventListener("click", () => {
-        window.dispatchEvent(new CustomEvent("ms-settings-ocr-download"));
-      });
-      queryHtmlAll(el, "[data-side-vision-mode]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const m = btn.getAttribute("data-side-vision-mode");
-          if (m) window.dispatchEvent(new CustomEvent("ms-settings-vision-mode", { detail: { mode: m } }));
-        });
-      });
-      queryHtml(el, "#side-set-vision-dl")?.addEventListener("click", () => {
-        window.dispatchEvent(new CustomEvent("ms-settings-vision-download"));
-      });
-      queryHtmlAll(el, "[data-side-face-mode]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const m = btn.getAttribute("data-side-face-mode");
-          if (m) window.dispatchEvent(new CustomEvent("ms-settings-face-mode", { detail: { mode: m } }));
-        });
-      });
-      queryHtml(el, "#side-set-face-dl")?.addEventListener("click", () => {
-        window.dispatchEvent(new CustomEvent("ms-settings-face-download", { detail: { profile: settingsView.faceEngine?.mode } }));
-      });
-      queryHtml(el, "#side-set-faces-enabled")?.addEventListener("change", (ev) => {
-        const enabled = (ev.currentTarget as HTMLInputElement).checked;
-        window.dispatchEvent(new CustomEvent("ms-settings-faces-enabled", { detail: { enabled } }));
-      });
-      queryHtml(el, "#side-set-ffmpeg")?.addEventListener("click", () => {
-        window.dispatchEvent(new CustomEvent("ms-open-tools-modal"));
-      });
-      queryHtml(el, "#side-set-backup")?.addEventListener("click", () => {
-        window.dispatchEvent(new CustomEvent("ms-settings-backup-catalog"));
-      });
-      queryHtml(el, "#side-set-open-all")?.addEventListener("click", () => {
-        window.dispatchEvent(new CustomEvent("ms-open-settings-tab"));
-        window.dispatchEvent(new CustomEvent("ms-request-switch-view", { detail: { view: "settings" } }));
-      });
     } else {
-      el.innerHTML = `
-        <div class="setup-card">
-          <span class="setup-kicker">Repair Policy &amp; References</span>
-          <div class="field-block">
-            <div class="setup-row-between">
-              <span class="field-label">Reference Videos (${meta.repair_refs.length})</span>
-              <button type="button" id="rp-add-ref" class="btn-link">+ Add ref…</button>
-            </div>
-            <div id="rp-refs-list" class="sidebar-panel-stack" style="gap:4px;">
-              ${meta.repair_refs.length === 0 ? `<span class="muted" style="font-size:11px;">None (recommended if moov is missing)</span>` : meta.repair_refs.map((p, idx) => `
-                <div class="inline-row" style="justify-content:space-between;padding:4px 7px;border-radius:6px;background:var(--surface);border:1px solid var(--border);font-size:11px;">
-                  <span class="truncate mono">${escapeHtml(p.split(/[\\/]/).pop())}</span>
-                  <button type="button" class="btn-link" data-rm-ref="${idx}">×</button>
-                </div>
-              `).join("")}
-            </div>
-          </div>
-          <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Deep bitstream &amp; candidate scan</span><input type="checkbox" id="rp-deep" class="switch-chk" ${meta.repair_deep_scan ? "checked" : ""} /></label>
-          <label class="check-row-card" style="cursor:pointer;"><span class="check-title">Prioritize video-only (omit audio)</span><input type="checkbox" id="rp-vonly" class="switch-chk" ${meta.repair_video_only ? "checked" : ""} /></label>
-          <div class="setup-row-between">
-            <span class="field-label">Timeout (s)</span>
-            <input type="number" id="rp-timeout" min="15" max="3600" value="${meta.repair_timeout_secs || 300}" style="width:72px;" />
-          </div>
-        </div>
-      `;
-      queryHtml(el, "#rp-add-ref").onclick = async () => {
-        const res = await dialog.open({ multiple: true });
-        if (!res) return;
-        const nextRefs = [...meta.repair_refs, ...(Array.isArray(res) ? res : [res])];
-        await invoke("set_tab_workspace_meta", { queueId: q.id, meta: { ...meta, repair_refs: Array.from(new Set(nextRefs)) } });
-      };
-      queryHtmlAll(el, "[data-rm-ref]").forEach((b) => {
-        b.onclick = () => {
-          const idx = Number(b.getAttribute("data-rm-ref"));
+      sidebarState.modeConfig = {
+        mode: "repair",
+        repairRefs: meta.repair_refs.map((p) => ({ path: p, name: p.split(/[\\/]/).pop() || p })),
+        deepScan: Boolean(meta.repair_deep_scan),
+        videoOnly: Boolean(meta.repair_video_only),
+        timeoutSecs: meta.repair_timeout_secs || 300,
+        onAddRef: () => {
+          void (async () => {
+            const res = await dialog.open({ multiple: true, title: "Select Healthy Reference MP4/MOV Video(s)" });
+            if (!res) return;
+            const nextRefs = [...meta.repair_refs, ...(Array.isArray(res) ? res : [res])];
+            await invoke("set_tab_workspace_meta", { queueId: q.id, meta: { ...meta, repair_refs: Array.from(new Set(nextRefs)) } });
+          })();
+        },
+        onRemoveRef: (idx) => {
           const nextRefs = meta.repair_refs.filter((_, i) => i !== idx);
-          invoke("set_tab_workspace_meta", { queueId: q.id, meta: { ...meta, repair_refs: nextRefs } });
-        };
-      });
-      const saveRepairMeta = () => {
-        invoke("set_tab_workspace_meta", {
-          queueId: q.id,
-          meta: {
-            ...meta,
-            repair_deep_scan: queryHtml(el, "#rp-deep").checked,
-            repair_video_only: queryHtml(el, "#rp-vonly").checked,
-            repair_timeout_secs: Number(queryHtml(el, "#rp-timeout").value) || 300,
-          },
-        });
+          void invoke("set_tab_workspace_meta", { queueId: q.id, meta: { ...meta, repair_refs: nextRefs } });
+        },
+        onSavePolicy: ({ deepScan, videoOnly, timeoutSecs }) => {
+          void invoke("set_tab_workspace_meta", {
+            queueId: q.id,
+            meta: {
+              ...meta,
+              repair_deep_scan: deepScan,
+              repair_video_only: videoOnly,
+              repair_timeout_secs: timeoutSecs || 300,
+            },
+          });
+        },
       };
-      queryHtml(el, "#rp-deep").onchange = saveRepairMeta;
-      queryHtml(el, "#rp-vonly").onchange = saveRepairMeta;
-      queryHtml(el, "#rp-timeout").onchange = saveRepairMeta;
     }
   }
 
   function renderModeInspectPanel(q, mode, jobs) {
-    const el = $("panel-mode-inspect");
     const j = findJobById(selectedJobId, q, jobs);
 
     if (mode === "organize") {
       if (!j) {
-        el.innerHTML = `<div class="setup-card" style="text-align:center;padding:24px;"><span class="muted" style="font-size:12px;">Select a file in Organize to play it inline or edit tags.</span></div>`;
+        sidebarState.modeInspect = { mode: "empty", message: "Select a file in Organize to play it inline or edit tags." };
         return;
       }
       const tags = (organizeOverview && organizeOverviewQueueId === q.id ? organizeOverview.job_tags?.[j.id] : []) || [];
       const isImg = isImagePath(j.source_path);
       const isMock = String(j.source_path || "").startsWith("mock://");
-      const mediaUrl = jobMediaStreamUrl(j.id);
       const info = jobVideoInfo(j);
-      const showPreview = settingsView.showInlinePreview;
-      const previewMuted = settingsView.previewMuted;
-      el.innerHTML = `
-        <div class="setup-card">
-          <div class="setup-card-head">
-            <span class="setup-kicker">Preview</span>
-            <div class="inline-row" style="gap:8px;">
-              ${showPreview && !isImg && !isMock ? `<button type="button" id="org-ins-toggle-mute" class="btn-link" aria-pressed="${previewMuted ? "true" : "false"}" title="${previewMuted ? "Unmute all preview videos" : "Mute all preview videos"}">${previewMuted ? "Muted (All)" : "Mute All"}</button>` : ""}
-              <button type="button" id="org-ins-toggle-preview" class="btn-link" title="${showPreview ? "Hide inline media preview" : "Show inline media preview"}">${showPreview ? "Hide Preview" : "Show Preview"}</button>
-            </div>
-          </div>
-          ${showPreview ? `
-          <div id="org-inline-stage" class="inline-player-stage">
-            ${isMock
-              ? `<div class="inline-player-fallback"><span>Synthetic mock video (virtual filesystem — no disk media to play).</span></div>`
-              : isImg
-                ? `<img id="org-inline-img" src="${escapeHtml(mediaUrl)}" alt="${escapeHtml(jobFileName(j))}" />`
-                : `<video id="org-inline-video" controls playsinline ${previewMuted ? "muted" : ""} preload="metadata" src="${escapeHtml(mediaUrl)}"></video><div id="org-inline-loading" class="inline-player-loading-overlay"><div class="inline-player-spinner" aria-hidden="true"></div><span>Loading preview…</span></div>`
-            }
-          </div>
-          <div id="org-inline-notice" class="inline-player-notice hidden" role="status"></div>` : ""}
-          <div style="font-size:13px;font-weight:700;word-break:break-all;">${escapeHtml(jobFileName(j))}</div>
-          <div class="mono muted" style="font-size:11px;word-break:break-all;">${escapeHtml(j.source_path)}</div>
-          <div class="muted tabular-nums" style="font-size:11.5px;">${fmtBytes(j.input_bytes)} · ${isImg ? "Image" : `${escapeHtml(info.res)} · ${fmtDuration(info.dur)}`}</div>
-        </div>
-        <div class="setup-card">
-          <span class="setup-kicker">Tags (${tags.length})</span>
-          <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
-            ${tags.length > 0 ? tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}<button type="button" class="tag-chip-x" data-ins-untag="${escapeHtml(t)}">×</button></span>`).join("") : `<span class="muted" style="font-size:11px;">No tags yet.</span>`}
-          </div>
-          <div class="inline-row" style="gap:6px;margin-top:4px;">
-            <input type="text" id="org-ins-tag-inp" class="full-input" placeholder="Add tag…" />
-            <button type="button" id="org-ins-tag-add" class="btn btn-sm btn-secondary">Add</button>
-          </div>
-        </div>
-      `;
-      queryHtml(el, "#org-ins-toggle-preview")?.addEventListener("click", () => {
-        window.dispatchEvent(new CustomEvent("ms-settings-show-inline-preview", { detail: { enabled: !settingsView.showInlinePreview } }));
-      });
-      const vid = showPreview ? (queryHtml(el, "#org-inline-video") as HTMLVideoElement | null) : null;
-      if (vid) {
-        vid.muted = settingsView.previewMuted;
-      }
-      queryHtml(el, "#org-ins-toggle-mute")?.addEventListener("click", (ev) => {
-        const nextMuted = !settingsView.previewMuted;
-        window.dispatchEvent(new CustomEvent("ms-settings-preview-muted", { detail: { enabled: nextMuted } }));
-        if (vid) vid.muted = nextMuted;
-        const btn = ev.currentTarget as HTMLButtonElement | null;
-        if (btn) {
-          btn.textContent = nextMuted ? "Muted (All)" : "Mute All";
-          btn.setAttribute("aria-pressed", nextMuted ? "true" : "false");
-          btn.title = nextMuted ? "Unmute all preview videos" : "Mute all preview videos";
-        }
-      });
-      if (vid) {
-        const reqJobId = j.id;
-        const openExternalBtn = () => {
+      sidebarState.modeInspect = {
+        mode: "organize",
+        jobId: j.id,
+        fileName: jobFileName(j),
+        sourcePath: j.source_path,
+        bytesLabel: fmtBytes(j.input_bytes),
+        isImage: isImg,
+        isMock,
+        mediaUrl: jobMediaStreamUrl(j.id),
+        metaSummary: isImg ? "Image" : `${info.res} · ${fmtDuration(info.dur)}`,
+        tags,
+        loadPoster: (jobId) => getJobPosterForJob(jobId),
+        onOpenExternal: () => {
           void invoke("open_output_player", { path: j.source_path }).catch((err) => showToast(String(err), "warn"));
-        };
-        let cachedPosterUrl: string | null = null;
-        let videoFailed = false;
-        const hideLoadingOverlay = () => {
-          queryHtml(el, "#org-inline-loading")?.remove();
-        };
-        const showPosterFallback = (url: string) => {
-          const stage = queryHtml(el, "#org-inline-stage");
-          const notice = queryHtml(el, "#org-inline-notice");
-          if (!stage || !stage.isConnected || selectedJobId !== reqJobId) return;
-          stage.innerHTML = `<img id="org-inline-img" src="${escapeHtml(url)}" alt="${escapeHtml(jobFileName(j))}" />`;
-          if (notice && notice.isConnected) {
-            notice.className = "inline-player-notice inline-player-notice-col";
-            notice.innerHTML = `<div class="inline-player-notice-head"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg><span>Cached preview image — original format isn't natively playable in the embedded player.</span></div><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary" style="align-self:flex-start;">Open in Default Player</button>`;
-            queryHtml(notice, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
-          }
-        };
-        vid.onloadedmetadata = hideLoadingOverlay;
-        vid.onloadeddata = hideLoadingOverlay;
-        void getJobPosterForJob(reqJobId)
-          .then((res) => {
-            if (selectedJobId !== reqJobId || !settingsView.showInlinePreview) return;
-            cachedPosterUrl = res.url;
-            hideLoadingOverlay();
-            if (videoFailed) {
-              showPosterFallback(res.url);
-            } else if (vid.isConnected) {
-              vid.poster = res.url;
-            }
-          })
-          .catch((err) => {
-            if (selectedJobId !== reqJobId) return;
-            const msg = String(err);
-            if (msg.includes("__POSTER_PREEMPTED__")) return;
-            hideLoadingOverlay();
-            if (!videoFailed) return;
-            const stage = queryHtml(el, "#org-inline-stage");
-            if (!stage || !stage.isConnected) return;
-            stage.innerHTML = `<div class="inline-player-fallback"><span>Preview unavailable: ${escapeHtml(msg)}</span><button type="button" id="org-inline-ext" class="btn btn-sm btn-secondary">Open in Default Player</button></div>`;
-            queryHtml(stage, "#org-inline-ext")?.addEventListener("click", openExternalBtn);
-          });
-        vid.onerror = () => {
-          videoFailed = true;
-          if (cachedPosterUrl) {
-            showPosterFallback(cachedPosterUrl);
-            return;
-          }
-          const stage = queryHtml(el, "#org-inline-stage");
-          if (!stage) return;
-          stage.innerHTML = `<div class="inline-player-fallback"><div class="inline-player-spinner" aria-hidden="true"></div><span>Loading preview image…</span></div>`;
-        };
-      }
-      queryHtmlAll(el, "[data-ins-untag]").forEach((b) => {
-        b.onclick = async () => {
-          await invoke("tab_untag_resource", { jobId: j.id, tagName: b.getAttribute("data-ins-untag") });
-          await loadOrganizeOverview(q.id, true);
-        };
-      });
-      queryHtml(el, "#org-ins-tag-add").onclick = async () => {
-        const val = queryHtml(el, "#org-ins-tag-inp").value.trim();
-        if (!val) return;
-        await invoke("tab_tag_resources", { jobIds: [j.id], tagNames: [val] });
-        await loadOrganizeOverview(q.id, true);
+        },
+        onUntag: (tagName) => {
+          void (async () => {
+            await invoke("tab_untag_resource", { jobId: j.id, tagName });
+            await loadOrganizeOverview(q.id, true);
+          })();
+        },
+        onAddTag: (tagName) => {
+          void (async () => {
+            await invoke("tab_tag_resources", { jobIds: [j.id], tagNames: [tagName] });
+            await loadOrganizeOverview(q.id, true);
+          })();
+        },
       };
       return;
     }
 
     if (!j) {
-      el.innerHTML = `<div class="setup-card" style="text-align:center;padding:24px;"><span class="muted" style="font-size:12px;">Select an item on the left to inspect it.</span></div>`;
+      sidebarState.modeInspect = { mode: "empty", message: "Select an item on the left to inspect it." };
       return;
     }
 
@@ -10702,48 +8761,40 @@ export function startApp() {
       const diag = rState?.diagnosis;
       const rep = rState?.report;
       const protoBase = navigator.userAgent.includes("Windows") ? "http://preview.localhost" : "preview://localhost";
-      el.innerHTML = `
-        <div class="setup-card">
-          <span class="setup-kicker">Repair Diagnosis</span>
-          <div style="font-size:12.5px;font-weight:600;word-break:break-all;">${escapeHtml(jobFileName(j))}</div>
-          ${diag ? `
-            <div class="muted tabular-nums" style="font-size:11px;">
-              Size: ${fmtBytes(diag.file_size)} · SHA-256: <span class="mono">${escapeHtml(diag.sha256.slice(0, 14))}…</span>
-            </div>
-            ${diag.anomalies.length ? `<ul style="margin:4px 0 0 16px;padding:0;font-size:11px;color:var(--warn);">${diag.anomalies.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>` : ""}
-            ${diag.atoms.length ? `<div class="muted mono" style="font-size:10.5px;margin-top:4px;">Atoms: ${diag.atoms.slice(0, 8).map((a) => `${a.tag}(${fmtBytes(a.declared_size)})`).join(" → ")}</div>` : ""}
-          ` : `<p class="muted" style="font-size:11.5px;margin:0;">Click <strong>Diagnose</strong> or <strong>Run Repair</strong> to inspect MP4 atoms and recover streams.</p>`}
-        </div>
-        ${rState?.preview_sheet_filename ? `
-          <div class="setup-card">
-            <span class="setup-kicker">Recovered Contact Sheet</span>
-            <img src="${protoBase}/${encodeURIComponent(rState.preview_sheet_filename)}" style="width:100%;border-radius:8px;border:1px solid var(--border);" alt="Recovered contact sheet" />
-          </div>
-        ` : ""}
-        ${rep ? `
-          <div class="setup-card">
-            <span class="setup-kicker">Recovery Report</span>
-            <div style="font-size:11.5px;">Strategy: <strong>${escapeHtml(rep.selected_strategy || "—")}</strong></div>
-            <div class="muted tabular-nums" style="font-size:11px;">Frames: ${rep.candidates.find((candidate) => candidate.strategy_name === rep.selected_strategy)?.decoded_video_frames ?? "—"} · Duration: ${fmtDuration(rep.candidates.find((candidate) => candidate.strategy_name === rep.selected_strategy)?.recovered_duration_secs || 0)} · Integrity: ${rep.input_untouched_verified ? "Original untouched ✓" : "—"}</div>
-            <div class="inline-row" style="gap:6px;margin-top:4px;">
-              <button type="button" id="rep-exp-json" class="btn btn-sm btn-secondary">Export JSON</button>
-              <button type="button" id="rep-exp-txt" class="btn btn-sm btn-secondary">Export TXT</button>
-            </div>
-          </div>
-        ` : ""}
-      `;
-      queryHtml(el, "#rep-exp-json")?.addEventListener("click", async () => {
-        const dest = await dialog.save({ defaultPath: `${jobFileName(j)}.recovery.json` });
-        if (dest) invoke("export_tab_repair_report", { jobId: j.id, destPath: dest, format: "json" });
-      });
-      queryHtml(el, "#rep-exp-txt")?.addEventListener("click", async () => {
-        const dest = await dialog.save({ defaultPath: `${jobFileName(j)}.recovery.txt` });
-        if (dest) invoke("export_tab_repair_report", { jobId: j.id, destPath: dest, format: "txt" });
-      });
+      const winner = rep?.candidates.find((candidate) => candidate.strategy_name === rep.selected_strategy);
+      sidebarState.modeInspect = {
+        mode: "repair",
+        jobId: j.id,
+        fileName: jobFileName(j),
+        diagnosis: diag ? {
+          fileSizeLabel: fmtBytes(diag.file_size),
+          sha256Short: diag.sha256.slice(0, 14),
+          anomalies: diag.anomalies,
+          atomsSummary: diag.atoms.slice(0, 8).map((a) => `${a.tag}(${fmtBytes(a.declared_size)})`).join(" → "),
+        } : null,
+        previewSheetUrl: rState?.preview_sheet_filename ? `${protoBase}/${encodeURIComponent(rState.preview_sheet_filename)}` : null,
+        report: rep ? {
+          selectedStrategy: rep.selected_strategy || "—",
+          frames: String(winner?.decoded_video_frames ?? "—"),
+          durationLabel: fmtDuration(winner?.recovered_duration_secs || 0),
+          integrityLabel: rep.input_untouched_verified ? "Verified ✓" : "Checked",
+        } : null,
+        onExportJson: () => {
+          void (async () => {
+            const dest = await dialog.save({ defaultPath: `${jobFileName(j)}.recovery.json` });
+            if (dest) void invoke("export_tab_repair_report", { jobId: j.id, destPath: dest, format: "json" });
+          })();
+        },
+        onExportTxt: () => {
+          void (async () => {
+            const dest = await dialog.save({ defaultPath: `${jobFileName(j)}.recovery.txt` });
+            if (dest) void invoke("export_tab_repair_report", { jobId: j.id, destPath: dest, format: "txt" });
+          })();
+        },
+      };
       return;
     }
 
-    // Explore Inspector with REAL 6-Frame Storyboard via get_comparison_frame!
     const dec = jobDecision(j);
     const info = jobVideoInfo(j);
     const stamps = [0.10, 0.25, 0.40, 0.60, 0.75, 0.90];
@@ -10753,64 +8804,28 @@ export function startApp() {
       clearStoryboardUiCache(storyboardKey);
       currentStoryboardInspectionKey = storyboardKey;
     }
-    const cachedUrls = storyboardCache.get(storyboardKey);
-    const sbErr = storyboardErrorByJob.get(storyboardKey);
+    const cachedUrls = storyboardCache.get(storyboardKey) ?? null;
+    const sbErr = storyboardErrorByJob.get(storyboardKey) ?? null;
 
-    el.innerHTML = `
-      <div class="setup-card">
-        <div class="setup-card-head">
-          <span class="setup-kicker">6-Frame Scene Preview</span>
-          <div class="inline-row" style="gap:8px;">
-            ${sbErr ? `<button type="button" id="ins-sb-retry" class="btn-link">Retry Frames</button>` : ""}
-            <button type="button" id="ins-preview-15" class="btn-link">15s Compare</button>
-          </div>
-        </div>
-        <div class="storyboard-grid">
-          ${stamps.map((pct, i) => `
-            <div class="storyboard-cell">
-              ${cachedUrls && cachedUrls[i] ? `<img src="${cachedUrls[i]}" alt="Frame ${Math.round(pct * 100)}%" />` : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#71717A;font-size:10px;">${sbErr || cachedUrls ? "Unavailable" : "Loading…"}</div>`}
-              <span class="storyboard-ts">${Math.round(pct * 100)}%</span>
-            </div>
-          `).join("")}
-        </div>
-        ${sbErr ? `<div class="muted" style="font-size:10.5px;">Preview frame skipped: ${escapeHtml(sbErr)}</div>` : ""}
-        <div>
-          <div style="font-size:12px;font-weight:600;word-break:break-all;">${escapeHtml(jobFileName(j))}</div>
-          <div class="muted tabular-nums" style="font-size:11px;margin-top:2px;">${fmtBytes(j.input_bytes)} · ${fmtDuration(info.dur)} · ${escapeHtml(info.codec)} ${info.mbps > 0 ? info.mbps + " Mbps" : ""}</div>
-        </div>
-      </div>
-
-      <div class="setup-card">
-        <span class="setup-kicker">Decision for This Video</span>
-        <button type="button" data-ins-dec="protected" class="decision-btn ${dec === "protected" ? "active" : ""}">
-          <span>★ Protect &amp; Keep Original</span><span class="muted" style="font-size:10px;">Lock file</span>
-        </button>
-        <button type="button" data-ins-dec="compress_balanced" class="decision-btn ${dec === "compress_balanced" ? "active" : ""}">
-          <span>Compress · Balanced</span><span class="muted" style="font-size:10px;">HEVC CRF 20</span>
-        </button>
-        <button type="button" data-ins-dec="compress_compact" class="decision-btn ${dec === "compress_compact" ? "active" : ""}">
-          <span>Compress · Compact (Max GB)</span><span class="muted" style="font-size:10px;">AV1 CRF 28</span>
-        </button>
-        <button type="button" data-ins-dec="repair" class="decision-btn ${dec === "repair" ? "active" : ""}">
-          <span>Needs Repair</span><span class="muted" style="font-size:10px;">Fix header</span>
-        </button>
-        <button type="button" id="ins-fwd-one" class="btn btn-sm btn-primary" style="width:100%;margin-top:4px;">Forward This File to Another Tab →</button>
-      </div>
-    `;
-
-    queryHtml(el, "#ins-sb-retry")?.addEventListener("click", () => {
-      clearStoryboardUiCache(storyboardKey);
-      renderSidebar();
-    });
-    queryHtml(el, "#ins-preview-15").onclick = () => openSamplePreviewModal(j);
-    queryHtml(el, "#ins-fwd-one").onclick = () => openForwardModal([j.id], dec === "repair" ? "repair" : "encode", "selected file", false);
-    queryHtmlAll(el, "[data-ins-dec]").forEach((b) => {
-      b.onclick = () => {
-        const val = b.getAttribute("data-ins-dec");
-        const next = dec === val ? "unreviewed" : val;
-        if (isJobDecision(next)) setJobDecision({ jobId: j.id, decision: next });
-      };
-    });
+    sidebarState.modeInspect = {
+      mode: "explore",
+      jobId: j.id,
+      fileName: jobFileName(j),
+      metaLine: `${fmtBytes(j.input_bytes)} · ${fmtDuration(info.dur)} · ${info.codec}${info.mbps > 0 ? " " + info.mbps + " Mbps" : ""}`,
+      decision: dec,
+      stamps,
+      cachedUrls,
+      storyboardError: sbErr,
+      onRetryStoryboard: () => {
+        clearStoryboardUiCache(storyboardKey);
+        renderSidebar();
+      },
+      onPreview15s: () => openSamplePreviewModal(j),
+      onSetDecision: (next) => {
+        void setJobDecision({ jobId: j.id, decision: next });
+      },
+      onForwardOne: () => openForwardModal([j.id], dec === "repair" ? "repair" : "encode", "selected file", false),
+    };
 
     if (!cachedUrls && !sbErr && !storyboardInflight.has(storyboardKey)) {
       loadRealStoryboardFrames(j, info.dur, stamps, storyboardKey);
@@ -11149,136 +9164,57 @@ export function startApp() {
       for (const j of snapshot.jobs) tabJobCounts.set(j.queue_id, (tabJobCounts.get(j.queue_id) || 0) + 1);
     }
 
-    const wrap = document.createElement("div");
-    wrap.className = "sidebar-panel-stack";
-    wrap.innerHTML = `
-      <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-        <span class="muted">Forwarding <strong style="color:var(--text);">${chosenJobs.length}</strong> ${escapeHtml(label)} from "${escapeHtml(q.name)}"</span>
-        <span class="muted tabular-nums">${fmtBytes(totalFwdBytes)}</span>
-      </div>
-      <div style="max-height:140px;overflow-y:auto;padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px;">
-        ${chosenJobs.map((j) => `
-          <div class="inline-row" style="justify-content:space-between;font-size:11.5px;gap:10px;">
-            <span class="truncate" style="font-weight:500;">${escapeHtml(useOut && snapshot.tab_repair_items?.[j.id]?.output_path ? snapshot.tab_repair_items[j.id].output_path.split(/[\\/]/).pop() : jobFileName(j))}</span>
-            <span class="muted tabular-nums" style="flex-shrink:0;">${fmtBytes(j.input_bytes)}</span>
-          </div>
-        `).join("")}
-      </div>
-      <div class="field-block">
-        <span class="field-label">Destination Tab</span>
-        <div class="fwd-tab-grid" role="radiogroup" aria-label="Destination Tab">
-          ${otherTabs.map((ot) => {
-            const m = activeMode(ot);
-            const meta = MODE_META[m] || MODE_META.encode;
-            const cnt = tabJobCounts.get(ot.id) || 0;
-            const isSel = selectedTargetId === ot.id;
-            return `
-              <button type="button" class="fwd-tab-card ${isSel ? "active" : ""}" data-fwd-target="${escapeHtml(ot.id)}" role="radio" aria-checked="${isSel ? "true" : "false"}">
-                <div class="fwd-tab-card-top">
-                  <span class="inline-row min-w-0" style="gap:6px;">
-                    <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" style="flex-shrink:0;"><path stroke-linecap="round" stroke-linejoin="round" d="${meta.iconPath}"/></svg>
-                    <strong class="truncate">${escapeHtml(ot.name)}</strong>
-                  </span>
-                  <span class="fwd-tab-check" aria-hidden="true">${isSel ? "✓" : ""}</span>
-                </div>
-                <div class="fwd-tab-card-meta">
-                  <span>${escapeHtml(meta.label)}</span>
-                  <span class="tabular-nums">${cnt} item${cnt === 1 ? "" : "s"}</span>
-                </div>
-              </button>
-            `;
-          }).join("")}
-          <button type="button" class="fwd-tab-card is-new ${selectedTargetId === "__new__" ? "active" : ""}" data-fwd-target="__new__" role="radio" aria-checked="${selectedTargetId === "__new__" ? "true" : "false"}">
-            <div class="fwd-tab-card-top">
-              <span class="inline-row min-w-0" style="gap:6px;">
-                <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" style="flex-shrink:0;"><path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14m7-7H5"/></svg>
-                <strong>New Tab</strong>
-              </span>
-              <span class="fwd-tab-check" aria-hidden="true">${selectedTargetId === "__new__" ? "✓" : ""}</span>
-            </div>
-            <div class="fwd-tab-card-meta">
-              <span>Create fresh workspace tab</span>
-            </div>
-          </button>
-        </div>
-      </div>
-      <div id="fwd-new-row" class="${selectedTargetId === "__new__" ? "" : "hidden"} sidebar-panel-stack" style="gap:10px;padding-top:2px;">
-        <div class="field-block">
-          <label class="field-label" for="fwd-new-name">New Tab Name</label>
-          <input id="fwd-new-name" class="full-input" type="text" value="${escapeHtml(defaultNewName(selectedNewMode))}" />
-        </div>
-        <div class="field-block">
-          <span class="field-label">Action Mode</span>
-          <div class="mode-switcher" style="width:100%;display:grid;grid-template-columns:repeat(4,1fr);">
-            ${(["explore", "encode", "organize", "repair"] as const).map((m) => {
-              const meta = MODE_META[m];
-              return `<button type="button" class="tab-mode-btn ${selectedNewMode === m ? "active" : ""}" data-fwd-mode="${m}" style="justify-content:center;">${escapeHtml(meta.label)}</button>`;
-            }).join("")}
-          </div>
-        </div>
-      </div>
-    `;
-
-    const newRow = queryHtml(wrap, "#fwd-new-row");
-    const nameInput = wrap.querySelector<HTMLInputElement>("#fwd-new-name");
-    let userEditedName = false;
-    nameInput?.addEventListener("input", () => { userEditedName = true; });
-
-    const submitForward = async () => {
-      const isNew = selectedTargetId === "__new__";
-      try {
-        const dest = await invoke<QueueTab>("forward_resources_to_tab", {
-          fromQueueId: q.id,
-          targetQueueId: isNew ? null : selectedTargetId,
-          newTabName: isNew ? (nameInput?.value.trim() || defaultNewName(selectedNewMode)) : null,
-          newTabMode: isNew ? selectedNewMode : null,
-          jobIds,
-          useOutputFile: Boolean(useOut),
-        });
-        closeModal();
-        showToast(`Forwarded ${chosenJobs.length} item${chosenJobs.length === 1 ? "" : "s"} to "${dest.name}"`, "success");
-      } catch (err) {
-        showToast(String(err), "warn");
-      }
+    const forwardState = {
+      count: chosenJobs.length,
+      label,
+      sourceTabName: q.name,
+      totalBytesLabel: fmtBytes(totalFwdBytes),
+      items: chosenJobs.map((j) => ({
+        name: useOut && snapshot.tab_repair_items?.[j.id]?.output_path
+          ? (snapshot.tab_repair_items[j.id].output_path.split(/[\\/]/).pop() || jobFileName(j))
+          : jobFileName(j),
+        bytesLabel: fmtBytes(j.input_bytes),
+      })),
+      otherTabs: otherTabs.map((ot) => {
+        const m = activeMode(ot);
+        const meta = MODE_META[m] || MODE_META.encode;
+        return {
+          id: ot.id,
+          name: ot.name,
+          modeLabel: meta.label,
+          iconPath: meta.iconPath,
+          count: tabJobCounts.get(ot.id) || 0,
+        };
+      }),
+      selectedTargetId,
+      selectedNewMode: selectedNewMode as WorkspaceMode,
+      newTabName: defaultNewName(selectedNewMode),
+      defaultNameForMode: (m: WorkspaceMode) => defaultNewName(m),
+      onSubmit: async () => {
+        const isNew = forwardState.selectedTargetId === "__new__";
+        try {
+          const dest = await invoke<QueueTab>("forward_resources_to_tab", {
+            fromQueueId: q.id,
+            targetQueueId: isNew ? null : forwardState.selectedTargetId,
+            newTabName: isNew ? (forwardState.newTabName.trim() || defaultNewName(forwardState.selectedNewMode)) : null,
+            newTabMode: isNew ? forwardState.selectedNewMode : null,
+            jobIds,
+            useOutputFile: Boolean(useOut),
+          });
+          closeModal();
+          showToast(`Forwarded ${chosenJobs.length} item${chosenJobs.length === 1 ? "" : "s"} to "${dest.name}"`, "success");
+        } catch (err) {
+          showToast(String(err), "warn");
+        }
+      },
     };
 
-    queryHtmlAll(wrap, "[data-fwd-target]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        selectedTargetId = btn.getAttribute("data-fwd-target") || "__new__";
-        queryHtmlAll(wrap, "[data-fwd-target]").forEach((card) => {
-          const active = card.getAttribute("data-fwd-target") === selectedTargetId;
-          card.classList.toggle("active", active);
-          card.setAttribute("aria-checked", active ? "true" : "false");
-          const chk = queryHtml(card, ".fwd-tab-check");
-          if (chk) chk.textContent = active ? "✓" : "";
-        });
-        newRow?.classList.toggle("hidden", selectedTargetId !== "__new__");
-        if (selectedTargetId === "__new__") nameInput?.focus();
-      });
-      if (btn.getAttribute("data-fwd-target") !== "__new__") {
-        btn.addEventListener("dblclick", () => {
-          selectedTargetId = btn.getAttribute("data-fwd-target") || "__new__";
-          void submitForward();
-        });
-      }
-    });
-
-    queryHtmlAll(wrap, "[data-fwd-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const nextMode = btn.getAttribute("data-fwd-mode");
-        if (!nextMode) return;
-        selectedNewMode = nextMode;
-        queryHtmlAll(wrap, "[data-fwd-mode]").forEach((b) => b.classList.toggle("active", b === btn));
-        if (!userEditedName && nameInput) nameInput.value = defaultNewName(nextMode);
-      });
-    });
-
-    openModalEl("Forward Resources to Tab", wrap, [
+    openModalEl("Forward Resources to Tab", { kind: "forward", state: forwardState }, [
       { label: "Cancel", cls: "btn", onClick: closeModal },
       {
         label: "Forward & Open Tab",
         cls: "btn btn-primary",
-        onClick: submitForward,
+        onClick: () => forwardState.onSubmit(),
       },
     ]);
   }
@@ -11408,26 +9344,15 @@ export function startApp() {
   }
 
   // Shared Modal Utilities + Preview / Review / Live / Tools / Profiles
-  function openModal(title: string, html: string, buttons: readonly ModalButton[], opts?: { wide?: boolean }) {
-    const div = document.createElement("div");
-    div.innerHTML = html;
-    openModalEl(title, div, buttons, opts);
-  }
-
   function openModalEl(title: string, bodyEl: ModalBody, buttons: readonly ModalButton[], opts: { wide?: boolean } = {}) {
     const wide = Boolean(opts.wide);
-    flushSync(() => {
-      chromeState.modalExpanded = Boolean(wide && chromeState.modal?.wide && chromeState.modalExpanded);
-      chromeState.modal = { title, body: bodyEl, buttons, wide, close: closeModal };
-    });
+    chromeState.modalExpanded = Boolean(wide && chromeState.modal?.wide && chromeState.modalExpanded);
+    chromeState.modal = { title, body: bodyEl, buttons, wide, close: closeModal };
   }
 
   function closeModal() {
-    flushSync(() => {
-      chromeState.modal = null;
-      chromeState.modalExpanded = false;
-    });
-
+    chromeState.modal = null;
+    chromeState.modalExpanded = false;
   }
 
   function openPromptModal(title: string, label: string, defaultValue: string, onConfirm: (value: string) => unknown) {
@@ -11458,20 +9383,24 @@ export function startApp() {
     const caps = ts.capabilities;
     const dlProg = settingsView.resourceDownloadProgress;
     const isDownloadingFfmpeg = settingsView.resourceDownloadingId === "ffmpeg" || settingsView.resourceDownloadingId === "required";
-    let html = caps
-      ? `<p><strong>ffmpeg:</strong> <span class="mono">${escapeHtml(caps.ffmpeg_path)}</span><br><span class="muted">${escapeHtml(caps.ffmpeg_version)}</span></p>
-         <p><strong>ffprobe:</strong> <span class="mono">${escapeHtml(caps.ffprobe_path)}</span><br><span class="muted">${escapeHtml(caps.ffprobe_version)}</span></p>
-         <p><strong>Available encoders:</strong> ${caps.available_codecs.map((c) => c.toUpperCase()).join(", ") || "None (Remux only)"}</p>`
-      : `<p><strong>Status:</strong> ${escapeHtml(ts.error || "Not found")}</p><p>${escapeHtml(ts.repair_hint || "")}</p>`;
-    if (toolsError) {
-      html += `<p style="margin-top:8px;color:var(--err);"><strong>Configuration error:</strong> ${escapeHtml(toolsError)}</p>`;
-    } else if (isDownloadingFfmpeg) {
-      const pctText = dlProg?.percent != null ? `${dlProg.percent.toFixed(0)}%` : "…";
-      const fileText = dlProg?.file_label || "Preparing download…";
-      html += `<p id="tools-modal-dl-status" style="margin-top:8px;color:var(--accent-text);"><strong>Downloading:</strong> ${escapeHtml(fileText)} (${escapeHtml(pctText)})</p>`;
-    } else if (settingsView.resourceDownloadError) {
-      html += `<p style="margin-top:8px;color:var(--err);"><strong>Download error:</strong> ${escapeHtml(settingsView.resourceDownloadError)}</p>`;
-    }
+    const pctText = dlProg?.percent != null ? `${dlProg.percent.toFixed(0)}%` : "…";
+    const fileText = dlProg?.file_label || "Preparing download…";
+    const toolsModalState = {
+      caps: caps
+        ? {
+            ffmpegPath: caps.ffmpeg_path,
+            ffmpegVersion: caps.ffmpeg_version,
+            ffprobePath: caps.ffprobe_path,
+            ffprobeVersion: caps.ffprobe_version,
+            codecsLabel: caps.available_codecs.map((c) => c.toUpperCase()).join(", ") || "None (Remux only)",
+          }
+        : null,
+      statusError: ts.error || "Not found",
+      repairHint: ts.repair_hint || "",
+      toolsError: toolsError || null,
+      downloadingLabel: !toolsError && isDownloadingFfmpeg ? `${fileText} (${pctText})` : null,
+      downloadError: !toolsError && !isDownloadingFfmpeg ? (settingsView.resourceDownloadError || null) : null,
+    };
     const startFfmpegDownload = async (force: boolean) => {
       if (settingsView.resourceDownloadingId !== null) return;
       updateSettingsView({
@@ -11528,7 +9457,7 @@ export function startApp() {
         await applyToolLocation({ [field]: filePath });
       }
     };
-    openModal("FFmpeg & ffprobe Tools", html, [
+    openModalEl("FFmpeg & ffprobe Tools", { kind: "tools", state: toolsModalState }, [
       {
         label: isDownloadingFfmpeg
           ? "Downloading…"
@@ -11631,8 +9560,8 @@ export function startApp() {
       return { savedBytes, savedPct, savedMb, passes };
     };
 
+    let progressState: { title: string; pct: number; detail: string } | null = null;
     const draw = () => {
-      const wrap = document.createElement("div");
       const selectableIds = candidates.filter(isRowSelectable).map((c) => c.job_id);
       const winnerIds = candidates.filter((c) => isRowDeletable(c) && candStats(c).passes).map((c) => c.job_id);
       const underIds = candidates.filter((c) => isRowRevertable(c) && !candStats(c).passes).map((c) => c.job_id);
@@ -11644,120 +9573,37 @@ export function startApp() {
       const totalRevertOutBytes = selectedRevertable.reduce((acc, c) => acc + c.output_bytes, 0);
       const nonTrashCount = selectedDeletable.filter((c) => !c.trash_supported).length;
 
-      wrap.innerHTML = `
-        <div class="inline-row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap;">
-          <p style="font-size:12px;margin:0;">Choose which completed files keep the new encode (delete original) or switch back to the original (remove encoded file).</p>
-          <div class="inline-row" style="gap:6px;">
-            <button type="button" id="rev-select-all" class="btn btn-sm btn-secondary" ${isRunning || selectableIds.length === 0 ? "disabled" : ""}>All (${selectableIds.length})</button>
-            <button type="button" id="rev-clear-all" class="btn btn-sm btn-ghost" ${isRunning || selectedIds.size === 0 ? "disabled" : ""}>Clear</button>
-          </div>
-        </div>
-        <div class="resolve-card" style="margin-bottom:8px;">
-          <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-            <div class="inline-row" style="gap:6px;flex-wrap:wrap;font-size:12px;">
-              <strong>Batch Selection Rule:</strong>
-              <span>Keep new if saved ≥</span>
-              <input id="rev-rule-pct" type="number" min="0" max="95" step="1" value="${ruleMinPct}" class="pct-inline-inp" ${isRunning ? "disabled" : ""} />%
-              <span>AND ≥</span>
-              <input id="rev-rule-mb" type="number" min="0" max="50000" step="1" value="${ruleMinMb}" class="pct-inline-inp" style="width:56px;" ${isRunning ? "disabled" : ""} /> MB
-            </div>
-            <div class="out-preset-chips">
-              <button type="button" class="out-chip-btn ${ruleMinPct === 5 && ruleMinMb === 50 ? "active" : ""}" data-rev-preset="5:50" ${isRunning ? "disabled" : ""}>5% &amp; 50 MB</button>
-              <button type="button" class="out-chip-btn ${ruleMinPct === 5 && ruleMinMb === 5 ? "active" : ""}" data-rev-preset="5:5" ${isRunning ? "disabled" : ""}>5% &amp; 5 MB</button>
-              <button type="button" class="out-chip-btn ${ruleMinPct === 0 && ruleMinMb === 0 ? "active" : ""}" data-rev-preset="0:0" ${isRunning ? "disabled" : ""}>Larger only (&gt; 0%)</button>
-            </div>
-          </div>
-          <div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;">
-            <span class="muted">${winnerIds.length} pass (keep new) · ${underIds.length} underperform or grew larger (revert to original)</span>
-            <div class="inline-row" style="gap:6px;">
-              <button type="button" id="rev-sel-winners" class="btn btn-sm btn-secondary" ${isRunning || winnerIds.length === 0 ? "disabled" : ""}>Select Winners (${winnerIds.length})</button>
-              <button type="button" id="rev-sel-under" class="btn btn-sm btn-secondary" ${isRunning || underIds.length === 0 ? "disabled" : ""}>Select Underperformers (${underIds.length})</button>
-            </div>
-          </div>
-        </div>
-        <div id="rev-progress-card" class="resolve-card hidden" style="margin-bottom:8px;">
-          <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-            <strong id="rev-prog-title">Processing…</strong>
-            <span id="rev-prog-pct" class="muted tabular-nums">0%</span>
-          </div>
-          <div style="height:6px;border-radius:999px;background:var(--surface-2);overflow:hidden;margin:6px 0;">
-            <div id="rev-prog-fill" style="height:100%;width:0%;background:var(--accent);transition:width .15s ease;"></div>
-          </div>
-          <div id="rev-prog-detail" class="muted truncate" style="font-size:11px;">Preparing…</div>
-        </div>`;
-
-      const tbl = document.createElement("table");
-      tbl.className = "table-simple";
-      tbl.innerHTML = `<thead><tr><th>Pick</th><th>Source</th><th>Original → Output</th><th>Savings &amp; Rule</th><th>Status</th></tr></thead><tbody></tbody>`;
-      const tbody = queryHtml(tbl, "tbody");
-      for (const c of candidates) {
-        const prot = isProtectedSource(c.source_path);
-        const canSelect = isRowSelectable(c) && !isRunning;
-        const st = candStats(c);
-        const tr = document.createElement("tr");
-        let statusHtml = "";
-        if (c.cleanup_outcome === "trashed") statusHtml = "Original Deleted / Trashed";
-        else if (prot) statusHtml = "Protected ★ (revertable)";
-        else if (!c.eligible) statusHtml = escapeHtml(c.ineligibility_reason || "Ineligible");
-        else if (!c.trash_supported) statusHtml = `${escapeHtml(c.codec_label)} · <span style="color:var(--warn);">Direct delete (no OS Trash)</span>`;
-        else statusHtml = `${escapeHtml(c.codec_label)} · OS Trash`;
-
-        let savingsHtml = "";
-        if (st.savedBytes <= 0) {
-          savingsHtml = `<span style="color:var(--err);font-weight:600;">+${fmtBytes(Math.abs(st.savedBytes))} larger</span> · <span class="badge badge-warn">Revert</span>`;
-        } else if (st.passes) {
-          savingsHtml = `<span style="color:var(--ok);font-weight:600;">-${fmtBytes(st.savedBytes)} (${st.savedPct.toFixed(1)}%)</span> · <span class="badge badge-ok">Keep New</span>`;
-        } else {
-          savingsHtml = `<span style="color:var(--warn);font-weight:600;">-${fmtBytes(st.savedBytes)} (${st.savedPct.toFixed(1)}%)</span> · <span class="badge badge-warn">&lt; Rule</span>`;
-        }
-
-        tr.innerHTML = `<td><input type="checkbox" ${selectedIds.has(c.job_id) ? "checked" : ""} ${canSelect ? "" : "disabled"}/></td>
-          <td class="mono truncate" style="max-width:220px;" title="${escapeHtml(c.source_path)}">${escapeHtml(c.source_path)}</td>
-          <td class="tabular-nums">${fmtBytes(c.input_bytes)} → ${fmtBytes(c.output_bytes)}</td>
-          <td class="tabular-nums">${savingsHtml}</td>
-          <td>${statusHtml}</td>`;
-        queryHtml(tr, "input").addEventListener("change", (e) => {
-          if (controlChecked(e)) selectedIds.add(c.job_id);
-          else selectedIds.delete(c.job_id);
-          draw();
-        });
-        tbody.appendChild(tr);
-      }
-      wrap.appendChild(tbl);
-    const revColDefs = { chk: 32, file: 260, recipe: 150, compression: 180, status: 160 };
-    initResizableTable(tbl, ["chk", "file", "recipe", "compression", "status"], { ...revColDefs }, revColDefs, "ms_review_orig_cols_v1", () => {}, true);
-
       const actionLabel = nonTrashCount > 0
         ? `Delete ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)}; ${nonTrashCount} perm)`
         : `Trash ${selectedDeletable.length} Original(s) (${fmtBytes(totalDeleteOrigBytes)})`;
 
-      const runWithProgress = async (titlePrefix, fn) => {
+      const runWithProgress = async (titlePrefix: string, fn: () => Promise<void>) => {
         if (isRunning) return;
         isRunning = true;
-        wrap.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach((el) => { el.disabled = true; });
-        const pCard = queryHtml(wrap, "#rev-progress-card");
-        const pTitle = queryHtml(wrap, "#rev-prog-title");
-        const pPct = queryHtml(wrap, "#rev-prog-pct");
-        const pFill = wrap.querySelector<HTMLElement>("#rev-prog-fill");
-        const pDet = queryHtml(wrap, "#rev-prog-detail");
-        if (pTitle) pTitle.textContent = titlePrefix;
-        pCard?.classList.remove("hidden");
-        let unlisten = null;
+        progressState = { title: titlePrefix, pct: 0, detail: "Preparing…" };
+        draw();
+        let unlisten: (() => void) | null = null;
         try {
           unlisten = await event.listen<FileBatchProgress>("review_originals_progress", (ev) => {
             const p = ev.payload;
-          if (!p) return;
+            if (!p) return;
             const tot = Math.max(1, p.total || selectedIds.size);
             const done = Math.min(tot, p.done || 0);
             const pct = Math.round((done / tot) * 100);
-            if (pTitle) pTitle.textContent = `${titlePrefix} ${done} / ${tot}… (${p.succeeded || 0} done${p.failed ? `, ${p.failed} failed` : ""})`;
-            if (pPct) pPct.textContent = `${pct}%`;
-            if (pFill) pFill.style.width = `${pct}%`;
-            if (pDet) pDet.textContent = p.current_file ? `Working on ${p.current_file}…` : "";
+            progressState = {
+              title: `${titlePrefix} ${done} / ${tot}… (${p.succeeded || 0} done${p.failed ? `, ${p.failed} failed` : ""})`,
+              pct,
+              detail: p.current_file ? `Working on ${p.current_file}…` : "",
+            };
+            const modalBody = chromeState.modal?.body;
+            if (modalBody && modalBody.kind === "reviewOriginals") {
+              modalBody.state.progress = progressState;
+            }
           });
           await fn();
         } catch (err) {
           isRunning = false;
+          progressState = null;
           showToast(String(err), "warn");
           draw();
         } finally {
@@ -11765,91 +9611,118 @@ export function startApp() {
         }
       };
 
-      openModalEl("Manage Files — Originals & Outputs", wrap, [
-        { label: "Keep remaining & Close", cls: "btn", disabled: isRunning, onClick: closeModal },
+      const rows = candidates.map((c) => {
+        const prot = isProtectedSource(c.source_path);
+        const canSelect = isRowSelectable(c) && !isRunning;
+        const st = candStats(c);
+        let statusPrefix = "";
+        let statusWarn: string | null = null;
+        if (c.cleanup_outcome === "trashed") statusPrefix = "Original Deleted / Trashed";
+        else if (prot) statusPrefix = "Protected ★ (revertable)";
+        else if (!c.eligible) statusPrefix = c.ineligibility_reason || "Ineligible";
+        else if (!c.trash_supported) {
+          statusPrefix = `${c.codec_label} · `;
+          statusWarn = "Direct delete (no OS Trash)";
+        } else {
+          statusPrefix = `${c.codec_label} · OS Trash`;
+        }
+        const savingsKind: "larger" | "pass" | "under" = st.savedBytes <= 0 ? "larger" : st.passes ? "pass" : "under";
+        const savingsText = st.savedBytes <= 0
+          ? `+${fmtBytes(Math.abs(st.savedBytes))} larger`
+          : `-${fmtBytes(st.savedBytes)} (${st.savedPct.toFixed(1)}%)`;
+        return {
+          jobId: c.job_id,
+          sourcePath: c.source_path,
+          sizesLabel: `${fmtBytes(c.input_bytes)} → ${fmtBytes(c.output_bytes)}`,
+          savingsKind,
+          savingsText,
+          statusPrefix,
+          statusWarn,
+          selected: selectedIds.has(c.job_id),
+          canSelect,
+        };
+      });
+
+      openModalEl(
+        "Manage Files — Originals & Outputs",
         {
-          label: `Switch ${selectedRevertable.length} → Keep Original (${fmtBytes(totalRevertOutBytes)})`,
-          cls: "btn btn-secondary",
-          disabled: isRunning || selectedRevertable.length === 0,
-          onClick: async () => {
-            const passingCount = selectedRevertable.filter((c) => candStats(c).passes).length;
-            const warnExtra = passingCount > 0 ? `\n\nNote: ${passingCount} selected file(s) actually met your savings rule.` : "";
-            const ok = window.confirm(
-              `Delete ${selectedRevertable.length} encoded output file(s) (${fmtBytes(totalRevertOutBytes)}) and keep the original source files instead?${warnExtra}`
-            );
-            if (!ok) return;
-            await runWithProgress("Switching back to original", async () => {
-              const res = await invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: selectedRevertable.map((c) => c.job_id) });
-              const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
-              const okCnt = (res || []).length - errs.length;
-              await refreshSnapshot();
-              if (errs.length > 0) showToast(`Reverted ${okCnt}/${res.length}: ${errs[0]}`, "warn");
-              else showToast(`Kept original & removed ${okCnt} encoded output(s).`, "success");
-              openReviewOriginalsModal(queueId);
-            });
+          kind: "reviewOriginals",
+          state: {
+            isRunning,
+            selectableCount: selectableIds.length,
+            selectedCount: selectedIds.size,
+            winnerCount: winnerIds.length,
+            underCount: underIds.length,
+            ruleMinPct,
+            ruleMinMb,
+            progress: progressState,
+            rows,
+            onSelectAll: () => { selectableIds.forEach((id) => selectedIds.add(id)); draw(); },
+            onClearAll: () => { selectedIds.clear(); draw(); },
+            onRulePctChange: (val) => { ruleMinPct = Math.max(0, Math.min(95, val)); draw(); },
+            onRuleMbChange: (val) => { ruleMinMb = Math.max(0, val); draw(); },
+            onApplyPreset: (pVal, mVal) => { ruleMinPct = pVal; ruleMinMb = mVal; draw(); },
+            onSelectWinners: () => { selectedIds.clear(); winnerIds.forEach((id) => selectedIds.add(id)); draw(); },
+            onSelectUnder: () => { selectedIds.clear(); underIds.forEach((id) => selectedIds.add(id)); draw(); },
+            onToggleRow: (jobId, checked) => {
+              if (checked) selectedIds.add(jobId);
+              else selectedIds.delete(jobId);
+              draw();
+            },
           },
         },
-        {
-          label: actionLabel,
-          cls: "btn btn-danger",
-          disabled: isRunning || selectedDeletable.length === 0,
-          onClick: async () => {
-            if (nonTrashCount > 0) {
+        [
+          { label: "Keep remaining & Close", cls: "btn", disabled: isRunning, onClick: closeModal },
+          {
+            label: `Switch ${selectedRevertable.length} → Keep Original (${fmtBytes(totalRevertOutBytes)})`,
+            cls: "btn btn-secondary",
+            disabled: isRunning || selectedRevertable.length === 0,
+            onClick: async () => {
+              const passingCount = selectedRevertable.filter((c) => candStats(c).passes).length;
+              const warnExtra = passingCount > 0 ? `\n\nNote: ${passingCount} selected file(s) actually met your savings rule.` : "";
               const ok = window.confirm(
-                `${nonTrashCount} selected original(s) are on a network or non-Trash volume and will be PERMANENTLY deleted after verifying the encoded outputs. Continue?`
+                `Delete ${selectedRevertable.length} encoded output file(s) (${fmtBytes(totalRevertOutBytes)}) and keep the original source files instead?${warnExtra}`
               );
               if (!ok) return;
-            }
-            await runWithProgress("Deleting originals", async () => {
-              const res = await invoke<ReviewResult[]>("trash_selected_originals", {
-                jobIds: selectedDeletable.map((c) => c.job_id),
-                allowPermanentDelete: nonTrashCount > 0,
+              await runWithProgress("Switching back to original", async () => {
+                const res = await invoke<ReviewResult[]>("revert_jobs_to_original", { jobIds: selectedRevertable.map((c) => c.job_id) });
+                const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
+                const okCnt = (res || []).length - errs.length;
+                await refreshSnapshot();
+                if (errs.length > 0) showToast(`Reverted ${okCnt}/${res.length}: ${errs[0]}`, "warn");
+                else showToast(`Kept original & removed ${okCnt} encoded output(s).`, "success");
+                openReviewOriginalsModal(queueId);
               });
-              const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
-              const okCnt = (res || []).length - errs.length;
-              await refreshSnapshot();
-              if (errs.length > 0) showToast(`Deleted ${okCnt}/${res.length} original(s): ${errs[0]}`, "warn");
-              else showToast(`Deleted ${okCnt} verified original(s).`, "success");
-              openReviewOriginalsModal(queueId);
-            });
+            },
           },
-        },
-      ], { wide: true });
-
-      wrap.querySelector<HTMLInputElement>("#rev-rule-pct")?.addEventListener("change", (e) => {
-        ruleMinPct = Math.max(0, Math.min(95, Number(controlValue(e)) || 0));
-        draw();
-      });
-      wrap.querySelector<HTMLInputElement>("#rev-rule-mb")?.addEventListener("change", (e) => {
-        ruleMinMb = Math.max(0, Number(controlValue(e)) || 0);
-        draw();
-      });
-      queryHtmlAll(wrap, "[data-rev-preset]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const [pVal, mVal] = (btn.getAttribute("data-rev-preset") || "5:50").split(":").map(Number);
-          ruleMinPct = pVal;
-          ruleMinMb = mVal;
-          draw();
-        });
-      });
-      wrap.querySelector<HTMLButtonElement>("#rev-sel-winners")?.addEventListener("click", () => {
-        selectedIds.clear();
-        winnerIds.forEach((id) => selectedIds.add(id));
-        draw();
-      });
-      wrap.querySelector<HTMLButtonElement>("#rev-sel-under")?.addEventListener("click", () => {
-        selectedIds.clear();
-        underIds.forEach((id) => selectedIds.add(id));
-        draw();
-      });
-      wrap.querySelector<HTMLButtonElement>("#rev-select-all")?.addEventListener("click", () => {
-        selectableIds.forEach((id) => selectedIds.add(id));
-        draw();
-      });
-      wrap.querySelector<HTMLButtonElement>("#rev-clear-all")?.addEventListener("click", () => {
-        selectedIds.clear();
-        draw();
-      });
+          {
+            label: actionLabel,
+            cls: "btn btn-danger",
+            disabled: isRunning || selectedDeletable.length === 0,
+            onClick: async () => {
+              if (nonTrashCount > 0) {
+                const ok = window.confirm(
+                  `${nonTrashCount} selected original(s) are on a network or non-Trash volume and will be PERMANENTLY deleted after verifying the encoded outputs. Continue?`
+                );
+                if (!ok) return;
+              }
+              await runWithProgress("Deleting originals", async () => {
+                const res = await invoke<ReviewResult[]>("trash_selected_originals", {
+                  jobIds: selectedDeletable.map((c) => c.job_id),
+                  allowPermanentDelete: nonTrashCount > 0,
+                });
+                const errs = (res || []).flatMap(([, result]) => "Err" in result ? [result.Err] : []);
+                const okCnt = (res || []).length - errs.length;
+                await refreshSnapshot();
+                if (errs.length > 0) showToast(`Deleted ${okCnt}/${res.length} original(s): ${errs[0]}`, "warn");
+                else showToast(`Deleted ${okCnt} verified original(s).`, "success");
+                openReviewOriginalsModal(queueId);
+              });
+            },
+          },
+        ],
+        { wide: true }
+      );
     };
     draw();
   }
@@ -11938,42 +9811,33 @@ export function startApp() {
       outputConfigOverride: q.output_config || defaultOutputConfig(),
       destinationRootOverride: q.destination_root || null,
     });
-    const wrap = document.createElement("div");
-    const errHtml = rep.blocking_errors?.length
-      ? `<div class="banner-card warn" style="border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.08);margin-bottom:10px;"><div style="flex:1;min-width:0;"><strong>Blocking Preflight Issues:</strong><ul style="margin:4px 0 0 18px;padding:0;font-size:12px;">${rep.blocking_errors.map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul></div><button type="button" id="pf-reload-ffprobe" class="btn btn-sm btn-secondary" style="flex-shrink:0;">Reload ffprobe data</button></div>`
-      : "";
-    const warnHtml = rep.warnings?.length
-      ? `<div class="banner-card warn" style="margin-bottom:10px;"><div><strong>Filesystem &amp; Safety Advisories:</strong><ul style="margin:4px 0 0 18px;padding:0;font-size:12px;">${rep.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div></div>`
-      : "";
-    const rows = (rep.previews || []).map((p) => `
-      <tr>
-        <td class="mono" style="font-size:11px;word-break:break-all;">${escapeHtml(p.source_path)}</td>
-        <td class="mono" style="font-size:11px;word-break:break-all;${p.error ? "color:var(--danger,#ef4444);" : ""}">${escapeHtml(p.destination_path)}</td>
-        <td style="font-size:11px;white-space:nowrap;">${p.fs_type ? escapeHtml(p.fs_type.toUpperCase()) : "—"}${p.atomic_no_replace_supported === false ? " (safe fallback)" : ""}</td>
-        <td style="font-size:11px;">${p.error ? `<span class="badge badge-err">${escapeHtml(p.error)}</span>` : (p.target_exists ? `<span class="badge badge-warn">${q.output_config?.mode === "replace_original" ? "Replace" : "Exists"}</span>` : `<span class="badge badge-ok">Ready</span>`)}</td>
-      </tr>
-    `).join("");
-
-    wrap.innerHTML = `
-      ${errHtml}
-      ${warnHtml}
-      ${rep.previews?.length ? `
-        <div style="max-height:52vh;overflow:auto;">
-          <table class="transcode-table">
-            <thead><tr><th>Source</th><th>Resolved Output Path</th><th>FS</th><th>Check</th></tr></thead>
-            <tbody>${rows}</tbody>
-          </table>
-        </div>
-      ` : `<p class="muted">No pending files in this tab yet.</p>`}
-    `;
-    queryHtml(wrap, "#pf-reload-ffprobe")?.addEventListener("click", () => {
-      closeModal();
-      void reloadFfprobeData({ queueId: q.id });
-    });
-    openModalEl("Preflight & Output Path Preview", wrap, [
-      { label: "Reload ffprobe data", cls: "btn btn-secondary", onClick: () => { closeModal(); void reloadFfprobeData({ queueId: q.id }); } },
-      { label: "Close", cls: "btn btn-primary", onClick: closeModal },
-    ], { wide: true });
+    openModalEl(
+      "Preflight & Output Path Preview",
+      {
+        kind: "preflight",
+        state: {
+          blockingErrors: rep.blocking_errors || [],
+          warnings: rep.warnings || [],
+          previews: (rep.previews || []).map((p) => ({
+            sourcePath: p.source_path,
+            destinationPath: p.destination_path,
+            fsLabel: `${p.fs_type ? p.fs_type.toUpperCase() : "—"}${p.atomic_no_replace_supported === false ? " (safe fallback)" : ""}`,
+            error: p.error || null,
+            targetExists: Boolean(p.target_exists),
+            isReplace: q.output_config?.mode === "replace_original",
+          })),
+          onReloadFfprobe: () => {
+            closeModal();
+            void reloadFfprobeData({ queueId: q.id });
+          },
+        },
+      },
+      [
+        { label: "Reload ffprobe data", cls: "btn btn-secondary", onClick: () => { closeModal(); void reloadFfprobeData({ queueId: q.id }); } },
+        { label: "Close", cls: "btn btn-primary", onClick: closeModal },
+      ],
+      { wide: true }
+    );
   }
 
   async function openStagedCompareModal(info: StagedOutputInfo) {
@@ -11981,88 +9845,39 @@ export function startApp() {
     if (!compPath) return showToast("No encoded file path available to compare.", "warn");
     const jobRec = (snapshot?.jobs || []).find((x) => x.id === info.job_id);
     const dur = Math.max(2, Number(jobRec?.probe?.format?.duration_secs || 60));
-    let seekOffset = Math.min(dur * 0.25, Math.max(0, dur - 2));
-    let zoom100 = false;
-    let soloPane = null;
+    const initialSeek = Math.min(dur * 0.25, Math.max(0, dur - 2));
 
-    const wrap = document.createElement("div");
-    wrap.innerHTML = `
-      <div class="inline-row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-        <span class="muted tabular-nums" style="font-size:12px;">Position:</span>
-        <input id="stg-cmp-seek" type="range" min="0" max="${Math.max(1, dur - 0.5).toFixed(1)}" step="0.5" value="${seekOffset.toFixed(1)}" style="flex:1;min-width:140px;" />
-        <span id="stg-cmp-ts" class="mono tabular-nums" style="font-size:12px;">${fmtDuration(seekOffset)} / ${fmtDuration(dur)}</span>
-        <button id="stg-cmp-zoom" class="btn btn-sm" type="button">100%</button>
-        <label class="inline-row" style="gap:4px;font-size:12px;cursor:pointer;"><input type="checkbox" id="stg-cmp-delta" checked /> Show Delta</label>
-        <select id="stg-cmp-gain" style="width:74px;font-size:11px;"><option value="4" selected>4× diff</option><option value="8">8× diff</option><option value="16">16× diff</option></select>
-        <span id="stg-cmp-stats" class="muted tabular-nums" style="font-size:11px;"></span>
-      </div>
-      <div id="stg-cmp-grid" class="compare-grid cols-3">
-        <div id="stg-pane-orig" class="compare-pane"><div class="compare-label"><span>Original (${escapeHtml((info.source_path || "").split(/[/\\]/).pop() || "")})</span><button type="button" class="compare-pane-expand-btn" data-stg-solo="orig">Expand</button></div><img id="stg-img-orig" alt="Original frame" /></div>
-        <div id="stg-pane-enc" class="compare-pane"><div class="compare-label"><span>Encoded (${fmtBytes(info.staged_bytes || jobRec?.output_bytes || 0)})</span><button type="button" class="compare-pane-expand-btn" data-stg-solo="enc">Expand</button></div><img id="stg-img-enc" alt="Encoded frame" /></div>
-        <div id="stg-pane-delta" class="compare-pane"><div class="compare-label"><span>Delta Diff</span><button type="button" class="compare-pane-expand-btn" data-stg-solo="delta">Expand</button></div><img id="stg-img-delta" alt="Delta diff" /></div>
-      </div>
-    `;
-    openModalEl("Compare Original vs Encoded Output", wrap, [
-      { label: "Resolve Output…", cls: "btn btn-primary", onClick: () => openResolveStagedModal(info.job_id) },
-      { label: "Close", cls: "btn", onClick: closeModal },
-    ], { wide: true });
-
-    const grid = $("stg-cmp-grid");
-    const syncSolo = () => {
-      if (soloPane === "delta" && $("stg-pane-delta")?.classList.contains("hidden")) soloPane = null;
-      grid?.classList.toggle("has-solo", Boolean(soloPane));
-      for (const k of ["orig", "enc", "delta"]) {
-        $(`stg-pane-${k}`)?.classList.toggle("pane-solo", soloPane === k);
-        $(`stg-pane-${k}`)?.classList.toggle("zoom-100", zoom100);
-        const btn = queryHtml(wrap, `[data-stg-solo="${k}"]`);
-        if (btn) btn.textContent = soloPane === k ? "Split View" : "Expand";
-      }
-    };
-    wrap.querySelectorAll<HTMLButtonElement>("[data-stg-solo]").forEach((btn) => {
-      btn.onclick = () => {
-        const k = btn.getAttribute("data-stg-solo");
-        soloPane = soloPane === k ? null : k;
-        syncSolo();
-      };
-    });
-
-    const loadPair = async () => {
-      const showDelta = Boolean($<HTMLInputElement>("stg-cmp-delta")?.checked);
-      const gain = Number($<HTMLSelectElement>("stg-cmp-gain")?.value || 4);
-      $("stg-cmp-ts").textContent = `${fmtDuration(seekOffset)} / ${fmtDuration(dur)}`;
-      const pair = await invoke<FrameComparison>("get_sample_comparison_pair", {
-        sourcePath: info.source_path,
-        encodedPath: compPath,
-        origTs: seekOffset,
-        encTs: seekOffset,
-        fullResolution: zoom100,
-        includeDelta: showDelta,
-        deltaGain: gain,
-      });
-      $<HTMLImageElement>("stg-img-orig").src = pair.orig_data_url;
-      $<HTMLImageElement>("stg-img-enc").src = pair.enc_data_url;
-      if (showDelta && pair.delta_data_url) {
-        $<HTMLImageElement>("stg-img-delta").src = pair.delta_data_url;
-        $("stg-pane-delta")?.classList.remove("hidden");
-        grid?.classList.add("cols-3");
-        $("stg-cmp-stats").textContent = `Diff MAE ${pair.mae_pct?.toFixed(2) ?? "—"}% · PSNR ${pair.psnr_db?.toFixed(1) ?? "—"} dB`;
-      } else {
-        $("stg-pane-delta")?.classList.add("hidden");
-        grid?.classList.remove("cols-3");
-        $("stg-cmp-stats").textContent = "";
-      }
-      syncSolo();
-    };
-    $<HTMLInputElement>("stg-cmp-seek")?.addEventListener("change", (e) => { seekOffset = Number(controlValue(e)); loadPair().catch((err) => showToast(String(err), "warn")); });
-    $<HTMLInputElement>("stg-cmp-seek")?.addEventListener("input", (e) => { seekOffset = Number(controlValue(e)); $("stg-cmp-ts").textContent = `${fmtDuration(seekOffset)} / ${fmtDuration(dur)}`; });
-    $<HTMLButtonElement>("stg-cmp-zoom")?.addEventListener("click", () => { zoom100 = !zoom100; $<HTMLButtonElement>("stg-cmp-zoom").textContent = zoom100 ? "Fit" : "100%"; loadPair().catch(() => {}); });
-    $<HTMLInputElement>("stg-cmp-delta")?.addEventListener("change", () => { $<HTMLSelectElement>("stg-cmp-gain")?.classList.toggle("hidden", !$<HTMLInputElement>("stg-cmp-delta").checked); loadPair().catch(() => {}); });
-    $<HTMLSelectElement>("stg-cmp-gain")?.addEventListener("change", () => loadPair().catch(() => {}));
-    loadPair().catch((err) => showToast(String(err), "warn"));
+    openModalEl(
+      "Compare Original vs Encoded Output",
+      {
+        kind: "stagedCompare",
+        state: {
+          sourceName: (info.source_path || "").split(/[/\\]/).pop() || "",
+          encodedBytesLabel: fmtBytes(info.staged_bytes || jobRec?.output_bytes || 0),
+          duration: dur,
+          initialSeek,
+          loadPair: (seek, fullRes, includeDelta, gain) =>
+            invoke<FrameComparison>("get_sample_comparison_pair", {
+              sourcePath: info.source_path,
+              encodedPath: compPath,
+              origTs: seek,
+              encTs: seek,
+              fullResolution: fullRes,
+              includeDelta,
+              deltaGain: gain,
+            }),
+        },
+      },
+      [
+        { label: "Resolve Output…", cls: "btn btn-primary", onClick: () => openResolveStagedModal(info.job_id) },
+        { label: "Close", cls: "btn", onClick: closeModal },
+      ],
+      { wide: true }
+    );
   }
 
   async function openResolveStagedModal(jobId: string) {
-    let info;
+    let info: StagedOutputInfo;
     try {
       info = await invoke<StagedOutputInfo>("get_staged_output_info", { jobId });
     } catch (err) {
@@ -12074,102 +9889,54 @@ export function startApp() {
       ? `${info.capabilities.fs_type.toUpperCase()} · ${info.capabilities.mount_point}${info.capabilities.supports_atomic_no_replace ? " · Atomic move" : " · Fault-tolerant fallback"}${info.capabilities.supports_trash ? " · Trash OK" : " · No OS Trash"}`
       : "Unknown destination filesystem";
 
-    const wrap = document.createElement("div");
-    wrap.innerHTML = `
-      <div class="banner-card warn" style="margin-bottom:10px;">
-        <span style="font-size:12px;"><strong>${escapeHtml(info.error_message || "Output waiting for your decision.")}</strong></span>
-      </div>
-      <div class="resolve-card">
-        <div class="setup-kicker">Preserved Files (Not Deleted)</div>
-        <div style="font-size:11.5px;margin-top:4px;"><strong>Source:</strong> <span class="mono">${escapeHtml(info.source_path)}</span> ${info.source_exists ? "" : `<span class="badge badge-warn">missing</span>`}</div>
-        <div style="font-size:11.5px;margin-top:4px;"><strong>Planned Destination:</strong> <span class="mono">${escapeHtml(info.destination_path)}</span> ${info.target_exists ? `<span class="badge badge-warn">exists</span>` : ""}</div>
-        ${info.staged_path ? `<div style="font-size:11.5px;margin-top:4px;"><strong>Staged Output:</strong> <span class="mono">${escapeHtml(info.staged_path)}</span> ${info.staged_exists ? `<span class="badge badge-ok">${fmtBytes(info.staged_bytes)} ready</span>` : `<span class="badge badge-warn">not on disk</span>`}</div>` : ""}
-        <div class="muted" style="font-size:11px;margin-top:6px;">Filesystem: ${escapeHtml(capTxt)}</div>
-      </div>
-
-      <div class="resolve-card">
-        <div class="setup-kicker">Inspect &amp; Open in Finder / Explorer</div>
-        <div class="inline-row" style="gap:8px;flex-wrap:wrap;margin-top:6px;">
-          ${(info.staged_exists || info.target_exists) ? `<button type="button" id="res-compare" class="btn btn-sm btn-secondary">Compare Original vs Encoded</button>` : ""}
-          ${info.staged_exists ? `<button type="button" id="res-open-staged" class="btn btn-sm btn-secondary">Open Staged File in Finder</button>` : ""}
-          <button type="button" id="res-open-dest" class="btn btn-sm btn-secondary">Open Destination Folder</button>
-          <button type="button" id="res-open-src" class="btn btn-sm btn-ghost">Open Source Folder</button>
-        </div>
-      </div>
-
-      <div class="resolve-card">
-        <div class="setup-kicker">Choose How to Finish (Without Re-encoding)</div>
-        <label class="inline-row" style="gap:6px;font-size:12px;margin:6px 0 8px;cursor:pointer;">
-          <input type="checkbox" id="res-keep-backup" checked />
-          <span>Do not delete original file (keep original / <code>.orig</code> backup copy)</span>
-        </label>
-        <div class="resolve-actions-grid">
-          ${info.staged_exists ? `
-            <button type="button" id="res-save-as" class="btn btn-sm btn-primary">Save / Move to New Path…</button>
-            <button type="button" id="res-keep-both" class="btn btn-sm btn-secondary">Keep Both (Auto Name)</button>
-            <button type="button" id="res-replace-ft" class="btn btn-sm btn-secondary">Fault-Tolerant Replace Target</button>
-          ` : ""}
-          ${isConfirmSideBySide ? `
-            <button type="button" id="res-confirm-del" class="btn btn-sm btn-primary">Apply Replace / Original Setting</button>
-            <button type="button" id="res-keep-both" class="btn btn-sm btn-secondary">Keep Both Files</button>
-          ` : ""}
-          <button type="button" id="res-mark-done" class="btn btn-sm btn-ghost">I Moved It Manually (Mark Done)</button>
-          ${info.staged_exists ? `<button type="button" id="res-discard" class="btn btn-sm btn-danger-outline">Discard Staged &amp; Re-encode</button>` : ""}
-        </div>
-        <div id="res-busy-banner" class="banner-card hidden" style="margin-top:8px;">
-          <span id="res-busy-text" style="font-size:12px;">Applying output action on destination volume…</span>
-        </div>
-      </div>
-    `;
-
-    openModalEl("Resolve Encoded Output", wrap, [{ label: "Close", cls: "btn", onClick: closeModal }]);
-
-    let busy = false;
-    const runAction = async (action: string, extra: { targetPath?: string } = {}) => {
-      if (busy) return;
-      busy = true;
-      const keepBackup = Boolean($<HTMLInputElement>("res-keep-backup")?.checked);
-      wrap.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach((el) => { el.disabled = true; });
-      const banner = queryHtml(wrap, "#res-busy-banner");
-      const bTxt = queryHtml(wrap, "#res-busy-text");
-      if (banner) banner.classList.remove("hidden");
-      if (bTxt) bTxt.textContent = "Applying action & verifying on destination volume…";
-      try {
-        await invoke("resolve_staged_publish", {
-          jobId,
-          action,
-          targetPath: extra.targetPath || null,
-          keepOriginalBackup: keepBackup,
-        });
-        closeModal();
-        showToast("Updated output resolution.", "success");
-      } catch (err) {
-        showToast(String(err), "warn");
-        wrap.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach((el) => { el.disabled = false; });
-        if (banner) banner.classList.add("hidden");
-      } finally {
-        busy = false;
-      }
-    };
-
-    wrap.querySelector<HTMLButtonElement>("#res-compare")?.addEventListener("click", () => openStagedCompareModal(info));
-    wrap.querySelector<HTMLButtonElement>("#res-open-staged")?.addEventListener("click", () => invoke("reveal_staged_file", { jobId }).catch((e) => showToast(String(e), "warn")));
-    wrap.querySelector<HTMLButtonElement>("#res-open-dest")?.addEventListener("click", () => invoke("reveal_folder", { path: info.destination_path }).catch((e) => showToast(String(e), "warn")));
-    wrap.querySelector<HTMLButtonElement>("#res-open-src")?.addEventListener("click", () => invoke("reveal_folder", { path: info.source_path }).catch((e) => showToast(String(e), "warn")));
-    wrap.querySelector<HTMLButtonElement>("#res-save-as")?.addEventListener("click", async () => {
-      const picked = await dialog.save({ defaultPath: info.destination_path });
-      if (picked) await runAction("publish_no_replace", { targetPath: picked });
-    });
-    wrap.querySelector<HTMLButtonElement>("#res-keep-both")?.addEventListener("click", () => runAction("keep_both"));
-    wrap.querySelector<HTMLButtonElement>("#res-replace-ft")?.addEventListener("click", () => runAction("fault_tolerant_replace"));
-    wrap.querySelector<HTMLButtonElement>("#res-confirm-del")?.addEventListener("click", () => runAction("confirm_delete_original"));
-    wrap.querySelector<HTMLButtonElement>("#res-mark-done")?.addEventListener("click", () => runAction("mark_completed_manual"));
-    wrap.querySelector<HTMLButtonElement>("#res-discard")?.addEventListener("click", () => runAction("discard_staged"));
+    openModalEl(
+      "Resolve Encoded Output",
+      {
+        kind: "resolveStaged",
+        state: {
+          errorMessage: info.error_message || "Output waiting for your decision.",
+          sourcePath: info.source_path,
+          sourceExists: Boolean(info.source_exists),
+          destinationPath: info.destination_path,
+          targetExists: Boolean(info.target_exists),
+          stagedPath: info.staged_path || null,
+          stagedExists: Boolean(info.staged_exists),
+          stagedBytesLabel: fmtBytes(info.staged_bytes),
+          capTxt,
+          isConfirmSideBySide,
+          onCompare: () => { void openStagedCompareModal(info); },
+          onOpenStaged: () => { void invoke("reveal_staged_file", { jobId }).catch((e) => showToast(String(e), "warn")); },
+          onOpenDest: () => { void invoke("reveal_folder", { path: info.destination_path }).catch((e) => showToast(String(e), "warn")); },
+          onOpenSrc: () => { void invoke("reveal_folder", { path: info.source_path }).catch((e) => showToast(String(e), "warn")); },
+          onAction: async (action, keepBackup, pickSavePath) => {
+            let targetPath: string | null = null;
+            if (pickSavePath) {
+              const picked = await dialog.save({ defaultPath: info.destination_path });
+              if (!picked) return;
+              targetPath = picked;
+            }
+            try {
+              await invoke("resolve_staged_publish", {
+                jobId,
+                action,
+                targetPath,
+                keepOriginalBackup: keepBackup,
+              });
+              closeModal();
+              showToast("Updated output resolution.", "success");
+            } catch (err) {
+              showToast(String(err), "warn");
+            }
+          },
+        },
+      },
+      [{ label: "Close", cls: "btn", onClick: closeModal }]
+    );
   }
 
   function openBatchResolveModal(jobIds: string[]) {
     const all = snapshot?.jobs || [];
-    const jobs = (jobIds || []).map((id) => all.find((j) => j.id === id)).filter(Boolean);
+    const jobs = (jobIds || []).map((id) => all.find((j) => j.id === id)).filter((j): j is JobRecord => Boolean(j));
     if (!jobs.length) return showToast("No recoverable jobs selected.", "info");
 
     const totalIn = jobs.reduce((a, b) => a + (b.input_bytes || 0), 0);
@@ -12177,147 +9944,91 @@ export function startApp() {
     const withStagedCount = jobs.filter((j) => Boolean(j.staged_path)).length;
     const distinctErrs = Array.from(new Set(jobs.map((j) => (j.error_message || "").trim()).filter(Boolean)));
     const q = activeQueue();
-    let chosenDir = null;
 
-    const wrap = document.createElement("div");
-    wrap.innerHTML = `
-      <div class="resolve-card">
-        <div class="setup-kicker">Selected Items Summary (${jobs.length} files)</div>
-        <div class="tabular-nums" style="font-size:12.5px;font-weight:600;margin-top:4px;">
-          ${fmtBytes(totalIn)} input${totalOut > 0 ? ` → ${fmtBytes(totalOut)} encoded (${escapeHtml(fmtRatio(totalIn, totalOut))})` : ""}
-        </div>
-        <div class="muted" style="font-size:11.5px;margin-top:4px;">
-          ${withStagedCount} of ${jobs.length} have verified staged files preserved in <code>.ffq-staging/</code>.
-        </div>
-        ${distinctErrs.length === 1
-          ? `<div style="font-size:11.5px;color:var(--warn);margin-top:6px;"><strong>Shared issue:</strong> ${escapeHtml(distinctErrs[0])}</div>`
-          : (distinctErrs.length > 1
-            ? `<div style="font-size:11.5px;color:var(--warn);margin-top:6px;">${distinctErrs.length} different issues across selection.</div>`
-            : "")}
-      </div>
+    const batchState = {
+      jobCount: jobs.length,
+      summarySizesLabel: `${fmtBytes(totalIn)} input${totalOut > 0 ? ` → ${fmtBytes(totalOut)} encoded (${fmtRatio(totalIn, totalOut)})` : ""}`,
+      withStagedCount,
+      issueSummary: distinctErrs.length === 1
+        ? distinctErrs[0]
+        : (distinctErrs.length > 1 ? `${distinctErrs.length} different issues across selection.` : null),
+      singleIssue: distinctErrs.length === 1,
+      initialTemplate: q?.output_config?.path_template || "",
+      initialRegexFind: q?.output_config?.regex_find || "",
+      initialRegexReplace: q?.output_config?.regex_replace || "",
+      running: false,
+      progress: null as { title: string; pct: number; detail: string } | null,
+      onPickDir: async () => {
+        const dir = await dialog.open({ directory: true });
+        return Array.isArray(dir) ? (dir[0] || null) : (dir || null);
+      },
+      onRunBatch: async (params: {
+        action: string;
+        targetDir: string | null;
+        pathTemplate: string | null;
+        regexFind: string | null;
+        regexReplace: string | null;
+        keepOriginalBackup: boolean;
+      }) => {
+        if (batchState.running) return;
+        batchState.running = true;
+        batchState.progress = { title: "Starting batch resolve…", pct: 0, detail: "Preparing…" };
+        openModalEl(`Batch Resolve ${jobs.length} Files`, { kind: "batchResolve", state: batchState }, [
+          { label: "Close", cls: "btn", disabled: true, onClick: closeModal },
+        ]);
 
-      <div class="resolve-card">
-        <div class="setup-kicker">Destination Override (Optional)</div>
-        <div class="inline-row" style="gap:8px;margin-top:6px;">
-          <button type="button" id="bres-pick-dir" class="btn btn-sm btn-secondary">Choose Target Folder…</button>
-          <span id="bres-dir-lbl" class="mono muted truncate" style="font-size:11px;flex:1;">Use each job's planned path / template</span>
-          <button type="button" id="bres-clear-dir" class="btn-link hidden" style="font-size:11px;">Clear</button>
-        </div>
-        <div class="field-block" style="margin-top:8px;">
-          <span class="field-label">Or custom path template (applied per file, e.g. <code>$sourceFolder/encoded/$sourceFileName</code>)</span>
-          <input id="bres-tmpl" type="text" class="full-input mono" style="font-size:11px;" value="${escapeHtml(q?.output_config?.path_template || "")}" placeholder="Leave empty to use Base / Target Folder" />
-        </div>
-        <div class="out-regex-row" style="margin-top:6px;">
-          <input id="bres-rgx-find" type="text" class="full-input mono" style="font-size:11px;" value="${escapeHtml(q?.output_config?.regex_find || "")}" placeholder="Regex find on stem (optional)" />
-          <input id="bres-rgx-rep" type="text" class="full-input mono" style="font-size:11px;" value="${escapeHtml(q?.output_config?.regex_replace || "")}" placeholder="Replace with" />
-        </div>
-      </div>
+        let unlisten: (() => void) | null = null;
+        try {
+          unlisten = await event.listen<FileBatchProgress>("batch_resolve_progress", (ev) => {
+            const p = ev.payload;
+            if (!p) return;
+            const tot = Math.max(1, p.total || jobs.length);
+            const done = Math.min(tot, p.done || 0);
+            const pct = Math.round((done / tot) * 100);
+            const prog = {
+              title: `Resolved ${done} / ${tot}… (${p.succeeded || 0} ok${p.failed ? `, ${p.failed} failed` : ""})`,
+              pct,
+              detail: p.current_file ? `${p.phase || "Working"}: ${p.current_file}` : "",
+            };
+            batchState.progress = prog;
+            const mb = chromeState.modal?.body;
+            if (mb && mb.kind === "batchResolve") mb.state.progress = prog;
+          });
 
-      <div class="resolve-card">
-        <div class="setup-kicker">Batch Action (No Re-encoding Required)</div>
-        <label class="inline-row" style="gap:6px;font-size:12px;margin:6px 0 8px;cursor:pointer;">
-          <input type="checkbox" id="bres-keep-backup" checked />
-          <span>Do not delete original files (keep originals / <code>.orig</code> backup copies)</span>
-        </label>
-        <div class="resolve-actions-grid">
-          <button type="button" id="bres-publish" class="btn btn-sm btn-primary">Save All to Folder / Template</button>
-          <button type="button" id="bres-keep-both" class="btn btn-sm btn-secondary">Keep Both (Auto Name)</button>
-          <button type="button" id="bres-replace" class="btn btn-sm btn-secondary">Fault-Tolerant Replace All</button>
-          <button type="button" id="bres-discard" class="btn btn-sm btn-danger-outline">Discard Staged &amp; Reset</button>
-        </div>
-        <div id="bres-progress-card" class="hidden" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
-          <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-            <strong id="bres-prog-title">Starting batch resolve…</strong>
-            <span id="bres-prog-pct" class="muted tabular-nums">0%</span>
-          </div>
-          <div style="height:6px;border-radius:999px;background:var(--surface-2);overflow:hidden;margin:6px 0;">
-            <div id="bres-prog-fill" style="height:100%;width:0%;background:var(--accent);transition:width .15s ease;"></div>
-          </div>
-          <div id="bres-prog-detail" class="muted truncate" style="font-size:11px;">Preparing…</div>
-        </div>
-      </div>
-    `;
-
-    openModalEl(`Batch Resolve ${jobs.length} Files`, wrap, [{ label: "Close", cls: "btn", onClick: closeModal }]);
-
-    wrap.querySelector<HTMLButtonElement>("#bres-pick-dir")?.addEventListener("click", async () => {
-      const dir = await dialog.open({ directory: true });
-      if (dir) {
-        chosenDir = dir;
-        if ($("bres-dir-lbl")) $("bres-dir-lbl").textContent = dir;
-        $<HTMLButtonElement>("bres-clear-dir")?.classList.remove("hidden");
-      }
-    });
-    wrap.querySelector<HTMLButtonElement>("#bres-clear-dir")?.addEventListener("click", () => {
-      chosenDir = null;
-      if ($("bres-dir-lbl")) $("bres-dir-lbl").textContent = "Use each job's planned path / template";
-      $<HTMLButtonElement>("bres-clear-dir")?.classList.add("hidden");
-    });
-
-    let batchRunning = false;
-    const runBatch = async (action) => {
-      if (batchRunning) return;
-      batchRunning = true;
-      const tmpl = ($<HTMLInputElement>("bres-tmpl")?.value || "").trim() || null;
-      const rgxFind = ($<HTMLInputElement>("bres-rgx-find")?.value || "").trim() || null;
-      const rgxRep = ($<HTMLInputElement>("bres-rgx-rep")?.value || "");
-      const keepBackup = Boolean($<HTMLInputElement>("bres-keep-backup")?.checked);
-
-      wrap.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach((el) => { el.disabled = true; });
-      const closeBtn = document.querySelector<HTMLButtonElement>("#modal-box .modal-foot button");
-      if (closeBtn) closeBtn.disabled = true;
-      const pCard = queryHtml(wrap, "#bres-progress-card");
-      const pTitle = queryHtml(wrap, "#bres-prog-title");
-      const pPct = queryHtml(wrap, "#bres-prog-pct");
-      const pFill = wrap.querySelector<HTMLElement>("#bres-prog-fill");
-      const pDet = queryHtml(wrap, "#bres-prog-detail");
-      pCard?.classList.remove("hidden");
-
-      let unlisten = null;
-      try {
-        unlisten = await event.listen<FileBatchProgress>("batch_resolve_progress", (ev) => {
-          const p = ev.payload;
-          if (!p) return;
-          const tot = Math.max(1, p.total || jobs.length);
-          const done = Math.min(tot, p.done || 0);
-          const pct = Math.round((done / tot) * 100);
-          if (pTitle) pTitle.textContent = `Resolved ${done} / ${tot}… (${p.succeeded || 0} ok${p.failed ? `, ${p.failed} failed` : ""})`;
-          if (pPct) pPct.textContent = `${pct}%`;
-          if (pFill) pFill.style.width = `${pct}%`;
-          if (pDet) pDet.textContent = p.current_file ? `${p.phase || "Working"}: ${p.current_file}` : "";
-        });
-
-        const res = await invoke<BatchResolveResult>("batch_resolve_staged_publish", {
-          jobIds: jobs.map((x) => x.id),
-          action,
-          targetDir: chosenDir,
-          pathTemplate: tmpl,
-          regexFind: rgxFind,
-          regexReplace: rgxFind ? rgxRep : null,
-          keepOriginalBackup: keepBackup,
-        });
-        jobs.forEach((x) => queueCheckedIds.delete(x.id));
-        closeModal();
-        if (res.failed === 0) {
-          showToast(`Batch resolved all ${res.succeeded} file(s).`, "success");
-        } else {
-          const firstErr = (res.results || []).find((r) => !r.ok)?.error || "Some items failed";
-          showToast(`Resolved ${res.succeeded}/${res.total} file(s) (${res.failed} failed: ${firstErr}).`, "warn");
+          const res = await invoke<BatchResolveResult>("batch_resolve_staged_publish", {
+            jobIds: jobs.map((x) => x.id),
+            action: params.action,
+            targetDir: params.targetDir,
+            pathTemplate: params.pathTemplate,
+            regexFind: params.regexFind,
+            regexReplace: params.regexReplace,
+            keepOriginalBackup: params.keepOriginalBackup,
+          });
+          jobs.forEach((x) => queueCheckedIds.delete(x.id));
+          closeModal();
+          if (res.failed === 0) {
+            showToast(`Batch resolved all ${res.succeeded} file(s).`, "success");
+          } else {
+            const firstErr = (res.results || []).find((r) => !r.ok)?.error || "Some items failed";
+            showToast(`Resolved ${res.succeeded}/${res.total} file(s) (${res.failed} failed: ${firstErr}).`, "warn");
+          }
+        } catch (err) {
+          showToast(String(err), "warn");
+          batchState.running = false;
+          batchState.progress = null;
+          openModalEl(`Batch Resolve ${jobs.length} Files`, { kind: "batchResolve", state: batchState }, [
+            { label: "Close", cls: "btn", onClick: closeModal },
+          ]);
+        } finally {
+          if (unlisten) unlisten();
+          batchState.running = false;
         }
-      } catch (err) {
-        showToast(String(err), "warn");
-        wrap.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input").forEach((el) => { el.disabled = false; });
-        if (closeBtn) closeBtn.disabled = false;
-      } finally {
-        if (unlisten) unlisten();
-        batchRunning = false;
-      }
+      },
     };
 
-    wrap.querySelector<HTMLButtonElement>("#bres-publish")?.addEventListener("click", () => runBatch("publish_no_replace"));
-    wrap.querySelector<HTMLButtonElement>("#bres-keep-both")?.addEventListener("click", () => runBatch("keep_both"));
-    wrap.querySelector<HTMLButtonElement>("#bres-replace")?.addEventListener("click", () => runBatch("fault_tolerant_replace"));
-    wrap.querySelector<HTMLButtonElement>("#bres-discard")?.addEventListener("click", () => runBatch("discard_staged"));
+    openModalEl(`Batch Resolve ${jobs.length} Files`, { kind: "batchResolve", state: batchState }, [
+      { label: "Close", cls: "btn", onClick: closeModal },
+    ]);
   }
 
   function openLivePreviewModal(jobId: string) {
@@ -12588,24 +10299,24 @@ export function startApp() {
       count: d.count !== undefined ? d.count : catalogDupStatus.count,
       scanned: Boolean(d.scanned || catalogDupStatus.scanned),
     };
-    const pill = queryHtml(document, '#org-side-rail [data-org-side="catalog_dups"] .org-side-status');
-    if (pill) {
-      pill.className = `org-side-status ${
-        catalogDupStatus.status === "running"
+    if (organizeState.sideRail) {
+      const catItem = organizeState.sideRail.toolItems.find((it) => it.id === "catalog_dups");
+      if (catItem) {
+        catItem.statusCls = catalogDupStatus.status === "running"
           ? "is-running"
           : catalogDupStatus.status === "failed"
             ? "is-err"
             : catalogDupStatus.scanned
               ? "is-done"
-              : "is-idle"
-      }`;
-      pill.textContent = catalogDupStatus.status === "running"
-        ? `Running ${Math.round(catalogDupStatus.pct || 0)}%`
-        : catalogDupStatus.status === "failed"
-          ? "Failed"
-          : catalogDupStatus.scanned
-            ? `${catalogDupStatus.count ?? 0} grp`
-            : "Not started";
+              : "is-idle";
+        catItem.statusText = catalogDupStatus.status === "running"
+          ? `Running ${Math.round(catalogDupStatus.pct || 0)}%`
+          : catalogDupStatus.status === "failed"
+            ? "Failed"
+            : catalogDupStatus.scanned
+              ? `${catalogDupStatus.count ?? 0} grp`
+              : "Not started";
+      }
     }
     syncFooterTasks();
   });
@@ -12618,22 +10329,19 @@ export function startApp() {
     const q = activeQueue();
     if (!q || q.id !== p.queue_id || activeMode(q) !== "organize") return;
     const qDedupeBusy = dedupeScanningQueues.has(q.id);
-    const pill = queryHtml(document, '#org-side-rail [data-org-side="duplicates"] .org-side-status');
-    if (pill && qDedupeBusy) {
-      pill.className = "org-side-status is-running";
-      pill.textContent = `Running ${Math.round(p.pct || 0)}%`;
-    }
-    const titleEl = $("org-dedupe-prog-title");
-    const pctEl = $("org-dedupe-prog-pct");
-    const fillEl = $("org-dedupe-prog-fill");
-    const fileEl = $("org-dedupe-prog-file");
-    const btnEl = $<HTMLButtonElement>("btn-tab-dedupe-scan");
     const pct = Math.max(0, Math.min(100, Math.round(p.pct || 0)));
-    if (titleEl) titleEl.textContent = `${p.phase || "Scanning"}${p.total ? ` (${p.done || 0}/${p.total})` : ""}`;
-    if (pctEl) pctEl.textContent = `${pct}%`;
-    if (fillEl) fillEl.style.width = `${Math.max(2, pct)}%`;
-    if (fileEl) fileEl.textContent = p.current_file || "";
-    if (btnEl && qDedupeBusy) btnEl.textContent = `Scanning (${pct}%)…`;
+    if (qDedupeBusy && organizeState.sideRail) {
+      const dupItem = organizeState.sideRail.tabItems.find((it) => it.id === "duplicates");
+      if (dupItem) {
+        dupItem.statusCls = "is-running";
+        dupItem.statusText = `Running ${pct}%`;
+      }
+    }
+    organizeState.dedupeProgress = {
+      title: `${p.phase || "Scanning"}${p.total ? ` (${p.done || 0}/${p.total})` : ""}`,
+      pct,
+      currentFile: p.current_file || "",
+    };
   });
   window.addEventListener("ms-faces-enabled-changed", (e) => {
     const nextEnabled = Boolean(e.detail?.enabled);
@@ -12832,12 +10540,9 @@ export function startApp() {
     });
   });
   $<HTMLButtonElement>("btn-more-filters")?.addEventListener("click", () => {
-    const dr = $("encode-more-filter-drawer");
-    if (!dr) return;
-    const isHidden = dr.classList.toggle("hidden");
-    $<HTMLButtonElement>("btn-more-filters").setAttribute("aria-expanded", String(!isHidden));
+    filterDrawerOpen = !filterDrawerOpen;
     syncEncodeFilterControls();
-    if (!isHidden) renderFilterRulesDrawer(activeQueueJobs());
+    renderFilterRulesDrawer(activeQueueJobs());
   });
   const setEncodeViewMode = (mode: "list" | "gallery") => {
     if (encodeViewMode === mode) return;
@@ -12889,7 +10594,7 @@ export function startApp() {
     });
   });
   document.addEventListener("click", (e) => {
-    if (activeColPopover && !activeColPopover.contains(asElement(e.target)) && !asElement(e.target)?.closest("[data-col-flt]") && !asElement(e.target)?.closest("[data-edit-chip]")) {
+    if (encodeState.colFilterPopover && !asElement(e.target)?.closest(".col-filter-popover") && !asElement(e.target)?.closest("[data-col-flt]") && !asElement(e.target)?.closest(".enc-chip-edit")) {
       closeColFilterPopover();
     }
   });
@@ -12964,10 +10669,25 @@ export function startApp() {
       const suspendedCount = await invoke<number>("get_suspended_job_count").catch(() => 0);
       if (!busy && suspendedCount === 0) { forceAllowClose = true; return tauriWindow.getCurrentWindow().close(); }
       const modalTitle = suspendedCount > 0 ? "Suspended Tasks Will Restart" : "Encoding Still in Progress";
-      const modalBody = suspendedCount > 0
-        ? `<p><strong>Media Shack</strong> has <strong>${suspendedCount}</strong> suspended transcoding task${suspendedCount === 1 ? "" : "s"}. Closing now will terminate them and any suspended tasks will have to restart from the beginning.</p>`
-        : `<p><strong>Media Shack</strong> is currently processing jobs.</p>`;
-      openModal(modalTitle, modalBody, [
+      const modalBody: ModalBody = {
+        kind: "message",
+        paragraphs: [
+          {
+            segments: suspendedCount > 0
+              ? [
+                  { text: "Media Shack", bold: true },
+                  { text: " has " },
+                  { text: String(suspendedCount), bold: true },
+                  { text: ` suspended transcoding task${suspendedCount === 1 ? "" : "s"}. Closing now will terminate them and any suspended tasks will have to restart from the beginning.` },
+                ]
+              : [
+                  { text: "Media Shack", bold: true },
+                  { text: " is currently processing jobs." },
+                ],
+          },
+        ],
+      };
+      openModalEl(modalTitle, modalBody, [
         { label: "Keep Running (Minimize)", cls: "btn btn-primary", onClick: async () => { closeModal(); await tauriWindow.getCurrentWindow().minimize(); } },
         { label: "Stop and Quit", cls: "btn btn-danger", onClick: () => invoke("stop_and_quit") },
         { label: "Stay Here", cls: "btn", onClick: closeModal },
@@ -13204,53 +10924,6 @@ export function startApp() {
     if (!updatedJob || !snapshot) return;
     patchSingleEncodeRowStats(updatedJob);
   });
-  function formatModelDownloadMeta(p: SettingsModelDownloadProgress): string {
-    const filePart = p.file_count > 1 ? `${p.file_label} (${p.file_index}/${p.file_count})` : p.file_label;
-    const bytesPart = p.total_bytes ? `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.total_bytes)}` : fmtBytes(p.downloaded_bytes);
-    return `${filePart} · ${bytesPart}`;
-  }
-
-  function renderSideModelDownloadBtnHtml(
-    btnId: string,
-    kind: string,
-    downloading: boolean,
-    idleLabel: string,
-    activeLabel: string,
-    prog: SettingsModelDownloadProgress | null,
-  ): string {
-    if (!downloading) {
-      return `<button type="button" id="${btnId}" class="btn btn-sm btn-primary">${escapeHtml(idleLabel)}</button>`;
-    }
-    const meta = prog ? formatModelDownloadMeta(prog) : "Starting download…";
-    const pctText = prog?.percent != null ? `${prog.percent.toFixed(0)}%` : "…";
-    const widthPct = prog?.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "12";
-    return `
-      <div id="side-dl-prog-${kind}">
-        <button type="button" id="${btnId}" class="btn btn-sm btn-dl-progress" style="width:100%;" disabled>
-          <span data-dl-fill class="btn-dl-progress-fill" style="width:${widthPct}%;"></span>
-          <span class="btn-dl-progress-label">${escapeHtml(activeLabel)}</span>
-          <span data-dl-pct class="btn-dl-progress-pct mono">${pctText}</span>
-        </button>
-        <div data-dl-meta class="btn-dl-progress-meta">${escapeHtml(meta)}</div>
-      </div>
-    `;
-  }
-
-  function patchSideModelDownloadProgressDom(kind: string, prog: SettingsModelDownloadProgress | null): void {
-    const host = document.getElementById(`side-dl-prog-${kind}`);
-    if (!host) return;
-    if (!prog || !prog.active) return;
-    const metaEl = host.querySelector("[data-dl-meta]");
-    if (metaEl) metaEl.textContent = formatModelDownloadMeta(prog);
-    const pctEl = host.querySelector("[data-dl-pct]");
-    if (pctEl) pctEl.textContent = prog.percent != null ? `${prog.percent.toFixed(0)}%` : "…";
-    const fillEl = host.querySelector("[data-dl-fill]") as HTMLElement | null;
-    if (fillEl) {
-      const widthPct = prog.percent != null ? Math.max(3, Math.min(100, prog.percent)).toFixed(1) : "12";
-      fillEl.style.width = `${widthPct}%`;
-    }
-  }
-
   function formatExtractSpeed(rate: number): string {
     if (!(rate > 0)) return "";
     return rate >= 1 ? `${rate.toFixed(1)} files/s` : `${(rate * 60).toFixed(1)} files/min`;
@@ -13263,44 +10936,15 @@ export function startApp() {
     return `ETA ${s}s`;
   }
 
-  function renderTabTagExtractProgressBannerHtml(p: TabTagExtractProgress | null): string {
-    const pct = p?.total ? Math.max(2, Math.min(100, p.percent || 0)) : 5;
-    const countStr = p?.total ? `${p.done.toLocaleString()}/${p.total.toLocaleString()}` : "";
-    const spd = p?.speed_per_sec ? formatExtractSpeed(p.speed_per_sec) : "";
-    const eta = p?.eta_secs != null ? formatExtractEta(p.eta_secs) : "";
-    const metaParts = [countStr, spd, eta].filter(Boolean).join(" · ");
-    const feed = p?.feed || [];
-    return `
-      <div id="org-tag-extract-banner" class="setup-card" style="border-color:var(--accent-border, var(--accent));">
-        <div class="setup-row-between" style="gap:8px;">
-          <strong style="font-size:12px;">Extracting AI Tags &amp; Watermarks</strong>
-          <span class="mono" style="font-size:11px;color:var(--muted);">
-            <span data-te-meta>${escapeHtml(metaParts)}</span>
-            <strong data-te-pct style="color:var(--accent);margin-left:6px;">${Math.round(pct)}%</strong>
-          </span>
-        </div>
-        <div class="update-progress-track" style="margin-top:6px;"><div data-te-fill class="update-progress-fill" style="width:${pct.toFixed(1)}%;"></div></div>
-        <div data-te-file class="muted truncate" style="font-size:11px;margin-top:5px;">${escapeHtml(p?.current_file || "Preparing files…")}</div>
-        <div data-te-feed style="margin-top:6px;display:flex;flex-direction:column;gap:4px;${feed.length ? "border-top:1px solid var(--border);padding-top:6px;" : "display:none;"}">
-          ${feed.slice(0, 5).map((item) => `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;">
-              <span class="muted truncate" style="min-width:0;flex:1;">${escapeHtml(item.file)}</span>
-              <span style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;">
-                ${item.tags.length ? item.tags.slice(0, 5).map((t) => `<span class="tag-chip" style="font-size:10px;padding:1px 6px;">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:10px;">No tags</span>`}
-              </span>
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    `;
-  }
-
   event.listen("snapshot_changed", () => scheduleRefreshSnapshot(180));
   event.listen<TabTagExtractProgress>("tab-tag-extract-progress", (e) => {
     const p = e.payload;
     if (!p?.queue_id) return;
     if (!p.active) {
       tabTagExtractProgressByQueue.delete(p.queue_id);
+      if (activeQueue()?.id === p.queue_id) {
+        organizeState.tagExtractProgress = null;
+      }
       syncFooterTasks();
       return;
     }
@@ -13318,35 +10962,7 @@ export function startApp() {
     syncFooterTasks();
     const aq = activeQueue();
     if (aq && aq.id === p.queue_id && activeMode(aq) === "organize" && organizeSideTab === "watermarks") {
-      const banner = document.getElementById("org-tag-extract-banner");
-      if (banner) {
-        const pct = next.total ? Math.max(2, Math.min(100, next.percent || 0)) : 5;
-        const countStr = next.total ? `${next.done.toLocaleString()}/${next.total.toLocaleString()}` : "";
-        const spd = next.speed_per_sec ? formatExtractSpeed(next.speed_per_sec) : "";
-        const eta = next.eta_secs != null ? formatExtractEta(next.eta_secs) : "";
-        const metaEl = banner.querySelector("[data-te-meta]");
-        if (metaEl) metaEl.textContent = [countStr, spd, eta].filter(Boolean).join(" · ");
-        const pctEl = banner.querySelector("[data-te-pct]");
-        if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
-        const fillEl = banner.querySelector("[data-te-fill]") as HTMLElement | null;
-        if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
-        const fileEl = banner.querySelector("[data-te-file]");
-        if (fileEl) fileEl.textContent = next.current_file || "";
-        const feedEl = banner.querySelector("[data-te-feed]") as HTMLElement | null;
-        if (feedEl && feed.length > 0) {
-          feedEl.style.display = "flex";
-          feedEl.style.borderTop = "1px solid var(--border)";
-          feedEl.style.paddingTop = "6px";
-          feedEl.innerHTML = feed.slice(0, 5).map((item) => `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;">
-              <span class="muted truncate" style="min-width:0;flex:1;">${escapeHtml(item.file)}</span>
-              <span style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;">
-                ${item.tags.length ? item.tags.slice(0, 5).map((t) => `<span class="tag-chip" style="font-size:10px;padding:1px 6px;">${escapeHtml(t)}</span>`).join("") : `<span class="muted" style="font-size:10px;">No tags</span>`}
-              </span>
-            </div>
-          `).join("");
-        }
-      }
+      organizeState.tagExtractProgress = buildTagExtractProgressView(next);
       const nowMs = Date.now();
       if (addedTags && nowMs - lastLiveTagOverviewRefreshMs >= 1500) {
         lastLiveTagOverviewRefreshMs = nowMs;
@@ -13379,7 +10995,6 @@ export function startApp() {
         dlEl.textContent = `Downloading: ${p.file_label} (${pct})`;
       }
     }
-    patchSideModelDownloadProgressDom(p.kind, val);
     syncFooterTasks();
   });
   function updateTabProgressState(prog: JobProgressEvent) {
@@ -13525,7 +11140,25 @@ export function startApp() {
           item.disabled = Boolean(opt.disabled);
           item.setAttribute("role", "option");
           item.setAttribute("aria-selected", opt.value === sel.value ? "true" : "false");
-          item.innerHTML = `<span class="truncate">${escapeHtml(opt.textContent)}</span>${opt.value === sel.value ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>` : ""}`;
+          const lblSpan = document.createElement("span");
+          lblSpan.className = "truncate";
+          lblSpan.textContent = opt.textContent || "";
+          item.appendChild(lblSpan);
+          if (opt.value === sel.value) {
+            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            svg.setAttribute("width", "13");
+            svg.setAttribute("height", "13");
+            svg.setAttribute("viewBox", "0 0 24 24");
+            svg.setAttribute("fill", "none");
+            svg.setAttribute("stroke", "currentColor");
+            svg.setAttribute("stroke-width", "2.5");
+            svg.setAttribute("stroke-linecap", "round");
+            svg.setAttribute("stroke-linejoin", "round");
+            const poly = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+            poly.setAttribute("points", "20 6 9 17 4 12");
+            svg.appendChild(poly);
+            item.appendChild(svg);
+          }
           item.addEventListener("click", (e) => {
             e.stopPropagation();
             if (opt.disabled) return;

@@ -621,7 +621,7 @@
         {#if settingsView.ocrEngine}
           <span
             class="badge"
-            class:badge-ok={settingsView.ocrEngine.active_engine === 'rust_ai' || settingsView.ocrEngine.active_engine === 'python_rapidocr'}
+            class:badge-ok={settingsView.ocrEngine.active_engine === 'rust_ai'}
           >{settingsView.ocrEngine.active_engine_label}</span>
         {:else}
           <span class="badge">Checking…</span>
