@@ -2,7 +2,6 @@ name: Build and Release
 
 on:
   push:
-    branches: [main, master]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -104,19 +103,54 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Configure sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Enable sccache for Cargo builds
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "${{ matrix.name }}"
+          cache-on-failure: true
+
+      - name: Cache pinned Cargo Tauri CLI (2.12.6)
+        id: tauri-cli-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: tauri-cli-2.12.6-${{ matrix.name }}
 
       - name: Install cargo-binstall
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         uses: cargo-bins/cargo-binstall@main
 
       - name: Install pinned Cargo Tauri CLI (2.12.6)
+        if: steps.tauri-cli-cache.outputs.cache-hit != 'true'
         run: cargo binstall tauri-cli --version 2.12.6 --no-confirm
 
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
+      - name: Compute monthly cache key for bundled media tools
+        id: media-cache-date
+        shell: bash
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache bundled FFmpeg & libmpv binaries
+        id: media-tools-cache
+        uses: actions/cache@v6
+        with:
+          path: src-tauri/binaries
+          key: media-tools-${{ matrix.name }}-v2-${{ steps.media-cache-date.outputs.month }}
+          restore-keys: |
+            media-tools-${{ matrix.name }}-v2-
+
+      - name: Install FFmpeg & libmpv (macOS)
+        if: runner.os == 'macOS' && steps.media-tools-cache.outputs.cache-hit != 'true'
         run: |
-          brew install ffmpeg
+          set -euo pipefail
           mkdir -p src-tauri/binaries
           if [ "${{ matrix.rust_target }}" = "aarch64-apple-darwin" ]; then MR_ARCH="arm64"; else MR_ARCH="amd64"; fi
           curl -fsSL -o /tmp/ffmpeg.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${MR_ARCH}/snapshot/ffmpeg.zip"
@@ -127,16 +161,22 @@ jobs:
           cp /tmp/ffbin/ffmpeg "src-tauri/binaries/ffmpeg-${{ matrix.rust_target }}"
           cp /tmp/ffbin/ffprobe "src-tauri/binaries/ffprobe-${{ matrix.rust_target }}"
           chmod +x "src-tauri/binaries/ffmpeg-${{ matrix.rust_target }}" "src-tauri/binaries/ffprobe-${{ matrix.rust_target }}"
-
-      - name: Install libmpv (macOS)
-        if: runner.os == 'macOS'
-        run: |
           brew install mpv
           mkdir -p src-tauri/binaries/libmpv
           ./scripts/bundle-libmpv-macos.sh src-tauri/binaries/libmpv
 
-      - name: Download libmpv (Windows)
-        if: runner.os == 'Windows'
+      - name: Expose cached FFmpeg tools on PATH (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ci-ffbin
+          cp "src-tauri/binaries/ffmpeg-${{ matrix.rust_target }}" /tmp/ci-ffbin/ffmpeg
+          cp "src-tauri/binaries/ffprobe-${{ matrix.rust_target }}" /tmp/ci-ffbin/ffprobe
+          chmod +x /tmp/ci-ffbin/ffmpeg /tmp/ci-ffbin/ffprobe
+          echo "/tmp/ci-ffbin" >> "$GITHUB_PATH"
+
+      - name: Download FFmpeg & libmpv (Windows)
+        if: runner.os == 'Windows' && steps.media-tools-cache.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -163,19 +203,25 @@ jobs:
           New-Item -ItemType Directory -Force -Path "src-tauri/binaries/libmpv" | Out-Null
           Copy-Item "$outDir\libmpv-2.dll" "src-tauri/binaries/libmpv/libmpv-2.dll" -Force
 
-      - name: Install FFmpeg (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
           $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
           $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg-ext" -Force
           $binDir = (Get-ChildItem -Path "$env:RUNNER_TEMP\ffmpeg-ext" -Directory | Select-Object -First 1).FullName + "\bin"
-          echo $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           New-Item -ItemType Directory -Force -Path "src-tauri/binaries" | Out-Null
           Copy-Item "$binDir\ffmpeg.exe" "src-tauri\binaries\ffmpeg-${{ matrix.rust_target }}.exe" -Force
           Copy-Item "$binDir\ffprobe.exe" "src-tauri\binaries\ffprobe-${{ matrix.rust_target }}.exe" -Force
+
+      - name: Expose cached FFmpeg tools on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ciBin = "$env:RUNNER_TEMP\ci-ffbin"
+          New-Item -ItemType Directory -Force -Path $ciBin | Out-Null
+          Copy-Item "src-tauri\binaries\ffmpeg-${{ matrix.rust_target }}.exe" "$ciBin\ffmpeg.exe" -Force
+          Copy-Item "src-tauri\binaries\ffprobe-${{ matrix.rust_target }}.exe" "$ciBin\ffprobe.exe" -Force
+          echo $ciBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Verify FFmpeg tools
         run: |
@@ -184,9 +230,7 @@ jobs:
 
       - name: Run Rust unit & integration tests (Core + Tauri + GPUI)
         run: |
-          cargo build -p media-shack --bin media-shack --bin video-recover
-          cargo check -p media-shack-gpui --all-targets
-          cargo test -p media-shack-core -p media-shack -p media-shack-gpui
+          cargo test --release --target ${{ matrix.rust_target }} -p media-shack-core -p media-shack -p media-shack-gpui
           python3 scripts/check-ui-parity.py
 
       - name: Cache Tauri bundler tools (Windows)
@@ -272,8 +316,13 @@ jobs:
           if [ -f "src-tauri/icons/icon.icns" ]; then
             cp "src-tauri/icons/icon.icns" "$APP_DIR/Contents/Resources/icon.icns"
           fi
-          chmod +x scripts/bundle-libmpv-macos.sh
-          ./scripts/bundle-libmpv-macos.sh "$APP_DIR/Contents/Frameworks"
+          mkdir -p "$APP_DIR/Contents/Frameworks"
+          if [ -f "src-tauri/binaries/libmpv/libmpv.2.dylib" ]; then
+            cp -R src-tauri/binaries/libmpv/. "$APP_DIR/Contents/Frameworks/"
+          else
+            chmod +x scripts/bundle-libmpv-macos.sh
+            ./scripts/bundle-libmpv-macos.sh "$APP_DIR/Contents/Frameworks"
+          fi
           test -f "$APP_DIR/Contents/Frameworks/libmpv.2.dylib"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -325,7 +374,7 @@ jobs:
           }
           Copy-Item "src-tauri/binaries/ffmpeg-$target.exe" "$stage/binaries/ffmpeg.exe" -Force
           Copy-Item "src-tauri/binaries/ffprobe-$target.exe" "$stage/binaries/ffprobe.exe" -Force
-          Copy-Item "$env:RUNNER_TEMP/libmpv/libmpv-2.dll" "$stage/libmpv-2.dll" -Force
+          Copy-Item "src-tauri/binaries/libmpv/libmpv-2.dll" "$stage/libmpv-2.dll" -Force
           if (-not (Test-Path "$stage/libmpv-2.dll")) { throw "libmpv-2.dll missing from GPUI Windows stage" }
           if (Test-Path "workers/ml_worker.py") {
             Copy-Item "workers/ml_worker.py" "$stage/workers/ml_worker.py" -Force
