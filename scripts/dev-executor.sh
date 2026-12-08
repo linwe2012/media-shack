@@ -463,7 +463,7 @@ validate_readonly_argv() {
           fi
           ;;
         run|release|workflow)
-          if [[ "$gh_act" == "list" || "$gh_act" == "view" ]]; then
+          if [[ "$gh_act" == "list" || "$gh_act" == "view" || ("$gh_sub" == "run" && "$gh_act" == "cancel") ]]; then
             return 0
           fi
           ;;
@@ -1067,6 +1067,7 @@ printf 'idle\n' > "$STATE_FILE"
   printf 'BACKGROUND_QUEUE=1\n'
   printf 'AUTO_RESTART_SUPPORTED=1\n'
   printf 'REQUEST_COALESCING=1\n'
+  printf 'CANCEL_SEQ_SUPPORTED=1\n'
   printf 'MAX_READONLY_JOBS=%s\n' "$MAX_READONLY_JOBS"
   printf 'MAX_BG_JOBS=%s\n' "$MAX_BG_JOBS"
 } > "$CAPABILITIES_FILE"
@@ -1113,10 +1114,49 @@ fi
 echo "Press Ctrl+C to stop."
 
 INFLIGHT_SEQ=0
+SEQ_REQ_ID=""
+CANCEL_SEQ_FILE="$STATE_DIR/cancel-seq"
+
+kill_process_tree() {
+  local root_pid="$1"
+  local sig="${2:-TERM}"
+  [[ -n "$root_pid" ]] || return 0
+  if command -v pgrep >/dev/null 2>&1; then
+    local child
+    while IFS= read -r child; do
+      [[ -n "$child" ]] && kill_process_tree "$child" "$sig"
+    done < <(pgrep -P "$root_pid" 2>/dev/null || true)
+  fi
+  kill "-$sig" "$root_pid" 2>/dev/null || true
+}
 
 while true; do
   date '+%s' > "$HEARTBEAT_FILE"
   reap_workers
+  if [[ -z "$SEQ_PID" ]]; then
+    SEQ_REQ_ID=""
+  fi
+
+  # 0. Support interrupting the active sequential build without stopping dev-executor
+  if [[ -e "$CANCEL_SEQ_FILE" ]]; then
+    rm -f "$CANCEL_SEQ_FILE" 2>/dev/null || true
+    if [[ -n "$SEQ_PID" ]] && kill -0 "$SEQ_PID" 2>/dev/null; then
+      cancel_ts="$(date '+%Y-%m-%d %H:%M:%S')"
+      echo "[$cancel_ts] [seq:${SEQ_REQ_ID:-active}] Cancel requested via .dev-executor/cancel-seq; interrupting build (PID $SEQ_PID)..."
+      kill_process_tree "$SEQ_PID" TERM
+      sleep 1
+      if kill -0 "$SEQ_PID" 2>/dev/null; then
+        kill_process_tree "$SEQ_PID" KILL
+      fi
+      wait "$SEQ_PID" 2>/dev/null || true
+      if [[ -n "$SEQ_REQ_ID" ]]; then
+        printf 'done id=%s exit=130 canceled=1\n' "$SEQ_REQ_ID" > "$RESPONSES_DIR/${SEQ_REQ_ID}.state"
+      fi
+      printf 'idle\n' > "$STATE_FILE"
+      SEQ_PID=""
+      SEQ_REQ_ID=""
+    fi
+  fi
 
   # 1. Dispatch at most ONE sequential job at a time (legacy request first, then FIFO .req files)
   if [[ -z "$SEQ_PID" ]]; then
@@ -1125,6 +1165,7 @@ while true; do
       INFLIGHT_SEQ=$((INFLIGHT_SEQ + 1))
       inflight_file="$INFLIGHT_DIR/seq-${INFLIGHT_SEQ}.req"
       if mv "$REQUEST_FILE" "$inflight_file" 2>/dev/null; then
+        SEQ_REQ_ID="legacy"
         process_request_file "$inflight_file" "" "sequential" &
         SEQ_PID=$!
       fi
@@ -1143,6 +1184,7 @@ while true; do
         INFLIGHT_SEQ=$((INFLIGHT_SEQ + 1))
         inflight_file="$INFLIGHT_DIR/seq-${INFLIGHT_SEQ}-${base_name}.req"
         if mv "$next_seq" "$inflight_file" 2>/dev/null; then
+          SEQ_REQ_ID="$(sanitize_id "$base_name")"
           process_request_file "$inflight_file" "$base_name" "sequential" &
           SEQ_PID=$!
         fi

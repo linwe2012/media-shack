@@ -3595,6 +3595,7 @@ mod tests {
         larger_job.output_bytes = Some(99_999);
         db.upsert_job(&larger_job).unwrap();
         let mut trailing_job = seed_job(&db, &dir, &q.id, "clip2.mp4", JobStatus::Encoding);
+        trailing_job.position = larger_job.position + 1;
         trailing_job.created_at = larger_job.created_at + 1;
         db.upsert_job(&trailing_job).unwrap();
         let orig_pos1 = larger_job.position;

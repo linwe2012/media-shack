@@ -111,6 +111,13 @@ pub fn policy_group_for_task(task_type: &str, category: &str) -> &'static str {
         "previews"
     } else if tt.contains("probe") || cat.contains("probe") {
         "probing"
+    } else if tt.contains("dedup")
+        || tt.contains("similar")
+        || tt.contains("visual")
+        || cat.contains("visual")
+        || cat.contains("analysis")
+    {
+        "analysis"
     } else if tt.contains("scan") || cat.contains("catalog") || cat.contains("scan") {
         "scan"
     } else {

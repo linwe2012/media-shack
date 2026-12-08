@@ -462,6 +462,71 @@ cancel_ci_runs_for_commit() {
   fi
 }
 
+kill_build_tree() {
+  local root_pid="$1"
+  local sig="${2:-TERM}"
+  [[ -n "$root_pid" ]] || return 0
+  if command -v pgrep >/dev/null 2>&1; then
+    local child
+    while IFS= read -r child; do
+      [[ -n "$child" ]] && kill_build_tree "$child" "$sig"
+    done < <(pgrep -P "$root_pid" 2>/dev/null || true)
+  fi
+  kill "-$sig" "$root_pid" 2>/dev/null || true
+}
+
+# Runs the local release build in $work_dir while watching the triggered GitHub Actions
+# CI run(s) for $commit_sha. If remote CI fails first, aborts the local build immediately
+# and cancels any remaining remote matrix jobs.
+run_local_build_with_ci_watch() {
+  local work_dir="$1"
+  local commit_sha="$2"
+  local tag="$3"
+
+  (
+    cd "$work_dir" \
+      && npm run check \
+      && npm run build \
+      && cargo tauri build --bundles app
+  ) &
+  local build_pid=$!
+  local ci_failed=0
+  local poll_tick=0
+
+  while kill -0 "$build_pid" 2>/dev/null; do
+    sleep 3
+    poll_tick=$((poll_tick + 3))
+    if (( poll_tick >= 15 )) && command -v gh >/dev/null 2>&1; then
+      poll_tick=0
+      local failed_run
+      failed_run="$(gh run list --commit "$commit_sha" --limit 10 --json databaseId,status,conclusion --jq '.[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "\(.databaseId):\(.conclusion)"' 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$failed_run" ]]; then
+        echo "Remote GitHub Actions CI already ended (${failed_run}) for ${tag} (${commit_sha:0:7}); aborting local build!" >&2
+        ci_failed=1
+        kill_build_tree "$build_pid" TERM
+        sleep 1
+        if kill -0 "$build_pid" 2>/dev/null; then
+          kill_build_tree "$build_pid" KILL
+        fi
+        break
+      fi
+    fi
+  done
+
+  local build_exit=0
+  if wait "$build_pid" 2>/dev/null; then
+    build_exit=0
+  else
+    build_exit=$?
+  fi
+
+  if (( ci_failed == 1 )); then
+    cancel_ci_runs_for_commit "$commit_sha" "$tag"
+    return 1
+  fi
+  return "$build_exit"
+}
+
 prune_cargo_artifacts() {
   local target_dir="${CARGO_TARGET_DIR:-}"
   local ver="${1:-}"
@@ -684,12 +749,7 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
   ln -s "$ROOT_DIR/node_modules" "$WT_DIR/node_modules"
   export CARGO_TARGET_DIR
 
-  if ! (
-    cd "$WT_DIR" \
-      && npm run check \
-      && npm run build \
-      && cargo tauri build --bundles app
-  ); then
+  if ! run_local_build_with_ci_watch "$WT_DIR" "$NEW_COMMIT" "$TAG"; then
     rm -f "$WT_DIR/node_modules"
     cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
     exit 1
@@ -733,11 +793,7 @@ git push origin "$TAG"
 echo "Pushed ${TAG} (${NEW_COMMIT:0:7}) and triggered CI; starting local build..."
 prune_cargo_artifacts "$NEW_VERSION"
 
-if ! (
-  npm run check \
-    && npm run build \
-    && cargo tauri build --bundles app
-); then
+if ! run_local_build_with_ci_watch "$ROOT_DIR" "$NEW_COMMIT" "$TAG"; then
   cancel_ci_runs_for_commit "$NEW_COMMIT" "$TAG"
   exit 1
 fi
