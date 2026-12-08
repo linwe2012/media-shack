@@ -13,11 +13,35 @@
   import QueueSetup from './setup/QueueSetup.svelte';
   import AddMediaButtons from './components/AddMediaButtons.svelte';
   import EmptyMediaActions from './components/EmptyMediaActions.svelte';
+  import EncodeQueueRows from './EncodeQueueRows.svelte';
+  import DriveOfflineBanner from './encode/DriveOfflineBanner.svelte';
+  import EncodeBanners from './encode/EncodeBanners.svelte';
+  import EncodeLoadMoreBar from './encode/EncodeLoadMoreBar.svelte';
+  import FilterRulesDrawer from './encode/FilterRulesDrawer.svelte';
+  import ColFilterPopover from './encode/ColFilterPopover.svelte';
+  import EncodeStatsView from './encode/EncodeStatsView.svelte';
+  import QueuePageView from './encode/QueuePageView.svelte';
+  import RepairWorkspace from './repair/RepairWorkspace.svelte';
+  import ModeConfigPanel from './sidebar/ModeConfigPanel.svelte';
+  import ModeInspectPanel from './sidebar/ModeInspectPanel.svelte';
+  import OrganizeSideRail from './organize/OrganizeSideRail.svelte';
+  import OrganizeWorkspace from './organize/OrganizeWorkspace.svelte';
+  import { encodeState, type EncodeRowsControllerHandle } from './encode/encode-state.svelte';
   import { chromeState } from './chrome/chrome.svelte';
   import { settingsView } from './settings-view.svelte';
   import { tasksView } from './tasks-view.svelte';
   import type { BackgroundTaskPolicy } from './tasks-view.svelte';
   import { MODES, WORKSPACE_MODES } from './chrome/modes';
+
+  let encodeRowsRef: EncodeRowsControllerHandle | undefined = $state(undefined);
+  $effect(() => {
+    const surface = encodeState.rowsSurface;
+    const ref = encodeRowsRef ?? null;
+    encodeState.rowsController = ref;
+    if (ref && surface) {
+      surface.onMounted?.(ref);
+    }
+  });
 
   const actions = $derived(chromeState.actions);
   const emptyWorkspace = $derived(chromeState.emptyWorkspace);
@@ -361,7 +385,7 @@
             </div>
           </div>
 
-          <div id="drive-offline-banner" class="drive-offline-banner hidden" role="alert"></div>
+          <DriveOfflineBanner />
 
           <!-- Mode A: Explore & Triage -->
           <ExploreWorkspace />
@@ -482,7 +506,7 @@
               </div>
             {/if}
             <div id="tab-encode-list-view" class="tab-encode-subview">
-              <div id="banner-area" class="banner-area"></div>
+              <EncodeBanners />
               <div id="queue-controls-bar" class="queue-controls-bar enc-unified-bar">
                 <div class="enc-unified-left">
                   <div class="enc-search-wrap">
@@ -494,11 +518,44 @@
                       <button type="button" class="enc-mode-btn" data-search-mode="regex" aria-label="Regular expression search" title="Match regular expression (against full path)">.*</button>
                     </div>
                   </div>
-                  <button id="btn-more-filters" class="btn btn-sm btn-secondary" type="button" aria-expanded="false">
+                  <button id="btn-more-filters" class="btn btn-sm btn-secondary" type="button" aria-expanded={Boolean(encodeState.filterDrawer?.open)}>
                     <span id="lbl-more-filters">Filters</span>
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                   </button>
-                  <div id="enc-active-chips" class="enc-active-chips"></div>
+                  <div id="enc-active-chips" class="enc-active-chips">
+                    {#each encodeState.activeChips as chip (chip.key)}
+                      <span class="enc-chip" class:is-exclude={chip.tone === 'exclude'} class:is-error={chip.tone === 'error'}>
+                        <button
+                          type="button"
+                          class="enc-chip-edit"
+                          title="Click to change filter"
+                          onclick={(e) => { e.stopPropagation(); encodeState.onEditChip(chip.col, e.currentTarget); }}
+                        >
+                          <span>{chip.label}</span>
+                          <span class="enc-chip-caret" aria-hidden="true">▾</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="enc-chip-clear"
+                          title="Remove filter"
+                          onclick={(e) => { e.stopPropagation(); encodeState.onClearChip(chip.key); }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    {/each}
+                    {#if encodeState.activeChips.length > 1}
+                      <button
+                        type="button"
+                        id="enc-chips-clear-all"
+                        class="btn btn-sm btn-ghost"
+                        style="height:24px;padding:0 8px;font-size:11px;"
+                        onclick={() => encodeState.onClearAllChips()}
+                      >
+                        Clear all
+                      </button>
+                    {/if}
+                  </div>
                   <span id="lbl-queue-filter-bar" class="tabular-nums muted hidden"></span>
                 </div>
                 <div class="divider-v enc-bar-sep" aria-hidden="true"></div>
@@ -645,19 +702,42 @@
                   </div>
                 </div>
               </div>
-              <div id="encode-more-filter-drawer" class="enc-rules-panel hidden"></div>
-              <div id="queue-rows" class="transcode-table-wrap" role="region" aria-label="Transcode file list"></div>
+              <FilterRulesDrawer />
+              <div id="queue-rows" class="transcode-table-wrap" role="region" aria-label="Transcode file list">
+                {#if encodeState.rowsSurface}
+                  {#key encodeState.rowsSurface.mountKey}
+                    <EncodeQueueRows
+                      bind:this={encodeRowsRef}
+                      {...encodeState.rowsSurface.initialState}
+                      onAction={encodeState.rowsSurface.onAction}
+                      onBatchAction={encodeState.rowsSurface.onBatchAction}
+                      onSelect={encodeState.rowsSurface.onSelect}
+                      onToggleSelection={encodeState.rowsSurface.onToggleSelection}
+                      onToggleAll={encodeState.rowsSurface.onToggleAll}
+                      onSort={encodeState.rowsSurface.onSort}
+                      onFilter={encodeState.rowsSurface.onFilter}
+                      onClearFilters={encodeState.rowsSurface.onClearFilters}
+                      onRetryPoster={encodeState.rowsSurface.onRetryPoster}
+                    />
+                  {/key}
+                {/if}
+              </div>
+              <EncodeLoadMoreBar />
             </div>
-            <div id="tab-encode-stats-view" class="tab-encode-subview hidden"></div>
-            <div id="tab-encode-queue-view" class="tab-encode-subview hidden"></div>
+            <div id="tab-encode-stats-view" class="tab-encode-subview hidden">
+              <EncodeStatsView />
+            </div>
+            <div id="tab-encode-queue-view" class="tab-encode-subview hidden">
+              <QueuePageView />
+            </div>
           </section>
 
           <!-- Mode C: Organize (Tab Tools + Catalog Library, Duplicates, Batch Rename, Integrity, Tasks) -->
           <section id="mode-view-organize" class="mode-view hidden" aria-label="Organize Resources">
             <div class="org-split-layout">
-              <aside id="org-side-rail" class="org-side-rail" aria-label="Organize tools"></aside>
+              <OrganizeSideRail />
               <div class="org-main-pane">
-                <div id="org-tab-pane"></div>
+                <OrganizeWorkspace />
                 <div id="org-embedded-tools" class="org-embedded-tools hidden">
                   <!-- Embedded Catalog Library -->
                   <div id="view-library" class="org-embedded-panel hidden">
@@ -910,7 +990,9 @@
           </section>
 
           <!-- Mode D: Repair Videos -->
-          <section id="mode-view-repair" class="mode-view hidden" aria-label="Repair Resources"></section>
+          <section id="mode-view-repair" class="mode-view hidden" aria-label="Repair Resources">
+            <RepairWorkspace />
+          </section>
 
           <!-- Sticky Handoff Footer -->
           <ForwardReady />
@@ -934,10 +1016,14 @@
             <JobDetails />
 
             <!-- Panel C: Mode Setup (Explore / Dedupe / Repair) -->
-            <div id="panel-mode-config" class="sidebar-panel-stack hidden"></div>
+            <div id="panel-mode-config" class="sidebar-panel-stack hidden">
+              <ModeConfigPanel />
+            </div>
 
             <!-- Panel D: Mode Inspector (Storyboard / Copy Compare / Diagnosis) -->
-            <div id="panel-mode-inspect" class="sidebar-panel-stack hidden"></div>
+            <div id="panel-mode-inspect" class="sidebar-panel-stack hidden">
+              <ModeInspectPanel />
+            </div>
           </div>
         </aside>
       </div>
@@ -1376,4 +1462,5 @@
   <!-- Context Menu -->
   <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
 
+  <ColFilterPopover />
   <Overlays />

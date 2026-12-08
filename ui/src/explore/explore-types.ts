@@ -40,7 +40,6 @@ export interface ExploreView {
   changeSort: (sort: ExploreSort) => void;
   togglePreview: () => void;
   changeMetricBar: (metric: ExploreMetricBar) => void;
-  renderStats: (root: HTMLElement) => void;
   rescan: () => Promise<void>;
   rescanning: boolean;
 }

@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
   import type { JobDecision } from '../app-domain';
   import { chromeState, showToast } from '../chrome/chrome.svelte';
+  import EncodeStatsView from '../encode/EncodeStatsView.svelte';
+  import { encodeState } from '../encode/encode-state.svelte';
   import { formatBytes, formatDuration } from '../format-media';
   import type { ExploreFilter } from './explore-types';
 
   const view = $derived(chromeState.explore);
-  let chart = $state<HTMLElement>();
   let galleryWrap = $state<HTMLElement>();
   let listWrap = $state<HTMLElement>();
   let expMetricMenuOpen = $state(false);
@@ -45,11 +45,7 @@
     { id: 'repair', label: 'Repair', active: 'active-repair' },
   ];
 
-  $effect(() => {
-    const current = view;
-    const root = chart;
-    if (current?.display === 'stats' && root) untrack(() => current.renderStats(root));
-  });
+  // Stats view is rendered declaratively via EncodeStatsView.
 
   $effect(() => {
     const wrap = galleryWrap;
@@ -316,7 +312,9 @@
     </div>
 
     {#if view.display === 'stats'}
-      <div id="explore-rows-list" class="sidebar-panel-stack" bind:this={chart}></div>
+      <div id="explore-rows-list" class="sidebar-panel-stack">
+        <EncodeStatsView stats={encodeState.exploreStatsView} />
+      </div>
     {:else if view.display === 'gallery'}
       <div id="explore-rows-list" class="exp-gallery-virtual-wrap" bind:this={galleryWrap}>
         {#if galleryWindow.topPx > 0}

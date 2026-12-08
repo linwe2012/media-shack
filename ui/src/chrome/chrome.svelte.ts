@@ -59,13 +59,179 @@ export interface ModalButton {
   onClick: (event: MouseEvent) => unknown;
 }
 
-export type ModalBody = HTMLElement
+export interface ModalMessageSegment {
+  text: string;
+  bold?: boolean;
+}
+
+export interface ModalMessageParagraph {
+  segments: ModalMessageSegment[];
+  muted?: boolean;
+  compact?: boolean;
+}
+
+export interface ReplaceLargerModalState {
+  srcName: string;
+  destName: string;
+  inputBytesLabel: string;
+  outputBytesLabel: string;
+  pctLarger: number;
+  diffBytesLabel: string;
+  dontAskAgain: boolean;
+  scope: "session" | "forever";
+}
+
+export interface RetryPresetModalState {
+  fileName: string;
+  presets: Array<{ id: string; kind: string; name: string; summary: string }>;
+  onPick: (kind: string, id: string) => Promise<void> | void;
+}
+
+export interface ToolsModalState {
+  caps: {
+    ffmpegPath: string;
+    ffmpegVersion: string;
+    ffprobePath: string;
+    ffprobeVersion: string;
+    codecsLabel: string;
+  } | null;
+  statusError: string;
+  repairHint: string;
+  toolsError: string | null;
+  downloadingLabel: string | null;
+  downloadError: string | null;
+}
+
+export interface ForwardModalState {
+  count: number;
+  label: string;
+  sourceTabName: string;
+  totalBytesLabel: string;
+  items: Array<{ name: string; bytesLabel: string }>;
+  otherTabs: Array<{ id: string; name: string; modeLabel: string; iconPath: string; count: number }>;
+  selectedTargetId: string;
+  selectedNewMode: WorkspaceMode;
+  newTabName: string;
+  defaultNameForMode: (mode: WorkspaceMode) => string;
+  onSubmit: () => Promise<void> | void;
+}
+
+export interface ReviewOriginalsRowView {
+  jobId: string;
+  sourcePath: string;
+  sizesLabel: string;
+  savingsKind: "larger" | "pass" | "under";
+  savingsText: string;
+  statusPrefix: string;
+  statusWarn: string | null;
+  selected: boolean;
+  canSelect: boolean;
+}
+
+export interface ReviewOriginalsModalState {
+  isRunning: boolean;
+  selectableCount: number;
+  selectedCount: number;
+  winnerCount: number;
+  underCount: number;
+  ruleMinPct: number;
+  ruleMinMb: number;
+  progress: { title: string; pct: number; detail: string } | null;
+  rows: ReviewOriginalsRowView[];
+  onSelectAll: () => void;
+  onClearAll: () => void;
+  onRulePctChange: (val: number) => void;
+  onRuleMbChange: (val: number) => void;
+  onApplyPreset: (pct: number, mb: number) => void;
+  onSelectWinners: () => void;
+  onSelectUnder: () => void;
+  onToggleRow: (jobId: string, checked: boolean) => void;
+}
+
+export interface PreflightModalState {
+  blockingErrors: string[];
+  warnings: string[];
+  previews: Array<{
+    sourcePath: string;
+    destinationPath: string;
+    fsLabel: string;
+    error: string | null;
+    targetExists: boolean;
+    isReplace: boolean;
+  }>;
+  onReloadFfprobe: () => void;
+}
+
+export interface StagedCompareModalState {
+  sourceName: string;
+  encodedBytesLabel: string;
+  duration: number;
+  initialSeek: number;
+  loadPair: (
+    seek: number,
+    fullRes: boolean,
+    includeDelta: boolean,
+    gain: number
+  ) => Promise<import("../preview/preview-types").FrameComparison>;
+}
+
+export interface ResolveStagedModalState {
+  errorMessage: string;
+  sourcePath: string;
+  sourceExists: boolean;
+  destinationPath: string;
+  targetExists: boolean;
+  stagedPath: string | null;
+  stagedExists: boolean;
+  stagedBytesLabel: string;
+  capTxt: string;
+  isConfirmSideBySide: boolean;
+  onCompare: () => void;
+  onOpenStaged: () => void;
+  onOpenDest: () => void;
+  onOpenSrc: () => void;
+  onAction: (action: string, keepBackup: boolean, pickSavePath: boolean) => Promise<void>;
+}
+
+export interface BatchResolveModalState {
+  jobCount: number;
+  summarySizesLabel: string;
+  withStagedCount: number;
+  issueSummary: string | null;
+  singleIssue: boolean;
+  initialTemplate: string;
+  initialRegexFind: string;
+  initialRegexReplace: string;
+  running: boolean;
+  progress: { title: string; pct: number; detail: string } | null;
+  onPickDir: () => Promise<string | null>;
+  onRunBatch: (params: {
+    action: string;
+    targetDir: string | null;
+    pathTemplate: string | null;
+    regexFind: string | null;
+    regexReplace: string | null;
+    keepOriginalBackup: boolean;
+  }) => Promise<void>;
+}
+
+export type ModalBody =
   | { kind: "trashPlan"; plan: TrashPreviewPlan }
   | { kind: "scan"; queueName: string; progress: ImportProgress | null }
   | { kind: "prompt"; label: string; value: string; submit: () => Promise<void> }
   | { kind: "profiles"; profiles: Profile[]; save: (profile: Profile) => Promise<void>; remove: (profile: Profile) => Promise<void> }
   | { kind: "sample"; jobId: string; sourcePath: string; duration: number; initialSample: SamplePreviewState | null }
-  | { kind: "live"; jobId: string; duration: number; progress: JobProgressEvent | null; jobStatus?: string };
+  | { kind: "live"; jobId: string; duration: number; progress: JobProgressEvent | null; jobStatus?: string }
+  | { kind: "message"; paragraphs: ModalMessageParagraph[] }
+  | { kind: "replaceLarger"; state: ReplaceLargerModalState }
+  | { kind: "retryPreset"; state: RetryPresetModalState }
+  | { kind: "tools"; state: ToolsModalState }
+  | { kind: "forward"; state: ForwardModalState }
+  | { kind: "reviewOriginals"; state: ReviewOriginalsModalState }
+  | { kind: "preflight"; state: PreflightModalState }
+  | { kind: "stagedCompare"; state: StagedCompareModalState }
+  | { kind: "resolveStaged"; state: ResolveStagedModalState }
+  | { kind: "batchResolve"; state: BatchResolveModalState };
 
 export interface ModalView {
   title: string;

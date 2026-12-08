@@ -5,6 +5,11 @@
   import ScanProgress from './ScanProgress.svelte';
   import LivePreview from '../preview/LivePreview.svelte';
   import SamplePreview from '../preview/SamplePreview.svelte';
+  import ForwardModal from './modals/ForwardModal.svelte';
+  import ReviewOriginalsModal from './modals/ReviewOriginalsModal.svelte';
+  import StagedCompareModal from './modals/StagedCompareModal.svelte';
+  import ResolveStagedModal from './modals/ResolveStagedModal.svelte';
+  import BatchResolveModal from './modals/BatchResolveModal.svelte';
   import { chromeState, dismissToast } from './chrome.svelte';
 
   const modal = $derived(chromeState.modal);
@@ -87,16 +92,6 @@
     input.focus();
     input.select();
   }
-
-  // Existing modal bodies can keep their own listeners while they are moved into the Svelte dialog.
-  function attachBody(target: HTMLElement, body: HTMLElement) {
-    target.append(body);
-    return {
-      update(next: HTMLElement) {
-        target.replaceChildren(next);
-      },
-    };
-  }
 </script>
 
 <div id="toast-container" class="toast-container" aria-live="polite" aria-relevant="additions text">
@@ -155,32 +150,187 @@
         </div>
       </div>
       {#key modal}
-        {#if modal.body instanceof HTMLElement}
-          <div class="modal-body" use:attachBody={modal.body}></div>
-        {:else}
-          <div class="modal-body">
-            {#if modal.body.kind === "sample"}
-              <SamplePreview jobId={modal.body.jobId} sourcePath={modal.body.sourcePath} duration={modal.body.duration} initialSample={modal.body.initialSample} />
-            {:else if modal.body.kind === "live"}
-              <LivePreview jobId={modal.body.jobId} duration={modal.body.duration} progress={modal.body.progress} jobStatus={modal.body.jobStatus} />
-            {:else if modal.body.kind === "trashPlan"}
-              <TrashPlan plan={modal.body.plan} />
-            {:else if modal.body.kind === "scan"}
-              <ScanProgress queueName={modal.body.queueName} progress={modal.body.progress} />
-            {:else if modal.body.kind === "profiles"}
-              <Profiles profiles={modal.body.profiles} save={modal.body.save} remove={modal.body.remove} />
-            {:else if modal.body.kind === "prompt"}
-              {@const field = modal.body}
-              <form onsubmit={(event) => { event.preventDefault(); void field.submit(); }}>
-                <div class="field">
-                  <label for="prm-input">{field.label}</label>
-                  <input type="text" id="prm-input" class="full-input" bind:value={field.value} use:focusPrompt />
-                </div>
-                <button type="submit" class="hidden">Save</button>
-              </form>
+        <div class="modal-body">
+          {#if modal.body.kind === "sample"}
+            <SamplePreview jobId={modal.body.jobId} sourcePath={modal.body.sourcePath} duration={modal.body.duration} initialSample={modal.body.initialSample} />
+          {:else if modal.body.kind === "live"}
+            <LivePreview jobId={modal.body.jobId} duration={modal.body.duration} progress={modal.body.progress} jobStatus={modal.body.jobStatus} />
+          {:else if modal.body.kind === "trashPlan"}
+            <TrashPlan plan={modal.body.plan} />
+          {:else if modal.body.kind === "scan"}
+            <ScanProgress queueName={modal.body.queueName} progress={modal.body.progress} />
+          {:else if modal.body.kind === "profiles"}
+            <Profiles profiles={modal.body.profiles} save={modal.body.save} remove={modal.body.remove} />
+          {:else if modal.body.kind === "prompt"}
+            {@const field = modal.body}
+            <form onsubmit={(event) => { event.preventDefault(); void field.submit(); }}>
+              <div class="field">
+                <label for="prm-input">{field.label}</label>
+                <input type="text" id="prm-input" class="full-input" bind:value={field.value} use:focusPrompt />
+              </div>
+              <button type="submit" class="hidden">Save</button>
+            </form>
+          {:else if modal.body.kind === "message"}
+            {#each modal.body.paragraphs as p, idx (idx)}
+              <p
+                class:muted={p.muted}
+                style={p.compact ? "margin:0 0 8px;font-size:12.5px;line-height:1.5;" : (p.muted ? "margin:0;font-size:11.5px;line-height:1.45;" : undefined)}
+              >
+                {#each p.segments as seg, sIdx (sIdx)}
+                  {#if seg.bold}
+                    <strong>{seg.text}</strong>
+                  {:else}
+                    {seg.text}
+                  {/if}
+                {/each}
+              </p>
+            {/each}
+          {:else if modal.body.kind === "replaceLarger"}
+            {@const rl = modal.body.state}
+            <div class="replace-warn-summary">
+              <p style="margin:0;">
+                The encoded output <strong>{rl.destName}</strong> is larger than the original file <strong>{rl.srcName}</strong>.
+              </p>
+              <div class="replace-warn-callout">
+                <span class="tabular-nums">{rl.inputBytesLabel} → {rl.outputBytesLabel}</span>
+                <span class="replace-warn-delta">+{rl.pctLarger}% larger (+{rl.diffBytesLabel})</span>
+              </div>
+              <p class="muted" style="margin:0;font-size:12px;">
+                If you continue, the original file will be moved to Trash and replaced by this larger output in the original folder.
+              </p>
+              <div class="replace-warn-pref">
+                <label class="inline-row" style="gap:8px;cursor:pointer;font-size:12px;">
+                  <input type="checkbox" bind:checked={rl.dontAskAgain} />
+                  <span>Don't ask again when replacing with a larger output</span>
+                </label>
+                {#if rl.dontAskAgain}
+                  <div class="replace-warn-scope-row">
+                    <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
+                      <button
+                        type="button"
+                        class="tab-mode-btn"
+                        class:active={rl.scope === "session"}
+                        aria-pressed={rl.scope === "session"}
+                        onclick={() => { rl.scope = "session"; }}
+                      >This session</button>
+                      <button
+                        type="button"
+                        class="tab-mode-btn"
+                        class:active={rl.scope === "forever"}
+                        aria-pressed={rl.scope === "forever"}
+                        onclick={() => { rl.scope = "forever"; }}
+                      >Forever</button>
+                    </div>
+                    <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {:else if modal.body.kind === "retryPreset"}
+            {@const rp = modal.body.state}
+            <p class="muted" style="margin-bottom:10px;">
+              Choose a saved preset to retry <strong>{rp.fileName}</strong>:
+            </p>
+            <div class="col-list" style="display:flex;flex-direction:column;gap:6px;">
+              {#each rp.presets as p (`${p.kind}:${p.id}`)}
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  style="justify-content:space-between;"
+                  onclick={() => rp.onPick(p.kind, p.id)}
+                >
+                  <strong>{p.name}</strong>
+                  <span class="muted mono">{p.summary}</span>
+                </button>
+              {/each}
+            </div>
+          {:else if modal.body.kind === "tools"}
+            {@const t = modal.body.state}
+            {#if t.caps}
+              <p><strong>ffmpeg:</strong> <span class="mono">{t.caps.ffmpegPath}</span><br /><span class="muted">{t.caps.ffmpegVersion}</span></p>
+              <p><strong>ffprobe:</strong> <span class="mono">{t.caps.ffprobePath}</span><br /><span class="muted">{t.caps.ffprobeVersion}</span></p>
+              <p><strong>Available encoders:</strong> {t.caps.codecsLabel}</p>
+            {:else}
+              <p><strong>Status:</strong> {t.statusError}</p>
+              {#if t.repairHint}
+                <p>{t.repairHint}</p>
+              {/if}
             {/if}
-          </div>
-        {/if}
+            {#if t.toolsError}
+              <p style="margin-top:8px;color:var(--err);"><strong>Configuration error:</strong> {t.toolsError}</p>
+            {:else if t.downloadingLabel}
+              <p id="tools-modal-dl-status" style="margin-top:8px;color:var(--accent-text);"><strong>Downloading:</strong> {t.downloadingLabel}</p>
+            {:else if t.downloadError}
+              <p style="margin-top:8px;color:var(--err);"><strong>Download error:</strong> {t.downloadError}</p>
+            {/if}
+          {:else if modal.body.kind === "forward"}
+            <ForwardModal state={modal.body.state} />
+          {:else if modal.body.kind === "reviewOriginals"}
+            <ReviewOriginalsModal state={modal.body.state} />
+          {:else if modal.body.kind === "preflight"}
+            {@const pf = modal.body.state}
+            {#if pf.blockingErrors.length > 0}
+              <div class="banner-card warn" style="border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.08);margin-bottom:10px;">
+                <div style="flex:1;min-width:0;">
+                  <strong>Blocking Preflight Issues:</strong>
+                  <ul style="margin:4px 0 0 18px;padding:0;font-size:12px;">
+                    {#each pf.blockingErrors as err, idx (idx)}
+                      <li>{err}</li>
+                    {/each}
+                  </ul>
+                </div>
+                <button type="button" class="btn btn-sm btn-secondary" style="flex-shrink:0;" onclick={pf.onReloadFfprobe}>Reload ffprobe data</button>
+              </div>
+            {/if}
+            {#if pf.warnings.length > 0}
+              <div class="banner-card warn" style="margin-bottom:10px;">
+                <div>
+                  <strong>Filesystem &amp; Safety Advisories:</strong>
+                  <ul style="margin:4px 0 0 18px;padding:0;font-size:12px;">
+                    {#each pf.warnings as w, idx (idx)}
+                      <li>{w}</li>
+                    {/each}
+                  </ul>
+                </div>
+              </div>
+            {/if}
+            {#if pf.previews.length > 0}
+              <div style="max-height:52vh;overflow:auto;">
+                <table class="transcode-table">
+                  <thead>
+                    <tr><th>Source</th><th>Resolved Output Path</th><th>FS</th><th>Check</th></tr>
+                  </thead>
+                  <tbody>
+                    {#each pf.previews as p, idx (`${p.sourcePath}-${idx}`)}
+                      <tr>
+                        <td class="mono" style="font-size:11px;word-break:break-all;">{p.sourcePath}</td>
+                        <td class="mono" style="font-size:11px;word-break:break-all;{p.error ? 'color:var(--danger,#ef4444);' : ''}">{p.destinationPath}</td>
+                        <td style="font-size:11px;white-space:nowrap;">{p.fsLabel}</td>
+                        <td style="font-size:11px;">
+                          {#if p.error}
+                            <span class="badge badge-err">{p.error}</span>
+                          {:else if p.targetExists}
+                            <span class="badge badge-warn">{p.isReplace ? "Replace" : "Exists"}</span>
+                          {:else}
+                            <span class="badge badge-ok">Ready</span>
+                          {/if}
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {:else}
+              <p class="muted">No pending files in this tab yet.</p>
+            {/if}
+          {:else if modal.body.kind === "stagedCompare"}
+            <StagedCompareModal state={modal.body.state} />
+          {:else if modal.body.kind === "resolveStaged"}
+            <ResolveStagedModal state={modal.body.state} />
+          {:else if modal.body.kind === "batchResolve"}
+            <BatchResolveModal state={modal.body.state} />
+          {/if}
+        </div>
       {/key}
       <div class="modal-foot">
         {#key modal}
