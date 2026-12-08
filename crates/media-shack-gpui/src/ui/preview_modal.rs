@@ -1,8 +1,8 @@
-use super::app_shell::{format_bytes_pub, format_duration_pub, lucide_icon, MediaShackApp};
+use super::app_shell::{format_bytes_pub, format_duration_pub, MediaShackApp};
 use crate::backend_ext::DecodedComparisonFrames;
 use crate::db::JobRowSummary;
 use crate::models::{JobRecord, JobStatus, SamplePreviewState};
-use crate::ui::palette::{modal_backdrop, modal_btn};
+use crate::ui::components::{lucide_icon, metric_pill, modal_backdrop, modal_btn};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
@@ -276,11 +276,7 @@ impl MediaShackApp {
                     if app.preview_compare_open {
                         return true;
                     }
-                    let inactive = bundle
-                        .info
-                        .as_ref()
-                        .map(|i| !i.active)
-                        .unwrap_or(false);
+                    let inactive = bundle.info.as_ref().map(|i| !i.active).unwrap_or(false);
                     if inactive {
                         if let Ok(avail) = app.backend.get_job_comparison_availability(&jid_owned) {
                             if !avail.is_encoding && avail.can_compare {
@@ -398,7 +394,9 @@ impl MediaShackApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.inline_compare.show_video_player = false;
-                                if this.inline_compare.can_compare && this.inline_compare.frames.is_none() {
+                                if this.inline_compare.can_compare
+                                    && this.inline_compare.frames.is_none()
+                                {
                                     if this.inline_compare.is_encoding {
                                         if let Some(jid) = this.inline_compare.job_id.clone() {
                                             this.start_inline_live_delta_loop(&jid, cx);
@@ -409,7 +407,7 @@ impl MediaShackApp {
                                 }
                                 cx.notify();
                             }))
-                            .child("Original · Encoded · Delta"),
+                            .child("Compare"),
                     )
                     .child(
                         div()
@@ -445,7 +443,7 @@ impl MediaShackApp {
                                 }
                                 cx.notify();
                             }))
-                            .child("Video Player"),
+                            .child("Video"),
                     ),
             )
             .into_any_element()
@@ -526,7 +524,7 @@ impl MediaShackApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(Palette::text())
-                            .child("Original · Encoded · Delta"),
+                            .child("Compare"),
                     )
                     .child(
                         div()
@@ -549,7 +547,7 @@ impl MediaShackApp {
                                 }
                                 cx.notify();
                             }))
-                            .child("Video Player"),
+                            .child("Video"),
                     ),
             );
 
@@ -595,44 +593,47 @@ impl MediaShackApp {
                                 .child(stats_line),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .children([(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")].into_iter().map(|(g, lbl)| {
-                                    let active = (ic.delta_gain - g).abs() < 0.1;
-                                    div()
-                                        .id(SharedString::from(format!("inline-delta-gain-{}", g as u32)))
-                                        .px(px(5.0))
-                                        .py(px(1.5))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .text_size(px(10.0))
-                                        .bg(if active {
-                                            Palette::accent_soft()
-                                        } else {
-                                            Palette::surface_elevated()
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            Palette::accent_border()
-                                        } else {
-                                            Palette::border()
-                                        })
-                                        .text_color(if active {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::muted()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.inline_compare.delta_gain = g;
-                                            if !this.inline_compare.is_encoding {
-                                                this.fetch_inline_delta_frames(cx);
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(lbl)
-                                })),
+                            div().flex().items_center().gap(px(3.0)).children(
+                                [(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")]
+                                    .into_iter()
+                                    .map(|(g, lbl)| {
+                                        let active = (ic.delta_gain - g).abs() < 0.1;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "inline-delta-gain-{}",
+                                                g as u32
+                                            )))
+                                            .px(px(5.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .text_size(px(10.0))
+                                            .bg(if active {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                Palette::accent_border()
+                                            } else {
+                                                Palette::border()
+                                            })
+                                            .text_color(if active {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::muted()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.inline_compare.delta_gain = g;
+                                                if !this.inline_compare.is_encoding {
+                                                    this.fetch_inline_delta_frames(cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    }),
+                            ),
                         ),
                 )
                 .when(!ic.is_encoding, |d| {
@@ -803,7 +804,11 @@ impl MediaShackApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_preview_compare_for_job(&jid_open, cx);
                         }))
-                        .child(lucide_icon(IconName::Columns2, 12.0, Palette::accent_text()))
+                        .child(lucide_icon(
+                            IconName::Columns2,
+                            12.0,
+                            Palette::accent_text(),
+                        ))
                         .child("Open Live Delta Window ↗"),
                 );
         } else {
@@ -1051,7 +1056,9 @@ impl MediaShackApp {
             let backend_bg = backend.clone();
             let bundle = cx
                 .background_executor()
-                .spawn(async move { backend_bg.get_live_comparison_bundle(include_delta, delta_gain) })
+                .spawn(
+                    async move { backend_bg.get_live_comparison_bundle(include_delta, delta_gain) },
+                )
                 .await;
             let keep = this
                 .update(cx, |app, cx| {
@@ -1062,11 +1069,7 @@ impl MediaShackApp {
                     {
                         return false;
                     }
-                    let inactive = bundle
-                        .info
-                        .as_ref()
-                        .map(|i| !i.active)
-                        .unwrap_or(false);
+                    let inactive = bundle.info.as_ref().map(|i| !i.active).unwrap_or(false);
                     if inactive {
                         if let Ok(avail) = app.backend.get_job_comparison_availability(&jid_owned) {
                             if !avail.is_encoding && avail.can_compare {
@@ -1228,7 +1231,11 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(lucide_icon(IconName::Columns2, 16.0, Palette::accent_text()))
+                                .child(lucide_icon(
+                                    IconName::Columns2,
+                                    16.0,
+                                    Palette::accent_text(),
+                                ))
                                 .child(
                                     div()
                                         .text_sm()
@@ -1254,10 +1261,15 @@ impl MediaShackApp {
                                 })
                                 .child(modal_btn(
                                     "cmp-toggle-delta",
-                                    if cs.show_delta { "Hide Delta" } else { "Show Delta" },
+                                    if cs.show_delta {
+                                        "Hide Delta"
+                                    } else {
+                                        "Show Delta"
+                                    },
                                     cs.show_delta,
                                     cx.listener(|this, _, _, cx| {
-                                        this.compare_state.show_delta = !this.compare_state.show_delta;
+                                        this.compare_state.show_delta =
+                                            !this.compare_state.show_delta;
                                         if !this.compare_state.live_mode {
                                             this.fetch_sample_comparison_frames(cx);
                                         }
@@ -1265,21 +1277,28 @@ impl MediaShackApp {
                                     }),
                                 ))
                                 .when(cs.show_delta, |d| {
-                                    d.children([(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")].into_iter().map(|(g, lbl)| {
-                                        let active = (cs.delta_gain - g).abs() < 0.1;
-                                        modal_btn(
-                                            SharedString::from(format!("cmp-gain-{}", g as u32)),
-                                            lbl,
-                                            active,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.compare_state.delta_gain = g;
-                                                if !this.compare_state.live_mode {
-                                                    this.fetch_sample_comparison_frames(cx);
-                                                }
-                                                cx.notify();
+                                    d.children(
+                                        [(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")]
+                                            .into_iter()
+                                            .map(|(g, lbl)| {
+                                                let active = (cs.delta_gain - g).abs() < 0.1;
+                                                modal_btn(
+                                                    SharedString::from(format!(
+                                                        "cmp-gain-{}",
+                                                        g as u32
+                                                    )),
+                                                    lbl,
+                                                    active,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.compare_state.delta_gain = g;
+                                                        if !this.compare_state.live_mode {
+                                                            this.fetch_sample_comparison_frames(cx);
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
                                             }),
-                                        )
-                                    }))
+                                    )
                                 })
                                 .child(modal_btn(
                                     "cmp-toggle-expand",
@@ -1291,24 +1310,35 @@ impl MediaShackApp {
                                     },
                                     cs.expanded_pane != CompareExpandedPane::Split,
                                     cx.listener(|this, _, _, cx| {
-                                        this.compare_state.expanded_pane = match this.compare_state.expanded_pane {
-                                            CompareExpandedPane::Split => CompareExpandedPane::Original,
-                                            CompareExpandedPane::Original => CompareExpandedPane::Encoded,
-                                            CompareExpandedPane::Encoded => {
-                                                if this.compare_state.show_delta {
-                                                    CompareExpandedPane::Delta
-                                                } else {
+                                        this.compare_state.expanded_pane =
+                                            match this.compare_state.expanded_pane {
+                                                CompareExpandedPane::Split => {
+                                                    CompareExpandedPane::Original
+                                                }
+                                                CompareExpandedPane::Original => {
+                                                    CompareExpandedPane::Encoded
+                                                }
+                                                CompareExpandedPane::Encoded => {
+                                                    if this.compare_state.show_delta {
+                                                        CompareExpandedPane::Delta
+                                                    } else {
+                                                        CompareExpandedPane::Split
+                                                    }
+                                                }
+                                                CompareExpandedPane::Delta => {
                                                     CompareExpandedPane::Split
                                                 }
-                                            }
-                                            CompareExpandedPane::Delta => CompareExpandedPane::Split,
-                                        };
+                                            };
                                         cx.notify();
                                     }),
                                 ))
                                 .child(modal_btn(
                                     "cmp-toggle-full",
-                                    if cs.full_res { "Full Res" } else { "Fast Scaled" },
+                                    if cs.full_res {
+                                        "Full Res"
+                                    } else {
+                                        "Fast Scaled"
+                                    },
                                     cs.full_res,
                                     cx.listener(|this, _, _, cx| {
                                         this.compare_state.full_res = !this.compare_state.full_res;
@@ -1352,10 +1382,9 @@ impl MediaShackApp {
                                         format_bytes_pub(m),
                                         format_bytes_pub(p)
                                     ),
-                                    _ => st
-                                        .waiting_reason
-                                        .clone()
-                                        .unwrap_or_else(|| "Ready when sample finishes".to_string()),
+                                    _ => st.waiting_reason.clone().unwrap_or_else(|| {
+                                        "Ready when sample finishes".to_string()
+                                    }),
                                 },
                             )),
                     )
@@ -1398,7 +1427,10 @@ impl MediaShackApp {
                         .min_h(px(340.0))
                         .gap(px(10.0))
                         .when(
-                            matches!(cs.expanded_pane, CompareExpandedPane::Split | CompareExpandedPane::Original),
+                            matches!(
+                                cs.expanded_pane,
+                                CompareExpandedPane::Split | CompareExpandedPane::Original
+                            ),
                             |d| {
                                 d.child(frame_pane(
                                     "Original Source",
@@ -1408,7 +1440,10 @@ impl MediaShackApp {
                             },
                         )
                         .when(
-                            matches!(cs.expanded_pane, CompareExpandedPane::Split | CompareExpandedPane::Encoded),
+                            matches!(
+                                cs.expanded_pane,
+                                CompareExpandedPane::Split | CompareExpandedPane::Encoded
+                            ),
                             |d| {
                                 d.child(frame_pane(
                                     "Encoded Output",
@@ -1418,7 +1453,11 @@ impl MediaShackApp {
                             },
                         )
                         .when(
-                            cs.show_delta && matches!(cs.expanded_pane, CompareExpandedPane::Split | CompareExpandedPane::Delta),
+                            cs.show_delta
+                                && matches!(
+                                    cs.expanded_pane,
+                                    CompareExpandedPane::Split | CompareExpandedPane::Delta
+                                ),
                             |d| {
                                 d.child(frame_pane(
                                     "Amplified Visual Delta",
@@ -1453,7 +1492,11 @@ impl MediaShackApp {
                                 .h(px(8.0))
                                 .rounded(px(2.0))
                                 .cursor_pointer()
-                                .bg(if filled { Palette::accent() } else { Palette::surface_elevated() })
+                                .bg(if filled {
+                                    Palette::accent()
+                                } else {
+                                    Palette::surface_elevated()
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.compare_state.timestamp_secs = target_ts;
                                     if this.compare_state.live_mode {
@@ -1473,17 +1516,16 @@ impl MediaShackApp {
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(Palette::muted())
-                                .child(format!(
-                                    "Timestamp: {} / {}{}",
-                                    format_duration_pub(Some(cs.timestamp_secs)),
-                                    format_duration_pub(Some(cs.max_duration_secs)),
-                                    if cs.live_mode && cs.live_paused_for_seek { " · Paused (Manual Seek)" } else { "" }
-                                )),
-                        )
+                        .child(div().text_xs().text_color(Palette::muted()).child(format!(
+                            "Timestamp: {} / {}{}",
+                            format_duration_pub(Some(cs.timestamp_secs)),
+                            format_duration_pub(Some(cs.max_duration_secs)),
+                            if cs.live_mode && cs.live_paused_for_seek {
+                                " · Paused (Manual Seek)"
+                            } else {
+                                ""
+                            }
+                        )))
                         .child(
                             div()
                                 .flex()
@@ -1507,7 +1549,8 @@ impl MediaShackApp {
                                     "−2s",
                                     false,
                                     cx.listener(|this, _, _, cx| {
-                                        let next = (this.compare_state.timestamp_secs - 2.0).max(0.0);
+                                        let next =
+                                            (this.compare_state.timestamp_secs - 2.0).max(0.0);
                                         this.compare_state.timestamp_secs = next;
                                         if this.compare_state.live_mode {
                                             if let Some(jid) = this.compare_state.job_id.clone() {
@@ -1544,7 +1587,9 @@ impl MediaShackApp {
                                         true,
                                         cx.listener(|this, _, _, cx| {
                                             if let Some(jid) = this.compare_state.job_id.clone() {
-                                                if let Some(job) = this.backend.get_job(&jid).ok().flatten() {
+                                                if let Some(job) =
+                                                    this.backend.get_job(&jid).ok().flatten()
+                                                {
                                                     this.request_or_refresh_sample(&job, cx);
                                                     cx.notify();
                                                 }
@@ -1556,18 +1601,6 @@ impl MediaShackApp {
                 ),
         )
     }
-}
-
-fn metric_pill(label: String) -> impl IntoElement {
-    div()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded_full()
-        .bg(Palette::accent_soft())
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(Palette::accent_text())
-        .child(label)
 }
 
 fn frame_pane(

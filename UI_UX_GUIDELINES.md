@@ -28,6 +28,12 @@
 - Use at most one primary-accent CTA per card or section; use secondary/ghost styling for per-row table actions.
 - Local UI interactions (tab switches, toggles, menus) must respond visually in under 150 ms.
 
+### Shared Component Reuse (Mandatory for Agents & Contributors)
+- Never hand-roll ad-hoc duplicate controls (buttons, segmented groups, toggle switches, checkboxes, dropdown/popover surfaces, progress bars, sidebar cards, or modal backdrops) locally inside a view file.
+- **Tauri (`ui/src/components/`)**: Always import shared primitives (`AddMediaButtons.svelte`, `EmptyMediaActions.svelte`, `mediaActionsHtml.ts`, `SwitchRow.svelte`, `SegmentedControl.svelte`, `ProgressBar.svelte`, `DropdownMenu.svelte`) and rely on unified global CSS classes in `ui/src/styles.css` rather than scoping divergent overrides per container.
+- **GPUI (`crates/media-shack-gpui/src/ui/components/`)**: Always import shared primitives from `crate::ui::components::*` (`buttons`, `toggles`, `segmented`, `progress`, `menus`, `surfaces`) instead of creating view-local copies.
+- If a new reusable control or variant is needed, add it to the shared `components/` folder first and consume it from every view that needs it.
+
 ## 2. Problems (Hard Failures — Must Fix)
 - **UI-to-Backend Capability Mismatch:** Visible controls or mode selectors pass values unsupported by the backend, fail on click, or fail to highlight the active backend state on initial load.
 - **Dead or Misleading Controls:** An active button does nothing when clicked (including enabled "Delete" buttons on already-empty 0 B rows with no disabled state or hint) or performs an action contradicting its label.

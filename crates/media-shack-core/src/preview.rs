@@ -179,11 +179,11 @@ impl PreviewManager {
 
         let video_map_spec = if let Some(idx) = job.compat_overrides.selected_video_stream {
             format!("0:{idx}")
-        } else if let Some(vs) = job
-            .probe
-            .as_ref()
-            .and_then(|p| p.streams.iter().find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0))
-        {
+        } else if let Some(vs) = job.probe.as_ref().and_then(|p| {
+            p.streams
+                .iter()
+                .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
+        }) {
             format!("0:{}", vs.index)
         } else {
             "0:v:0".to_string()
@@ -233,7 +233,11 @@ impl PreviewManager {
             "-ss".to_string(),
             format!("{start_secs:.3}"),
         ];
-        let preserve_rot = job.plan.as_ref().map(|p| p.preserve_rotation).unwrap_or(false);
+        let preserve_rot = job
+            .plan
+            .as_ref()
+            .map(|p| p.preserve_rotation)
+            .unwrap_or(false);
         if preserve_rot && job.recipe.family == PresetFamily::Archive {
             args.push("-noautorotate".to_string());
         }
@@ -295,6 +299,23 @@ impl PreviewManager {
             } else {
                 job.plan.as_ref().and_then(|p| p.target_pix_fmt.clone())
             };
+            if let Some(mh) = job.recipe.max_height.filter(|&v| v > 0) {
+                let target_dims = job
+                    .probe
+                    .as_ref()
+                    .and_then(|p| {
+                        p.streams
+                            .iter()
+                            .find(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
+                    })
+                    .and_then(|s| {
+                        crate::models::compute_downsample_dimensions(s.width?, s.height?, mh)
+                    });
+                if let Some((tw, th)) = target_dims {
+                    args.push("-filter:v:0".to_string());
+                    args.push(format!("scale={tw}:{th}:flags=lanczos"));
+                }
+            }
             if let Some(ref pf) = effective_pix {
                 args.push("-pix_fmt:v:0".to_string());
                 args.push(pf.clone());
@@ -312,7 +333,8 @@ impl PreviewManager {
             // Ensure compatible audio if original audio isn't MP4 friendly for sample preview
             if let Some(ref plan) = job.plan {
                 for t in &plan.tracks {
-                    if t.codec_type == "audio" && matches!(t.action, TrackAction::TranscodeAudioAac) {
+                    if t.codec_type == "audio" && matches!(t.action, TrackAction::TranscodeAudioAac)
+                    {
                         args.extend(["-c:a".to_string(), "aac".to_string()]);
                         break;
                     }
@@ -453,7 +475,10 @@ impl PreviewManager {
             "1".to_string(),
         ];
         if !full_resolution {
-            args.extend(["-vf".to_string(), "scale='min(960,iw)':-2,format=yuvj420p".to_string()]);
+            args.extend([
+                "-vf".to_string(),
+                "scale='min(960,iw)':-2,format=yuvj420p".to_string(),
+            ]);
         } else {
             args.extend(["-vf".to_string(), "format=yuvj420p".to_string()]);
         }
@@ -510,9 +535,17 @@ impl PreviewManager {
         }
     }
 
-    pub fn start_live_preview(&self, ffmpeg_path: PathBuf, job_id: String, current_media_time: f64) {
+    pub fn start_live_preview(
+        &self,
+        ffmpeg_path: PathBuf,
+        job_id: String,
+        current_media_time: f64,
+    ) {
         let (session_id, stop) = {
-            let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self
+                .live_state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.stop_live_preview_locked();
             let session_id = self.live_session_id.fetch_add(1, Ordering::SeqCst) + 1;
             self.live_request_seq.store(0, Ordering::SeqCst);
@@ -707,7 +740,10 @@ impl PreviewManager {
             let orig_jpeg = orig_src_opt
                 .as_ref()
                 .and_then(|sp| decode_live_reference_frame(ffmpeg_path, sp, matched_ts).ok());
-            let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self
+                .live_state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if self.live_session_id.load(Ordering::SeqCst) != expected_session_id {
                 return Ok(false);
             }
@@ -759,7 +795,10 @@ impl PreviewManager {
         matched_ts: f64,
         jpeg: Vec<u8>,
     ) -> bool {
-        let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .live_state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.live_session_id.load(Ordering::SeqCst) != expected_session_id {
             return false;
         }
@@ -824,7 +863,10 @@ impl PreviewManager {
         let clamped = target_secs.map(|t| t.max(0.0));
         self.touch_live_read();
         let (active_session_id, effective_request_id) = {
-            let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self
+                .live_state_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let cur_session = self.live_session_id.load(Ordering::SeqCst);
             if let Some(expected_sid) = session_id {
                 if expected_sid == 0 || cur_session != expected_sid {
@@ -868,7 +910,10 @@ impl PreviewManager {
         if session_id == 0 {
             return false;
         }
-        let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .live_state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.live_session_id.load(Ordering::SeqCst) != session_id {
             return false;
         }
@@ -877,31 +922,47 @@ impl PreviewManager {
     }
 
     pub fn stop_live_preview(&self) {
-        let _guard = self.live_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .live_state_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.stop_live_preview_locked();
     }
 
-    pub fn get_live_comparison_bundle(&self, include_delta: bool, delta_gain: f64) -> LiveComparisonBundle {
+    pub fn get_live_comparison_bundle(
+        &self,
+        include_delta: bool,
+        delta_gain: f64,
+    ) -> LiveComparisonBundle {
         self.touch_live_read();
         let info = self.live_info.lock().ok().and_then(|g| g.clone());
         let enc_opt = self.latest_live_jpeg.lock().ok().and_then(|g| g.clone());
-        let orig_opt = self.latest_live_orig_jpeg.lock().ok().and_then(|g| g.clone());
+        let orig_opt = self
+            .latest_live_orig_jpeg
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
 
         let (matched_ts_secs, enc_data_url, enc_bytes_opt) = match enc_opt {
-            Some((_, ts, bytes)) if !bytes.is_empty() => (Some(ts), Some(jpeg_data_url(&bytes)), Some(bytes)),
+            Some((_, ts, bytes)) if !bytes.is_empty() => {
+                (Some(ts), Some(jpeg_data_url(&bytes)), Some(bytes))
+            }
             _ => (info.as_ref().map(|i| i.media_time_secs), None, None),
         };
         let (orig_data_url, orig_bytes_opt) = match orig_opt {
             Some((_, _, bytes)) if !bytes.is_empty() => (Some(jpeg_data_url(&bytes)), Some(bytes)),
             _ => (None, None),
         };
-        let (delta_data_url, mae_pct, psnr_db) = match (include_delta, orig_bytes_opt, enc_bytes_opt) {
-            (true, Some(ob), Some(eb)) => match compute_frame_delta_jpeg(&ob, &eb, delta_gain) {
-                Ok((dj, mae, psnr)) => (Some(jpeg_data_url(&dj)), Some(mae), Some(psnr)),
-                Err(_) => (None, None, None),
-            },
-            _ => (None, None, None),
-        };
+        let (delta_data_url, mae_pct, psnr_db) =
+            match (include_delta, orig_bytes_opt, enc_bytes_opt) {
+                (true, Some(ob), Some(eb)) => {
+                    match compute_frame_delta_jpeg(&ob, &eb, delta_gain) {
+                        Ok((dj, mae, psnr)) => (Some(jpeg_data_url(&dj)), Some(mae), Some(psnr)),
+                        Err(_) => (None, None, None),
+                    }
+                }
+                _ => (None, None, None),
+            };
 
         LiveComparisonBundle {
             info,
@@ -1133,7 +1194,8 @@ fn decode_frame_from_stream_bytes(
 
 pub fn jpeg_data_url(bytes: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity("data:image/jpeg;base64,".len() + bytes.len().div_ceil(3) * 4);
+    let mut out =
+        String::with_capacity("data:image/jpeg;base64,".len() + bytes.len().div_ceil(3) * 4);
     out.push_str("data:image/jpeg;base64,");
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -1142,8 +1204,16 @@ pub fn jpeg_data_url(bytes: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TBL[((n >> 18) & 63) as usize] as char);
         out.push(TBL[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TBL[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -1346,27 +1416,41 @@ pub fn poster_candidate_timestamps(duration_secs: Option<f64>) -> Vec<f64> {
     }
 }
 
-pub fn poster_cache_target(
+pub fn poster_cache_target_from_meta(
     preview_dir: &Path,
     source_path: &Path,
-) -> Result<(PathBuf, PathBuf, String, String), String> {
-    let meta = std::fs::metadata(source_path)
-        .map_err(|e| format!("Cannot read source metadata: {e}"))?;
-    let mtime_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    file_size: u64,
+    mtime_secs: u64,
+) -> (PathBuf, PathBuf, String, String) {
     let src_str = source_path.to_string_lossy();
-    let len_str = meta.len().to_string();
+    let len_str = file_size.to_string();
     let mtime_str = mtime_secs.to_string();
     let hash = crate::cache::cache_key_hex(&[&src_str, &len_str, &mtime_str, POSTER_CACHE_VERSION]);
     let cache_dir = preview_dir.join("posters");
     let fname = format!("poster_{hash}.jpg");
     let final_path = cache_dir.join(&fname);
     let rel_path = format!("posters/{fname}");
-    Ok((cache_dir, final_path, rel_path, hash))
+    (cache_dir, final_path, rel_path, hash)
+}
+
+pub fn poster_cache_target(
+    preview_dir: &Path,
+    source_path: &Path,
+) -> Result<(PathBuf, PathBuf, String, String), String> {
+    let meta =
+        std::fs::metadata(source_path).map_err(|e| format!("Cannot read source metadata: {e}"))?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(poster_cache_target_from_meta(
+        preview_dir,
+        source_path,
+        meta.len(),
+        mtime_secs,
+    ))
 }
 
 pub fn try_get_cached_poster_for_path(
@@ -1376,7 +1460,8 @@ pub fn try_get_cached_poster_for_path(
     if !source_path.is_file() || is_image_source_path(source_path) {
         return None;
     }
-    let (_, final_path, rel_path, cache_key) = poster_cache_target(preview_dir, source_path).ok()?;
+    let (_, final_path, rel_path, cache_key) =
+        poster_cache_target(preview_dir, source_path).ok()?;
     let existing = std::fs::metadata(&final_path).ok()?;
     if existing.is_file() && existing.len() >= 256 {
         // Validate cached image decodability; evict corrupt files so callers regenerate cleanly.
@@ -1391,6 +1476,119 @@ pub fn try_get_cached_poster_for_path(
         }
         let _ = std::fs::remove_file(&final_path);
     }
+    None
+}
+
+/// Resolve a cached poster JPEG from local disk even when the original media drive is dismounted.
+/// 1. When mounted (`source_path.is_file()`), validates freshness via live metadata and backfills SQLite index.
+/// 2. When offline (or not matched by live metadata), queries SQLite `cache_entries` / `cache_entry_owners`
+///    by `source_path` and `job_id`.
+/// 3. Falls back to reconstructing the hash from stored `(input_bytes, mtime_secs)` so posters generated
+///    before SQLite owner indexing also work offline immediately.
+pub fn try_get_cached_poster_offline(
+    db: &crate::db::Database,
+    preview_dir: &Path,
+    job_id: Option<&str>,
+    source_path: &Path,
+    input_bytes: Option<u64>,
+    mtime_secs: Option<u64>,
+) -> Option<CachedPosterInfo> {
+    let src_str = source_path.to_string_lossy();
+    if src_str.is_empty() || src_str.starts_with("mock://") || is_image_source_path(source_path) {
+        return None;
+    }
+
+    // 1. Live metadata hit (when drive is mounted): guarantees freshness and backfills SQLite owners.
+    if source_path.is_file() {
+        if let Some(info) = try_get_cached_poster_for_path(preview_dir, source_path) {
+            crate::cache::register_cache_entry(
+                db,
+                &info.cache_key,
+                "posters",
+                &info.abs_path,
+                Some("source"),
+                Some(&src_str),
+                info.size_bytes,
+            );
+            if let Some(jid) = job_id {
+                crate::cache::register_cache_entry(
+                    db,
+                    &info.cache_key,
+                    "posters",
+                    &info.abs_path,
+                    Some("job"),
+                    Some(jid),
+                    info.size_bytes,
+                );
+            }
+            return Some(info);
+        }
+    }
+
+    // 2. Direct SQLite owner -> cache_key -> local cached file lookup (works when drive is unmounted).
+    let db_hit = crate::cache::lookup_cached_entry_for_owner(db, "posters", "source", &src_str)
+        .or_else(|| {
+            job_id.and_then(|jid| {
+                crate::cache::lookup_cached_entry_for_owner(db, "posters", "job", jid)
+            })
+        });
+    if let Some((cache_key, abs_path, size_bytes)) = db_hit {
+        let rel_path = abs_path
+            .strip_prefix(preview_dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| {
+                let fname = abs_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                format!("posters/{fname}")
+            });
+        return Some(CachedPosterInfo {
+            abs_path,
+            rel_path,
+            cache_key,
+            size_bytes,
+            cached: true,
+        });
+    }
+
+    // 3. Fallback for pre-indexed posters: reconstruct content-addressed path from stored job metadata.
+    if let (Some(bytes), Some(mt)) = (input_bytes, mtime_secs) {
+        let (_, final_path, rel_path, cache_key) =
+            poster_cache_target_from_meta(preview_dir, source_path, bytes, mt);
+        if let Ok(existing) = std::fs::metadata(&final_path) {
+            if existing.is_file() && existing.len() >= 256 {
+                crate::cache::register_cache_entry(
+                    db,
+                    &cache_key,
+                    "posters",
+                    &final_path,
+                    Some("source"),
+                    Some(&src_str),
+                    existing.len(),
+                );
+                if let Some(jid) = job_id {
+                    crate::cache::register_cache_entry(
+                        db,
+                        &cache_key,
+                        "posters",
+                        &final_path,
+                        Some("job"),
+                        Some(jid),
+                        existing.len(),
+                    );
+                }
+                return Some(CachedPosterInfo {
+                    abs_path: final_path,
+                    rel_path,
+                    cache_key,
+                    size_bytes: existing.len(),
+                    cached: true,
+                });
+            }
+        }
+    }
+
     None
 }
 
@@ -1699,7 +1897,13 @@ pub fn ensure_smart_poster_cached(
     // Final fallback at 0.0s if all seeked timestamps failed (e.g., broken index / ultra-short clip)
     if best.is_none() {
         let fallback_path = cache_dir.join(format!("poster_{hash}_{run_id}_fb.tmp.jpg"));
-        match extract_poster_jpeg_ffmpeg(ffmpeg_path, source_path, &fallback_path, 0.0, should_cancel) {
+        match extract_poster_jpeg_ffmpeg(
+            ffmpeg_path,
+            source_path,
+            &fallback_path,
+            0.0,
+            should_cancel,
+        ) {
             Ok(()) => {
                 let score = score_image_file(&fallback_path).unwrap_or(FrameQualityScore {
                     mean_luma: 0.0,
@@ -1974,12 +2178,22 @@ mod poster_tests {
         assert_eq!(*pm.live_seek_target.lock().unwrap(), None);
         assert!(pm.commit_live_frame_for_session_test(sid, Some(2), 11.5, vec![1, 2, 3]));
         assert!(!pm.commit_live_frame_for_session_test(sid, Some(1), 4.0, vec![9, 9, 9]));
-        let info = pm.live_info.lock().unwrap().clone().expect("live_info active");
+        let info = pm
+            .live_info
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("live_info active");
         assert_eq!(info.job_id, "job-a");
         assert_eq!(info.seek_target_secs, None);
         assert_eq!(info.frame_seq, 1);
         assert!(pm.commit_live_frame_for_session_test(sid, None, 12.0, vec![4, 5, 6]));
-        let info2 = pm.live_info.lock().unwrap().clone().expect("live_info active 2");
+        let info2 = pm
+            .live_info
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("live_info active 2");
         assert_eq!(info2.frame_seq, 2);
         pm.stop_live_preview_if_session(sid);
     }
@@ -2006,11 +2220,19 @@ mod poster_tests {
         assert!(new_sid > old_sid);
         barrier.wait();
         let stopped = stale_stop_thread.join().expect("join stale stop");
-        assert!(!stopped, "stale stop must return false after new job started");
+        assert!(
+            !stopped,
+            "stale stop must return false after new job started"
+        );
 
         // New job must remain active and advance its frame sequence.
         assert!(pm.commit_live_frame_for_session_test(new_sid, None, 5.5, vec![7, 8, 9]));
-        let info = pm.live_info.lock().unwrap().clone().expect("new job active");
+        let info = pm
+            .live_info
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("new job active");
         assert_eq!(info.job_id, "job-new");
         assert_eq!(info.frame_seq, 1);
         assert_eq!(info.seek_target_secs, None);
@@ -2022,14 +2244,21 @@ mod poster_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let src = dir.path().join("sample.mp4");
         std::fs::write(&src, b"dummy-video-data").expect("write src");
-        let (posters_dir, final_path, _, _) = poster_cache_target(dir.path(), &src).expect("target");
+        let (posters_dir, final_path, _, _) =
+            poster_cache_target(dir.path(), &src).expect("target");
         std::fs::create_dir_all(&posters_dir).expect("mkdir");
         std::fs::write(&final_path, vec![0xDEu8; 512]).expect("write corrupt cache");
         assert!(final_path.exists());
 
         let hit = try_get_cached_poster_for_path(dir.path(), &src);
-        assert!(hit.is_none(), "corrupt cached poster must not be returned as a cache hit");
-        assert!(!final_path.exists(), "corrupt cached poster must be evicted on decode failure");
+        assert!(
+            hit.is_none(),
+            "corrupt cached poster must not be returned as a cache hit"
+        );
+        assert!(
+            !final_path.exists(),
+            "corrupt cached poster must be evicted on decode failure"
+        );
     }
 
     #[cfg(unix)]
@@ -2045,8 +2274,9 @@ mod poster_tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn sh");
-        let (status, stderr) = wait_child_with_cancel_and_timeout(child, Duration::from_secs(5), &|| false)
-            .expect("must drain >64 KiB stderr without deadlocking");
+        let (status, stderr) =
+            wait_child_with_cancel_and_timeout(child, Duration::from_secs(5), &|| false)
+                .expect("must drain >64 KiB stderr without deadlocking");
         assert!(!status.success());
         assert!(stderr.len() <= POSTER_STDERR_CAP_BYTES);
         assert!(stderr.contains("FINAL_ERR_LINE"));

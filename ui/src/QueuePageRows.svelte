@@ -9,6 +9,7 @@
     onToggleAll: (checked: boolean) => void;
     onSelect: (id: string) => void;
     onAction: (id: string, action: string) => void;
+    onBatchAction?: (ids: string[], action: string) => void;
   };
 
   let props: Props = $props();
@@ -21,6 +22,7 @@
   let hasSelectableVisible = $derived(rows.some((row) => row.visible && !row.busy));
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
+  let ctxMenu = $state<{ x: number; y: number; rowId: string; batchIds: string[] } | null>(null);
   const openLogRowIds = new SvelteSet<string>();
   const inFlightRowActions = new SvelteSet<string>();
   const queueColumnFallback = ['chk', 'rank', 'video', 'recipe', 'source', 'compression', 'status', 'actions'];
@@ -158,15 +160,46 @@
   function closeMenu(): void {
     openMenuRowId = null;
     openMenuTriggerEl = null;
+    ctxMenu = null;
   }
 
   function toggleRowMenu(rowId: string, trigger: HTMLElement): void {
+    ctxMenu = null;
     if (openMenuRowId === rowId) {
       closeMenu();
     } else {
       openMenuTriggerEl = trigger;
       openMenuRowId = rowId;
     }
+  }
+
+  function openContextMenu(event: MouseEvent, row: QueuePageRow): void {
+    event.preventDefault();
+    event.stopPropagation();
+    openMenuRowId = null;
+    openMenuTriggerEl = null;
+    const checkedIds = rows.filter((r) => r.visible && r.checked).map((r) => r.id);
+    if (checkedIds.length > 1 && checkedIds.includes(row.id)) {
+      ctxMenu = { x: event.clientX, y: event.clientY, rowId: row.id, batchIds: checkedIds };
+    } else {
+      props.onSelect(row.id);
+      ctxMenu = { x: event.clientX, y: event.clientY, rowId: row.id, batchIds: [] };
+    }
+  }
+
+  function positionAtPoint(node: HTMLElement, pt: { x: number; y: number }): void {
+    const menuRect = node.getBoundingClientRect();
+    const pad = 8;
+    let left = pt.x;
+    if (left + menuRect.width > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - menuRect.width - pad);
+    }
+    let top = pt.y;
+    if (top + menuRect.height > window.innerHeight - pad) {
+      top = Math.max(pad, window.innerHeight - menuRect.height - pad);
+    }
+    node.style.left = `${Math.round(left)}px`;
+    node.style.top = `${Math.round(top)}px`;
   }
 
   function positionMenu(node: HTMLElement): void {
@@ -191,7 +224,7 @@
   }
 
   $effect(() => {
-    if (!openMenuRowId) return;
+    if (!openMenuRowId && !ctxMenu) return;
     const onScrollOrResize = () => closeMenu();
     window.addEventListener('scroll', onScrollOrResize, true);
     window.addEventListener('resize', onScrollOrResize);
@@ -202,14 +235,14 @@
   });
 
   function handleWindowClick(event: MouseEvent): void {
-    if (!openMenuRowId) return;
+    if (!openMenuRowId && !ctxMenu) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest('.qp-row-menu-wrap')) return;
+    if (target?.closest('.qp-row-menu-wrap, .ms-ctx-menu')) return;
     closeMenu();
   }
 
   function handleWindowKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape' && openMenuRowId) closeMenu();
+    if (event.key === 'Escape' && (openMenuRowId || ctxMenu)) closeMenu();
   }
 </script>
 
@@ -237,7 +270,7 @@
     {@const progress = progressById.get(row.id) ?? row.progress}
     {@const compression = compressionById.get(row.id) ?? row.compression}
     <tbody>
-      <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" onclick={(event) => {
+      <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
         if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
         props.onSelect(row.id);
       }}>
@@ -358,3 +391,37 @@
     </tbody>
   {/if}
 </table>
+
+{#if ctxMenu}
+  {@const ctxRow = rows.find((r) => r.id === ctxMenu?.rowId)}
+  <div class="qp-row-menu is-fixed ms-ctx-menu" role="menu" use:positionAtPoint={{ x: ctxMenu.x, y: ctxMenu.y }}>
+    {#if ctxMenu.batchIds.length > 1}
+      <div class="muted truncate" style="font-size:10.5px;padding:4px 10px 6px;border-bottom:1px solid var(--border);margin-bottom:3px;font-weight:600;">
+        {ctxMenu.batchIds.length} queued jobs selected
+      </div>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-retry'); }}>Retry {ctxMenu.batchIds.length} Jobs</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-stop'); }}>Stop {ctxMenu.batchIds.length} Jobs</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-clear-selection'); }}>Clear Selection</button>
+      <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const ids = ctxMenu!.batchIds; closeMenu(); props.onBatchAction?.(ids, 'batch-remove'); }}>Remove {ctxMenu.batchIds.length} from Queue</button>
+    {:else if ctxRow}
+      <div class="muted truncate" style="font-size:10.5px;padding:4px 10px 6px;border-bottom:1px solid var(--border);margin-bottom:3px;max-width:240px;" title={ctxRow.name}>
+        {ctxRow.name}
+      </div>
+      {#each ctxRow.actions.filter((a) => a.id !== 'remove') as action (action.id)}
+        <button type="button" role="menuitem" class="qp-row-menu-item" disabled={Boolean(action.disabled)} title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); if (!action.disabled) triggerRowAction(id, action.id); }}>{action.label}</button>
+      {/each}
+      {#each (ctxRow.overflowActions || []).filter((a) => a.id !== 'remove') as action (action.id)}
+        <button type="button" role="menuitem" class="qp-row-menu-item" title={action.title} onclick={() => { const id = ctxRow.id; closeMenu(); triggerRowAction(id, action.id); }}>{action.label}</button>
+      {/each}
+      {#if ctxRow.sourcePath && !ctxRow.sourcePath.startsWith('mock://')}
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.sourcePath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied source path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Source Path</button>
+      {/if}
+      {#if ctxRow.destinationPath}
+        <button type="button" role="menuitem" class="qp-row-menu-item" onclick={() => { const p = ctxRow.destinationPath; closeMenu(); navigator.clipboard?.writeText(p).then(() => showToast('Copied output path', 'ok'), () => showToast('Failed to copy path', 'warn')); }}>Copy Output Path</button>
+      {/if}
+      {#if !ctxRow.busy && (ctxRow.actions.some((a) => a.id === 'remove') || (ctxRow.overflowActions || []).some((a) => a.id === 'remove'))}
+        <button type="button" role="menuitem" class="qp-row-menu-item is-danger" onclick={() => { const id = ctxRow.id; closeMenu(); triggerRowAction(id, 'remove'); }}>Remove from Queue</button>
+      {/if}
+    {/if}
+  </div>
+{/if}

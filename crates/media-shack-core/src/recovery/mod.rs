@@ -403,7 +403,10 @@ pub fn format_diagnosis_human(d: &DiagnosisReport) -> String {
     if !d.corruption_regions.is_empty() {
         out.push_str("\nSuspicious / Corrupt Byte Regions:\n");
         for r in d.corruption_regions.iter().take(20) {
-            out.push_str(&format!("  * {}..{}: [{}] {}\n", r.start, r.end, r.kind, r.detail));
+            out.push_str(&format!(
+                "  * {}..{}: [{}] {}\n",
+                r.start, r.end, r.kind, r.detail
+            ));
         }
     }
     if !d.recommended_strategies.is_empty() {
@@ -421,7 +424,11 @@ pub fn format_recovery_human(r: &RecoveryReport) -> String {
     out.push_str(&format!("Status: {}\n", r.overall_status));
     out.push_str(&format!(
         "Input Integrity Check: {} (SHA-256 unchanged: {})\n",
-        if r.input_untouched_verified { "VERIFIED" } else { "FAILED" },
+        if r.input_untouched_verified {
+            "VERIFIED"
+        } else {
+            "FAILED"
+        },
         r.sha256_after
     ));
     if let Some(ref s) = r.selected_strategy {
@@ -482,7 +489,10 @@ pub fn format_recovery_human(r: &RecoveryReport) -> String {
         }
     }
     if !r.gaps.is_empty() {
-        out.push_str(&format!("\nIrrecoverable / Uncertain Gaps ({}):\n", r.gaps.len()));
+        out.push_str(&format!(
+            "\nIrrecoverable / Uncertain Gaps ({}):\n",
+            r.gaps.len()
+        ));
         for g in r.gaps.iter().take(20) {
             out.push_str(&format!(
                 "  * bytes {}..{} ({} bytes): {}\n",

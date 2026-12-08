@@ -36,7 +36,9 @@ pub fn evaluate_candidate(
         },
         black_frame_ratio: None,
         frozen_frame_ratio: None,
-        output_bytes: std::fs::metadata(candidate_path).map(|m| m.len()).unwrap_or(0),
+        output_bytes: std::fs::metadata(candidate_path)
+            .map(|m| m.len())
+            .unwrap_or(0),
         notes: Vec::new(),
         rejection_reason: None,
     };
@@ -122,12 +124,7 @@ pub fn evaluate_candidate(
     // 2. Count decoded video frames & check decode error log (`ffmpeg -v error -i <cand> -map 0:v -map 0:a? -f null -`)
     let mut decode_cmd = Command::new(ffmpeg_path);
     decode_cmd
-        .args([
-            "-v",
-            "error",
-            "-stats",
-            "-i",
-        ])
+        .args(["-v", "error", "-stats", "-i"])
         .arg(candidate_path)
         .args(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"]);
     crate::analysis::apply_no_window(&mut decode_cmd);
@@ -171,8 +168,7 @@ pub fn evaluate_candidate(
         ])
         .arg(candidate_path);
     crate::analysis::apply_no_window(&mut pk_cmd);
-    if let Ok(pk_out) = pk_cmd.output()
-    {
+    if let Ok(pk_out) = pk_cmd.output() {
         if pk_out.status.success() {
             let txt = String::from_utf8_lossy(&pk_out.stdout);
             let mut pkt_count = 0u64;
@@ -217,16 +213,24 @@ pub fn evaluate_candidate(
                 bf_cmd
                     .args(["-v", "info", "-t", "60", "-i"])
                     .arg(candidate_path)
-                    .args(["-vf", "blackdetect=d=0.5:pix_th=0.10", "-an", "-f", "null", "-"]);
+                    .args([
+                        "-vf",
+                        "blackdetect=d=0.5:pix_th=0.10",
+                        "-an",
+                        "-f",
+                        "null",
+                        "-",
+                    ]);
                 crate::analysis::apply_no_window(&mut bf_cmd);
-                if let Ok(bf_out) = bf_cmd.output()
-                {
+                if let Ok(bf_out) = bf_cmd.output() {
                     let log = String::from_utf8_lossy(&bf_out.stderr);
                     let mut black_secs = 0.0f64;
                     for line in log.lines() {
                         if line.contains("black_duration:") {
                             if let Some(val) = line.split("black_duration:").nth(1) {
-                                if let Ok(d) = val.split_whitespace().next().unwrap_or("0").parse::<f64>() {
+                                if let Ok(d) =
+                                    val.split_whitespace().next().unwrap_or("0").parse::<f64>()
+                                {
                                     black_secs += d;
                                 }
                             }
@@ -260,8 +264,9 @@ pub fn evaluate_candidate(
             score += 15.0;
         } else {
             score -= 10.0;
-            eval.notes
-                .push(format!("Resolution {cw}x{ch} differs from reference {rw}x{rh}"));
+            eval.notes.push(format!(
+                "Resolution {cw}x{ch} differs from reference {rw}x{rh}"
+            ));
         }
     } else if eval.width.unwrap_or(0) > 0 {
         score += 10.0;
@@ -289,7 +294,8 @@ pub fn evaluate_candidate(
     }
 
     eval.score = score.max(0.0);
-    eval.succeeded = eval.decoded_video_frames > 0 && eval.decode_error_count < eval.decoded_video_frames.max(5);
+    eval.succeeded =
+        eval.decoded_video_frames > 0 && eval.decode_error_count < eval.decoded_video_frames.max(5);
     eval
 }
 

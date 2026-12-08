@@ -9,8 +9,8 @@ const BLOCKED_PLAYLIST_EXTS: &[&str] = &[
 ];
 
 pub const VIDEO_HINT_EXTS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "avi", "webm", "mts", "m2ts", "ts", "mpg", "mpeg", "wmv",
-    "flv", "3gp", "3g2", "vob", "ogv", "mxf", "dv", "divx", "asf", "rmvb",
+    "mp4", "m4v", "mov", "mkv", "avi", "webm", "mts", "m2ts", "ts", "mpg", "mpeg", "wmv", "flv",
+    "3gp", "3g2", "vob", "ogv", "mxf", "dv", "divx", "asf", "rmvb",
 ];
 
 pub fn is_blocked_input_path(path: &Path) -> Option<String> {
@@ -21,7 +21,9 @@ pub fn is_blocked_input_path(path: &Path) -> Option<String> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         if BLOCKED_PLAYLIST_EXTS.contains(&lower.as_str()) {
-            return Some(format!("Playlist or manifest files (.{lower}) are blocked."));
+            return Some(format!(
+                "Playlist or manifest files (.{lower}) are blocked."
+            ));
         }
     }
     None
@@ -125,7 +127,9 @@ pub fn parse_ffprobe_json(root: &Value, file_size_fallback: u64) -> Result<Probe
         || lower_fmt.contains("concat")
         || lower_fmt.contains("tty")
     {
-        return Err(format!("Demuxer '{format_name}' is not supported for local files."));
+        return Err(format!(
+            "Demuxer '{format_name}' is not supported for local files."
+        ));
     }
 
     let format = FormatInfo {
@@ -217,7 +221,10 @@ pub fn parse_ffprobe_json(root: &Value, file_size_fallback: u64) -> Result<Probe
                     .get("codec_long_name")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
-                profile: s.get("profile").and_then(|v| v.as_str()).map(str::to_string),
+                profile: s
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
                 width: s.get("width").and_then(|v| v.as_u64()).map(|n| n as u32),
                 height: s.get("height").and_then(|v| v.as_u64()).map(|n| n as u32),
                 sample_aspect_ratio: s
@@ -359,7 +366,10 @@ pub fn parse_rational(s: &str) -> Option<f64> {
 }
 
 fn detect_vfr(r_fr: Option<&str>, avg_fr: Option<&str>) -> bool {
-    match (r_fr.and_then(parse_rational), avg_fr.and_then(parse_rational)) {
+    match (
+        r_fr.and_then(parse_rational),
+        avg_fr.and_then(parse_rational),
+    ) {
         (Some(r), Some(a)) => (r - a).abs() / r.max(a) > 0.02,
         _ => false,
     }
@@ -531,7 +541,14 @@ pub fn build_track_plan(
                 "yuv420p10le" | "yuv420p10be" | "p010le" => Some("yuv420p10le".to_string()),
                 "" => {
                     if overrides.allow_pix_fmt_convert {
-                        Some(if recipe.ten_bit { "yuv420p10le" } else { "yuv420p" }.to_string())
+                        Some(
+                            if recipe.ten_bit {
+                                "yuv420p10le"
+                            } else {
+                                "yuv420p"
+                            }
+                            .to_string(),
+                        )
                     } else {
                         unsupported_reasons.push("Unknown pixel format".to_string());
                         None
@@ -539,7 +556,14 @@ pub fn build_track_plan(
                 }
                 other => {
                     if overrides.allow_pix_fmt_convert {
-                        Some(if recipe.ten_bit { "yuv420p10le" } else { "yuv420p" }.to_string())
+                        Some(
+                            if recipe.ten_bit {
+                                "yuv420p10le"
+                            } else {
+                                "yuv420p"
+                            }
+                            .to_string(),
+                        )
                     } else {
                         unsupported_reasons.push(format!(
                             "Unsupported pixel format '{other}' (certified: 8/10-bit SDR 4:2:0)"
@@ -565,7 +589,10 @@ pub fn build_track_plan(
                 });
             }
 
-            target_pix_fmt = if recipe.family == PresetFamily::Archive && (recipe.ten_bit || is_hdr) && certified_pix.is_some() {
+            target_pix_fmt = if recipe.family == PresetFamily::Archive
+                && (recipe.ten_bit || is_hdr)
+                && certified_pix.is_some()
+            {
                 Some("yuv420p10le".to_string())
             } else {
                 certified_pix
@@ -627,7 +654,11 @@ pub fn build_track_plan(
                     causes_lossy_conversion: false,
                     causes_omission: false,
                 });
-                mapped_streams.push((s.index, TrackAction::Copy, Some(format!("a:{out_audio_idx}"))));
+                mapped_streams.push((
+                    s.index,
+                    TrackAction::Copy,
+                    Some(format!("a:{out_audio_idx}")),
+                ));
                 out_audio_idx += 1;
             } else if overrides.allow_mp4_audio_aac_fallback {
                 tracks.push(TrackDecision {
@@ -703,7 +734,11 @@ pub fn build_track_plan(
                         causes_lossy_conversion: false,
                         causes_omission: false,
                     });
-                    mapped_streams.push((s.index, TrackAction::Copy, Some(format!("s:{out_sub_idx}"))));
+                    mapped_streams.push((
+                        s.index,
+                        TrackAction::Copy,
+                        Some(format!("s:{out_sub_idx}")),
+                    ));
                     out_sub_idx += 1;
                 }
                 ContainerFormat::Mp4 => {
@@ -721,9 +756,15 @@ pub fn build_track_plan(
                             causes_lossy_conversion: false,
                             causes_omission: false,
                         });
-                        mapped_streams.push((s.index, TrackAction::Copy, Some(format!("s:{out_sub_idx}"))));
+                        mapped_streams.push((
+                            s.index,
+                            TrackAction::Copy,
+                            Some(format!("s:{out_sub_idx}")),
+                        ));
                         out_sub_idx += 1;
-                    } else if is_convertible_text_sub(&lower) && overrides.allow_mp4_sub_mov_text_fallback {
+                    } else if is_convertible_text_sub(&lower)
+                        && overrides.allow_mp4_sub_mov_text_fallback
+                    {
                         tracks.push(TrackDecision {
                             stream_index: s.index,
                             codec_type: s.codec_type.clone(),
@@ -731,7 +772,10 @@ pub fn build_track_plan(
                             language: s.language.clone(),
                             title: s.title.clone(),
                             action: TrackAction::ConvertSubMovText,
-                            reason: Some(format!("Convert {} → mov_text (loses styling)", s.codec_name)),
+                            reason: Some(format!(
+                                "Convert {} → mov_text (loses styling)",
+                                s.codec_name
+                            )),
                             is_attached_pic: false,
                             causes_lossy_conversion: true,
                             causes_omission: false,
@@ -750,7 +794,10 @@ pub fn build_track_plan(
                             language: s.language.clone(),
                             title: s.title.clone(),
                             action: TrackAction::Omit,
-                            reason: Some(format!("Omitted incompatible MP4 subtitle ({})", s.codec_name)),
+                            reason: Some(format!(
+                                "Omitted incompatible MP4 subtitle ({})",
+                                s.codec_name
+                            )),
                             is_attached_pic: false,
                             causes_lossy_conversion: false,
                             causes_omission: true,
@@ -875,15 +922,27 @@ pub fn build_track_plan(
 
     let is_ready = issues.is_empty();
     let has_omitted_tracks = tracks.iter().any(|t| t.causes_omission);
-    let has_approved_conversions = tracks
-        .iter()
-        .any(|t| matches!(t.action, TrackAction::TranscodeAudioAac | TrackAction::ConvertSubMovText));
+    let has_approved_conversions = tracks.iter().any(|t| {
+        matches!(
+            t.action,
+            TrackAction::TranscodeAudioAac | TrackAction::ConvertSubMovText
+        )
+    });
 
     let apply_deinterlace = overrides.allow_deinterlace
         && encoded_video_source_stream
             .and_then(|s| s.field_order.as_deref())
             .map(|fo| matches!(fo, "tt" | "bb" | "tb" | "bt"))
             .unwrap_or(false);
+
+    let target_dimensions = if recipe.family == PresetFamily::Archive {
+        recipe.max_height.filter(|&mh| mh > 0).and_then(|mh| {
+            let s = encoded_video_source_stream?;
+            crate::models::compute_downsample_dimensions(s.width?, s.height?, mh)
+        })
+    } else {
+        None
+    };
 
     let muxer = recipe.container.muxer().to_string();
     let argv = assemble_ffmpeg_argv(
@@ -893,6 +952,7 @@ pub fn build_track_plan(
         &tracks,
         &mapped_streams,
         target_pix_fmt.as_deref(),
+        target_dimensions,
         preserve_rotation,
         apply_deinterlace,
         encoded_video_source_stream,
@@ -908,6 +968,7 @@ pub fn build_track_plan(
         argv,
         printable_command,
         target_pix_fmt,
+        target_dimensions,
         preserve_rotation,
         muxer,
     }
@@ -921,14 +982,12 @@ fn assemble_ffmpeg_argv(
     tracks: &[TrackDecision],
     mapped_streams: &[(usize, TrackAction, Option<String>)],
     target_pix_fmt: Option<&str>,
+    target_dimensions: Option<(u32, u32)>,
     preserve_rotation: bool,
     apply_deinterlace: bool,
     encoded_video: Option<&StreamInfo>,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-hide_banner".to_string(),
-        "-n".to_string(),
-    ];
+    let mut args = vec!["-hide_banner".to_string(), "-n".to_string()];
     if !recipe.tolerant_decode {
         args.push("-xerror".to_string());
     }
@@ -977,10 +1036,9 @@ fn assemble_ffmpeg_argv(
             if let Some(ev) = encoded_video {
                 if *idx != ev.index {
                     // Check if earlier mapped stream is a cover art (attached_pic) which also uses v:N
-                    if tracks
-                        .iter()
-                        .any(|t| t.stream_index == *idx && (t.codec_type == "video" || t.is_attached_pic))
-                    {
+                    if tracks.iter().any(|t| {
+                        t.stream_index == *idx && (t.codec_type == "video" || t.is_attached_pic)
+                    }) {
                         vid_ordinal += 1;
                     }
                 }
@@ -1037,9 +1095,16 @@ fn assemble_ffmpeg_argv(
             }
         }
 
+        let mut vf_parts: Vec<String> = Vec::new();
         if apply_deinterlace {
+            vf_parts.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
+        }
+        if let Some((tw, th)) = target_dimensions {
+            vf_parts.push(format!("scale={tw}:{th}:flags=lanczos"));
+        }
+        if !vf_parts.is_empty() {
             args.push(format!("-filter:{v_spec}"));
-            args.push("bwdif=mode=send_frame:parity=auto:deint=all".to_string());
+            args.push(vf_parts.join(","));
         }
         if let Some(pf) = target_pix_fmt {
             args.push(format!("-pix_fmt:{v_spec}"));
@@ -1174,7 +1239,11 @@ pub fn resolve_destination_path(
     )
     .unwrap_or_else(|_| {
         let parent = dest_root.to_path_buf();
-        parent.join(format!("video.{}.{}", recipe.filename_tag(), recipe.container.ext()))
+        parent.join(format!(
+            "video.{}.{}",
+            recipe.filename_tag(),
+            recipe.container.ext()
+        ))
     })
 }
 
@@ -1296,11 +1365,7 @@ pub fn evaluate_output_target(
         }
     }
 
-    let tmpl = output_config
-        .path_template
-        .as_deref()
-        .unwrap_or("")
-        .trim();
+    let tmpl = output_config.path_template.as_deref().unwrap_or("").trim();
 
     if !tmpl.is_empty() {
         let src_folder = input_path
@@ -1383,8 +1448,13 @@ pub fn resolve_destination_path_with_config(
     output_config: &OutputConfig,
     reserved_ci: &mut HashSet<String>,
 ) -> Result<PathBuf, String> {
-    let (target_dir, mut base_name, ext) =
-        evaluate_output_target(input_path, source_rel_path, dest_root, recipe, output_config)?;
+    let (target_dir, mut base_name, ext) = evaluate_output_target(
+        input_path,
+        source_rel_path,
+        dest_root,
+        recipe,
+        output_config,
+    )?;
 
     // Enforce conservative component & Windows MAX_PATH margin (240 chars)
     let max_dir_len = target_dir.to_string_lossy().len();
@@ -1438,7 +1508,10 @@ pub fn resolve_destination_path_with_config(
 /// Derive destination root from an existing job's destination path by stripping
 /// the mirrored relative directory components of `source_rel_path`.
 pub fn derive_destination_root_from_job(dest_path: &Path, source_rel_path: &Path) -> PathBuf {
-    let mut root = dest_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let mut root = dest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     if let Some(rel_parent) = source_rel_path.parent() {
         let depth = rel_parent
             .components()
@@ -1466,11 +1539,7 @@ pub fn sanitize_path_segment(seg: &str) -> String {
     if cleaned.is_empty() {
         cleaned = "item".to_string();
     }
-    let upper_stem = cleaned
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    let upper_stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
     let is_win_reserved = matches!(
         upper_stem.as_str(),
         "CON"
@@ -1623,10 +1692,7 @@ mod fgs_denoise_tests {
             .position(|a| a == "-x265-params")
             .expect("expected -x265-params");
         assert_eq!(plan.argv[idx + 1], "aq-mode=3:nr-inter=300:nr-intra=300");
-        assert_eq!(
-            plan.argv.iter().filter(|a| *a == "-x265-params").count(),
-            1
-        );
+        assert_eq!(plan.argv.iter().filter(|a| *a == "-x265-params").count(), 1);
     }
 
     #[test]
@@ -1667,5 +1733,71 @@ mod fgs_denoise_tests {
         assert_eq!(tolerant.argv[ff_idx2 + 1], "+discardcorrupt+genpts");
         let in_idx = tolerant.argv.iter().position(|a| a == "-i").unwrap();
         assert!(ed_idx < in_idx && ff_idx2 < in_idx);
+    }
+
+    #[test]
+    fn compute_downsample_dimensions_preserves_aspect_and_never_upscales() {
+        use crate::models::compute_downsample_dimensions;
+
+        // 4K landscape -> 1080p
+        assert_eq!(
+            compute_downsample_dimensions(3840, 2160, 1080),
+            Some((1920, 1080))
+        );
+        // 4K portrait -> 1080x1920 (caps short edge)
+        assert_eq!(
+            compute_downsample_dimensions(2160, 3840, 1080),
+            Some((1080, 1920))
+        );
+        // Ultrawide 4K -> even width at 1080 height
+        assert_eq!(
+            compute_downsample_dimensions(3840, 1600, 1080),
+            Some((2592, 1080))
+        );
+        // Already at or below cap -> None (never upscales)
+        assert_eq!(compute_downsample_dimensions(1920, 1080, 1080), None);
+        assert_eq!(compute_downsample_dimensions(1280, 720, 1080), None);
+        // 4K -> 720p
+        assert_eq!(
+            compute_downsample_dimensions(3840, 2160, 720),
+            Some((1280, 720))
+        );
+    }
+
+    #[test]
+    fn build_track_plan_adds_lanczos_scale_filter_when_max_height_caps_4k() {
+        let mut probe = sample_probe();
+        probe.streams[0].width = Some(3840);
+        probe.streams[0].height = Some(2160);
+
+        let mut recipe = EncodeRecipe::archive_balanced_default();
+        recipe.max_height = Some(1080);
+
+        let plan = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert_eq!(plan.target_dimensions, Some((1920, 1080)));
+        let vf_idx = plan
+            .argv
+            .iter()
+            .position(|a| a == "-filter:v:0")
+            .expect("expected -filter:v:0");
+        assert_eq!(plan.argv[vf_idx + 1], "scale=1920:1080:flags=lanczos");
+        assert_eq!(recipe.filename_tag(), "hevc.1080p");
+
+        // Smaller input should not add a scale filter
+        probe.streams[0].width = Some(1920);
+        probe.streams[0].height = Some(1080);
+        let untouched = build_track_plan(
+            Path::new("/tmp/in.mp4"),
+            &probe,
+            &recipe,
+            &CompatOverrides::default(),
+        );
+        assert_eq!(untouched.target_dimensions, None);
+        assert!(!untouched.argv.iter().any(|a| a == "-filter:v:0"));
     }
 }

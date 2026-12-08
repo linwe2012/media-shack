@@ -12,8 +12,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub const MEDIA_VIDEO_EXTS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "avi", "webm", "mts", "m2ts", "ts", "mpg", "mpeg", "wmv",
-    "flv", "3gp", "3g2", "vob", "ogv", "mxf", "dv", "divx", "asf", "rmvb",
+    "mp4", "m4v", "mov", "mkv", "avi", "webm", "mts", "m2ts", "ts", "mpg", "mpeg", "wmv", "flv",
+    "3gp", "3g2", "vob", "ogv", "mxf", "dv", "divx", "asf", "rmvb",
 ];
 
 pub const MEDIA_IMAGE_EXTS: &[&str] = &[
@@ -310,6 +310,129 @@ pub fn normalize_display_path(path: &Path) -> String {
     s
 }
 
+/// Rebind a catalog location after an explicit replacement without rescanning the
+/// library. The old physical file record remains as an offline historical location;
+/// the replacement gets a fresh file record under the same logical media asset.
+pub fn rebind_replaced_catalog_location(
+    db: &Database,
+    old_path: &Path,
+    new_path: &Path,
+    fingerprint: &crate::models::SourceFingerprint,
+) -> Result<bool, String> {
+    let old_norm = normalize_display_path(old_path);
+    let new_norm = normalize_display_path(new_path);
+    let filename = new_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| new_norm.clone());
+    let parent_dir = new_path
+        .parent()
+        .map(normalize_display_path)
+        .unwrap_or_default();
+    let extension = new_path
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let now = Utc::now().timestamp();
+
+    let mut conn = db.lock_conn()?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let old: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT fl.location_id, fl.file_key, mf.asset_id
+             FROM file_locations fl JOIN media_files mf ON mf.file_key = fl.file_key
+             WHERE fl.path = ?1 AND fl.is_current = 1 LIMIT 1",
+            params![old_norm],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((old_location_id, old_file_key, asset_id)) = old else {
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(false);
+    };
+    let Some(asset_id) = asset_id else {
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(false);
+    };
+
+    let root_id: Option<String> = tx
+        .query_row(
+            "SELECT root_id FROM file_locations WHERE location_id = ?1",
+            params![old_location_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
+    tx.execute(
+        "UPDATE file_locations SET is_current = 0, is_online = 0, last_seen_at = ?1 WHERE location_id = ?2",
+        params![now, old_location_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE media_files SET is_online = EXISTS(
+             SELECT 1 FROM file_locations WHERE file_key = ?1 AND is_current = 1 AND is_online = 1
+         ), updated_at = ?2 WHERE file_key = ?1",
+        params![old_file_key, now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let new_file_key = Uuid::new_v4().to_string();
+    let new_location_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO media_files (
+            file_key, asset_id, volume_id, os_file_id, size_bytes, mtime_ns, head_hash,
+            blake3_hash, link_count, analysis_level, integrity_status, is_online,
+            last_seen_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'unverified', 1, ?10, ?10, ?10)",
+        params![
+            new_file_key,
+            asset_id,
+            fingerprint.volume_id,
+            fingerprint.file_id,
+            fingerprint.size_bytes as i64,
+            fingerprint.mtime_ns,
+            fingerprint.head_hash,
+            fingerprint.full_blake3,
+            fingerprint.link_count as i64,
+            now,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO file_locations (
+            location_id, file_key, root_id, path, filename, parent_dir, extension,
+            is_current, is_online, first_seen_at, last_seen_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1, ?8, ?8)",
+        params![
+            new_location_id,
+            new_file_key,
+            root_id,
+            new_norm,
+            filename,
+            parent_dir,
+            extension,
+            now,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO fingerprints (id, file_key, fp_type, algo_version, value_text, created_at)
+         VALUES (?1, ?2, 'head_tail', 'fnv64_v1', ?3, ?4)",
+        params![
+            Uuid::new_v4().to_string(),
+            new_file_key,
+            fingerprint.head_hash,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    refresh_fts_row_tx(&tx, &asset_id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn detect_storage_kind(path: &Path) -> String {
     #[cfg(target_os = "windows")]
     {
@@ -534,10 +657,15 @@ pub fn list_library_roots(db: &Database) -> Result<Vec<LibraryRoot>, String> {
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
-pub fn remove_library_root(db: &Database, root_id: &str, remove_entries: bool) -> Result<(), String> {
+pub fn remove_library_root(
+    db: &Database,
+    root_id: &str,
+    remove_entries: bool,
+) -> Result<(), String> {
     let mut conn = db.lock_conn()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     if remove_entries {
@@ -548,10 +676,14 @@ pub fn remove_library_root(db: &Database, root_id: &str, remove_entries: bool) -
             let rows = stmt
                 .query_map(params![root_id], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
         };
-        tx.execute("DELETE FROM file_locations WHERE root_id = ?1", params![root_id])
-            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM file_locations WHERE root_id = ?1",
+            params![root_id],
+        )
+        .map_err(|e| e.to_string())?;
         for fk in file_keys {
             let rem: i64 = tx
                 .query_row(
@@ -633,7 +765,8 @@ pub fn list_volumes(db: &Database) -> Result<Vec<VolumeRecord>, String> {
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// Reconcile online/offline state of all registered volumes and their cataloged media.
@@ -703,7 +836,11 @@ pub fn refresh_catalog_volumes(db: &Database) -> Result<Vec<VolumeRecord>, Strin
     list_volumes(db)
 }
 
-pub fn mark_volume_offline_state(db: &Database, volume_id: &str, is_online: bool) -> Result<(), String> {
+pub fn mark_volume_offline_state(
+    db: &Database,
+    volume_id: &str,
+    is_online: bool,
+) -> Result<(), String> {
     let conn = db.lock_conn()?;
     conn.execute(
         "UPDATE volumes SET is_online = ?1 WHERE volume_id = ?2",
@@ -743,7 +880,10 @@ pub fn scan_library_root(
         if let Some(ref vid) = root.volume_id {
             let _ = mark_volume_offline_state(db, vid, false);
         }
-        return Err(format!("Library root is currently offline or missing: {}", root.path));
+        return Err(format!(
+            "Library root is currently offline or missing: {}",
+            root.path
+        ));
     }
 
     if let Ok(vs) = disk_space_for_path(&root_path) {
@@ -814,15 +954,34 @@ pub fn scan_library_root(
              FROM file_locations fl JOIN media_files mf ON mf.file_key = fl.file_key
              WHERE fl.root_id = ?1 AND fl.is_current = 1",
         ).map_err(|e| e.to_string())?;
-        let entries = stmt.query_map(params![root_id], |r| Ok((
-            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i32>(6)?,
-        )))
+        let entries = stmt
+            .query_map(params![root_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i32>(6)?,
+                ))
+            })
             .map_err(|e| e.to_string())?
-            .map(|row| row.map(|(location_id, path, key, fid, size, mtime, level)| (path, RootEntryCache {
-                location_id, file_key: key, os_file_id: fid, size_bytes: size as u64, mtime_ns: mtime,
-                analysis_level: level,
-            })))
+            .map(|row| {
+                row.map(|(location_id, path, key, fid, size, mtime, level)| {
+                    (
+                        path,
+                        RootEntryCache {
+                            location_id,
+                            file_key: key,
+                            os_file_id: fid,
+                            size_bytes: size as u64,
+                            mtime_ns: mtime,
+                            analysis_level: level,
+                        },
+                    )
+                })
+            })
             .collect::<Result<HashMap<_, _>, _>>()
             .map_err(|e| e.to_string())?;
         entries
@@ -845,8 +1004,16 @@ pub fn scan_library_root(
         // fingerprint remains mandatory for every new or changed entry.
         if let Some(cached) = known_root_entries.get(&norm_path) {
             if let Ok(st) = capture_file_stat_identity(abs_path) {
-                if cached.os_file_id == st.file_id && cached.size_bytes == st.size_bytes && cached.mtime_ns == st.mtime_ns {
-                    warm_observations.push((cached.location_id.clone(), norm_path.clone(), cached.file_key.clone(), st.link_count));
+                if cached.os_file_id == st.file_id
+                    && cached.size_bytes == st.size_bytes
+                    && cached.mtime_ns == st.mtime_ns
+                {
+                    warm_observations.push((
+                        cached.location_id.clone(),
+                        norm_path.clone(),
+                        cached.file_key.clone(),
+                        st.link_count,
+                    ));
                     unchanged_files += 1;
                     if cached.analysis_level < 1 && analysis_goal >= 1 {
                         newly_needing_probe.push((cached.file_key.clone(), abs_path.clone()));
@@ -978,9 +1145,17 @@ pub fn scan_library_root(
     if analysis_goal >= 2 && !cancel_flag.load(Ordering::Relaxed) {
         if let Some(ff_bin) = ffprobe_path.and_then(|fp| {
             let dir = fp.parent()?;
-            let name = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
+            let name = if cfg!(target_os = "windows") {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            };
             let cand = dir.join(name);
-            if cand.is_file() { Some(cand) } else { None }
+            if cand.is_file() {
+                Some(cand)
+            } else {
+                None
+            }
         }) {
             for (file_key, _) in &higher_targets {
                 if cancel_flag.load(Ordering::Relaxed) {
@@ -998,7 +1173,9 @@ pub fn scan_library_root(
                 let mut single_pass_hashes: Option<(String, String)> = None;
                 let mut prior_b3_baseline: Option<String> = None;
                 if analysis_goal >= 3 {
-                    let _ = crate::duplicates::extract_or_load_perceptual_sequence(db, &ff_bin, file_key);
+                    let _ = crate::duplicates::extract_or_load_perceptual_sequence(
+                        db, &ff_bin, file_key,
+                    );
                     if let Ok(Some(p)) = get_current_path_for_file(db, file_key) {
                         let path_ref = Path::new(&p);
                         prior_b3_baseline = {
@@ -1014,7 +1191,9 @@ pub fn scan_library_root(
                             .flatten()
                         };
                         let id_before = crate::platform::capture_file_identity(path_ref).ok();
-                        if let Ok((b3, s2_opt)) = crate::duplicates::compute_file_hashes(path_ref, true) {
+                        if let Ok((b3, s2_opt)) =
+                            crate::duplicates::compute_file_hashes(path_ref, true)
+                        {
                             let id_after = crate::platform::capture_file_identity(path_ref).ok();
                             let unchanged_during_read = match (&id_before, &id_after) {
                                 (Some(a), Some(b)) => {
@@ -1049,7 +1228,8 @@ pub fn scan_library_root(
                     }
                 }
                 if analysis_goal >= 4 {
-                    let _ = crate::intelligence::run_ocr_and_watermark_analysis(db, &ff_bin, file_key);
+                    let _ =
+                        crate::intelligence::run_ocr_and_watermark_analysis(db, &ff_bin, file_key);
                     let _ = crate::intelligence::index_semantic_embeddings(db, &ff_bin, file_key);
                 }
                 if analysis_goal >= 5 {
@@ -1101,9 +1281,13 @@ fn touch_unchanged_root_entries(
                 "UPDATE media_files SET is_online = 1, link_count = ?1, last_seen_at = ?2 WHERE file_key = ?3",
             ).map_err(|e| e.to_string())?;
             for (location_id, path, file_key, link_count) in batch {
-                let changed = location.execute(params![now, location_id, root_id, path, file_key]).map_err(|e| e.to_string())?;
+                let changed = location
+                    .execute(params![now, location_id, root_id, path, file_key])
+                    .map_err(|e| e.to_string())?;
                 if changed == 1 {
-                    media.execute(params![*link_count as i64, now, file_key]).map_err(|e| e.to_string())?;
+                    media
+                        .execute(params![*link_count as i64, now, file_key])
+                        .map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -1195,7 +1379,10 @@ fn walk_catalog_dir(
                     skipped,
                 );
             }
-        } else if meta.is_file() && is_supported_catalog_media(&long_p) && is_blocked_input_path(&long_p).is_none() {
+        } else if meta.is_file()
+            && is_supported_catalog_media(&long_p)
+            && is_blocked_input_path(&long_p).is_none()
+        {
             out.push(long_p);
         }
     }
@@ -1246,7 +1433,9 @@ fn upsert_scanned_file(
         .optional()
         .map_err(|e| e.to_string())?;
 
-    if let Some((loc_id, fkey, asset_id, old_fid, old_size, old_mtime, old_head, level)) = existing_by_path {
+    if let Some((loc_id, fkey, asset_id, old_fid, old_size, old_mtime, old_head, level)) =
+        existing_by_path
+    {
         if old_fid == fp.file_id && old_size as u64 == fp.size_bytes && old_mtime == fp.mtime_ns {
             // Completely unchanged
             tx.execute(
@@ -1285,21 +1474,36 @@ fn upsert_scanned_file(
         if old_fid == fp.file_id {
             // Confirmed in-place content change: advance content_revision and invalidate byte-derived artifacts
             // while preserving user tags, manual face groups, and metadata sync history.
-            tx.execute("DELETE FROM fingerprints WHERE file_key = ?1", params![fkey])
-                .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM analysis_results WHERE file_key = ?1", params![fkey])
-                .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM media_embeddings WHERE file_key = ?1", params![fkey])
-                .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM ocr_detections WHERE file_key = ?1", params![fkey])
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM fingerprints WHERE file_key = ?1",
+                params![fkey],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM analysis_results WHERE file_key = ?1",
+                params![fkey],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM media_embeddings WHERE file_key = ?1",
+                params![fkey],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM ocr_detections WHERE file_key = ?1",
+                params![fkey],
+            )
+            .map_err(|e| e.to_string())?;
             tx.execute(
                 "DELETE FROM similarity_edges WHERE file_key_a = ?1 OR file_key_b = ?1",
                 params![fkey],
             )
             .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM face_observations WHERE file_key = ?1", params![fkey])
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM face_observations WHERE file_key = ?1",
+                params![fkey],
+            )
+            .map_err(|e| e.to_string())?;
             tx.execute(
                 "UPDATE media_files SET size_bytes = ?1, mtime_ns = ?2, head_hash = ?3,
                         blake3_hash = NULL, sha256_hash = NULL, analysis_level = 0,
@@ -1420,7 +1624,9 @@ fn upsert_scanned_file(
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            paths.into_iter().any(|p| to_long_fs_path(Path::new(&p)).exists())
+            paths
+                .into_iter()
+                .any(|p| to_long_fs_path(Path::new(&p)).exists())
         };
         if !old_exists {
             tx.execute(
@@ -1441,7 +1647,14 @@ fn upsert_scanned_file(
                 "UPDATE media_files SET volume_id = ?1, os_file_id = ?2, mtime_ns = ?3,
                         link_count = ?4, is_online = 1, last_seen_at = ?5, updated_at = ?5
                  WHERE file_key = ?6",
-                params![fp.volume_id, fp.file_id, fp.mtime_ns, fp.link_count as i64, now, fkey],
+                params![
+                    fp.volume_id,
+                    fp.file_id,
+                    fp.mtime_ns,
+                    fp.link_count as i64,
+                    now,
+                    fkey
+                ],
             )
             .map_err(|e| e.to_string())?;
             refresh_fts_row_tx(&tx, &asset_id)?;
@@ -1640,7 +1853,11 @@ pub fn detect_vr_projection(probe: &ProbeResult, path: &Path) -> Option<String> 
                 return Some("VR180".to_string());
             }
         }
-        if let Some(proj) = s.tags.get("projection").or_else(|| s.tags.get("stereo_mode")) {
+        if let Some(proj) = s
+            .tags
+            .get("projection")
+            .or_else(|| s.tags.get("stereo_mode"))
+        {
             let p = proj.to_ascii_lowercase();
             if p.contains("equirect") || p.contains("360") {
                 return Some("VR360".to_string());
@@ -1660,8 +1877,11 @@ pub fn detect_vr_projection(probe: &ProbeResult, path: &Path) -> Option<String> 
 }
 
 pub fn refresh_fts_row_tx(tx: &rusqlite::Transaction<'_>, asset_id: &str) -> Result<(), String> {
-    tx.execute("DELETE FROM media_fts WHERE asset_id = ?1", params![asset_id])
-        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM media_fts WHERE asset_id = ?1",
+        params![asset_id],
+    )
+    .map_err(|e| e.to_string())?;
     let row: Option<(String, String, String, String, String)> = tx
         .query_row(
             "SELECT
@@ -1952,7 +2172,9 @@ pub fn query_catalog(db: &Database, filter: &CatalogFilter) -> Result<CatalogPag
         if !trimmed.is_empty() {
             let like = format!("%{}%", trimmed.to_ascii_lowercase());
             let fts_tokens: Vec<String> = trimmed
-                .split(|c: char| !c.is_alphanumeric() && c != '_' && !('\u{4e00}'..='\u{9fff}').contains(&c))
+                .split(|c: char| {
+                    !c.is_alphanumeric() && c != '_' && !('\u{4e00}'..='\u{9fff}').contains(&c)
+                })
                 .filter(|w| !w.is_empty())
                 .map(|w| format!("\"{w}\"*"))
                 .collect();
@@ -2286,7 +2508,10 @@ pub fn get_current_path_for_file(db: &Database, file_key: &str) -> Result<Option
     .map_err(|e| e.to_string())
 }
 
-pub fn load_entries_by_file_keys(db: &Database, file_keys: &[String]) -> Result<Vec<CatalogEntry>, String> {
+pub fn load_entries_by_file_keys(
+    db: &Database,
+    file_keys: &[String],
+) -> Result<Vec<CatalogEntry>, String> {
     if file_keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -2306,7 +2531,10 @@ pub fn load_entries_by_file_keys(db: &Database, file_keys: &[String]) -> Result<
 }
 
 /// Periodic background reconciliation loop (reconciles volume availability and enabled library roots).
-pub fn start_catalog_reconciler(db: Database, ffprobe_provider: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>) {
+pub fn start_catalog_reconciler(
+    db: Database,
+    ffprobe_provider: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+) {
     std::thread::spawn(move || {
         let cancel = Arc::new(AtomicBool::new(false));
         loop {
@@ -2316,7 +2544,8 @@ pub fn start_catalog_reconciler(db: Database, ffprobe_provider: Arc<dyn Fn() -> 
             if let Ok(roots) = list_library_roots(&db) {
                 for r in roots {
                     if r.is_enabled && Path::new(&r.path).exists() {
-                        let _ = scan_library_root(&db, &r.id, fp.as_deref(), Some(1), &cancel, None);
+                        let _ =
+                            scan_library_root(&db, &r.id, fp.as_deref(), Some(1), &cancel, None);
                     }
                 }
             }
@@ -2420,9 +2649,17 @@ pub fn get_asset_detail(db: &Database, file_key: &str) -> Result<AssetDetail, St
 pub fn get_catalog_stats(db: &Database) -> Result<CatalogStats, String> {
     let conn = db.lock_conn()?;
     let total_assets: usize = conn
-        .query_row("SELECT COUNT(*) FROM media_assets", [], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM media_assets", [], |r| {
+            r.get::<_, i64>(0)
+        })
         .map_err(|e| e.to_string())? as usize;
-    let (total_files, online_files, offline_files, total_bytes, corrupted_count): (usize, usize, usize, u64, usize) = conn
+    let (total_files, online_files, offline_files, total_bytes, corrupted_count): (
+        usize,
+        usize,
+        usize,
+        u64,
+        usize,
+    ) = conn
         .query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(CASE WHEN is_online = 1 THEN 1 ELSE 0 END), 0),
@@ -2446,7 +2683,9 @@ pub fn get_catalog_stats(db: &Database) -> Result<CatalogStats, String> {
         .query_row("SELECT COUNT(*) FROM tags", [], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())? as usize;
     let duplicate_edges: usize = conn
-        .query_row("SELECT COUNT(*) FROM similarity_edges", [], |r| r.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM similarity_edges", [], |r| {
+            r.get::<_, i64>(0)
+        })
         .map_err(|e| e.to_string())? as usize;
 
     Ok(CatalogStats {
@@ -2487,7 +2726,10 @@ pub fn update_asset_metadata_fields(
 }
 
 /// Read a file's current `(content_revision, analysis_unverified)` state.
-pub fn get_file_content_revision(db: &Database, file_key: &str) -> Result<Option<(i64, bool)>, String> {
+pub fn get_file_content_revision(
+    db: &Database,
+    file_key: &str,
+) -> Result<Option<(i64, bool)>, String> {
     let conn = db.lock_conn()?;
     conn.query_row(
         "SELECT COALESCE(content_revision, 1), COALESCE(analysis_unverified, 0) FROM media_files WHERE file_key = ?1",
@@ -2573,13 +2815,24 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(page.items.len(), 1, "substring search must match BeachSunset.mp4");
+        assert_eq!(
+            page.items.len(),
+            1,
+            "substring search must match BeachSunset.mp4"
+        );
         let entry = &page.items[0];
         let fkey = entry.file_key.clone();
         let asset_id = entry.asset_id.clone();
 
         // Assign a user tag and seed a similarity edge
-        crate::organize::assign_tags_bulk(&db, std::slice::from_ref(&asset_id), &["vacation".to_string()], "manual", 1.0).unwrap();
+        crate::organize::assign_tags_bulk(
+            &db,
+            std::slice::from_ref(&asset_id),
+            &["vacation".to_string()],
+            "manual",
+            1.0,
+        )
+        .unwrap();
         let (rev0, unv0) = get_file_content_revision(&db, &fkey).unwrap().unwrap();
         assert_eq!(rev0, 1);
         assert!(!unv0);
@@ -2587,30 +2840,54 @@ mod tests {
         // 1. Metadata-only touch (same size, same head/tail, different mtime) -> marks analysis_unverified = true
         {
             let conn = db.lock_conn().unwrap();
-            conn.execute("UPDATE media_files SET mtime_ns = mtime_ns - 5000000000 WHERE file_key = ?1", params![&fkey]).unwrap();
+            conn.execute(
+                "UPDATE media_files SET mtime_ns = mtime_ns - 5000000000 WHERE file_key = ?1",
+                params![&fkey],
+            )
+            .unwrap();
         }
         let r2 = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
         assert_eq!(r2.metadata_only_updated, 1);
-        let (rev_after_touch, unv_after_touch) = get_file_content_revision(&db, &fkey).unwrap().unwrap();
+        let (rev_after_touch, unv_after_touch) =
+            get_file_content_revision(&db, &fkey).unwrap().unwrap();
         assert_eq!(rev_after_touch, 1);
-        assert!(unv_after_touch, "same-size mtime touch must mark derived analysis unverified");
+        assert!(
+            unv_after_touch,
+            "same-size mtime touch must mark derived analysis unverified"
+        );
 
         // 2. Confirmed in-place content change (different head bytes) -> bumps content_revision, preserves tags
         std::fs::write(&clip, vec![0x99u8; 4096]).unwrap();
         let r3 = scan_library_root(&db, &root.id, None, Some(0), &cancel, None).unwrap();
         assert_eq!(r3.content_changed_files, 1);
-        let (rev_after_edit, unv_after_edit) = get_file_content_revision(&db, &fkey).unwrap().unwrap();
+        let (rev_after_edit, unv_after_edit) =
+            get_file_content_revision(&db, &fkey).unwrap().unwrap();
         assert_eq!(rev_after_edit, 2);
         assert!(!unv_after_edit);
 
         // 3. Stale background worker holding old revision 1 MUST be rejected
-        let stale_ok = write_analysis_result_if_revision_matches(&db, &fkey, 1, "ocr", "v1", "{}").unwrap();
-        assert!(!stale_ok, "stale worker write for superseded revision must be rejected");
-        let fresh_ok = write_analysis_result_if_revision_matches(&db, &fkey, 2, "ocr", "v1", "{}").unwrap();
-        assert!(fresh_ok, "fresh worker write for current revision must succeed");
+        let stale_ok =
+            write_analysis_result_if_revision_matches(&db, &fkey, 1, "ocr", "v1", "{}").unwrap();
+        assert!(
+            !stale_ok,
+            "stale worker write for superseded revision must be rejected"
+        );
+        let fresh_ok =
+            write_analysis_result_if_revision_matches(&db, &fkey, 2, "ocr", "v1", "{}").unwrap();
+        assert!(
+            fresh_ok,
+            "fresh worker write for current revision must succeed"
+        );
 
         // User tags must survive content invalidation
-        let after_tags = query_catalog(&db, &CatalogFilter { file_keys: Some(vec![fkey]), ..Default::default() }).unwrap();
+        let after_tags = query_catalog(
+            &db,
+            &CatalogFilter {
+                file_keys: Some(vec![fkey]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(after_tags.items[0].tags.len(), 1);
         assert_eq!(after_tags.items[0].tags[0].name, "vacation");
 

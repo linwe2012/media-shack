@@ -2,9 +2,9 @@ use crate::models::*;
 use crate::planner::materialize_argv;
 use crate::platform::{disk_space_for_path, spawn_supervised_ffmpeg};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
 #[cfg(unix)]
 use std::io::Read;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -255,11 +255,14 @@ pub fn run_ffmpeg_attempt_with_pid(
                     &params.partial_path.to_string_lossy(),
                 ]
         {
-            if let (Some(pdir), Some(pbuf)) = (params.preview_pipe_dir, params.preview_buffer.clone()) {
+            if let (Some(pdir), Some(pbuf)) =
+                (params.preview_pipe_dir, params.preview_buffer.clone())
+            {
                 let _ = std::fs::create_dir_all(pdir);
                 let fifo_path = pdir.join(format!("preview-{}.mkv.fifo", params.attempt_id));
                 let _ = std::fs::remove_file(&fifo_path);
-                if let Ok(c_fifo) = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()) {
+                if let Ok(c_fifo) = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes())
+                {
                     if unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) } == 0 {
                         fifo_cleanup_path = Some(fifo_path.clone());
                         // Replace trailing `-movflags +faststart -f mp4 <partial>` with `-flags +global_header -f tee ...`
@@ -283,11 +286,16 @@ pub fn run_ffmpeg_attempt_with_pid(
                         let stop_clone = fifo_stop.clone();
                         Some(std::thread::spawn(move || {
                             use std::os::unix::io::FromRawFd;
-                            let Ok(c_path) = std::ffi::CString::new(fp_clone.as_os_str().as_encoded_bytes()) else {
+                            let Ok(c_path) =
+                                std::ffi::CString::new(fp_clone.as_os_str().as_encoded_bytes())
+                            else {
                                 return;
                             };
                             let fd = unsafe {
-                                libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                                libc::open(
+                                    c_path.as_ptr(),
+                                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                                )
                             };
                             if fd < 0 {
                                 return;
@@ -298,7 +306,8 @@ pub fn run_ffmpeg_attempt_with_pid(
                             let mut stop_deadline: Option<Instant> = None;
                             loop {
                                 if stop_clone.load(Ordering::Relaxed) && stop_deadline.is_none() {
-                                    stop_deadline = Some(Instant::now() + Duration::from_millis(200));
+                                    stop_deadline =
+                                        Some(Instant::now() + Duration::from_millis(200));
                                 }
                                 if let Some(dl) = stop_deadline {
                                     if Instant::now() >= dl {
@@ -470,7 +479,8 @@ pub fn run_ffmpeg_attempt_with_pid(
                             // smoothing over ticks where muxer buffers before flushing.
                             let est_final_ratio = match duration_secs {
                                 Some(d) if d > 0.0 && out_time_secs >= 2.0 && bytes_written > 0 => {
-                                    let advancing = (out_time_secs > prev_out_time && bytes_written > prev_bytes)
+                                    let advancing = (out_time_secs > prev_out_time
+                                        && bytes_written > prev_bytes)
                                         || last_est_ratio.is_none();
                                     if advancing || val == "end" {
                                         let frac = (out_time_secs / d).clamp(0.0005, 1.0);
@@ -664,7 +674,8 @@ fn is_encoder_info_noise(trimmed: &str) -> bool {
         || trimmed.starts_with("Svt[info]:")
         || trimmed.starts_with("SVT [info]:")
         || (lower.starts_with("encoded ") && lower.contains(" frames in "))
-        || ((lower.starts_with("[libx265") || lower.starts_with("[libsvtav1")) && lower.contains("[info]"))
+        || ((lower.starts_with("[libx265") || lower.starts_with("[libsvtav1"))
+            && lower.contains("[info]"))
         || (trimmed.starts_with("frame=") && lower.contains("fps="))
 }
 
@@ -672,7 +683,9 @@ pub fn summarize_ffmpeg_error(diagnostics: &str, exit_code: Option<i32>) -> Stri
     let specific: Vec<&str> = diagnostics
         .lines()
         .map(str::trim)
-        .filter(|line| !is_encoder_info_noise(line) && !line.eq_ignore_ascii_case("Conversion failed!"))
+        .filter(|line| {
+            !is_encoder_info_noise(line) && !line.eq_ignore_ascii_case("Conversion failed!")
+        })
         .collect();
 
     if !specific.is_empty() {
@@ -782,10 +795,7 @@ Conversion failed!
         use std::time::{Duration, Instant};
 
         // Trap SIGTERM inside the child so we exercise the full control-pipe EOF -> SIGTERM -> SIGKILL path.
-        let args = vec![
-            "-c".to_string(),
-            "trap '' TERM; sleep 60".to_string(),
-        ];
+        let args = vec!["-c".to_string(), "trap '' TERM; sleep 60".to_string()];
         let mut sup = spawn_supervised_ffmpeg(Path::new("/bin/sh"), &args, ProcessPriority::Normal)
             .expect("spawn supervised shell");
         let mut stdout = sup.stdout.take().expect("stdout pipe");
@@ -804,8 +814,12 @@ Conversion failed!
         let t0 = Instant::now();
         sup.kill_group();
         let _ = sup.child.wait();
-        out_handle.join().expect("stdout pipe should close without hanging");
-        err_handle.join().expect("stderr pipe should close without hanging");
+        out_handle
+            .join()
+            .expect("stdout pipe should close without hanging");
+        err_handle
+            .join()
+            .expect("stderr pipe should close without hanging");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "kill_group took too long: {:?}",

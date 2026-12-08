@@ -2,8 +2,7 @@ use crate::cleanup::{execute_cleanup_for_job, reconcile_cleanup_intents_on_launc
 use crate::db::Database;
 use crate::models::*;
 use crate::planner::{
-    apply_output_regex_to_stem, build_track_plan, probe_file,
-    resolve_destination_path_with_config,
+    apply_output_regex_to_stem, build_track_plan, probe_file, resolve_destination_path_with_config,
 };
 use crate::platform::{
     capture_file_identity, capture_file_identity_with_blake3, destination_capabilities,
@@ -34,7 +33,8 @@ pub const MIN_PARALLEL_ENCODE_JOBS: usize = 1;
 pub const MAX_PARALLEL_ENCODE_JOBS: usize = 8;
 
 pub type ActiveCancelFlagSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
-pub type SchedulerEventSink = Arc<Mutex<Option<Box<dyn Fn(&str, serde_json::Value) + Send + Sync>>>>;
+pub type SchedulerEventSink =
+    Arc<Mutex<Option<Box<dyn Fn(&str, serde_json::Value) + Send + Sync>>>>;
 
 pub struct Scheduler {
     pub db: Database,
@@ -296,9 +296,11 @@ impl Scheduler {
             if final_p.exists() {
                 if let Ok(fp) = capture_file_identity(final_p) {
                     if fp.file_id == intent.staged_file_id && fp.size_bytes == intent.staged_size {
-                        let _ = self
-                            .db
-                            .update_publish_intent_state(&intent.intent_id, "published", None);
+                        let _ = self.db.update_publish_intent_state(
+                            &intent.intent_id,
+                            "published",
+                            None,
+                        );
                         if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
                             job.status = JobStatus::Completed;
                             job.output_bytes = Some(intent.staged_size);
@@ -340,7 +342,8 @@ impl Scheduler {
                                 if let Ok(Some(mut job)) = self.db.get_job(&intent.job_id) {
                                     job.status = JobStatus::Completed;
                                     job.output_bytes = Some(intent.staged_size);
-                                    job.output_fingerprint = capture_file_identity_with_blake3(final_p).ok();
+                                    job.output_fingerprint =
+                                        capture_file_identity_with_blake3(final_p).ok();
                                     job.completed_at = Some(Utc::now().timestamp());
                                     job.updated_at = Utc::now().timestamp();
                                     let _ = self.db.upsert_job(&job);
@@ -419,10 +422,16 @@ impl Scheduler {
         let (auto_retry_interrupted, auto_resume_queue) = self.get_queue_recovery_settings();
         let mut auto_retried_queues: HashSet<String> = HashSet::new();
 
-        for mut job in self.db.list_jobs_for_launch_reconcile(auto_retry_interrupted)? {
+        for mut job in self
+            .db
+            .list_jobs_for_launch_reconcile(auto_retry_interrupted)?
+        {
             if matches!(
                 job.status,
-                JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+                JobStatus::Probing
+                    | JobStatus::Encoding
+                    | JobStatus::Verifying
+                    | JobStatus::Publishing
             ) {
                 job.status = JobStatus::Interrupted;
                 job.status_reason = Some("Interrupted by previous exit".to_string());
@@ -444,8 +453,7 @@ impl Scheduler {
                 let is_plan_ready = job.plan.as_ref().map(|p| p.is_ready).unwrap_or(false);
                 if is_plan_ready {
                     job.status = JobStatus::Ready;
-                    job.status_reason =
-                        Some("Auto-queued after previous interruption".to_string());
+                    job.status_reason = Some("Auto-queued after previous interruption".to_string());
                     job.error_stage = None;
                     job.error_message = None;
                     job.diagnostics = None;
@@ -558,7 +566,8 @@ impl Scheduler {
                 }
 
                 let mut dispatched_any = false;
-                while sched.active_workers.load(Ordering::Acquire) < sched.get_parallel_encode_limit()
+                while sched.active_workers.load(Ordering::Acquire)
+                    < sched.get_parallel_encode_limit()
                 {
                     let Some((queue, job)) = sched.pick_next_job(&mut rr_cursor) else {
                         break;
@@ -631,7 +640,10 @@ impl Scheduler {
             return;
         };
         if let Ok(mut br) = self.busy_reason.lock() {
-            *br = Some(format!("Encoding 15s preview sample for {}", job.source_rel_path));
+            *br = Some(format!(
+                "Encoding 15s preview sample for {}",
+                job.source_rel_path
+            ));
         }
         let state = self
             .previews
@@ -702,7 +714,10 @@ impl Scheduler {
         for offset in 0..n {
             let idx = (*rr_cursor + offset) % n;
             let mut q = queues[idx].clone();
-            if q.tab_type != TabType::Encode || !q.is_running || q.is_paused || q.pause_after_current
+            if q.tab_type != TabType::Encode
+                || !q.is_running
+                || q.is_paused
+                || q.pause_after_current
             {
                 continue;
             }
@@ -737,7 +752,9 @@ impl Scheduler {
                     }
                     match &tools_caps {
                         None => {
-                            block_reason = Some("FFmpeg tools missing — click Locate FFmpeg tools".to_string());
+                            block_reason = Some(
+                                "FFmpeg tools missing — click Locate FFmpeg tools".to_string(),
+                            );
                             continue;
                         }
                         Some(caps) if c.recipe.family == PresetFamily::Archive => {
@@ -784,10 +801,8 @@ impl Scheduler {
                             && !oq.is_paused
                             && in_flight_queues.get(&oq.id).copied().unwrap_or(0) == 0
                         {
-                            oq.waiting_reason = Some(format!(
-                                "Waiting for {} to finish its current file",
-                                q.name
-                            ));
+                            oq.waiting_reason =
+                                Some(format!("Waiting for {} to finish its current file", q.name));
                             let _ = self.db.upsert_queue(oq);
                         } else if o_idx == idx && q.waiting_reason.is_some() {
                             q.waiting_reason = None;
@@ -937,7 +952,10 @@ impl Scheduler {
                         bv.insert(vid.clone(), format!("Destination drive unavailable: {e}"));
                     }
                 }
-                self.set_queue_waiting_reason(&queue.id, Some(format!("Waiting for destination drive: {e}")));
+                self.set_queue_waiting_reason(
+                    &queue.id,
+                    Some(format!("Waiting for destination drive: {e}")),
+                );
                 self.emit_snapshot_changed();
                 return;
             }
@@ -952,7 +970,10 @@ impl Scheduler {
                 if let Ok(mut bv) = self.blocked_volumes.lock() {
                     bv.insert(expected_vid.clone(), reason.clone());
                 }
-                self.set_queue_waiting_reason(&queue.id, Some("Waiting for destination drive".to_string()));
+                self.set_queue_waiting_reason(
+                    &queue.id,
+                    Some("Waiting for destination drive".to_string()),
+                );
                 self.emit_snapshot_changed();
                 return;
             }
@@ -1048,7 +1069,10 @@ impl Scheduler {
         job.error_stage = None;
         job.error_message = None;
         job.current_attempt_id = Some(attempt_id.clone());
-        job.tool_versions = Some(format!("{} | {}", caps.ffmpeg_version, caps.ffprobe_version));
+        job.tool_versions = Some(format!(
+            "{} | {}",
+            caps.ffmpeg_version, caps.ffprobe_version
+        ));
         job.updated_at = Utc::now().timestamp();
         let _ = self.db.upsert_job(&job);
         self.emit_snapshot_changed();
@@ -1089,64 +1113,73 @@ impl Scheduler {
         let preview_pipe_dir = self.previews.preview_dir.clone();
         let encode_started = std::time::Instant::now();
 
-        let outcome = run_ffmpeg_attempt_with_pid(RunEncodeParams {
-            ffmpeg_path: &ffmpeg_path,
-            job: &job,
-            attempt_id: &attempt_id,
-            staging_dir: &staging_dir,
-            partial_path: &partial_path,
-            priority: queue.priority,
-            reserve_bytes,
-            early_abort: if queue.output_config.early_abort_enabled
-                && job.recipe.family == PresetFamily::Archive
-            {
-                Some(EarlyAbortPolicy {
-                    check_at_pct: queue.output_config.early_abort_check_pct.clamp(1, 90),
-                    min_savings_pct: queue.output_config.early_abort_min_savings_pct.clamp(0, 95),
-                })
-            } else {
-                None
-            },
-            cancel_flag: &cancel_flag,
-            preview_pipe_dir: Some(&preview_pipe_dir),
-            preview_buffer: pkt_buf,
-            on_progress: Box::new(move |ev| {
-                previews_for_cb.update_live_media_time(ev.out_time_secs);
-                if let Ok(mut map) = progresses_arc.lock() {
-                    map.insert(ev.job_id.clone(), ev.clone());
-                }
-                if let Ok(mut ap) = progress_arc.lock() {
-                    *ap = Some(ev.clone());
-                }
-                if let Some(sp) = ev.speed {
-                    if let Ok(mut sh) = speed_hist_arc.lock() {
-                        sh.push(SpeedSample {
-                            elapsed_secs: ev.elapsed_secs,
-                            out_time_secs: ev.out_time_secs,
-                            speed: sp,
-                            fps: ev.fps,
-                            bytes_written: ev.bytes_written,
-                            est_final_ratio: ev.est_final_ratio,
-                        });
-                        if sh.len() > 240 {
-                            // Thin older points by keeping every 2nd sample so timeline stays full-range
-                            let mut compacted = Vec::with_capacity(140);
-                            for (i, item) in sh.iter().enumerate() {
-                                if i % 2 == 0 || i + 1 == sh.len() {
-                                    compacted.push(item.clone());
+        let outcome = run_ffmpeg_attempt_with_pid(
+            RunEncodeParams {
+                ffmpeg_path: &ffmpeg_path,
+                job: &job,
+                attempt_id: &attempt_id,
+                staging_dir: &staging_dir,
+                partial_path: &partial_path,
+                priority: queue.priority,
+                reserve_bytes,
+                early_abort: if queue.output_config.early_abort_enabled
+                    && job.recipe.family == PresetFamily::Archive
+                {
+                    Some(EarlyAbortPolicy {
+                        check_at_pct: queue.output_config.early_abort_check_pct.clamp(1, 90),
+                        min_savings_pct: queue
+                            .output_config
+                            .early_abort_min_savings_pct
+                            .clamp(0, 95),
+                    })
+                } else {
+                    None
+                },
+                cancel_flag: &cancel_flag,
+                preview_pipe_dir: Some(&preview_pipe_dir),
+                preview_buffer: pkt_buf,
+                on_progress: Box::new(move |ev| {
+                    previews_for_cb.update_live_media_time(ev.out_time_secs);
+                    if let Ok(mut map) = progresses_arc.lock() {
+                        map.insert(ev.job_id.clone(), ev.clone());
+                    }
+                    if let Ok(mut ap) = progress_arc.lock() {
+                        *ap = Some(ev.clone());
+                    }
+                    if let Some(sp) = ev.speed {
+                        if let Ok(mut sh) = speed_hist_arc.lock() {
+                            sh.push(SpeedSample {
+                                elapsed_secs: ev.elapsed_secs,
+                                out_time_secs: ev.out_time_secs,
+                                speed: sp,
+                                fps: ev.fps,
+                                bytes_written: ev.bytes_written,
+                                est_final_ratio: ev.est_final_ratio,
+                            });
+                            if sh.len() > 240 {
+                                // Thin older points by keeping every 2nd sample so timeline stays full-range
+                                let mut compacted = Vec::with_capacity(140);
+                                for (i, item) in sh.iter().enumerate() {
+                                    if i % 2 == 0 || i + 1 == sh.len() {
+                                        compacted.push(item.clone());
+                                    }
                                 }
+                                *sh = compacted;
                             }
-                            *sh = compacted;
                         }
                     }
-                }
-                if let Ok(sink) = sink_arc.lock() {
-                    if let Some(ref f) = *sink {
-                        f("job_progress", serde_json::to_value(&ev).unwrap_or_default());
+                    if let Ok(sink) = sink_arc.lock() {
+                        if let Some(ref f) = *sink {
+                            f(
+                                "job_progress",
+                                serde_json::to_value(&ev).unwrap_or_default(),
+                            );
+                        }
                     }
-                }
-            }),
-        }, Some(&self.active_encode_pids));
+                }),
+            },
+            Some(&self.active_encode_pids),
+        );
 
         self.previews.clear_active_encode_source();
         if let Ok(mut flags) = self.active_cancel_flags.lock() {
@@ -1263,7 +1296,13 @@ impl Scheduler {
                     .db
                     .record_attempt_finish(&attempt_id, exit_code, "failed");
                 job.encode_elapsed_secs = Some(attempt_elapsed_secs);
-                self.mark_job_failed(&mut queue, &mut job, "encoding", &error_message, &diagnostics);
+                self.mark_job_failed(
+                    &mut queue,
+                    &mut job,
+                    "encoding",
+                    &error_message,
+                    &diagnostics,
+                );
             }
             EncodeRunOutcome::Finished {
                 staging_dir,
@@ -1271,7 +1310,9 @@ impl Scheduler {
                 diagnostics,
             } => {
                 job.encode_elapsed_secs = Some(attempt_elapsed_secs);
-                let _ = self.db.record_attempt_finish(&attempt_id, Some(0), "encoded");
+                let _ = self
+                    .db
+                    .record_attempt_finish(&attempt_id, Some(0), "encoded");
                 self.verify_and_publish(
                     &mut queue,
                     &mut job,
@@ -1322,7 +1363,13 @@ impl Scheduler {
         let Some(ref src_probe) = job.probe else {
             let _ = std::fs::remove_file(partial_path);
             let _ = std::fs::remove_dir_all(staging_dir);
-            self.mark_job_failed(queue, job, "verifying", "Missing source probe metadata", diagnostics);
+            self.mark_job_failed(
+                queue,
+                job,
+                "verifying",
+                "Missing source probe metadata",
+                diagnostics,
+            );
             return;
         };
         let Some(ref plan) = job.plan else {
@@ -1397,7 +1444,13 @@ impl Scheduler {
         let staged_fp = match capture_file_identity(partial_path) {
             Ok(fp) => fp,
             Err(e) => {
-                self.mark_job_failed(queue, job, "publishing", &format!("Staged file identity error: {e}"), diagnostics);
+                self.mark_job_failed(
+                    queue,
+                    job,
+                    "publishing",
+                    &format!("Staged file identity error: {e}"),
+                    diagnostics,
+                );
                 return;
             }
         };
@@ -1438,7 +1491,9 @@ impl Scheduler {
                 if let Ok(mut bv) = self.blocked_volumes.lock() {
                     bv.insert(dest_volume_id.to_string(), reason.clone());
                 }
-                let _ = self.db.update_publish_intent_state(&intent_id, "needs_attention", None);
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent_id, "needs_attention", None);
                 job.status = JobStatus::NeedsAttention;
                 job.output_bytes = Some(report.output_bytes);
                 job.error_stage = Some("publishing".to_string());
@@ -1453,7 +1508,9 @@ impl Scheduler {
                 if let Ok(mut bv) = self.blocked_volumes.lock() {
                     bv.insert(dest_volume_id.to_string(), reason.clone());
                 }
-                let _ = self.db.update_publish_intent_state(&intent_id, "needs_attention", None);
+                let _ = self
+                    .db
+                    .update_publish_intent_state(&intent_id, "needs_attention", None);
                 job.status = JobStatus::NeedsAttention;
                 job.output_bytes = Some(report.output_bytes);
                 job.error_stage = Some("publishing".to_string());
@@ -1474,14 +1531,19 @@ impl Scheduler {
         if job.output_mode == OutputMode::ReplaceOriginal {
             let src_path = PathBuf::from(&job.source_path);
             if job.replace_behavior == ReplaceBehavior::KeepForComparison {
-                if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest) && !final_dest.exists() {
+                if !crate::platform::paths_refer_to_same_file(&src_path, &final_dest)
+                    && !final_dest.exists()
+                {
                     match publish_staged_file(partial_path, &final_dest, true) {
                         PublishOutcome::Published => {
-                            let _ = self.db.update_publish_intent_state(&intent_id, "published", None);
+                            let _ =
+                                self.db
+                                    .update_publish_intent_state(&intent_id, "published", None);
                             let _ = std::fs::remove_dir_all(staging_dir);
                             job.status = JobStatus::NeedsAttention;
                             job.output_bytes = Some(report.output_bytes);
-                            job.output_fingerprint = capture_file_identity_with_blake3(&final_dest).ok();
+                            job.output_fingerprint =
+                                capture_file_identity_with_blake3(&final_dest).ok();
                             job.full_decode_verified = report.full_decode_verified;
                             job.error_stage = Some("confirm_replace".to_string());
                             job.error_message = Some(
@@ -1497,9 +1559,9 @@ impl Scheduler {
                         PublishOutcome::DestinationExists | PublishOutcome::Error(_) => {}
                     }
                 }
-                let _ = self
-                    .db
-                    .update_publish_intent_state(&intent_id, "awaiting_confirmation", None);
+                let _ =
+                    self.db
+                        .update_publish_intent_state(&intent_id, "awaiting_confirmation", None);
                 job.status = JobStatus::NeedsAttention;
                 job.staged_path = Some(partial_path.to_string_lossy().to_string());
                 job.staged_bytes = Some(report.output_bytes);
@@ -1528,9 +1590,9 @@ impl Scheduler {
                 src_fp_for_protect.as_ref(),
             ) {
                 Ok(true) => {
-                    let _ = self
-                        .db
-                        .update_publish_intent_state(&intent_id, "needs_attention", None);
+                    let _ =
+                        self.db
+                            .update_publish_intent_state(&intent_id, "needs_attention", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
                     job.staged_bytes = Some(report.output_bytes);
@@ -1547,9 +1609,9 @@ impl Scheduler {
                     return;
                 }
                 Err(e) => {
-                    let _ = self
-                        .db
-                        .update_publish_intent_state(&intent_id, "needs_attention", None);
+                    let _ =
+                        self.db
+                            .update_publish_intent_state(&intent_id, "needs_attention", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
                     job.staged_bytes = Some(report.output_bytes);
@@ -1591,7 +1653,8 @@ impl Scheduler {
                 return;
             }
 
-            let prefer_trash = matches!(destination_capabilities(&final_dest), Ok(c) if c.supports_trash);
+            let prefer_trash =
+                matches!(destination_capabilities(&final_dest), Ok(c) if c.supports_trash);
             match fault_tolerant_replace_file(
                 partial_path,
                 &src_path,
@@ -1827,7 +1890,10 @@ impl Scheduler {
             .get_job(job_id)?
             .ok_or_else(|| "Job not found".to_string())?;
         if !job.status.is_retryable() {
-            return Err("Only failed, canceled, interrupted, or needs-attention jobs can be retried.".to_string());
+            return Err(
+                "Only failed, canceled, interrupted, or needs-attention jobs can be retried."
+                    .to_string(),
+            );
         }
 
         let ffprobe_path = self
@@ -1943,7 +2009,11 @@ impl Scheduler {
         Ok(self.build_morning_summary_from_jobs(queue_id, &jobs))
     }
 
-    pub fn build_morning_summary_from_jobs(&self, queue_id: &str, jobs: &[JobRecord]) -> MorningSummary {
+    pub fn build_morning_summary_from_jobs(
+        &self,
+        queue_id: &str,
+        jobs: &[JobRecord],
+    ) -> MorningSummary {
         let mut s = MorningSummary {
             queue_id: queue_id.to_string(),
             completed_count: 0,
@@ -1995,7 +2065,11 @@ impl Scheduler {
         s
     }
 
-    pub fn collect_volume_infos(&self, queues: &[QueueTab], jobs: &[JobRecord]) -> Vec<VolumeSpaceInfo> {
+    pub fn collect_volume_infos(
+        &self,
+        queues: &[QueueTab],
+        jobs: &[JobRecord],
+    ) -> Vec<VolumeSpaceInfo> {
         let mut seen: HashMap<String, VolumeSpaceInfo> = HashMap::new();
         let reserves: HashMap<String, u64> = self
             .db
@@ -2004,7 +2078,12 @@ impl Scheduler {
             .into_iter()
             .map(|(vid, _, rb)| (vid, rb))
             .collect();
-        let blocked = self.blocked_volumes.lock().ok().map(|b| b.clone()).unwrap_or_default();
+        let blocked = self
+            .blocked_volumes
+            .lock()
+            .ok()
+            .map(|b| b.clone())
+            .unwrap_or_default();
 
         let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
         for q in queues {
@@ -2050,10 +2129,8 @@ impl Scheduler {
         const SNAPSHOT_DEDUPE_INITIAL_PAGE: usize = 50;
 
         let queues = self.db.list_queues()?;
-        let mut active_queue_id: String = self
-            .db
-            .get_setting("active_queue_id")?
-            .unwrap_or_default();
+        let mut active_queue_id: String =
+            self.db.get_setting("active_queue_id")?.unwrap_or_default();
         if !queues.iter().any(|q| q.id == active_queue_id) {
             if let Some(first) = queues.first() {
                 active_queue_id = first.id.clone();
@@ -2081,7 +2158,10 @@ impl Scheduler {
             )?;
             let mut seen_ids: std::collections::HashSet<String> =
                 page_items.iter().map(|j| j.id.clone()).collect();
-            for qj in self.db.list_queued_jobs_for_queue_bounded(&active_queue_id, SNAPSHOT_JOB_INITIAL_PAGE)? {
+            for qj in self
+                .db
+                .list_queued_jobs_for_queue_bounded(&active_queue_id, SNAPSHOT_JOB_INITIAL_PAGE)?
+            {
                 if seen_ids.insert(qj.id.clone()) {
                     page_items.push(qj);
                 }
@@ -2122,7 +2202,12 @@ impl Scheduler {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let sample_preview = self.previews.sample_state.lock().ok().and_then(|g| g.clone());
+        let sample_preview = self
+            .previews
+            .sample_state
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         let live_preview = self.previews.live_info.lock().ok().and_then(|g| g.clone());
         let power_assertion_active = self
             .power_assertion
@@ -2132,8 +2217,10 @@ impl Scheduler {
         let scheduler_busy_reason = self.busy_reason.lock().ok().and_then(|b| b.clone());
 
         let repair_sessions = self.db.list_repair_sessions()?;
-        let tab_meta: HashMap<String, TabWorkspaceMeta> = self.db.get_workspace_json("ws_tab_meta")?;
-        let job_decisions: HashMap<String, String> = self.db.get_workspace_json("ws_job_decisions")?;
+        let tab_meta: HashMap<String, TabWorkspaceMeta> =
+            self.db.get_workspace_json("ws_tab_meta")?;
+        let job_decisions: HashMap<String, String> =
+            self.db.get_workspace_json("ws_job_decisions")?;
         let protected_sources: Vec<String> = self.db.get_workspace_json("ws_protected_sources")?;
         let active_is_organize = queues
             .iter()
@@ -2463,8 +2550,16 @@ mod tests {
         let db = Database::open(&dir).unwrap();
         let fake_bin = dir.join("fake_tools");
         std::fs::create_dir_all(&fake_bin).unwrap();
-        let ff = fake_bin.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
-        let fp = fake_bin.join(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+        let ff = fake_bin.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        let fp = fake_bin.join(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        });
         // Note: only verifies missing-path fallback trigger when pointed to nonexistent absolute path
         let sched = Scheduler::new(db);
         if let Ok(mut ts) = sched.tool_status.lock() {
@@ -2515,7 +2610,10 @@ mod tests {
         }
 
         // Test both ordinary publication and replacement-in-place
-        for (idx, mode) in [OutputMode::TemplateFolder, OutputMode::ReplaceOriginal].iter().enumerate() {
+        for (idx, mode) in [OutputMode::TemplateFolder, OutputMode::ReplaceOriginal]
+            .iter()
+            .enumerate()
+        {
             let src = dir.join(format!("orig_{idx}.mp4"));
             let dst = if *mode == OutputMode::ReplaceOriginal {
                 src.clone()
@@ -2586,13 +2684,19 @@ mod tests {
                 stage_bytes.len() as u64,
                 &dst.to_string_lossy(),
             );
-            assert!(intent_err.is_err(), "injected intent insert failure must error");
+            assert!(
+                intent_err.is_err(),
+                "injected intent insert failure must error"
+            );
 
             // Original and staged bytes must remain completely untouched
             assert_eq!(std::fs::read(&src).unwrap(), orig_bytes);
             assert_eq!(std::fs::read(&stage).unwrap(), stage_bytes);
             if *mode == OutputMode::TemplateFolder {
-                assert!(!dst.exists(), "ordinary final destination must remain untouched");
+                assert!(
+                    !dst.exists(),
+                    "ordinary final destination must remain untouched"
+                );
             }
             job.staged_path = Some(stage.to_string_lossy().to_string());
             job.status = JobStatus::NeedsAttention;
@@ -2602,7 +2706,8 @@ mod tests {
         // Remove injected failure and verify retry saves intent & publishes once cleanly
         {
             let conn = db.lock_conn().unwrap();
-            conn.execute_batch("DROP TRIGGER fail_publish_intent;").unwrap();
+            conn.execute_batch("DROP TRIGGER fail_publish_intent;")
+                .unwrap();
         }
         let stage0 = dir.join(".ffq-staging/att_0/part_0.mp4");
         let dst0 = dir.join("out_0.mp4");
@@ -2618,7 +2723,10 @@ mod tests {
             &dst0.to_string_lossy(),
         )
         .unwrap();
-        assert_eq!(publish_staged_file(&stage0, &dst0, true), PublishOutcome::Published);
+        assert_eq!(
+            publish_staged_file(&stage0, &dst0, true),
+            PublishOutcome::Published
+        );
         assert_eq!(std::fs::read(&dst0).unwrap(), b"verified stage bytes 0");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2636,10 +2744,7 @@ mod tests {
             sched.set_parallel_encode_limit(32).unwrap(),
             MAX_PARALLEL_ENCODE_JOBS
         );
-        assert_eq!(
-            sched.set_parallel_encode_limit(3).unwrap(),
-            3
-        );
+        assert_eq!(sched.set_parallel_encode_limit(3).unwrap(), 3);
         drop(sched);
 
         let sched2 = Scheduler::new(db);
@@ -2674,6 +2779,7 @@ mod tests {
             argv: vec![],
             printable_command: "ffmpeg".to_string(),
             target_pix_fmt: None,
+            target_dimensions: None,
             preserve_rotation: true,
             muxer: "matroska".to_string(),
         };
@@ -2748,7 +2854,11 @@ mod tests {
         let mut rr = 0;
         let (_, picked1) = sched2.pick_next_job(&mut rr).expect("pick 1");
         assert_eq!(picked1.id, "job-p1");
-        sched2.in_flight_jobs.lock().unwrap().insert(picked1.id.clone());
+        sched2
+            .in_flight_jobs
+            .lock()
+            .unwrap()
+            .insert(picked1.id.clone());
         sched2
             .in_flight_dests
             .lock()
@@ -2789,6 +2899,7 @@ mod tests {
             argv: vec![],
             printable_command: "ffmpeg".to_string(),
             target_pix_fmt: None,
+            target_dimensions: None,
             preserve_rotation: true,
             muxer: "matroska".to_string(),
         };
@@ -2841,7 +2952,10 @@ mod tests {
         db.upsert_queue(&q).unwrap();
         db.upsert_job(&make_job()).unwrap();
         let s1 = Scheduler::new(db.clone());
-        assert_eq!(db.get_job("job-int-1").unwrap().unwrap().status, JobStatus::Interrupted);
+        assert_eq!(
+            db.get_job("job-int-1").unwrap().unwrap().status,
+            JobStatus::Interrupted
+        );
         let q1 = db.get_queue(&q.id).unwrap().unwrap();
         assert!(!q1.is_running && q1.is_paused);
 
@@ -2852,7 +2966,10 @@ mod tests {
         q.is_paused = false;
         db.upsert_queue(&q).unwrap();
         let _s2 = Scheduler::new(db.clone());
-        assert_eq!(db.get_job("job-int-1").unwrap().unwrap().status, JobStatus::Ready);
+        assert_eq!(
+            db.get_job("job-int-1").unwrap().unwrap().status,
+            JobStatus::Ready
+        );
         let q2 = db.get_queue(&q.id).unwrap().unwrap();
         assert!(q2.is_running && !q2.is_paused);
 
@@ -2865,55 +2982,73 @@ mod tests {
         let db = Database::open(&dir).unwrap();
         let q = db.list_queues().unwrap().remove(0);
 
-        let mk = |id: &str, status: JobStatus, reason: Option<&str>, consent_id: Option<&str>| JobRecord {
-            id: id.to_string(),
-            queue_id: q.id.clone(),
-            batch_id: "b1".to_string(),
-            position: 0,
-            source_path: format!("mock://{id}.mp4"),
-            source_rel_path: format!("{id}.mp4"),
-            source_root: None,
-            source_fingerprint: None,
-            destination_path: format!("mock://{id}_out.mkv"),
-            dest_volume_id: None,
-            output_mode: OutputMode::TemplateFolder,
-            replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
-            staged_path: None,
-            staged_bytes: None,
-            recipe: EncodeRecipe::archive_balanced_default(),
-            compat_overrides: CompatOverrides::default(),
-            status,
-            status_reason: reason.map(str::to_string),
-            probe: None,
-            plan: None,
-            input_bytes: 100,
-            output_bytes: None,
-            output_fingerprint: None,
-            error_stage: None,
-            error_message: None,
-            diagnostics: None,
-            cleanup_policy: CleanupPolicy::KeepOriginals,
-            cleanup_outcome: CleanupOutcome::None,
-            cleanup_error: None,
-            consent_id: consent_id.map(str::to_string),
-            full_decode_verified: false,
-            min_savings_enabled: false,
-            min_savings_pct: 0.0,
-            min_savings_mb: 0.0,
-            tool_versions: None,
-            current_attempt_id: None,
-            encode_elapsed_secs: None,
-            created_at: 0,
-            updated_at: 0,
-            completed_at: None,
+        let mk = |id: &str, status: JobStatus, reason: Option<&str>, consent_id: Option<&str>| {
+            JobRecord {
+                id: id.to_string(),
+                queue_id: q.id.clone(),
+                batch_id: "b1".to_string(),
+                position: 0,
+                source_path: format!("mock://{id}.mp4"),
+                source_rel_path: format!("{id}.mp4"),
+                source_root: None,
+                source_fingerprint: None,
+                destination_path: format!("mock://{id}_out.mkv"),
+                dest_volume_id: None,
+                output_mode: OutputMode::TemplateFolder,
+                replace_behavior: ReplaceBehavior::AutoDeleteOriginal,
+                staged_path: None,
+                staged_bytes: None,
+                recipe: EncodeRecipe::archive_balanced_default(),
+                compat_overrides: CompatOverrides::default(),
+                status,
+                status_reason: reason.map(str::to_string),
+                probe: None,
+                plan: None,
+                input_bytes: 100,
+                output_bytes: None,
+                output_fingerprint: None,
+                error_stage: None,
+                error_message: None,
+                diagnostics: None,
+                cleanup_policy: CleanupPolicy::KeepOriginals,
+                cleanup_outcome: CleanupOutcome::None,
+                cleanup_error: None,
+                consent_id: consent_id.map(str::to_string),
+                full_decode_verified: false,
+                min_savings_enabled: false,
+                min_savings_pct: 0.0,
+                min_savings_mb: 0.0,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: None,
+                created_at: 0,
+                updated_at: 0,
+                completed_at: None,
+            }
         };
 
-        db.upsert_job(&mk("j-listed", JobStatus::Listed, None, None)).unwrap();
-        db.upsert_job(&mk("j-done", JobStatus::Completed, None, None)).unwrap();
-        db.upsert_job(&mk("j-enc", JobStatus::Encoding, None, None)).unwrap();
-        db.upsert_job(&mk("j-unsel", JobStatus::Canceled, Some("Not selected"), None)).unwrap();
-        db.upsert_job(&mk("j-can", JobStatus::Canceled, Some("User stopped"), None)).unwrap();
-        db.upsert_job(&mk("j-int", JobStatus::Interrupted, None, None)).unwrap();
+        db.upsert_job(&mk("j-listed", JobStatus::Listed, None, None))
+            .unwrap();
+        db.upsert_job(&mk("j-done", JobStatus::Completed, None, None))
+            .unwrap();
+        db.upsert_job(&mk("j-enc", JobStatus::Encoding, None, None))
+            .unwrap();
+        db.upsert_job(&mk(
+            "j-unsel",
+            JobStatus::Canceled,
+            Some("Not selected"),
+            None,
+        ))
+        .unwrap();
+        db.upsert_job(&mk(
+            "j-can",
+            JobStatus::Canceled,
+            Some("User stopped"),
+            None,
+        ))
+        .unwrap();
+        db.upsert_job(&mk("j-int", JobStatus::Interrupted, None, None))
+            .unwrap();
 
         let mut no_int: Vec<String> = db
             .list_jobs_for_launch_reconcile(false)
@@ -2933,13 +3068,29 @@ mod tests {
         with_int.sort();
         assert_eq!(with_int, vec!["j-enc", "j-int", "j-unsel"]);
 
-        assert_eq!(db.queue_launch_readiness_flags(&q.id).unwrap(), (false, false));
+        assert_eq!(
+            db.queue_launch_readiness_flags(&q.id).unwrap(),
+            (false, false)
+        );
 
-        db.upsert_job(&mk("j-ready-consented", JobStatus::Ready, None, Some("c-1"))).unwrap();
-        assert_eq!(db.queue_launch_readiness_flags(&q.id).unwrap(), (true, false));
+        db.upsert_job(&mk(
+            "j-ready-consented",
+            JobStatus::Ready,
+            None,
+            Some("c-1"),
+        ))
+        .unwrap();
+        assert_eq!(
+            db.queue_launch_readiness_flags(&q.id).unwrap(),
+            (true, false)
+        );
 
-        db.upsert_job(&mk("j-ready-noconsent", JobStatus::Ready, None, None)).unwrap();
-        assert_eq!(db.queue_launch_readiness_flags(&q.id).unwrap(), (true, true));
+        db.upsert_job(&mk("j-ready-noconsent", JobStatus::Ready, None, None))
+            .unwrap();
+        assert_eq!(
+            db.queue_launch_readiness_flags(&q.id).unwrap(),
+            (true, true)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

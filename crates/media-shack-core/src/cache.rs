@@ -121,6 +121,62 @@ pub fn register_cache_entry(
     }
 }
 
+/// Look up the most recently accessed cached file for a given `(namespace, owner_kind, owner_id)`
+/// directly from SQLite without touching the original media source drive.
+pub fn lookup_cached_entry_for_owner(
+    db: &Database,
+    namespace: &str,
+    owner_kind: &str,
+    owner_id: &str,
+) -> Option<(String, PathBuf, u64)> {
+    let candidates: Vec<(String, String)> = {
+        let conn = db.lock_conn().ok()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT ce.cache_key, ce.rel_path
+                 FROM cache_entries ce
+                 WHERE ce.namespace = ?1
+                   AND (
+                     (ce.owner_kind = ?2 AND ce.owner_id = ?3)
+                     OR EXISTS (
+                       SELECT 1 FROM cache_entry_owners o
+                       WHERE o.cache_key = ce.cache_key
+                         AND o.owner_kind = ?2
+                         AND o.owner_id = ?3
+                     )
+                   )
+                 ORDER BY ce.last_accessed_at DESC
+                 LIMIT 4",
+            )
+            .ok()?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![namespace, owner_kind, owner_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .ok()?
+            .flatten()
+            .collect();
+        rows
+    };
+
+    for (cache_key, rel_path) in candidates {
+        let abs = {
+            let p = PathBuf::from(&rel_path);
+            if p.is_absolute() {
+                p
+            } else {
+                db.app_data_dir.join(&p)
+            }
+        };
+        if let Ok(meta) = std::fs::metadata(&abs) {
+            if meta.is_file() && meta.len() >= 256 {
+                return Some((cache_key, abs, meta.len()));
+            }
+        }
+    }
+    None
+}
+
 pub fn purge_owner(db: &Database, owner_kind: &str, owner_id: &str) -> usize {
     let rows: Vec<(String, String)> = {
         let Ok(conn) = db.lock_conn() else {
@@ -166,7 +222,10 @@ pub fn purge_owner(db: &Database, owner_kind: &str, owner_id: &str) -> usize {
                 ) {
                     unreferenced.push((key.clone(), rel));
                 }
-                let _ = conn.execute("DELETE FROM cache_entries WHERE cache_key = ?1", params![&key]);
+                let _ = conn.execute(
+                    "DELETE FROM cache_entries WHERE cache_key = ?1",
+                    params![&key],
+                );
             } else {
                 // Update legacy single-owner columns if they pointed to the purged owner
                 let _ = conn.execute(
@@ -743,8 +802,24 @@ mod tests {
         let file_path = p_dir.join(format!("poster_{k}.jpg"));
         std::fs::write(&file_path, vec![9u8; 256]).unwrap();
 
-        register_cache_entry(&db, &k, "posters", &file_path, Some("job"), Some("job-a"), 256);
-        register_cache_entry(&db, &k, "posters", &file_path, Some("job"), Some("job-b"), 256);
+        register_cache_entry(
+            &db,
+            &k,
+            "posters",
+            &file_path,
+            Some("job"),
+            Some("job-a"),
+            256,
+        );
+        register_cache_entry(
+            &db,
+            &k,
+            "posters",
+            &file_path,
+            Some("job"),
+            Some("job-b"),
+            256,
+        );
 
         // Purging the first owner must preserve the shared cached file for the second owner
         let removed_first = purge_owner(&db, "job", "job-a");

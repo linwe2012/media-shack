@@ -99,7 +99,8 @@ fn cmd_diagnose(args: &[String]) -> Result<(), String> {
     };
     if let Some(rp) = report_path {
         validate_report_destination(&input_path, &rp)?;
-        std::fs::write(&rp, &rendered).map_err(|e| format!("Failed writing report {}: {e}", rp.display()))?;
+        std::fs::write(&rp, &rendered)
+            .map_err(|e| format!("Failed writing report {}: {e}", rp.display()))?;
     }
     println!("{rendered}");
     Ok(())
@@ -198,7 +199,8 @@ fn cmd_recover(args: &[String]) -> Result<(), String> {
     };
     if let Some(rp) = report_path {
         validate_report_destination(&input_path, &rp)?;
-        std::fs::write(&rp, &rendered).map_err(|e| format!("Failed writing report {}: {e}", rp.display()))?;
+        std::fs::write(&rp, &rendered)
+            .map_err(|e| format!("Failed writing report {}: {e}", rp.display()))?;
     }
     println!("{rendered}");
 

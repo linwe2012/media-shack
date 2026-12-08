@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::Instant;
 
 const CONTAINER_BOXES: &[&str] = &[
-    "moov", "trak", "edts", "mdia", "minf", "stbl", "dinf", "mvex", "moof", "traf", "udta",
-    "meta", "ilst", "sv3d", "proj",
+    "moov", "trak", "edts", "mdia", "minf", "stbl", "dinf", "mvex", "moof", "traf", "udta", "meta",
+    "ilst", "sv3d", "proj",
 ];
 
 const SIGNATURE_TAGS: &[&str] = &["ftyp", "moov", "moof", "trak", "stbl", "mvex", "mdat"];
@@ -33,7 +33,9 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Read error: {e}"))?;
         if n == 0 {
             break;
         }
@@ -47,7 +49,8 @@ pub fn diagnose_mp4_file(
     path: &Path,
     progress_cb: Option<&ProgressCallback>,
 ) -> Result<DiagnosisReport, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("Not a regular file: {}", path.display()));
     }
@@ -105,7 +108,9 @@ pub fn diagnose_mp4_file(
 
         let (declared_size, header_size, size_mode) = if size32 == 1 {
             if offset + 16 > file_size {
-                anomalies.push(format!("Truncated 64-bit box header for `{tag}` at offset {offset}"));
+                anomalies.push(format!(
+                    "Truncated 64-bit box header for `{tag}` at offset {offset}"
+                ));
                 break;
             }
             let mut ext = [0u8; 8];
@@ -224,7 +229,8 @@ pub fn diagnose_mp4_file(
                     anomalies.push(format!(
                         "Truncated `{}` box leaves {} physical payload bytes available",
                         last.tag,
-                        last.physical_end.saturating_sub(last.offset + last.header_size)
+                        last.physical_end
+                            .saturating_sub(last.offset + last.header_size)
                     ));
                 }
             }
@@ -246,7 +252,10 @@ pub fn diagnose_mp4_file(
     // If headless file (cut off beginning!), treat whole file as scannable media range
     if mdat_ranges.is_empty()
         && file_size > 0
-        && matches!(container_kind, ContainerKind::ConventionalMp4 | ContainerKind::Unknown | ContainerKind::RawBitstream)
+        && matches!(
+            container_kind,
+            ContainerKind::ConventionalMp4 | ContainerKind::Unknown | ContainerKind::RawBitstream
+        )
     {
         mdat_ranges.push((0, file_size));
         anomalies.push("No intact `mdat` box boundary found; full physical file queued for raw binary bitstream scan.".into());
@@ -270,9 +279,14 @@ pub fn diagnose_mp4_file(
         file_size as f64 / (1024.0 * 1024.0),
         sha256
     ));
-    summary_lines.push(format!("Detected container classification: {container_kind:?}"));
+    summary_lines.push(format!(
+        "Detected container classification: {container_kind:?}"
+    ));
     if !missing_atoms.is_empty() {
-        summary_lines.push(format!("Missing critical atoms: {}", missing_atoms.join(", ")));
+        summary_lines.push(format!(
+            "Missing critical atoms: {}",
+            missing_atoms.join(", ")
+        ));
     }
     if !mdat_ranges.is_empty() {
         let total_mdat: u64 = mdat_ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
@@ -302,14 +316,18 @@ pub fn diagnose_mp4_file(
         }
         _ => {
             if has_moov || has_moof {
-                recommended_strategies.push("Strategy A: Container repair / FFmpeg lossless remux".into());
+                recommended_strategies
+                    .push("Strategy A: Container repair / FFmpeg lossless remux".into());
             }
             if !orphan_signatures.is_empty() {
-                recommended_strategies.push("Strategy A: Salvage surviving moov/moof metadata".into());
+                recommended_strategies
+                    .push("Strategy A: Salvage surviving moov/moof metadata".into());
             }
-            recommended_strategies.push("Strategy B: Reference-assisted Untrunc (if available)".into());
+            recommended_strategies
+                .push("Strategy B: Reference-assisted Untrunc (if available)".into());
             recommended_strategies.push("Strategy C/D: Custom binary H.264/HEVC NAL bitstream scan & Annex B reconstruction".into());
-            recommended_strategies.push("Strategy E: Interleaved AAC audio scan & A/V muxing".into());
+            recommended_strategies
+                .push("Strategy E: Interleaved AAC audio scan & A/V muxing".into());
             recommended_strategies.push("Strategy F: Discontinuity partial-segment clip extraction (if stream has corruption gaps)".into());
         }
     }
@@ -378,7 +396,9 @@ fn parse_child_boxes(
         };
 
         if declared_size < header_size {
-            anomalies.push(format!("Malformed child box `{tag}` at {off} (size {declared_size})"));
+            anomalies.push(format!(
+                "Malformed child box `{tag}` at {off} (size {declared_size})"
+            ));
             break;
         }
         let logical_end = off.saturating_add(declared_size);
@@ -394,7 +414,14 @@ fn parse_child_boxes(
             off + header_size
         };
         let sub_children = if CONTAINER_BOXES.contains(&tag.as_str()) && physical_end > sub_start {
-            parse_child_boxes(file, sub_start, physical_end, depth + 1, has_mvex, anomalies)
+            parse_child_boxes(
+                file,
+                sub_start,
+                physical_end,
+                depth + 1,
+                has_mvex,
+                anomalies,
+            )
         } else {
             Vec::new()
         };
@@ -458,18 +485,19 @@ fn scan_anomalies_and_signatures(
         }
     };
 
-    let flush_rep = |start_opt: &mut Option<(u64, u8)>, end: u64, regs: &mut Vec<CorruptionRegion>| {
-        if let Some((s, byte)) = start_opt.take() {
-            if byte != 0 && end.saturating_sub(s) >= 4096 {
-                regs.push(CorruptionRegion {
-                    start: s,
-                    end,
-                    kind: "repetitive_pattern".into(),
-                    detail: format!("{} bytes repeating 0x{byte:02x}", end - s),
-                });
+    let flush_rep =
+        |start_opt: &mut Option<(u64, u8)>, end: u64, regs: &mut Vec<CorruptionRegion>| {
+            if let Some((s, byte)) = start_opt.take() {
+                if byte != 0 && end.saturating_sub(s) >= 4096 {
+                    regs.push(CorruptionRegion {
+                        start: s,
+                        end,
+                        kind: "repetitive_pattern".into(),
+                        detail: format!("{} bytes repeating 0x{byte:02x}", end - s),
+                    });
+                }
             }
-        }
-    };
+        };
 
     loop {
         let n = file
@@ -511,11 +539,17 @@ fn scan_anomalies_and_signatures(
             for i in 0..=valid_len - 8 {
                 let tag = &buf[i + 4..i + 8];
                 if let Some(tag_str) = SIGNATURE_TAGS.iter().find(|t| t.as_bytes() == tag) {
-                    let sz = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as u64;
+                    let sz =
+                        u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as u64;
                     let abs_off = base_file_off + i as u64;
-                    if !known_offsets.contains(&abs_off) && sz >= 8 && sz <= file_size.saturating_sub(abs_off) + 1024 {
+                    if !known_offsets.contains(&abs_off)
+                        && sz >= 8
+                        && sz <= file_size.saturating_sub(abs_off) + 1024
+                    {
                         // Additional plausibility guard for `moov`/`moof`/`trak`/`stbl`: expect sub-box right after
-                        let plausible = if i + 16 <= valid_len && matches!(*tag_str, "moov" | "moof" | "trak" | "stbl") {
+                        let plausible = if i + 16 <= valid_len
+                            && matches!(*tag_str, "moov" | "moof" | "trak" | "stbl")
+                        {
                             is_printable_fourcc(&buf[i + 12..i + 16])
                         } else if *tag_str == "ftyp" && i + 12 <= valid_len {
                             is_printable_fourcc(&buf[i + 8..i + 12]) && sz < 512
@@ -632,8 +666,10 @@ pub fn extract_mp4_codec_configs(path: &Path) -> Result<ExtractedCodecConfig, St
         }
         if tag == "moov" && size <= 64 * 1024 * 1024 {
             let mut moov_bytes = vec![0u8; (size - hlen) as usize];
-            file.seek(SeekFrom::Start(off + hlen)).map_err(|e| e.to_string())?;
-            file.read_exact(&mut moov_bytes).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(off + hlen))
+                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut moov_bytes)
+                .map_err(|e| e.to_string())?;
             parse_moov_payload(&moov_bytes, &mut cfg);
             break;
         }
@@ -646,7 +682,8 @@ pub fn extract_mp4_codec_configs(path: &Path) -> Result<ExtractedCodecConfig, St
 fn parse_moov_payload(data: &[u8], cfg: &mut ExtractedCodecConfig) {
     let mut off = 0usize;
     while off + 8 <= data.len() {
-        let s32 = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let s32 =
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
         let tag = &data[off + 4..off + 8];
         let (size, hlen) = if s32 == 1 && off + 16 <= data.len() {
             let s64 = u64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap()) as usize;
@@ -730,7 +767,8 @@ fn parse_moov_payload(data: &[u8], cfg: &mut ExtractedCodecConfig) {
 fn parse_stsd_entries(data: &[u8], cfg: &mut ExtractedCodecConfig) {
     let mut off = 0usize;
     while off + 8 <= data.len() {
-        let size = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let size =
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
         let tag = &data[off + 4..off + 8];
         if size < 8 || off + size > data.len() {
             break;
@@ -758,7 +796,8 @@ fn parse_stsd_entries(data: &[u8], cfg: &mut ExtractedCodecConfig) {
 fn parse_sample_entry_children(data: &[u8], cfg: &mut ExtractedCodecConfig) {
     let mut off = 0usize;
     while off + 8 <= data.len() {
-        let size = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let size =
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
         let tag = &data[off + 4..off + 8];
         if size < 8 || off + size > data.len() {
             break;
@@ -951,8 +990,15 @@ fn parse_esds_asc(body: &[u8]) -> Option<Vec<u8>> {
 
 /// Create a separate working copy with patched `mdat` size matching physical EOF
 /// (never touches the original damaged file!).
-pub fn write_patched_mdat_copy(src: &Path, dst: &Path, diag: &DiagnosisReport) -> Result<bool, String> {
-    let truncated_mdat = diag.atoms.iter().find(|a| a.tag == "mdat" && a.truncated && a.header_size == 8);
+pub fn write_patched_mdat_copy(
+    src: &Path,
+    dst: &Path,
+    diag: &DiagnosisReport,
+) -> Result<bool, String> {
+    let truncated_mdat = diag
+        .atoms
+        .iter()
+        .find(|a| a.tag == "mdat" && a.truncated && a.header_size == 8);
     let Some(mdat) = truncated_mdat else {
         return Ok(false);
     };
@@ -980,7 +1026,9 @@ pub fn write_patched_mdat_copy(src: &Path, dst: &Path, diag: &DiagnosisReport) -
         total_written += n as u64;
     }
     // Patch edge case where 4-byte size straddles buffer boundary (unlikely at offset 32, but safe)
-    out_f.seek(SeekFrom::Start(mdat.offset)).map_err(|e| e.to_string())?;
+    out_f
+        .seek(SeekFrom::Start(mdat.offset))
+        .map_err(|e| e.to_string())?;
     out_f
         .write_all(&(fixed_size as u32).to_be_bytes())
         .map_err(|e| e.to_string())?;
@@ -1043,9 +1091,7 @@ pub fn inject_st3d_box_into_mp4(mp4_path: &Path, stereo_mode: &str) -> Result<bo
     let Some(insert_at) = target_insert else {
         return Ok(false);
     };
-    let st3d_box: [u8; 13] = [
-        0, 0, 0, 13, b's', b't', b'3', b'd', 0, 0, 0, 0, mode_byte,
-    ];
+    let st3d_box: [u8; 13] = [0, 0, 0, 13, b's', b't', b'3', b'd', 0, 0, 0, 0, mode_byte];
     // Bump ancestor boxes enclosing `insert_at` within [ms..me)
     bump_enclosing_boxes(&mut data, ms, me, insert_at, 13);
     // If `moov` appears before `mdat`, bump all `stco`/`co64` chunk offsets by +13
@@ -1128,7 +1174,9 @@ fn shift_chunk_offsets(data: &mut [u8], start: usize, end: usize, mdat_off: usiz
 }
 
 fn is_plausible_top_atom(b: &[u8]) -> bool {
-    const KNOWN_TOP: &[&[u8; 4]] = &[b"ftyp", b"free", b"skip", b"wide", b"mdat", b"moov", b"moof", b"uuid"];
+    const KNOWN_TOP: &[&[u8; 4]] = &[
+        b"ftyp", b"free", b"skip", b"wide", b"mdat", b"moov", b"moof", b"uuid",
+    ];
     KNOWN_TOP.iter().any(|k| *k == b)
 }
 

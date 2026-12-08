@@ -283,6 +283,22 @@
         </div>
       </div>
 
+      <div class="field-block">
+        <span class="field-label" style="display:inline-flex;align-items:center;">
+          <span>Max Resolution</span>
+          <button type="button" class="help-q-btn" data-help-toggle="help-max-res-box" aria-expanded={Boolean(help["help-max-res-box"])} class:active={help["help-max-res-box"]} onclick={() => help["help-max-res-box"] = !help["help-max-res-box"]} title="How does Max Resolution downsampling work?">?</button>
+        </span>
+        <div class="seg-grid-3" role="group" aria-label="Max Resolution">
+          {#each [{ v: null, l: "Original" }, { v: 2160, l: "2160p" }, { v: 1440, l: "1440p" }, { v: 1080, l: "1080p" }, { v: 720, l: "720p" }, { v: 480, l: "480p" }] as opt (opt.l)}
+            {@const curMax = (recipe?.max_height ?? 0) > 0 ? recipe?.max_height : null}
+            <button type="button" class="seg-btn" class:active={curMax === opt.v} aria-pressed={curMax === opt.v} onclick={() => setRecipe("max_height", opt.v)}>{opt.l}</button>
+          {/each}
+        </div>
+        <div id="help-max-res-box" class="help-tip-box" class:hidden={!help["help-max-res-box"]}>
+          <strong>Max Resolution (Downsample only):</strong><br>Caps the video's short edge (e.g. 4K 3840×2160 → 1920×1080, or portrait 2160×3840 → 1080×1920) using high-quality Lanczos scaling. Videos already at or below the cap are never upscaled.
+        </div>
+      </div>
+
       <div class="field-block" class:hidden={av1}>
         <div class="setup-row-between" style="gap:6px;">
           <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">

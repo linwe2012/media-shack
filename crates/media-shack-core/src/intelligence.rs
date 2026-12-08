@@ -1,7 +1,10 @@
 use crate::analysis::{apply_no_window, extract_sampled_frames, SamplingMode};
 use crate::catalog::{query_catalog, to_long_fs_path, CatalogFilter};
 use crate::db::Database;
-use crate::organize::{assign_tags_bulk, preview_batch_move_or_copy, preview_batch_rename, FileOpPreviewResult, RenameOptions};
+use crate::organize::{
+    assign_tags_bulk, preview_batch_move_or_copy, preview_batch_rename, FileOpPreviewResult,
+    RenameOptions,
+};
 use chrono::Utc;
 use image::GenericImageView;
 use regex::Regex;
@@ -211,10 +214,7 @@ pub fn strip_subtitle_markup(raw: &str) -> String {
         .replace("&nbsp;", " ")
         .replace('\u{3000}', " ");
 
-    decoded
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn normalize_ocr_text(raw: &str, creator_aliases: &HashMap<String, String>) -> String {
@@ -248,9 +248,17 @@ pub const OCR_MODE_HEURISTIC_ONLY: &str = "heuristic_only";
 const PPOCRV6_DET_REPO: &str = "PaddlePaddle/PP-OCRv6_small_det_onnx";
 const PPOCRV6_REC_REPO: &str = "PaddlePaddle/PP-OCRv6_small_rec_onnx";
 const PPOCRV6_MODEL_SPECS: &[(&str, &str, &str)] = &[
-    ("small_det/inference.onnx", PPOCRV6_DET_REPO, "inference.onnx"),
+    (
+        "small_det/inference.onnx",
+        PPOCRV6_DET_REPO,
+        "inference.onnx",
+    ),
     ("small_det/inference.yml", PPOCRV6_DET_REPO, "inference.yml"),
-    ("small_rec/inference.onnx", PPOCRV6_REC_REPO, "inference.onnx"),
+    (
+        "small_rec/inference.onnx",
+        PPOCRV6_REC_REPO,
+        "inference.onnx",
+    ),
     ("small_rec/inference.yml", PPOCRV6_REC_REPO, "inference.yml"),
 ];
 
@@ -504,7 +512,8 @@ pub(crate) fn download_url_with_progress(
         written += n as u64;
         if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
             last_emit = std::time::Instant::now();
-            let percent = total_bytes.map(|t| ((written as f64 / t as f64) * 100.0).clamp(0.0, 100.0));
+            let percent =
+                total_bytes.map(|t| ((written as f64 / t as f64) * 100.0).clamp(0.0, 100.0));
             update_model_download_progress(
                 ModelDownloadProgress {
                     kind: kind.to_string(),
@@ -526,7 +535,9 @@ pub(crate) fn download_url_with_progress(
 
     if written < min_bytes {
         let _ = std::fs::remove_file(&part);
-        return Err(format!("Downloaded {label} was unexpectedly small ({written} bytes)."));
+        return Err(format!(
+            "Downloaded {label} was unexpectedly small ({written} bytes)."
+        ));
     }
     update_model_download_progress(
         ModelDownloadProgress {
@@ -599,7 +610,9 @@ pub fn download_ppocrv6_models_with_progress(
 fn get_or_init_rust_ocr_engine(models_dir: &Path) -> Result<Arc<pure_onnx_ocr::OcrEngine>, String> {
     let lock = RUST_OCR_ENGINE.get_or_init(|| Mutex::new(None));
     {
-        let guard = lock.lock().map_err(|e| format!("OCR engine lock poisoned: {e}"))?;
+        let guard = lock
+            .lock()
+            .map_err(|e| format!("OCR engine lock poisoned: {e}"))?;
         if let Some((ref cached_dir, ref engine)) = *guard {
             if cached_dir == models_dir {
                 return Ok(Arc::clone(engine));
@@ -614,7 +627,9 @@ fn get_or_init_rust_ocr_engine(models_dir: &Path) -> Result<Arc<pure_onnx_ocr::O
         .build()
         .map_err(|e| format!("Failed to initialize native Rust AI OCR engine: {e}"))?;
     let arc = Arc::new(engine);
-    let mut guard = lock.lock().map_err(|e| format!("OCR engine lock poisoned: {e}"))?;
+    let mut guard = lock
+        .lock()
+        .map_err(|e| format!("OCR engine lock poisoned: {e}"))?;
     *guard = Some((models_dir.to_path_buf(), Arc::clone(&arc)));
     Ok(arc)
 }
@@ -832,9 +847,7 @@ pub fn run_ocr_and_watermark_analysis(
                 Ok(status) => ready = status.rust_models_ready,
                 Err(err) => {
                     if mode == OCR_MODE_RUST_AI {
-                        return Err(format!(
-                            "Rust AI OCR models could not be downloaded: {err}"
-                        ));
+                        return Err(format!("Rust AI OCR models could not be downloaded: {err}"));
                     }
                 }
             }
@@ -844,7 +857,10 @@ pub fn run_ocr_and_watermark_analysis(
                 Ok(dets) => {
                     ai_ocr_ran = true;
                     for (frame_idx, text, conf, bbox) in dets {
-                        let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
+                        let ts = frames
+                            .get(frame_idx)
+                            .map(|f| f.timestamp_secs)
+                            .unwrap_or(0.0);
                         raw_hits.push((text, conf, bbox, ts, "ocr".to_string()));
                     }
                 }
@@ -865,10 +881,20 @@ pub fn run_ocr_and_watermark_analysis(
                     let text = strip_subtitle_markup(
                         det.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                     );
-                    let conf = det.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let frame_idx = det.get("frame_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let bbox = det.get("bbox").cloned().unwrap_or_else(|| serde_json::json!({}));
-                    let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
+                    let conf = det
+                        .get("confidence")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let frame_idx =
+                        det.get("frame_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let bbox = det
+                        .get("bbox")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let ts = frames
+                        .get(frame_idx)
+                        .map(|f| f.timestamp_secs)
+                        .unwrap_or(0.0);
                     if !text.is_empty() && conf >= 0.45 {
                         raw_hits.push((text, conf, bbox, ts, "ocr".to_string()));
                     }
@@ -906,14 +932,18 @@ pub fn run_ocr_and_watermark_analysis(
     }
 
     // Aggregate frequency & spatial consistency across frames
-    let mut grouped: HashMap<String, (String, f64, f64, serde_json::Value, i32, bool)> = HashMap::new();
+    let mut grouped: HashMap<String, (String, f64, f64, serde_json::Value, i32, bool)> =
+        HashMap::new();
     for (raw, conf, bbox, ts, hint) in raw_hits {
         let norm = normalize_ocr_text(&raw, &aliases);
         if norm.is_empty() {
             continue;
         }
         let is_sub_hint = hint == "subtitle";
-        let entry = grouped.entry(norm.clone()).or_insert((raw.clone(), conf, ts, bbox, 0, is_sub_hint));
+        let entry =
+            grouped
+                .entry(norm.clone())
+                .or_insert((raw.clone(), conf, ts, bbox, 0, is_sub_hint));
         entry.4 += 1;
         if conf > entry.1 {
             entry.1 = conf;
@@ -925,16 +955,25 @@ pub fn run_ocr_and_watermark_analysis(
     let mut out = Vec::new();
     let mut conn = db.lock_conn()?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM ocr_detections WHERE file_key = ?1 AND review_status = 'pending'", params![file_key])
-        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM ocr_detections WHERE file_key = ?1 AND review_status = 'pending'",
+        params![file_key],
+    )
+    .map_err(|e| e.to_string())?;
 
     for (norm, (raw, conf, ts, bbox, freq, is_sub_hint)) in grouped {
         let ratio = (freq as f64) / frame_total;
-        let classification = if is_sub_hint || (freq == 1 && frames.len() > 3 && !raw.starts_with("[persistent_overlay")) {
+        let classification = if is_sub_hint
+            || (freq == 1 && frames.len() > 3 && !raw.starts_with("[persistent_overlay"))
+        {
             "subtitle"
         } else if raw.starts_with("[persistent_overlay") || (ratio >= 0.45 && freq >= 2) {
             "watermark"
-        } else if norm.chars().all(|c| c.is_ascii_digit() || c == '-' || c == ':' || c == '/') && norm.len() >= 6 {
+        } else if norm
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == ':' || c == '/')
+            && norm.len() >= 6
+        {
             "date"
         } else {
             "unknown"
@@ -959,7 +998,18 @@ pub fn run_ocr_and_watermark_analysis(
                 id, file_key, raw_text, normalized_text, confidence, timestamp_secs,
                 bbox_json, frequency, classification, review_status, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
-            params![id, file_key, raw, norm, conf, ts, bbox_s, freq, classification, now],
+            params![
+                id,
+                file_key,
+                raw,
+                norm,
+                conf,
+                ts,
+                bbox_s,
+                freq,
+                classification,
+                now
+            ],
         )
         .map_err(|e| e.to_string())?;
 
@@ -999,7 +1049,10 @@ pub fn run_ocr_and_watermark_analysis(
     Ok(out)
 }
 
-fn extract_embedded_subtitle_samples(ffmpeg_path: &Path, path: &Path) -> Option<Vec<(f64, String)>> {
+fn extract_embedded_subtitle_samples(
+    ffmpeg_path: &Path,
+    path: &Path,
+) -> Option<Vec<(f64, String)>> {
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-hide_banner", "-v", "error", "-i"])
         .arg(to_long_fs_path(path))
@@ -1028,7 +1081,11 @@ fn extract_embedded_subtitle_samples(ffmpeg_path: &Path, path: &Path) -> Option<
             }
         }
     }
-    if samples.is_empty() { None } else { Some(samples) }
+    if samples.is_empty() {
+        None
+    } else {
+        Some(samples)
+    }
 }
 
 fn parse_srt_ts(s: &str) -> f64 {
@@ -1045,11 +1102,16 @@ fn parse_srt_ts(s: &str) -> f64 {
 }
 
 /// Detect high-contrast static overlay regions (persistent logo/text watermark) across corner quadrants.
-fn detect_persistent_corner_overlay(frames: &[crate::analysis::SampledFrame]) -> Option<(String, serde_json::Value, f64)> {
+fn detect_persistent_corner_overlay(
+    frames: &[crate::analysis::SampledFrame],
+) -> Option<(String, serde_json::Value, f64)> {
     let mut imgs = Vec::new();
     for f in frames.iter().take(6) {
         if let Ok(img) = image::open(&f.path) {
-            imgs.push(img.resize_exact(120, 68, image::imageops::FilterType::Triangle).to_luma8());
+            imgs.push(
+                img.resize_exact(120, 68, image::imageops::FilterType::Triangle)
+                    .to_luma8(),
+            );
         }
     }
     if imgs.len() < 3 {
@@ -1101,7 +1163,10 @@ fn detect_persistent_corner_overlay(frames: &[crate::analysis::SampledFrame]) ->
     best
 }
 
-pub fn list_ocr_detections(db: &Database, review_status: Option<&str>) -> Result<Vec<OcrDetectionRecord>, String> {
+pub fn list_ocr_detections(
+    db: &Database,
+    review_status: Option<&str>,
+) -> Result<Vec<OcrDetectionRecord>, String> {
     let conn = db.lock_conn()?;
     let sql = if review_status.is_some() {
         "SELECT o.id, o.file_key, COALESCE(fl.path, ''), o.raw_text, o.normalized_text,
@@ -1124,7 +1189,11 @@ pub fn list_ocr_detections(db: &Database, review_status: Option<&str>) -> Result
         let norm = strip_subtitle_markup(&norm_stored);
         let cls: String = r.get(9)?;
         let conf: f64 = r.get(5)?;
-        let suggested = if cls == "watermark" && !raw.starts_with("[persistent_overlay") && conf >= 0.65 && !norm.is_empty() {
+        let suggested = if cls == "watermark"
+            && !raw.starts_with("[persistent_overlay")
+            && conf >= 0.65
+            && !norm.is_empty()
+        {
             Some(format!("creator:{}", norm.trim_start_matches('@')))
         } else {
             None
@@ -1145,10 +1214,12 @@ pub fn list_ocr_detections(db: &Database, review_status: Option<&str>) -> Result
         })
     };
     let rows = if let Some(rs) = review_status {
-        stmt.query_map(params![rs], mapper).map_err(|e| e.to_string())?
+        stmt.query_map(params![rs], mapper)
+            .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
     } else {
-        stmt.query_map([], mapper).map_err(|e| e.to_string())?
+        stmt.query_map([], mapper)
+            .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
     };
     rows.map_err(|e| e.to_string())
@@ -1169,7 +1240,13 @@ pub fn review_ocr_detections_batch(
             if let Ok((fkey, norm, conf)) = conn.query_row(
                 "SELECT file_key, normalized_text, confidence FROM ocr_detections WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                },
             ) {
                 conn.execute(
                     "UPDATE ocr_detections SET review_status = ?1 WHERE id = ?2",
@@ -1184,7 +1261,9 @@ pub fn review_ocr_detections_batch(
                         |r| r.get::<_, String>(0),
                     ) {
                         let tag_name = match tag_prefix {
-                            Some(pfx) if !pfx.is_empty() => format!("{pfx}:{}", norm.trim_start_matches('@')),
+                            Some(pfx) if !pfx.is_empty() => {
+                                format!("{pfx}:{}", norm.trim_start_matches('@'))
+                            }
                             _ => format!("creator:{}", norm.trim_start_matches('@')),
                         };
                         tag_ops.push((asset_id, tag_name, conf));
@@ -1309,10 +1388,8 @@ pub struct TagSuggestionRecord {
 
 type VisionTractRunnable = Arc<tract_onnx::prelude::TypedRunnableModel>;
 
-static RUST_VISION_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> =
-    OnceLock::new();
-static RUST_TEXT_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> =
-    OnceLock::new();
+static RUST_VISION_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> = OnceLock::new();
+static RUST_TEXT_MODEL: OnceLock<Mutex<Option<(PathBuf, VisionTractRunnable)>>> = OnceLock::new();
 type CachedTextTokenizer = Mutex<Option<(PathBuf, Arc<tokenizers::Tokenizer>)>>;
 
 static RUST_TEXT_TOKENIZER: OnceLock<CachedTextTokenizer> = OnceLock::new();
@@ -1362,10 +1439,7 @@ pub fn get_visual_tag_custom_vocab(db: &Database) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn set_visual_tag_custom_vocab(
-    db: &Database,
-    tags: &[String],
-) -> Result<Vec<String>, String> {
+pub fn set_visual_tag_custom_vocab(db: &Database, tags: &[String]) -> Result<Vec<String>, String> {
     let mut cleaned: Vec<String> = Vec::new();
     for raw in tags {
         let t = raw.trim().to_ascii_lowercase();
@@ -1843,10 +1917,7 @@ pub fn extract_visual_tags_for_file(
 
     // SigLIP 2 cosine similarities for matching text-image pairs typically cluster around 0.08..0.25+.
     // Compute relative z-score / margin above median so only genuinely distinctive concepts are proposed.
-    let median = scored
-        .get(scored.len() / 2)
-        .map(|(_, s)| *s)
-        .unwrap_or(0.0);
+    let median = scored.get(scored.len() / 2).map(|(_, s)| *s).unwrap_or(0.0);
     let min_score = (median + 0.035).max(0.06);
 
     let asset_id: String = {
@@ -1977,7 +2048,10 @@ fn get_or_init_rust_vision_model(model_path: &Path) -> Result<VisionTractRunnabl
     let plan = tract_onnx::onnx()
         .model_for_path(model_path)
         .map_err(|e| format!("Failed to parse SigLIP 2 ONNX model: {e}"))?
-        .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 224, 224]))
+        .with_input_fact(
+            0,
+            InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 224, 224]),
+        )
         .map_err(|e| format!("Failed to bind SigLIP 2 input shape: {e}"))?
         .into_optimized()
         .map_err(|e| format!("Failed to optimize SigLIP 2 model: {e}"))?
@@ -2099,19 +2173,29 @@ pub fn index_semantic_embeddings(
             res
         } else if mode == VISION_MODE_AUTO {
             let frame_paths: Vec<String> = frames.iter().map(|f| f.path.clone()).collect();
-            if let Some(res) = try_run_ml_worker("embed_images", serde_json::json!({ "frames": frame_paths })) {
+            if let Some(res) =
+                try_run_ml_worker("embed_images", serde_json::json!({ "frames": frame_paths }))
+            {
                 let mv = res
                     .get("model_version")
                     .and_then(|v| v.as_str())
                     .unwrap_or("clip_onnx_v1")
                     .to_string();
-                let arr = res.get("embeddings").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let arr = res
+                    .get("embeddings")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 let mut out = Vec::new();
                 let mut d = 0usize;
                 for (i, item) in arr.into_iter().enumerate() {
                     let vec: Vec<f32> = item
                         .as_array()
-                        .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     if !vec.is_empty() {
                         d = vec.len();
@@ -2167,11 +2251,7 @@ pub fn index_semantic_embeddings(
 }
 
 /// Mark a suggested tag as rejected on an asset so Learn-from-Your-Tags never suggests it again.
-pub fn dismiss_tag_suggestion(
-    db: &Database,
-    asset_id: &str,
-    tag_name: &str,
-) -> Result<(), String> {
+pub fn dismiss_tag_suggestion(db: &Database, asset_id: &str, tag_name: &str) -> Result<(), String> {
     let tag = crate::organize::create_or_get_tag(db, tag_name, None)?;
     let now = Utc::now().timestamp();
     let conn = db.lock_conn()?;
@@ -2269,7 +2349,9 @@ pub fn suggest_tags_from_user_history(
             let indexed_keys: HashSet<String> = {
                 let conn = db.lock_conn()?;
                 let mut stmt = conn
-                    .prepare("SELECT DISTINCT file_key FROM media_embeddings WHERE model_version = ?1")
+                    .prepare(
+                        "SELECT DISTINCT file_key FROM media_embeddings WHERE model_version = ?1",
+                    )
                     .map_err(|e| e.to_string())?;
                 let res = stmt
                     .query_map(params![preferred_model], |r| r.get::<_, String>(0))
@@ -2428,7 +2510,11 @@ pub fn suggest_tags_from_user_history(
         let mut edges: HashMap<String, Vec<(String, f64)>> = HashMap::new();
         for (a, b, sc) in sstmt
             .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
             })
             .map_err(|e| e.to_string())?
             .flatten()
@@ -2476,7 +2562,15 @@ pub fn suggest_tags_from_user_history(
         }
         drop(facestmt);
 
-        (metas, active_tags, rejected_tags, avg_embs, edges, ocr_map, face_map)
+        (
+            metas,
+            active_tags,
+            rejected_tags,
+            avg_embs,
+            edges,
+            ocr_map,
+            face_map,
+        )
     };
 
     // Build global tag co-occurrence matrix from all tagged assets
@@ -2601,16 +2695,18 @@ pub fn suggest_tags_from_user_history(
                         }
                     })
                     .collect();
-                neighbors.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                neighbors
+                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 neighbors.truncate(8);
 
                 let mut tag_vis_votes: HashMap<String, (f64, usize, Vec<String>)> = HashMap::new();
                 for (nb, sim) in &neighbors {
                     if let Some(nb_tags) = active_tags_by_asset.get(&nb.asset_id) {
                         for (tname, tw) in nb_tags {
-                            let e = tag_vis_votes
-                                .entry(tname.clone())
-                                .or_insert((0.0, 0, Vec::new()));
+                            let e =
+                                tag_vis_votes
+                                    .entry(tname.clone())
+                                    .or_insert((0.0, 0, Vec::new()));
                             e.0 = e.0.max(sim * tw);
                             e.1 += 1;
                             if e.2.len() < 3 {
@@ -2662,7 +2758,11 @@ pub fn suggest_tags_from_user_history(
                                 tname,
                                 (sc * 0.90 * tw).min(0.95),
                                 "perceptual",
-                                format!("Matches similar video \"{}\" ({:.0}%)", other.filename, sc * 100.0),
+                                format!(
+                                    "Matches similar video \"{}\" ({:.0}%)",
+                                    other.filename,
+                                    sc * 100.0
+                                ),
                                 Some(&other.filename),
                             );
                         }
@@ -2836,7 +2936,9 @@ pub fn suggest_tags_from_user_history(
     Ok(all_suggestions)
 }
 
-fn compute_rust_frame_embeddings(frames: &[crate::analysis::SampledFrame]) -> (String, usize, Vec<(f64, Vec<f32>)>) {
+fn compute_rust_frame_embeddings(
+    frames: &[crate::analysis::SampledFrame],
+) -> (String, usize, Vec<(f64, Vec<f32>)>) {
     let mut out = Vec::new();
     for f in frames {
         if let Ok(img) = image::open(&f.path) {
@@ -2844,12 +2946,18 @@ fn compute_rust_frame_embeddings(frames: &[crate::analysis::SampledFrame]) -> (S
             out.push((f.timestamp_secs, v));
         }
     }
-    (RUST_EMBEDDING_MODEL_VERSION.to_string(), RUST_EMBEDDING_DIMS, out)
+    (
+        RUST_EMBEDDING_MODEL_VERSION.to_string(),
+        RUST_EMBEDDING_DIMS,
+        out,
+    )
 }
 
 /// Pure-Rust 64-dim visual concept vector (color regions, brightness, blue/ocean, white/snow, dark/night, green/nature, screen-text edges).
 fn encode_visual_concept_vector(img: &image::DynamicImage) -> Vec<f32> {
-    let rgb = img.resize_exact(32, 32, image::imageops::FilterType::Triangle).to_rgb8();
+    let rgb = img
+        .resize_exact(32, 32, image::imageops::FilterType::Triangle)
+        .to_rgb8();
     let mut v = vec![0.0f32; RUST_EMBEDDING_DIMS];
     let mut n = 0.0f32;
 
@@ -2871,18 +2979,31 @@ fn encode_visual_concept_vector(img: &image::DynamicImage) -> Vec<f32> {
             v[cell + 2] += b;
 
             // Semantic visual concept bins (48..64)
-            if b > r + 0.10 && b > g + 0.03 { v[48] += 1.0; } // ocean / sky blue
-            if luma > 0.78 && sat < 0.18 { v[49] += 1.0; }     // snow / white / bright UI
-            if luma < 0.20 { v[50] += 1.0; }                   // night / dark
-            if g > r + 0.08 && g > b + 0.05 { v[51] += 1.0; }  // forest / nature green
-            if r > g + 0.12 && r > b + 0.12 { v[52] += 1.0; }  // warm / sunset / skin
-            if sat < 0.08 && luma > 0.12 && luma < 0.88 { v[53] += 1.0; } // neutral gray / code editor
+            if b > r + 0.10 && b > g + 0.03 {
+                v[48] += 1.0;
+            } // ocean / sky blue
+            if luma > 0.78 && sat < 0.18 {
+                v[49] += 1.0;
+            } // snow / white / bright UI
+            if luma < 0.20 {
+                v[50] += 1.0;
+            } // night / dark
+            if g > r + 0.08 && g > b + 0.05 {
+                v[51] += 1.0;
+            } // forest / nature green
+            if r > g + 0.12 && r > b + 0.12 {
+                v[52] += 1.0;
+            } // warm / sunset / skin
+            if sat < 0.08 && luma > 0.12 && luma < 0.88 {
+                v[53] += 1.0;
+            } // neutral gray / code editor
 
             if x + 1 < 32 {
                 let pr = rgb.get_pixel(x + 1, y).0;
                 let edge = ((p[0] as i32 - pr[0] as i32).abs()
                     + (p[1] as i32 - pr[1] as i32).abs()
-                    + (p[2] as i32 - pr[2] as i32).abs()) as f32 / 765.0;
+                    + (p[2] as i32 - pr[2] as i32).abs()) as f32
+                    / 765.0;
                 if edge > 0.20 {
                     v[54] += 1.0; // sharp edges (screen recordings, text, UI)
                 }
@@ -2904,14 +3025,24 @@ fn encode_visual_concept_vector(img: &image::DynamicImage) -> Vec<f32> {
 fn encode_query_to_rust_vector(query: &str) -> Vec<f32> {
     let q = query.to_ascii_lowercase();
     let mut v = vec![0.05f32; RUST_EMBEDDING_DIMS];
-    if q.contains("ocean") || q.contains("sea") || q.contains("water") || q.contains("sky") || q.contains("海") {
+    if q.contains("ocean")
+        || q.contains("sea")
+        || q.contains("water")
+        || q.contains("sky")
+        || q.contains("海")
+    {
         v[48] += 3.0;
         // Blue tint in lower/upper bands
         for cell in (0..48).step_by(3) {
             v[cell + 2] += 0.8;
         }
     }
-    if q.contains("snow") || q.contains("ski") || q.contains("mountain") || q.contains("winter") || q.contains("雪") {
+    if q.contains("snow")
+        || q.contains("ski")
+        || q.contains("mountain")
+        || q.contains("winter")
+        || q.contains("雪")
+    {
         v[49] += 3.5;
         for cell in (0..48).step_by(3) {
             v[cell] += 0.6;
@@ -2922,20 +3053,38 @@ fn encode_query_to_rust_vector(query: &str) -> Vec<f32> {
     if q.contains("night") || q.contains("dark") || q.contains("evening") || q.contains("夜") {
         v[50] += 3.5;
     }
-    if q.contains("forest") || q.contains("tree") || q.contains("grass") || q.contains("nature") || q.contains("山") {
+    if q.contains("forest")
+        || q.contains("tree")
+        || q.contains("grass")
+        || q.contains("nature")
+        || q.contains("山")
+    {
         v[51] += 3.0;
         for cell in (0..48).step_by(3) {
             v[cell + 1] += 0.7;
         }
     }
-    if q.contains("sunset") || q.contains("fire") || q.contains("cat") || q.contains("warm") || q.contains("猫") {
+    if q.contains("sunset")
+        || q.contains("fire")
+        || q.contains("cat")
+        || q.contains("warm")
+        || q.contains("猫")
+    {
         v[52] += 2.5;
     }
-    if q.contains("screen") || q.contains("programming") || q.contains("code") || q.contains("terminal") {
+    if q.contains("screen")
+        || q.contains("programming")
+        || q.contains("code")
+        || q.contains("terminal")
+    {
         v[53] += 2.0;
         v[54] += 3.0;
     }
-    if q.contains("subtitle") || q.contains("caption") || q.contains("chinese") || q.contains("字幕") {
+    if q.contains("subtitle")
+        || q.contains("caption")
+        || q.contains("chinese")
+        || q.contains("字幕")
+    {
         v[55] += 3.5;
     }
     l2_normalize(v)
@@ -2970,19 +3119,28 @@ pub fn semantic_media_search(
     };
 
     let query_vec = if model_version != RUST_EMBEDDING_MODEL_VERSION {
-        if let Some(res) = try_run_ml_worker("embed_text", serde_json::json!({ "query": trimmed })) {
+        if let Some(res) = try_run_ml_worker("embed_text", serde_json::json!({ "query": trimmed }))
+        {
             let vec: Vec<f32> = res
                 .get("embedding")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_f64().map(|f| f as f32))
+                        .collect()
+                })
                 .unwrap_or_default();
             if vec.len() == dims {
                 l2_normalize(vec)
             } else {
-                return Err("Text embedding dimensions do not match stored model_version.".to_string());
+                return Err(
+                    "Text embedding dimensions do not match stored model_version.".to_string(),
+                );
             }
         } else {
-            return Err(format!("Embedding model '{model_version}' requires optional ML worker for text queries."));
+            return Err(format!(
+                "Embedding model '{model_version}' requires optional ML worker for text queries."
+            ));
         }
     } else {
         encode_query_to_rust_vector(trimmed)
@@ -3044,7 +3202,10 @@ pub fn semantic_media_search(
         if let Some(entry) = catalog_map.get(&fkey) {
             let ql = trimmed.to_ascii_lowercase();
             let has_text_hit = entry.filename.to_ascii_lowercase().contains(&ql)
-                || entry.tags.iter().any(|t| t.name.to_ascii_lowercase().contains(&ql));
+                || entry
+                    .tags
+                    .iter()
+                    .any(|t| t.name.to_ascii_lowercase().contains(&ql));
             if has_text_hit {
                 sim = (sim + 0.25).min(1.0);
             }
@@ -3077,7 +3238,11 @@ pub fn semantic_media_search(
             thumbnail_path: entry.thumbnail_path.clone(),
         });
     }
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     hits.truncate(limit.clamp(1, 200));
     Ok(hits)
 }
@@ -3343,7 +3508,10 @@ fn get_or_init_yunet_model(model_path: &Path) -> Result<VisionTractRunnable, Str
     let plan = tract_onnx::onnx()
         .model_for_path(model_path)
         .map_err(|e| format!("Failed to parse YuNet ONNX model: {e}"))?
-        .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 640, 640]))
+        .with_input_fact(
+            0,
+            InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 640, 640]),
+        )
         .map_err(|e| format!("Failed to bind YuNet input shape: {e}"))?
         .into_optimized()
         .map_err(|e| format!("Failed to optimize YuNet model: {e}"))?
@@ -3375,7 +3543,10 @@ fn get_or_init_face_rec_model(model_path: &Path) -> Result<VisionTractRunnable, 
     let plan = tract_onnx::onnx()
         .model_for_path(model_path)
         .map_err(|e| format!("Failed to parse face recognition ONNX model: {e}"))?
-        .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 112, 112]))
+        .with_input_fact(
+            0,
+            InferenceFact::dt_shape(f32::datum_type(), tvec![1, 3, 112, 112]),
+        )
         .map_err(|e| format!("Failed to bind face recognition input shape: {e}"))?
         .into_optimized()
         .map_err(|e| format!("Failed to optimize face recognition model: {e}"))?
@@ -3410,11 +3581,23 @@ fn box_iou(a: &DetectedFaceBox, b: &DetectedFaceBox) -> f32 {
     let area_a = (a.x2 - a.x1).max(0.0) * (a.y2 - a.y1).max(0.0);
     let area_b = (b.x2 - b.x1).max(0.0) * (b.y2 - b.y1).max(0.0);
     let union = area_a + area_b - inter;
-    if union > 1e-6 { inter / union } else { 0.0 }
+    if union > 1e-6 {
+        inter / union
+    } else {
+        0.0
+    }
 }
 
-fn nms_face_boxes(mut boxes: Vec<DetectedFaceBox>, iou_thresh: f32, max_keep: usize) -> Vec<DetectedFaceBox> {
-    boxes.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+fn nms_face_boxes(
+    mut boxes: Vec<DetectedFaceBox>,
+    iou_thresh: f32,
+    max_keep: usize,
+) -> Vec<DetectedFaceBox> {
+    boxes.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut kept = Vec::new();
     for cand in boxes {
         if kept.iter().all(|k| box_iou(k, &cand) < iou_thresh) {
@@ -3453,8 +3636,8 @@ fn detect_faces_with_yunet(
         for x in 0..resized_w as usize {
             let p = rgb.get_pixel(x as u32, y as u32).0;
             let idx = y * INPUT_SIZE + x;
-            data[idx] = p[2] as f32;             // B
-            data[plane + idx] = p[1] as f32;     // G
+            data[idx] = p[2] as f32; // B
+            data[plane + idx] = p[1] as f32; // G
             data[2 * plane + idx] = p[0] as f32; // R
         }
     }
@@ -3580,7 +3763,12 @@ fn align_face_112x112(img: &image::RgbImage, src_landmarks: &[(f32, f32); 5]) ->
     let (a, b, tx, ty) = if denom > 1e-6 {
         let a = num_a / denom;
         let b = num_b / denom;
-        (a, b, sx_m - (a * dx_m - b * dy_m), sy_m - (b * dx_m + a * dy_m))
+        (
+            a,
+            b,
+            sx_m - (a * dx_m - b * dy_m),
+            sy_m - (b * dx_m + a * dy_m),
+        )
     } else {
         (1.0, 0.0, 0.0, 0.0)
     };
@@ -3659,7 +3847,9 @@ fn encode_aligned_face_512(
 }
 
 pub fn is_face_grouping_enabled(db: &Database) -> Result<bool, String> {
-    Ok(db.get_setting::<bool>("face_grouping_enabled")?.unwrap_or(false))
+    Ok(db
+        .get_setting::<bool>("face_grouping_enabled")?
+        .unwrap_or(false))
 }
 
 pub fn set_face_grouping_enabled(db: &Database, enabled: bool) -> Result<(), String> {
@@ -3742,7 +3932,8 @@ pub fn run_face_grouping_for_files(
                             let bh = ((face.y2 - face.y1).ceil() as u32)
                                 .max(1)
                                 .min(ih.saturating_sub(y0));
-                            let crop_path = crops_dir.join(format!("face_{}_{}.jpg", fkey, Uuid::new_v4()));
+                            let crop_path =
+                                crops_dir.join(format!("face_{}_{}.jpg", fkey, Uuid::new_v4()));
                             let _ = img.crop_imm(x0, y0, bw, bh).save(&crop_path);
                             detections.push((
                                 f.timestamp_secs,
@@ -3773,15 +3964,34 @@ pub fn run_face_grouping_for_files(
                     used_worker = true;
                     if let Some(arr) = res.get("faces").and_then(|v| v.as_array()) {
                         for face in arr {
-                            let frame_idx = face.get("frame_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            let ts = frames.get(frame_idx).map(|f| f.timestamp_secs).unwrap_or(0.0);
-                            let bbox = face.get("bbox").cloned().unwrap_or_else(|| serde_json::json!({}));
-                            let conf = face.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.8);
-                            let crop = face.get("crop_path").and_then(|v| v.as_str()).map(str::to_string);
+                            let frame_idx = face
+                                .get("frame_index")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize;
+                            let ts = frames
+                                .get(frame_idx)
+                                .map(|f| f.timestamp_secs)
+                                .unwrap_or(0.0);
+                            let bbox = face
+                                .get("bbox")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            let conf = face
+                                .get("confidence")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.8);
+                            let crop = face
+                                .get("crop_path")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
                             let emb: Vec<f32> = face
                                 .get("embedding")
                                 .and_then(|v| v.as_array())
-                                .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                        .collect()
+                                })
                                 .unwrap_or_default();
                             if !emb.is_empty() && conf >= 0.60 {
                                 detections.push((ts, bbox, l2_normalize(emb), conf, crop));
@@ -3793,8 +4003,10 @@ pub fn run_face_grouping_for_files(
             if !used_worker {
                 for f in &frames {
                     if let Ok(img) = image::open(&f.path) {
-                        if let Some((bbox, emb, conf, crop_img)) = detect_rust_face_candidate(&img) {
-                            let crop_path = crops_dir.join(format!("face_{}_{}.jpg", fkey, Uuid::new_v4()));
+                        if let Some((bbox, emb, conf, crop_img)) = detect_rust_face_candidate(&img)
+                        {
+                            let crop_path =
+                                crops_dir.join(format!("face_{}_{}.jpg", fkey, Uuid::new_v4()));
                             let _ = crop_img.save(&crop_path);
                             detections.push((
                                 f.timestamp_secs,
@@ -3841,7 +4053,11 @@ pub fn run_face_grouping_for_files(
                 .ok()
                 .flatten()
                 .flatten();
-            let face_tag = match existing_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let face_tag = match existing_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(lbl) if lbl.contains(':') => lbl.to_string(),
                 Some(lbl) => format!("person:{lbl}"),
                 None => anonymous_face_tag_for_group(&group_id),
@@ -3921,7 +4137,11 @@ fn detect_rust_face_candidate(
     let small = crop
         .resize_exact(8, 8, image::imageops::FilterType::Triangle)
         .to_luma8();
-    let emb: Vec<f32> = small.into_raw().into_iter().map(|b| b as f32 / 255.0).collect();
+    let emb: Vec<f32> = small
+        .into_raw()
+        .into_iter()
+        .map(|b| b as f32 / 255.0)
+        .collect();
     let conf = (0.55 + ratio).min(0.85);
     Some((
         serde_json::json!({"x": x0, "y": y0, "w": box_sz, "h": box_sz}),
@@ -4047,10 +4267,14 @@ pub fn list_face_groups(db: &Database) -> Result<Vec<FaceGroupRecord>, String> {
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
-pub fn list_face_observations(db: &Database, group_id: &str) -> Result<Vec<FaceObservationRecord>, String> {
+pub fn list_face_observations(
+    db: &Database,
+    group_id: &str,
+) -> Result<Vec<FaceObservationRecord>, String> {
     let conn = db.lock_conn()?;
     let mut stmt = conn
         .prepare(
@@ -4077,7 +4301,8 @@ pub fn list_face_observations(db: &Database, group_id: &str) -> Result<Vec<FaceO
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 pub fn anonymous_face_tag_for_group(group_id: &str) -> String {
@@ -4143,7 +4368,11 @@ pub fn label_face_group(db: &Database, group_id: &str, label: &str) -> Result<()
     Ok(())
 }
 
-pub fn merge_face_groups(db: &Database, source_group_id: &str, target_group_id: &str) -> Result<(), String> {
+pub fn merge_face_groups(
+    db: &Database,
+    source_group_id: &str,
+    target_group_id: &str,
+) -> Result<(), String> {
     if source_group_id == target_group_id {
         return Err("Source and target groups must be different.".to_string());
     }
@@ -4154,8 +4383,11 @@ pub fn merge_face_groups(db: &Database, source_group_id: &str, target_group_id: 
         params![target_group_id, source_group_id],
     )
     .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM face_groups WHERE id = ?1", params![source_group_id])
-        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM face_groups WHERE id = ?1",
+        params![source_group_id],
+    )
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -4223,7 +4455,9 @@ pub fn purge_all_biometric_data(db: &Database) -> Result<usize, String> {
 // ============================================================================
 
 pub fn get_llm_config(db: &Database) -> Result<LlmConfig, String> {
-    Ok(db.get_setting::<LlmConfig>("llm_config")?.unwrap_or_default())
+    Ok(db
+        .get_setting::<LlmConfig>("llm_config")?
+        .unwrap_or_default())
 }
 
 pub fn save_llm_config(db: &Database, cfg: &LlmConfig) -> Result<(), String> {
@@ -4274,7 +4508,8 @@ pub fn generate_llm_organization_proposal(
     );
 
     let raw_text = call_local_llm_endpoint(&cfg, &prompt)?;
-    let parsed: serde_json::Value = extract_json_object(&raw_text).unwrap_or_else(|| serde_json::json!({}));
+    let parsed: serde_json::Value =
+        extract_json_object(&raw_text).unwrap_or_else(|| serde_json::json!({}));
 
     let summary = parsed
         .get("summary")
@@ -4488,7 +4723,8 @@ mod tests {
 
     #[test]
     fn strips_html_and_ass_subtitle_markup() {
-        let raw = r##"<font face="(null)" size="0" color="#001c00">{\an7}1 The New Kid.m4v</font>"##;
+        let raw =
+            r##"<font face="(null)" size="0" color="#001c00">{\an7}1 The New Kid.m4v</font>"##;
         assert_eq!(strip_subtitle_markup(raw), "1 The New Kid.m4v");
 
         let nested = r#"<i>{\pos(100,200)}Tom &amp; Jerry &lt;HD&gt;</i>"#;
@@ -4545,8 +4781,14 @@ mod tests {
         )
         .unwrap();
         // Give target f3 one tag so co-occurrence also triggers
-        assign_tags_bulk(&db, &[aid3.clone()], &["travel:Japan".to_string()], "manual", 1.0)
-            .unwrap();
+        assign_tags_bulk(
+            &db,
+            &[aid3.clone()],
+            &["travel:Japan".to_string()],
+            "manual",
+            1.0,
+        )
+        .unwrap();
 
         // Store matching neural visual embeddings for f1, f2, f3
         let now = Utc::now().timestamp();

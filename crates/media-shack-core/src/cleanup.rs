@@ -32,7 +32,8 @@ pub fn is_file_protected(
     path: Option<&Path>,
     fp: Option<&SourceFingerprint>,
 ) -> Result<bool, String> {
-    let entries: Vec<ProtectedSourceRecord> = db.get_workspace_json_strict("ws_protected_entries")?;
+    let entries: Vec<ProtectedSourceRecord> =
+        db.get_workspace_json_strict("ws_protected_entries")?;
     let legacy_paths: Vec<String> = db.get_workspace_json_strict("ws_protected_sources")?;
     let dec_map: HashMap<String, String> = db.get_workspace_json_strict("ws_job_decisions")?;
 
@@ -85,7 +86,8 @@ pub fn update_protected_entries_after_move(
     new_path: &str,
     new_fp: Option<&SourceFingerprint>,
 ) -> Result<(), String> {
-    let mut entries: Vec<ProtectedSourceRecord> = db.get_workspace_json_strict("ws_protected_entries")?;
+    let mut entries: Vec<ProtectedSourceRecord> =
+        db.get_workspace_json_strict("ws_protected_entries")?;
     let mut legacy_paths: Vec<String> = db.get_workspace_json_strict("ws_protected_sources")?;
     let mut changed = false;
 
@@ -122,7 +124,8 @@ pub fn sync_protection_entry(
     protect: bool,
     exclude_job_id: Option<&str>,
 ) -> Result<(), String> {
-    let mut entries: Vec<ProtectedSourceRecord> = db.get_workspace_json_strict("ws_protected_entries")?;
+    let mut entries: Vec<ProtectedSourceRecord> =
+        db.get_workspace_json_strict("ws_protected_entries")?;
     let mut legacy_paths: Vec<String> = db.get_workspace_json_strict("ws_protected_sources")?;
     let dec_map: HashMap<String, String> = db.get_workspace_json_strict("ws_job_decisions")?;
     let path_str = path.to_string_lossy().to_string();
@@ -144,7 +147,10 @@ pub fn sync_protection_entry(
                     path: norm_path,
                 });
             }
-        } else if !entries.iter().any(|e| e.path == norm_path || e.path == path_str) {
+        } else if !entries
+            .iter()
+            .any(|e| e.path == norm_path || e.path == path_str)
+        {
             entries.push(ProtectedSourceRecord {
                 volume_id: String::new(),
                 file_id: String::new(),
@@ -175,7 +181,8 @@ pub fn sync_protection_entry(
                     return false;
                 }
                 if let Some(ref f) = fp {
-                    if !e.file_id.is_empty() && e.file_id == f.file_id && e.volume_id == f.volume_id {
+                    if !e.file_id.is_empty() && e.file_id == f.file_id && e.volume_id == f.volume_id
+                    {
                         return false;
                     }
                 }
@@ -216,27 +223,25 @@ pub fn find_blocking_job_reference(
         if exclude_job_id == Some(other.id.as_str()) {
             continue;
         }
-        if exclude_job_ids.map(|s| s.contains(&other.id)).unwrap_or(false) {
+        if exclude_job_ids
+            .map(|s| s.contains(&other.id))
+            .unwrap_or(false)
+        {
             continue;
         }
         if !job_references_same_source(other, &norm, fp) {
             continue;
         }
-        // Hold source while any active or retryable sibling job still needs it.
-        // Passive `Listed` rows in another workspace tab are unqueued directory
-        // entries and must not block cleanup or replacing the original.
+        // Hold the source while a sibling is currently scheduled or running. Terminal
+        // and passive rows can be rebound to the replacement after the atomic swap.
         let other_needs_source = matches!(
             other.status,
             JobStatus::Queued
                 | JobStatus::Probing
                 | JobStatus::Ready
-                | JobStatus::NeedsAttention
                 | JobStatus::Encoding
                 | JobStatus::Verifying
                 | JobStatus::Publishing
-                | JobStatus::Failed
-                | JobStatus::Canceled
-                | JobStatus::Interrupted
         );
         if other_needs_source {
             return Some(format!(
@@ -272,7 +277,10 @@ pub fn evaluate_cleanup_eligibility(
     if is_unattended && !job.full_decode_verified {
         return (
             false,
-            Some("Full A/V decode verification of the output is required before source cleanup.".to_string()),
+            Some(
+                "Full A/V decode verification of the output is required before source cleanup."
+                    .to_string(),
+            ),
         );
     }
     if job.output_bytes.unwrap_or(0) == 0 {
@@ -349,8 +357,8 @@ pub fn verify_batch_consent(db: &Database, job: &JobRecord) -> Result<(), String
     if c_qid != job.queue_id || c_bid != job.batch_id {
         return Err("Consent does not match this queue and batch.".to_string());
     }
-    let items: Vec<ConsentSourceItem> =
-        serde_json::from_str(&manifest_json).map_err(|e| format!("Invalid consent manifest: {e}"))?;
+    let items: Vec<ConsentSourceItem> = serde_json::from_str(&manifest_json)
+        .map_err(|e| format!("Invalid consent manifest: {e}"))?;
     let recipe_json = serde_json::to_string(&job.recipe).unwrap_or_default();
     let src_file_id = job
         .source_fingerprint
@@ -373,7 +381,10 @@ pub struct CleanupDiscoveryMetrics {
     pub trash_probes: usize,
 }
 
-pub fn build_cleanup_candidates(db: &Database, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {
+pub fn build_cleanup_candidates(
+    db: &Database,
+    queue_id: &str,
+) -> Result<Vec<CleanupCandidate>, String> {
     build_cleanup_candidates_for_jobs(db, queue_id, None)
 }
 
@@ -382,7 +393,8 @@ pub fn build_cleanup_candidates_for_jobs(
     queue_id: &str,
     selected_job_ids: Option<&[String]>,
 ) -> Result<Vec<CleanupCandidate>, String> {
-    let (candidates, _) = build_cleanup_candidates_for_jobs_with_metrics(db, queue_id, selected_job_ids)?;
+    let (candidates, _) =
+        build_cleanup_candidates_for_jobs_with_metrics(db, queue_id, selected_job_ids)?;
     Ok(candidates)
 }
 
@@ -446,10 +458,16 @@ pub fn build_cleanup_candidates_for_jobs_with_metrics(
     for j in &target_jobs {
         let (mut eligible, mut reason) = evaluate_cleanup_eligibility(j, &ref_jobs, false);
         if eligible {
-            match is_file_protected(db, Some(Path::new(&j.source_path)), j.source_fingerprint.as_ref()) {
+            match is_file_protected(
+                db,
+                Some(Path::new(&j.source_path)),
+                j.source_fingerprint.as_ref(),
+            ) {
                 Ok(true) => {
                     eligible = false;
-                    reason = Some("Protected source ★ — original is locked against cleanup.".to_string());
+                    reason = Some(
+                        "Protected source ★ — original is locked against cleanup.".to_string(),
+                    );
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -471,7 +489,8 @@ pub fn build_cleanup_candidates_for_jobs_with_metrics(
                 .map(|p| format!("dir:{}", p.to_string_lossy()))
                 .unwrap_or_else(|| format!("path:{}", j.source_path))
         };
-        let (trash_supported, trash_note) = if let Some(cached) = trash_cache.get(&trash_cache_key) {
+        let (trash_supported, trash_note) = if let Some(cached) = trash_cache.get(&trash_cache_key)
+        {
             cached.clone()
         } else {
             metrics.trash_probes += 1;
@@ -551,7 +570,11 @@ pub fn execute_cleanup_for_job_with_options(
     }
 
     // Fail-closed Protected ★ verification (applies to BOTH manual and unattended cleanup)
-    match is_file_protected(db, Some(Path::new(&job.source_path)), job.source_fingerprint.as_ref()) {
+    match is_file_protected(
+        db,
+        Some(Path::new(&job.source_path)),
+        job.source_fingerprint.as_ref(),
+    ) {
         Ok(true) => {
             let msg = "Protected source ★ — marked protected after consent or across tabs; keeping original.".to_string();
             job.cleanup_outcome = CleanupOutcome::Skipped;
@@ -641,9 +664,12 @@ pub fn execute_cleanup_for_job_with_options(
         || out_fp.volume_id != recorded_out_fp.volume_id
         || out_fp.mtime_ns != recorded_out_fp.mtime_ns
         || out_fp.head_hash != recorded_out_fp.head_hash
-        || (recorded_out_fp.full_blake3.is_some() && out_fp.full_blake3 != recorded_out_fp.full_blake3)
+        || (recorded_out_fp.full_blake3.is_some()
+            && out_fp.full_blake3 != recorded_out_fp.full_blake3)
     {
-        let msg = "Verified output file identity or content changed since publication. Keeping original.".to_string();
+        let msg =
+            "Verified output file identity or content changed since publication. Keeping original."
+                .to_string();
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
         let _ = db.upsert_job(&job);
@@ -652,7 +678,9 @@ pub fn execute_cleanup_for_job_with_options(
 
     // Never allow source and output to alias each other
     if out_fp.file_id == src_fp.file_id || out_path == src_path {
-        let msg = "Source and verified output share the same file identity (alias). Keeping original.".to_string();
+        let msg =
+            "Source and verified output share the same file identity (alias). Keeping original."
+                .to_string();
         job.cleanup_outcome = CleanupOutcome::Failed;
         job.cleanup_error = Some(msg.clone());
         let _ = db.upsert_job(&job);
@@ -720,8 +748,12 @@ pub fn execute_cleanup_for_job_with_options(
                 std::fs::remove_file(&src_path)
                     .map_err(|e| format!("Failed removing original file on non-Trash volume: {e}"))
             }
-            Ok(_) => Err("Source file identity changed before permanent deletion; kept safely.".to_string()),
-            Err(e) => Err(format!("Cannot inspect source file before deletion ({e}); kept safely.")),
+            Ok(_) => Err(
+                "Source file identity changed before permanent deletion; kept safely.".to_string(),
+            ),
+            Err(e) => Err(format!(
+                "Cannot inspect source file before deletion ({e}); kept safely."
+            )),
         }
     };
 
@@ -848,7 +880,8 @@ pub fn preview_guarded_trash(
 
     let all_jobs = db.list_all_jobs()?;
     let target_job_set: HashSet<String> = item_ids.iter().cloned().collect();
-    let dedupe_map: HashMap<String, Vec<TabDedupeGroup>> = db.get_workspace_json_strict("ws_tab_dedupe_groups")?;
+    let dedupe_map: HashMap<String, Vec<TabDedupeGroup>> =
+        db.get_workspace_json_strict("ws_tab_dedupe_groups")?;
 
     let mut preview_items = Vec::new();
     let mut total_bytes = 0u64;
@@ -860,7 +893,10 @@ pub fn preview_guarded_trash(
     match reason {
         RemovalReason::LibraryDuplicateCopy => {
             let entries = crate::catalog::load_entries_by_file_keys(db, item_ids)?;
-            let entry_map: HashMap<String, _> = entries.into_iter().map(|e| (e.file_key.clone(), e)).collect();
+            let entry_map: HashMap<String, _> = entries
+                .into_iter()
+                .map(|e| (e.file_key.clone(), e))
+                .collect();
             let groups = crate::duplicates::list_duplicate_groups(db, None)?;
 
             for fk in item_ids {
@@ -868,7 +904,10 @@ pub fn preview_guarded_trash(
                     return Err(format!("Library item '{fk}' not found."));
                 };
                 let p = Path::new(&entry.path);
-                let parent_dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                let parent_dir = p
+                    .parent()
+                    .map(|d| d.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let mut elig = true;
                 let mut block_reason: Option<String> = None;
 
@@ -890,17 +929,20 @@ pub fn preview_guarded_trash(
                 };
                 if elig && (fp.file_id != entry.os_file_id || fp.volume_id != entry.volume_id) {
                     elig = false;
-                    block_reason = Some("File identity at path changed since last scan.".to_string());
+                    block_reason =
+                        Some("File identity at path changed since last scan.".to_string());
                 }
                 if elig && fp.link_count > 1 {
                     elig = false;
-                    block_reason = Some("Hard-linked file (link count > 1); excluded for safety.".to_string());
+                    block_reason =
+                        Some("Hard-linked file (link count > 1); excluded for safety.".to_string());
                 }
                 if elig {
                     match is_file_protected(db, Some(p), Some(&fp)) {
                         Ok(true) => {
                             elig = false;
-                            block_reason = Some("Protected source ★ — locked against deletion.".to_string());
+                            block_reason =
+                                Some("Protected source ★ — locked against deletion.".to_string());
                         }
                         Ok(false) => {}
                         Err(e) => {
@@ -910,17 +952,28 @@ pub fn preview_guarded_trash(
                     }
                 }
                 if elig {
-                    if let Some(msg) = find_blocking_job_reference(&all_jobs, None, None, p, Some(&fp), false, None) {
+                    if let Some(msg) = find_blocking_job_reference(
+                        &all_jobs,
+                        None,
+                        None,
+                        p,
+                        Some(&fp),
+                        false,
+                        None,
+                    ) {
                         elig = false;
                         block_reason = Some(msg);
                     }
                 }
                 if elig {
                     // Check duplicate group survival invariant
-                    let containing = groups.iter().find(|g| g.members.iter().any(|m| &m.entry.file_key == fk));
+                    let containing = groups
+                        .iter()
+                        .find(|g| g.members.iter().any(|m| &m.entry.file_key == fk));
                     if let Some(grp) = containing {
                         if grp.match_kind == "exact" {
-                            let target_keys: HashSet<&str> = item_ids.iter().map(|s| s.as_str()).collect();
+                            let target_keys: HashSet<&str> =
+                                item_ids.iter().map(|s| s.as_str()).collect();
                             let has_distinct_survivor = grp.members.iter().any(|m| {
                                 if target_keys.contains(m.entry.file_key.as_str()) {
                                     return false;
@@ -929,7 +982,8 @@ pub fn preview_guarded_trash(
                                 match capture_file_identity_with_blake3(mp) {
                                     Ok(sfp) => {
                                         (sfp.volume_id != fp.volume_id || sfp.file_id != fp.file_id)
-                                            && sfp.full_blake3.as_deref() == entry.blake3_hash.as_deref()
+                                            && sfp.full_blake3.as_deref()
+                                                == entry.blake3_hash.as_deref()
                                     }
                                     Err(_) => false,
                                 }
@@ -977,7 +1031,8 @@ pub fn preview_guarded_trash(
         RemovalReason::QueueSpecificItems | RemovalReason::QueueDuplicateGroup => {
             let qid = queue_id.ok_or_else(|| "queue_id is required for tab Trash.".to_string())?;
             let queue_groups = dedupe_map.get(qid).cloned().unwrap_or_default();
-            let job_by_id: HashMap<&str, &JobRecord> = all_jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+            let job_by_id: HashMap<&str, &JobRecord> =
+                all_jobs.iter().map(|j| (j.id.as_str(), j)).collect();
             let mut group_idx_by_job: HashMap<&str, usize> = HashMap::new();
             for (gidx, grp) in queue_groups.iter().enumerate() {
                 for it in &grp.items {
@@ -1011,7 +1066,10 @@ pub fn preview_guarded_trash(
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| job.source_rel_path.clone());
-                let parent_dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                let parent_dir = p
+                    .parent()
+                    .map(|d| d.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let mut elig = true;
                 let mut block_reason: Option<String> = None;
 
@@ -1043,27 +1101,34 @@ pub fn preview_guarded_trash(
                         }
                     }
                 };
-                if elig && fp.file_id != String::new() && !seen_phys.insert((fp.volume_id.clone(), fp.file_id.clone())) {
+                if elig
+                    && fp.file_id != String::new()
+                    && !seen_phys.insert((fp.volume_id.clone(), fp.file_id.clone()))
+                {
                     elig = false;
-                    block_reason = Some("Already queued in this selection (same physical file).".to_string());
+                    block_reason =
+                        Some("Already queued in this selection (same physical file).".to_string());
                 }
                 if elig && !is_mock {
                     if let Some(ref stored) = job.source_fingerprint {
                         if stored.file_id != fp.file_id || stored.volume_id != fp.volume_id {
                             elig = false;
-                            block_reason = Some("File identity at path changed since attachment.".to_string());
+                            block_reason =
+                                Some("File identity at path changed since attachment.".to_string());
                         }
                     }
                 }
                 if elig && fp.link_count > 1 {
                     elig = false;
-                    block_reason = Some("File has multiple hard links; excluded for safety.".to_string());
+                    block_reason =
+                        Some("File has multiple hard links; excluded for safety.".to_string());
                 }
                 if elig {
                     match is_file_protected(db, Some(p), Some(&fp)) {
                         Ok(true) => {
                             elig = false;
-                            block_reason = Some("Protected source ★ — locked against deletion.".to_string());
+                            block_reason =
+                                Some("Protected source ★ — locked against deletion.".to_string());
                         }
                         Ok(false) => {}
                         Err(e) => {
@@ -1099,7 +1164,8 @@ pub fn preview_guarded_trash(
                                 if is_mock {
                                     if let Some(sjob) = job_by_id.get(it.job_id.as_str()) {
                                         if let Some(ref sfp) = sjob.source_fingerprint {
-                                            return (sfp.volume_id != fp.volume_id || sfp.file_id != fp.file_id)
+                                            return (sfp.volume_id != fp.volume_id
+                                                || sfp.file_id != fp.file_id)
                                                 && sfp.size_bytes == fp.size_bytes;
                                         }
                                     }
@@ -1199,7 +1265,8 @@ pub fn execute_guarded_trash_plan(
     let mut moved_count = 0usize;
     let mut failed_count = 0usize;
 
-    let job_by_id: HashMap<&str, &JobRecord> = all_jobs.iter().map(|j| (j.id.as_str(), j)).collect();
+    let job_by_id: HashMap<&str, &JobRecord> =
+        all_jobs.iter().map(|j| (j.id.as_str(), j)).collect();
     // Validate scope once more upfront before touching any file
     if let Some(ref qid) = plan.queue_id {
         for it in &plan.items {
@@ -1213,7 +1280,8 @@ pub fn execute_guarded_trash_plan(
         }
     }
 
-    let mut dedupe_map: HashMap<String, Vec<TabDedupeGroup>> = db.get_workspace_json_strict("ws_tab_dedupe_groups")?;
+    let mut dedupe_map: HashMap<String, Vec<TabDedupeGroup>> =
+        db.get_workspace_json_strict("ws_tab_dedupe_groups")?;
     let mut group_idx_by_id: HashMap<String, usize> = HashMap::new();
     if let Some(ref qid) = plan.queue_id {
         if let Some(gs) = dedupe_map.get(qid) {
@@ -1239,7 +1307,10 @@ pub fn execute_guarded_trash_plan(
                 filename: it.filename.clone(),
                 path: it.path.clone(),
                 moved: false,
-                error: it.reason.clone().or_else(|| Some("Blocked by safety check.".to_string())),
+                error: it
+                    .reason
+                    .clone()
+                    .or_else(|| Some("Blocked by safety check.".to_string())),
             });
             continue;
         }
@@ -1254,7 +1325,9 @@ pub fn execute_guarded_trash_plan(
                     {
                         if grp.match_type.starts_with("Exact") {
                             let has_survivor = grp.items.iter().any(|m| {
-                                !m.trashed && m.job_id != it.item_id && !trashed_job_ids.contains(&m.job_id)
+                                !m.trashed
+                                    && m.job_id != it.item_id
+                                    && !trashed_job_ids.contains(&m.job_id)
                             });
                             if !has_survivor {
                                 failed_count += 1;
@@ -1263,7 +1336,10 @@ pub fn execute_guarded_trash_plan(
                                     filename: it.filename.clone(),
                                     path: it.path.clone(),
                                     moved: false,
-                                    error: Some("Survivor disappeared before Trash; keeping this copy.".to_string()),
+                                    error: Some(
+                                        "Survivor disappeared before Trash; keeping this copy."
+                                            .to_string(),
+                                    ),
                                 });
                                 continue;
                             }
@@ -1311,7 +1387,9 @@ pub fn execute_guarded_trash_plan(
                 filename: it.filename.clone(),
                 path: it.path.clone(),
                 moved: false,
-                error: Some("File identity or content changed after preview; left untouched.".to_string()),
+                error: Some(
+                    "File identity or content changed after preview; left untouched.".to_string(),
+                ),
             });
             continue;
         }
@@ -1348,7 +1426,9 @@ pub fn execute_guarded_trash_plan(
                     filename: it.filename.clone(),
                     path: it.path.clone(),
                     moved: false,
-                    error: Some(format!("Protection verification failed ({e}); left untouched.")),
+                    error: Some(format!(
+                        "Protection verification failed ({e}); left untouched."
+                    )),
                 });
                 continue;
             }
@@ -1363,7 +1443,9 @@ pub fn execute_guarded_trash_plan(
                     filename: it.filename.clone(),
                     path: it.path.clone(),
                     moved: false,
-                    error: Some(format!("Queue reference check failed ({e}); left untouched.")),
+                    error: Some(format!(
+                        "Queue reference check failed ({e}); left untouched."
+                    )),
                 });
                 continue;
             }
@@ -1390,10 +1472,9 @@ pub fn execute_guarded_trash_plan(
 
         // Re-verify last exact duplicate copy immediately before Trash in case survivor changed mid-batch
         if plan.removal_reason == RemovalReason::LibraryDuplicateCopy {
-            if let Some(grp) = lib_dup_groups
-                .iter()
-                .find(|g| g.match_kind == "exact" && g.members.iter().any(|m| m.entry.file_key == it.item_id))
-            {
+            if let Some(grp) = lib_dup_groups.iter().find(|g| {
+                g.match_kind == "exact" && g.members.iter().any(|m| m.entry.file_key == it.item_id)
+            }) {
                 let my_blake3 = grp
                     .members
                     .iter()
@@ -1438,13 +1519,17 @@ pub fn execute_guarded_trash_plan(
                 {
                     if grp.match_type.starts_with("Exact") {
                         let has_survivor = grp.items.iter().any(|m| {
-                            if m.trashed || m.job_id == it.item_id || trashed_job_ids.contains(&m.job_id) {
+                            if m.trashed
+                                || m.job_id == it.item_id
+                                || trashed_job_ids.contains(&m.job_id)
+                            {
                                 return false;
                             }
                             let sp = Path::new(&m.path);
                             capture_file_identity(sp)
                                 .map(|sfp| {
-                                    (sfp.volume_id != live_fp.volume_id || sfp.file_id != live_fp.file_id)
+                                    (sfp.volume_id != live_fp.volume_id
+                                        || sfp.file_id != live_fp.file_id)
                                         && sfp.size_bytes == live_fp.size_bytes
                                 })
                                 .unwrap_or(false)
@@ -1456,7 +1541,10 @@ pub fn execute_guarded_trash_plan(
                                 filename: it.filename.clone(),
                                 path: it.path.clone(),
                                 moved: false,
-                                error: Some("Survivor disappeared before Trash; keeping this copy.".to_string()),
+                                error: Some(
+                                    "Survivor disappeared before Trash; keeping this copy."
+                                        .to_string(),
+                                ),
                             });
                             continue;
                         }
@@ -1682,7 +1770,10 @@ mod tests {
             build_cleanup_candidates_for_jobs_with_metrics(&db, &q1.id, Some(&selected))
                 .expect("bounded discovery");
         assert_eq!(cands.len(), 1);
-        assert!(cands[0].eligible, "unblocked selected job should be eligible");
+        assert!(
+            cands[0].eligible,
+            "unblocked selected job should be eligible"
+        );
         assert_eq!(
             metrics.decoded_job_records, 1,
             "must decode only the 1 selected job (not 10,000)"
@@ -1703,13 +1794,17 @@ mod tests {
             Some(out_fp.clone()),
         );
         blocking_job.status = JobStatus::Queued;
-        db.upsert_job(&blocking_job).expect("upsert cross-queue ref");
+        db.upsert_job(&blocking_job)
+            .expect("upsert cross-queue ref");
 
         let (cands2, metrics2) =
             build_cleanup_candidates_for_jobs_with_metrics(&db, &q1.id, Some(&selected))
                 .expect("bounded discovery with cross-queue ref");
         assert_eq!(cands2.len(), 1);
-        assert!(!cands2[0].eligible, "cross-queue queued reference must block cleanup");
+        assert!(
+            !cands2[0].eligible,
+            "cross-queue queued reference must block cleanup"
+        );
         assert_eq!(
             metrics2.decoded_job_records, 2,
             "must decode only the selected job + 1 matching cross-queue reference"
@@ -1725,18 +1820,25 @@ mod tests {
             .expect("mark protected");
         let prot_err = execute_cleanup_for_job_with_options(&db, None, "job-selected", false, true)
             .unwrap_err();
-        assert!(prot_err.contains("Protected"), "expected protection refusal, got: {prot_err}");
+        assert!(
+            prot_err.contains("Protected"),
+            "expected protection refusal, got: {prot_err}"
+        );
         assert!(src.is_file(), "protected source must survive");
 
         // 2) Unprotect, then modify/replace source on disk -> execution must refuse due to fingerprint mismatch.
         let empty_prot: Vec<String> = Vec::new();
         db.set_workspace_json("ws_protected_sources", &empty_prot)
             .expect("clear protected");
-        std::fs::write(&src, b"user-replaced-source-with-different-content!!").expect("replace src");
+        std::fs::write(&src, b"user-replaced-source-with-different-content!!")
+            .expect("replace src");
         let rep_err = execute_cleanup_for_job_with_options(&db, None, "job-selected", false, true)
             .unwrap_err();
         assert!(
-            rep_err.contains("modified") || rep_err.contains("fingerprint") || rep_err.contains("changed") || rep_err.contains("identity"),
+            rep_err.contains("modified")
+                || rep_err.contains("fingerprint")
+                || rep_err.contains("changed")
+                || rep_err.contains("identity"),
             "expected replaced-file refusal, got: {rep_err}"
         );
         assert!(src.is_file(), "replaced source must survive");
@@ -1784,14 +1886,19 @@ mod tests {
 
         let all = db.list_all_jobs().expect("all jobs");
         let (eligible, reason) = evaluate_cleanup_eligibility(&completed, &all, false);
-        assert!(eligible, "passive Listed sibling must not block: {reason:?}");
+        assert!(
+            eligible,
+            "passive Listed sibling must not block: {reason:?}"
+        );
 
         let cleaned = execute_cleanup_for_job_with_options(&db, None, &completed.id, false, true)
             .expect("cleanup with listed sibling");
         assert_eq!(cleaned.cleanup_outcome, CleanupOutcome::Trashed);
         assert!(!src.exists(), "source should be deleted");
         assert!(
-            db.get_job(&listed_sibling.id).expect("get sibling").is_none(),
+            db.get_job(&listed_sibling.id)
+                .expect("get sibling")
+                .is_none(),
             "stale passive Listed sibling should be removed after source cleanup"
         );
     }

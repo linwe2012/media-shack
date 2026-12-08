@@ -96,10 +96,14 @@ pub fn verify_staged_output(
                     ));
                 }
                 if let Some(src) = src_stream {
-                    if actual.width != src.width || actual.height != src.height {
+                    let (exp_w, exp_h) = match plan.target_dimensions {
+                        Some((tw, th)) => (Some(tw), Some(th)),
+                        None => (src.width, src.height),
+                    };
+                    if actual.width != exp_w || actual.height != exp_h {
                         mismatches.push(format!(
                             "Dimension mismatch: expected {:?}x{:?}, got {:?}x{:?}",
-                            src.width, src.height, actual.width, actual.height
+                            exp_w, exp_h, actual.width, actual.height
                         ));
                     }
                     if let Some(ref target_pf) = plan.target_pix_fmt {
@@ -175,7 +179,10 @@ pub fn verify_staged_output(
             }
         }
     } else {
-        match (source_probe.format.duration_secs, out_probe.format.duration_secs) {
+        match (
+            source_probe.format.duration_secs,
+            out_probe.format.duration_secs,
+        ) {
             (Some(sd), Some(od)) if sd > 0.0 => {
                 let tol = compute_duration_tolerance(source_probe, sd);
                 if (sd - od).abs() > tol {
@@ -201,7 +208,10 @@ pub fn verify_staged_output(
                         mismatches.push(format!("Completeness frame count failed: {e}"));
                     }
                     _ => {
-                        mismatches.push("Could not verify completeness: missing duration and 0 video frames".to_string());
+                        mismatches.push(
+                            "Could not verify completeness: missing duration and 0 video frames"
+                                .to_string(),
+                        );
                     }
                 }
             }
@@ -315,7 +325,9 @@ fn count_video_frames(ffprobe_path: &Path, file_path: &Path) -> Result<u64, Stri
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().map_err(|e| format!("ffprobe frame count error: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("ffprobe frame count error: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }

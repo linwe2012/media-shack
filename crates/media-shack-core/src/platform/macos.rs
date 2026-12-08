@@ -61,10 +61,19 @@ pub struct PowerAssertion {
 impl PowerAssertion {
     pub fn acquire(reason: &str) -> Result<Self, String> {
         let type_c = CString::new("PreventUserIdleSystemSleep").unwrap();
-        let name_c = CString::new(reason).unwrap_or_else(|_| CString::new("Media Shack active").unwrap());
+        let name_c =
+            CString::new(reason).unwrap_or_else(|_| CString::new("Media Shack active").unwrap());
         unsafe {
-            let cf_type = CFStringCreateWithCString(std::ptr::null(), type_c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
-            let cf_name = CFStringCreateWithCString(std::ptr::null(), name_c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+            let cf_type = CFStringCreateWithCString(
+                std::ptr::null(),
+                type_c.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let cf_name = CFStringCreateWithCString(
+                std::ptr::null(),
+                name_c.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
             if cf_type.is_null() || cf_name.is_null() {
                 if !cf_type.is_null() {
                     CFRelease(cf_type);
@@ -75,11 +84,14 @@ impl PowerAssertion {
                 return Err("Failed to create CFString for IOKit assertion".to_string());
             }
             let mut id: u32 = 0;
-            let rc = IOPMAssertionCreateWithName(cf_type, K_IOPM_ASSERTION_LEVEL_ON, cf_name, &mut id);
+            let rc =
+                IOPMAssertionCreateWithName(cf_type, K_IOPM_ASSERTION_LEVEL_ON, cf_name, &mut id);
             CFRelease(cf_type);
             CFRelease(cf_name);
             if rc != 0 {
-                return Err(format!("IOPMAssertionCreateWithName failed with IOReturn {rc}"));
+                return Err(format!(
+                    "IOPMAssertionCreateWithName failed with IOReturn {rc}"
+                ));
             }
             Ok(Self {
                 assertion_id: Some(id),
@@ -135,14 +147,18 @@ pub fn apply_process_priority(pid: u32, priority: ProcessPriority) -> Result<(),
     Ok(())
 }
 
-pub fn apply_process_group_priority(pgid_or_pid: u32, priority: ProcessPriority) -> Result<(), String> {
+pub fn apply_process_group_priority(
+    pgid_or_pid: u32,
+    priority: ProcessPriority,
+) -> Result<(), String> {
     let nice_val: libc::c_int = match priority {
         ProcessPriority::Background => 10,
         ProcessPriority::BelowNormal => 5,
         ProcessPriority::Normal => 0,
     };
     let rc_grp = unsafe { libc::setpriority(libc::PRIO_PGRP, pgid_or_pid as libc::id_t, nice_val) };
-    let rc_proc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pgid_or_pid as libc::id_t, nice_val) };
+    let rc_proc =
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, pgid_or_pid as libc::id_t, nice_val) };
     if rc_grp != 0 && rc_proc != 0 {
         return Err(format!(
             "setpriority(pgid={pgid_or_pid}, nice={nice_val}) failed: {}",
@@ -201,7 +217,10 @@ pub fn spawn_supervised_ffmpeg(
     // which immediately terminates and reaps ffmpeg's process group.
     let mut fds: [RawFd; 2] = [0; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!("pipe() failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "pipe() failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let read_fd = fds[0];
     let write_fd = fds[1];
@@ -219,11 +238,17 @@ pub fn spawn_supervised_ffmpeg(
     // Resolve the sibling `media-shack` binary in `target/<profile>/media-shack`, or fall back to
     // spawning `ffmpeg` directly rather than passing `--supervise-ffmpeg` to a test harness binary.
     let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let parent_name = exe.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let parent_name = exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
     let is_cargo_test_bin = parent_name == Some("deps")
         || (parent_name == Some("out") && exe.to_string_lossy().contains("/target/"))
         || (exe.to_string_lossy().contains("/target/")
-            && !matches!(exe_name, "media-shack" | "media-shack-gpui" | "video-recover"));
+            && !matches!(
+                exe_name,
+                "media-shack" | "media-shack-gpui" | "video-recover"
+            ));
     if is_cargo_test_bin {
         if let Some(candidate) = exe
             .ancestors()
@@ -494,7 +519,10 @@ pub fn check_trash_support(path: &Path) -> Result<bool, String> {
         .map_err(|_| "Path contains NUL".to_string())?;
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0 {
-        return Err(format!("statfs failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "statfs failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let fstype = unsafe { CStr::from_ptr(sfs.f_fstypename.as_ptr()) }
         .to_string_lossy()
@@ -505,12 +533,16 @@ pub fn check_trash_support(path: &Path) -> Result<bool, String> {
         return Err("Volume is read-only; Trash is unavailable.".to_string());
     }
     if !is_local {
-        return Err(format!("Network filesystem ({fstype}) does not guarantee recoverable OS Trash."));
+        return Err(format!(
+            "Network filesystem ({fstype}) does not guarantee recoverable OS Trash."
+        ));
     }
     if matches!(fstype.as_str(), "apfs" | "hfs") {
         Ok(true)
     } else {
-        Err(format!("Filesystem '{fstype}' lacks verified recoverable Trash guarantee."))
+        Err(format!(
+            "Filesystem '{fstype}' lacks verified recoverable Trash guarantee."
+        ))
     }
 }
 
@@ -521,7 +553,10 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         .map_err(|_| "Path contains NUL".to_string())?;
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0 {
-        return Err(format!("statfs failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "statfs failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let fs_type = unsafe { CStr::from_ptr(sfs.f_fstypename.as_ptr()) }
         .to_string_lossy()
@@ -536,7 +571,10 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         is_local && !is_read_only && matches!(fs_type.as_str(), "apfs" | "hfs");
     let (supports_trash, trash_note) = match check_trash_support(path) {
         Ok(true) => (true, None),
-        Ok(false) => (false, Some("Recoverable Trash is unavailable on this volume.".to_string())),
+        Ok(false) => (
+            false,
+            Some("Recoverable Trash is unavailable on this volume.".to_string()),
+        ),
         Err(e) => (false, Some(e)),
     };
 
@@ -571,7 +609,10 @@ pub fn move_to_recoverable_trash_verified(
         return Err("Recoverable OS Trash is not supported on this volume.".to_string());
     }
     if expected.link_count > 1 {
-        return Err("Ambiguous hard-linked file (link count > 1) excluded from automatic Trash.".to_string());
+        return Err(
+            "Ambiguous hard-linked file (link count > 1) excluded from automatic Trash."
+                .to_string(),
+        );
     }
     verify_no_symlink_ancestors_impl(source_path)?;
 
@@ -703,7 +744,11 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
         }
 
         type MsgId = unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void;
-        type MsgStr = unsafe extern "C" fn(*const c_void, *const c_void, *const libc::c_char) -> *const c_void;
+        type MsgStr = unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const libc::c_char,
+        ) -> *const c_void;
         type MsgTrash = unsafe extern "C" fn(
             *const c_void,
             *const c_void,
@@ -725,7 +770,8 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
         let ns_str = f_str(cls_nsstring, sel_str_utf8, path_c.as_ptr());
         let sel_file_url = sel_registerName(c"fileURLWithPath:".as_ptr());
 
-        type MsgUrl = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> *const c_void;
+        type MsgUrl =
+            unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> *const c_void;
         let f_url: MsgUrl = std::mem::transmute(objc_msgSend as *const c_void);
         let file_url = f_url(cls_nsurl, sel_file_url, ns_str);
 
@@ -742,7 +788,8 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
                 let sel_desc = sel_registerName(c"localizedDescription".as_ptr());
                 let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
                 let desc_ns = f_id(ns_err, sel_desc);
-                type MsgCstr = unsafe extern "C" fn(*const c_void, *const c_void) -> *const libc::c_char;
+                type MsgCstr =
+                    unsafe extern "C" fn(*const c_void, *const c_void) -> *const libc::c_char;
                 let f_cstr: MsgCstr = std::mem::transmute(objc_msgSend as *const c_void);
                 let cptr = f_cstr(desc_ns, sel_utf8);
                 if !cptr.is_null() {
@@ -762,7 +809,8 @@ fn ns_file_manager_trash(path: &Path, expected_file_id: &str) -> Result<(), Stri
             let sel_path = sel_registerName(c"path".as_ptr());
             let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
             let res_ns_path = f_id(resulting_url, sel_path);
-            type MsgCstr = unsafe extern "C" fn(*const c_void, *const c_void) -> *const libc::c_char;
+            type MsgCstr =
+                unsafe extern "C" fn(*const c_void, *const c_void) -> *const libc::c_char;
             let f_cstr: MsgCstr = std::mem::transmute(objc_msgSend as *const c_void);
             let cptr = f_cstr(res_ns_path, sel_utf8);
             if !cptr.is_null() {

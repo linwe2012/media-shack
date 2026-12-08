@@ -197,6 +197,8 @@ interface ChromeState {
   probeProgress: ProbeProgressView | null;
   runningEncodes: RunningEncodeItem[];
   footerTasks: FooterTaskItem[];
+  posterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null; error_jobs?: [string, string][] } | null;
+  previewTask: { active: boolean; job_id: string; file_name: string } | null;
   importScan: { queueName: string; label: string; file: string; percent: number; cancel: () => void } | null;
   actions: ActionBarView;
   emptyWorkspace: EmptyWorkspaceView | null;
@@ -234,6 +236,8 @@ export const chromeState: ChromeState = $state({
   probeProgress: null,
   runningEncodes: [],
   footerTasks: [],
+  posterWarm: null,
+  previewTask: null,
   importScan: null,
   queueSetup: null,
   jobDetails: null,

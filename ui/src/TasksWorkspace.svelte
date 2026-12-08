@@ -15,6 +15,9 @@
     while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit += 1; }
     return `${amount.toFixed(unit === 0 ? 0 : amount >= 100 ? 1 : 2)} ${units[unit]}`;
   }
+  function fmtMb(mb: number): string {
+    return mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB` : `${mb} MB`;
+  }
   const activeTasksCount = $derived(
     tasksView.tasks.filter((t) => ['queued', 'running', 'paused'].includes(t.state)).length,
   );
@@ -22,16 +25,75 @@
 
 {#if tasksView.budgets && tasksView.cache}
   <div class="card-panel">
-    <h3>Resource Budgets &amp; Cache ({bytes(tasksView.cache.total_bytes)} / {bytes(tasksView.cache.budget_bytes)}, {tasksView.cache.file_count} files)</h3>
-    <div class="compact-filter-row">
-      <label>CPU Workers <input id="b-cpu" type="number" bind:value={tasksView.budgets.cpu_workers} style="width:60px" /></label>
-      <label>GPU Slots <input id="b-gpu" type="number" bind:value={tasksView.budgets.gpu_concurrency} style="width:60px" /></label>
-      <label>Disk I/O <input id="b-io" type="number" bind:value={tasksView.budgets.disk_io_concurrency} style="width:60px" /></label>
-      <label>Max FFmpeg <input id="b-ff" type="number" bind:value={tasksView.budgets.max_ffmpeg_processes} style="width:60px" /></label>
-      <label>Memory MB <input id="b-mem" type="number" bind:value={tasksView.budgets.memory_limit_mb} style="width:80px" /></label>
-      <label>Cache MB <input id="b-cache" type="number" bind:value={tasksView.budgets.cache_max_mb} style="width:80px" /></label>
-      <label class="toggle-inline"><input id="b-throttle" type="checkbox" bind:checked={tasksView.budgets.throttle_analysis_while_transcoding} /><span>Throttle analysis while transcoding</span></label>
-      <button id="btn-save-budgets" class="btn btn-primary btn-sm" type="button" onclick={() => saveBudgets(tasksView.budgets!)}>Save Budgets</button>
+    <div class="inline-row" style="justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+      <div>
+        <h3 style="margin:0;">Organize Resource Budgets &amp; Cache</h3>
+        <div class="muted" style="font-size:11.5px;margin-top:2px;">
+          Visual cache: {bytes(tasksView.cache.total_bytes)} / {bytes(tasksView.cache.budget_bytes)} ({tasksView.cache.file_count} files)
+        </div>
+      </div>
+      <label class="toggle-inline" style="font-size:12px;">
+        <input
+          id="b-throttle"
+          type="checkbox"
+          bind:checked={tasksView.budgets.throttle_analysis_while_transcoding}
+          onchange={() => saveBudgets(tasksView.budgets!)}
+        />
+        <span>Pause analysis while transcoding</span>
+      </label>
+    </div>
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+      <label style="display:flex;flex-direction:column;gap:5px;">
+        <div class="inline-row" style="justify-content:space-between;font-size:12px;">
+          <span>CPU Workers</span>
+          <strong class="tabular-nums">{tasksView.budgets.cpu_workers}</strong>
+        </div>
+        <input
+          id="b-cpu"
+          type="range"
+          min="1"
+          max="32"
+          step="1"
+          bind:value={tasksView.budgets.cpu_workers}
+          onchange={() => saveBudgets(tasksView.budgets!)}
+        />
+        <span class="muted" style="font-size:10.5px;">Duplicate scan &amp; catalog analysis threads</span>
+      </label>
+
+      <label style="display:flex;flex-direction:column;gap:5px;">
+        <div class="inline-row" style="justify-content:space-between;font-size:12px;">
+          <span>Disk I/O Concurrency</span>
+          <strong class="tabular-nums">{tasksView.budgets.disk_io_concurrency}</strong>
+        </div>
+        <input
+          id="b-io"
+          type="range"
+          min="1"
+          max="8"
+          step="1"
+          bind:value={tasksView.budgets.disk_io_concurrency}
+          onchange={() => saveBudgets(tasksView.budgets!)}
+        />
+        <span class="muted" style="font-size:10.5px;">Parallel folder scans &amp; integrity checks</span>
+      </label>
+
+      <label style="display:flex;flex-direction:column;gap:5px;">
+        <div class="inline-row" style="justify-content:space-between;font-size:12px;">
+          <span>Analysis Cache Budget</span>
+          <strong class="tabular-nums">{fmtMb(tasksView.budgets.cache_max_mb)}</strong>
+        </div>
+        <input
+          id="b-cache"
+          type="range"
+          min="256"
+          max="16384"
+          step="256"
+          bind:value={tasksView.budgets.cache_max_mb}
+          onchange={() => saveBudgets(tasksView.budgets!)}
+        />
+        <span class="muted" style="font-size:10.5px;">Max disk space for sampled visual frames</span>
+      </label>
     </div>
   </div>
   <div class="card-panel">

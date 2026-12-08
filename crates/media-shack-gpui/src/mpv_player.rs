@@ -4,7 +4,6 @@ use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 // libmpv C API constants (ABI v2, mpv/client.h & mpv/render.h)
 const MPV_FORMAT_STRING: c_int = 1;
@@ -201,42 +200,94 @@ impl MpvCore {
         let found_path = Some(lib_path.clone());
 
         unsafe {
-            let fn_create: FnMpvCreate = *lib
-                .get::<FnMpvCreate>(b"mpv_create\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_create: {e}")))?;
+            let fn_create: FnMpvCreate = *lib.get::<FnMpvCreate>(b"mpv_create\0").map_err(|e| {
+                (
+                    found_path.clone(),
+                    format!("libmpv missing mpv_create: {e}"),
+                )
+            })?;
             let fn_init: FnMpvInitialize = *lib
                 .get::<FnMpvInitialize>(b"mpv_initialize\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_initialize: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_initialize: {e}"),
+                    )
+                })?;
             let fn_terminate: FnMpvTerminateDestroy = *lib
                 .get::<FnMpvTerminateDestroy>(b"mpv_terminate_destroy\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_terminate_destroy: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_terminate_destroy: {e}"),
+                    )
+                })?;
             let fn_set_opt: FnMpvSetOptionString = *lib
                 .get::<FnMpvSetOptionString>(b"mpv_set_option_string\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_set_option_string: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_set_option_string: {e}"),
+                    )
+                })?;
             let fn_set_prop_str: FnMpvSetPropertyString = *lib
                 .get::<FnMpvSetPropertyString>(b"mpv_set_property_string\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_set_property_string: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_set_property_string: {e}"),
+                    )
+                })?;
             let fn_get_prop: FnMpvGetProperty = *lib
                 .get::<FnMpvGetProperty>(b"mpv_get_property\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_get_property: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_get_property: {e}"),
+                    )
+                })?;
             let fn_free: FnMpvFree = *lib
                 .get::<FnMpvFree>(b"mpv_free\0")
                 .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_free: {e}")))?;
-            let fn_command: FnMpvCommand = *lib
-                .get::<FnMpvCommand>(b"mpv_command\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_command: {e}")))?;
+            let fn_command: FnMpvCommand =
+                *lib.get::<FnMpvCommand>(b"mpv_command\0").map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_command: {e}"),
+                    )
+                })?;
             let fn_render_create: FnMpvRenderContextCreate = *lib
                 .get::<FnMpvRenderContextCreate>(b"mpv_render_context_create\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_create: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_render_context_create: {e}"),
+                    )
+                })?;
             let fn_render_render: FnMpvRenderContextRender = *lib
                 .get::<FnMpvRenderContextRender>(b"mpv_render_context_render\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_render: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_render_context_render: {e}"),
+                    )
+                })?;
             let fn_render_update: FnMpvRenderContextUpdate = *lib
                 .get::<FnMpvRenderContextUpdate>(b"mpv_render_context_update\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_update: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_render_context_update: {e}"),
+                    )
+                })?;
             let fn_render_free: FnMpvRenderContextFree = *lib
                 .get::<FnMpvRenderContextFree>(b"mpv_render_context_free\0")
-                .map_err(|e| (found_path.clone(), format!("libmpv missing mpv_render_context_free: {e}")))?;
+                .map_err(|e| {
+                    (
+                        found_path.clone(),
+                        format!("libmpv missing mpv_render_context_free: {e}"),
+                    )
+                })?;
 
             let handle = fn_create();
             if handle.is_null() {
@@ -382,10 +433,7 @@ impl MpvCore {
     }
 
     fn run_command(&self, args: &[&str]) {
-        let c_args: Vec<CString> = args
-            .iter()
-            .filter_map(|s| CString::new(*s).ok())
-            .collect();
+        let c_args: Vec<CString> = args.iter().filter_map(|s| CString::new(*s).ok()).collect();
         let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         unsafe {
@@ -423,7 +471,8 @@ impl MpvCore {
 
         let just_became_ready = !self.file_ready;
         self.file_ready = true;
-        let should_render = force_render || just_became_ready || (flags & MPV_RENDER_UPDATE_FRAME) != 0;
+        let should_render =
+            force_render || just_became_ready || (flags & MPV_RENDER_UPDATE_FRAME) != 0;
 
         let frame = if should_render {
             let stride = (w as usize) * 4;
@@ -462,9 +511,8 @@ impl MpvCore {
             ];
             let rc = unsafe { (self.fn_render_render)(self.render_ctx, params.as_mut_ptr()) };
             if rc >= 0 && self.pixel_buf.iter().any(|&b| b != 0) {
-                RgbaImage::from_raw(w, h, self.pixel_buf.clone()).map(|img_buf| {
-                    Arc::new(RenderImage::new(vec![Frame::new(img_buf)]))
-                })
+                RgbaImage::from_raw(w, h, self.pixel_buf.clone())
+                    .map(|img_buf| Arc::new(RenderImage::new(vec![Frame::new(img_buf)])))
             } else {
                 None
             }
@@ -483,125 +531,7 @@ impl MpvCore {
         }
     }
 
-    fn decode_frame_at_time(
-        &mut self,
-        path: &Path,
-        seek_secs: f64,
-        max_width: u32,
-    ) -> Result<(RgbaImage, f64), String> {
-        if !path.is_file() {
-            return Err(format!("Media file not found: {}", path.display()));
-        }
-        let path_str = path.to_string_lossy().to_string();
-        let seek_clamped = seek_secs.max(0.0);
-        if seek_clamped > 0.05 {
-            self.set_prop_str("start", &format!("+{seek_clamped:.3}"));
-        } else {
-            self.set_prop_str("start", "none");
-        }
-        self.set_prop_str("pause", "yes");
-        self.expected_path = Some(path_str.clone());
-        self.file_ready = false;
-        self.run_command(&["loadfile", &path_str, "replace"]);
-        let _ = unsafe { (self.fn_render_update)(self.render_ctx) };
 
-        let deadline = Instant::now() + Duration::from_millis(2000);
-        let mut ready_to_render = false;
-        while Instant::now() < deadline {
-            let flags = unsafe { (self.fn_render_update)(self.render_ctx) };
-            let current_path = self.get_string("path");
-            let idle_active = self.get_flag("idle-active");
-            let vo_configured = self.get_flag("vo-configured");
-            let time_pos_opt = self.get_double("time-pos");
-            let eof = self.get_flag("eof-reached");
-
-            let path_matches = current_path.as_deref() == Some(path_str.as_str());
-            if path_matches && !idle_active && vo_configured && time_pos_opt.is_some() {
-                if (flags & MPV_RENDER_UPDATE_FRAME) != 0 || ready_to_render {
-                    ready_to_render = true;
-                    break;
-                }
-                // Give mpv one brief beat after VO configuration to decode the initial frame.
-                ready_to_render = true;
-            } else if path_matches && eof && !vo_configured {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(8));
-        }
-
-        let res = if !ready_to_render {
-            Err("Waiting for first decodable frame in libmpv".to_string())
-        } else {
-            let matched_ts = self.get_double("time-pos").unwrap_or(seek_clamped).max(0.0);
-            let src_w = self
-                .get_double("video-params/w")
-                .or_else(|| self.get_double("dwidth"))
-                .unwrap_or(640.0)
-                .max(2.0);
-            let src_h = self
-                .get_double("video-params/h")
-                .or_else(|| self.get_double("dheight"))
-                .unwrap_or(360.0)
-                .max(2.0);
-            let max_w = max_width.clamp(160, 1920) as f64;
-            let scale = if src_w > max_w { max_w / src_w } else { 1.0 };
-            let mut w = ((src_w * scale).round() as u32).max(2);
-            let mut h = ((src_h * scale).round() as u32).max(2);
-            w &= !1;
-            h &= !1;
-            w = w.max(2);
-            h = h.max(2);
-
-            let stride = (w as usize) * 4;
-            let needed = stride * (h as usize);
-            if self.pixel_buf.len() != needed {
-                self.pixel_buf.resize(needed, 0);
-            } else {
-                self.pixel_buf.fill(0);
-            }
-            let mut size = [w as c_int, h as c_int];
-            let format = CString::new("bgra").unwrap();
-            let mut stride_val = stride;
-            let mut params = [
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_SW_SIZE,
-                    data: size.as_mut_ptr().cast::<c_void>(),
-                },
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_SW_FORMAT,
-                    data: format.as_ptr() as *mut c_void,
-                },
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_SW_STRIDE,
-                    data: (&mut stride_val as *mut usize).cast::<c_void>(),
-                },
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_SW_POINTER,
-                    data: self.pixel_buf.as_mut_ptr().cast::<c_void>(),
-                },
-                MpvRenderParam {
-                    param_type: MPV_RENDER_PARAM_INVALID,
-                    data: std::ptr::null_mut(),
-                },
-            ];
-            let rc = unsafe { (self.fn_render_render)(self.render_ctx, params.as_mut_ptr()) };
-            if rc >= 0 && self.pixel_buf.iter().any(|&b| b != 0) {
-                RgbaImage::from_raw(w, h, self.pixel_buf.clone())
-                    .map(|img| (img, matched_ts))
-                    .ok_or_else(|| "Failed building decoded BGRA frame buffer".to_string())
-            } else {
-                Err("libmpv returned empty frame buffer".to_string())
-            }
-        };
-
-        // Immediately release file handle (important for active .mkv.ffq-part staging files on Windows).
-        self.set_prop_str("start", "none");
-        self.expected_path = None;
-        self.file_ready = false;
-        self.run_command(&["stop"]);
-        let _ = unsafe { (self.fn_render_update)(self.render_ctx) };
-        res
-    }
 }
 
 #[derive(Clone)]
@@ -720,7 +650,12 @@ impl MpvPlayer {
         }
     }
 
-    pub fn poll_frame(&self, width: u32, height: u32, force_render: bool) -> Option<MpvFrameUpdate> {
+    pub fn poll_frame(
+        &self,
+        width: u32,
+        height: u32,
+        force_render: bool,
+    ) -> Option<MpvFrameUpdate> {
         let mut core = self.core.lock().ok()?;
         Some(core.poll_frame(width, height, force_render))
     }
@@ -729,7 +664,7 @@ impl MpvPlayer {
 /// Lazy, in-process `libmpv` single-frame grabber used by GPUI live/comparison previews
 /// without spawning short-lived `ffmpeg.exe` child processes.
 pub struct MpvFrameGrabber {
-    core: Mutex<Option<MpvCore>>,
+    core: media_shack_core::mpv_decoder::MpvFrameDecoder,
 }
 
 impl Default for MpvFrameGrabber {
@@ -741,17 +676,12 @@ impl Default for MpvFrameGrabber {
 impl MpvFrameGrabber {
     pub fn new() -> Self {
         Self {
-            core: Mutex::new(None),
+            core: media_shack_core::mpv_decoder::MpvFrameDecoder::new(),
         }
     }
 
     pub fn ensure_ready(&self) -> Result<(), String> {
-        let mut guard = self.core.lock().map_err(|_| "Grabber lock poisoned".to_string())?;
-        if guard.is_none() {
-            let (core, _) = MpvCore::open_with_options(true, true).map_err(|(_, e)| e)?;
-            *guard = Some(core);
-        }
-        Ok(())
+        self.core.available()
     }
 
     pub fn decode_frame_at(
@@ -760,21 +690,11 @@ impl MpvFrameGrabber {
         seek_secs: f64,
         max_width: u32,
     ) -> Result<(RgbaImage, f64), String> {
-        let mut guard = self.core.lock().map_err(|_| "Grabber lock poisoned".to_string())?;
-        if guard.is_none() {
-            let (core, _) = MpvCore::open_with_options(true, true).map_err(|(_, e)| e)?;
-            *guard = Some(core);
-        }
-        guard
-            .as_mut()
-            .ok_or_else(|| "libmpv grabber unavailable".to_string())?
-            .decode_frame_at_time(path, seek_secs, max_width)
+        self.core.decode_frame_at(path, seek_secs, max_width)
     }
 
     pub fn release(&self) {
-        if let Ok(mut guard) = self.core.lock() {
-            *guard = None;
-        }
+        self.core.release();
     }
 }
 

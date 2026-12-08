@@ -13,11 +13,23 @@ pub const FRAME_CACHE_ALGO_VERSION: &str = "frames_v1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SamplingMode {
-    FixedInterval { interval_secs: f64 },
-    Percentage { count: usize },
-    SceneChange { threshold: f64, max_frames: usize },
-    Keyframes { max_frames: usize },
-    Adaptive { initial_count: usize, dense_count: usize },
+    FixedInterval {
+        interval_secs: f64,
+    },
+    Percentage {
+        count: usize,
+    },
+    SceneChange {
+        threshold: f64,
+        max_frames: usize,
+    },
+    Keyframes {
+        max_frames: usize,
+    },
+    Adaptive {
+        initial_count: usize,
+        dense_count: usize,
+    },
 }
 
 impl Default for SamplingMode {
@@ -121,8 +133,11 @@ pub fn clear_analysis_cache(db: &Database) -> Result<u64, String> {
     let conn = db.lock_conn()?;
     conn.execute("UPDATE media_files SET thumbnail_path = NULL", [])
         .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM analysis_results WHERE analysis_type = 'sampled_frames'", [])
-        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "DELETE FROM analysis_results WHERE analysis_type = 'sampled_frames'",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(stats.total_bytes)
 }
 
@@ -147,11 +162,22 @@ fn sampling_algo_key(mode: &SamplingMode) -> String {
             format!("{FRAME_CACHE_ALGO_VERSION}:fixed_{:.1}", interval_secs)
         }
         SamplingMode::Percentage { count } => format!("{FRAME_CACHE_ALGO_VERSION}:pct_{count}"),
-        SamplingMode::SceneChange { threshold, max_frames } => {
-            format!("{FRAME_CACHE_ALGO_VERSION}:scene_{:.2}_{max_frames}", threshold)
+        SamplingMode::SceneChange {
+            threshold,
+            max_frames,
+        } => {
+            format!(
+                "{FRAME_CACHE_ALGO_VERSION}:scene_{:.2}_{max_frames}",
+                threshold
+            )
         }
-        SamplingMode::Keyframes { max_frames } => format!("{FRAME_CACHE_ALGO_VERSION}:kf_{max_frames}"),
-        SamplingMode::Adaptive { initial_count, dense_count } => {
+        SamplingMode::Keyframes { max_frames } => {
+            format!("{FRAME_CACHE_ALGO_VERSION}:kf_{max_frames}")
+        }
+        SamplingMode::Adaptive {
+            initial_count,
+            dense_count,
+        } => {
             format!("{FRAME_CACHE_ALGO_VERSION}:adapt_{initial_count}_{dense_count}")
         }
     }
@@ -195,9 +221,10 @@ pub fn extract_sampled_frames(
         Option<String>,
         Option<i64>,
         Option<i64>,
-    ) = {
-        let conn = db.lock_conn()?;
-        conn.query_row(
+    ) =
+        {
+            let conn = db.lock_conn()?;
+            conn.query_row(
             "SELECT fl.path, ma.media_type, mf.duration_secs, mf.vr_projection, mf.width, mf.height
              FROM media_files mf
              JOIN media_assets ma ON ma.asset_id = mf.asset_id
@@ -208,7 +235,7 @@ pub fn extract_sampled_frames(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .map_err(|e| format!("Media file not found in catalog: {e}"))?
-    };
+        };
 
     let src = to_long_fs_path(Path::new(&file_path));
     if !src.exists() {
@@ -253,7 +280,10 @@ pub fn extract_sampled_frames(
 
     let mut frames = Vec::new();
     match mode {
-        SamplingMode::SceneChange { threshold, max_frames } => {
+        SamplingMode::SceneChange {
+            threshold,
+            max_frames,
+        } => {
             let pattern = cache_subdir.join("scene_%04d.png");
             let vf = format!(
                 "{}select='gt(scene,{threshold:.3})',scale='min(640,iw)':-2",
@@ -366,7 +396,8 @@ pub fn extract_sampled_frames(
         }
         _ => {
             for (idx, ts) in timestamps.iter().enumerate() {
-                let out_png = cache_subdir.join(format!("f_{}_{idx:04}.png", (ts * 100.0).round() as u64));
+                let out_png =
+                    cache_subdir.join(format!("f_{}_{idx:04}.png", (ts * 100.0).round() as u64));
                 if !out_png.exists() {
                     let vf = format!("{}scale='min(640,iw)':-2", vr_crop.unwrap_or(""));
                     let mut cmd = Command::new(ffmpeg_path);
@@ -410,7 +441,9 @@ pub fn extract_sampled_frames(
                 // Also populate the shared poster cache through the single atomic publisher
                 if media_type == "video" && crate::cache::get_cache_preferences(db).posters {
                     let preview_dir = db.app_data_dir.join("previews");
-                    if let Ok(info) = crate::preview::publish_poster_image(&preview_dir, &src, &img, false) {
+                    if let Ok(info) =
+                        crate::preview::publish_poster_image(&preview_dir, &src, &img, false)
+                    {
                         crate::cache::register_cache_entry(
                             db,
                             &info.cache_key,
@@ -435,15 +468,27 @@ pub fn extract_sampled_frames(
     }
 
     // Adaptive second-pass refinement when initial frames show high motion/variance
-    if let SamplingMode::Adaptive { initial_count: _, dense_count } = mode {
+    if let SamplingMode::Adaptive {
+        initial_count: _,
+        dense_count,
+    } = mode
+    {
         if frames.len() >= 2 && *dense_count > frames.len() {
             let mut high_diff = false;
             let mut prev: Option<Vec<u8>> = None;
             for f in &frames {
                 if let Ok(im) = image::open(&f.path) {
-                    let g = im.resize_exact(16, 16, image::imageops::FilterType::Triangle).to_luma8().into_raw();
+                    let g = im
+                        .resize_exact(16, 16, image::imageops::FilterType::Triangle)
+                        .to_luma8()
+                        .into_raw();
                     if let Some(ref p) = prev {
-                        let sad: f64 = g.iter().zip(p.iter()).map(|(&a, &b)| (a as i32 - b as i32).abs() as f64).sum::<f64>() / 256.0;
+                        let sad: f64 = g
+                            .iter()
+                            .zip(p.iter())
+                            .map(|(&a, &b)| (a as i32 - b as i32).abs() as f64)
+                            .sum::<f64>()
+                            / 256.0;
                         if sad > 22.0 {
                             high_diff = true;
                             break;
@@ -457,7 +502,9 @@ pub fn extract_sampled_frames(
                     db,
                     ffmpeg_path,
                     file_key,
-                    &SamplingMode::Percentage { count: *dense_count },
+                    &SamplingMode::Percentage {
+                        count: *dense_count,
+                    },
                 );
             }
         }
@@ -572,7 +619,9 @@ pub fn detect_black_and_frozen_frames(
         let Ok(img) = image::open(&f.path) else {
             continue;
         };
-        let small = img.resize_exact(32, 32, image::imageops::FilterType::Triangle).to_luma8();
+        let small = img
+            .resize_exact(32, 32, image::imageops::FilterType::Triangle)
+            .to_luma8();
         let bytes = small.into_raw();
         let mean = bytes.iter().map(|&b| b as f64).sum::<f64>() / (bytes.len().max(1) as f64);
         if mean < 18.0 {
@@ -664,10 +713,26 @@ mod analysis_tests {
     #[test]
     fn select_best_sampled_frame_scores_each_frame_once() {
         let frames = vec![
-            SampledFrame { index: 0, timestamp_secs: 1.0, path: "f0.png".into() },
-            SampledFrame { index: 1, timestamp_secs: 2.0, path: "f1.png".into() },
-            SampledFrame { index: 2, timestamp_secs: 3.0, path: "f2.png".into() },
-            SampledFrame { index: 3, timestamp_secs: 4.0, path: "f3.png".into() },
+            SampledFrame {
+                index: 0,
+                timestamp_secs: 1.0,
+                path: "f0.png".into(),
+            },
+            SampledFrame {
+                index: 1,
+                timestamp_secs: 2.0,
+                path: "f1.png".into(),
+            },
+            SampledFrame {
+                index: 2,
+                timestamp_secs: 3.0,
+                path: "f2.png".into(),
+            },
+            SampledFrame {
+                index: 3,
+                timestamp_secs: 4.0,
+                path: "f3.png".into(),
+            },
         ];
         let mut call_count = 0usize;
         let best = select_best_sampled_frame(&frames, |p| {

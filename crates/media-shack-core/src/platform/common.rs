@@ -27,9 +27,12 @@ pub fn capture_file_stat_identity_impl(path: &Path) -> Result<FileStatIdentity, 
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err("Target must be a regular non-symlink file.".to_string());
     }
-    let mtime_ns = meta.modified().ok()
+    let mtime_ns = meta
+        .modified()
+        .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64).unwrap_or(0);
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
     Ok(FileStatIdentity {
         volume_id: format!("dev:{}", meta.dev()),
         file_id: format!("dev:{}:ino:{}", meta.dev(), meta.ino()),
@@ -57,7 +60,10 @@ pub fn capture_file_stat_identity_impl(path: &Path) -> Result<FileStatIdentity, 
     let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
-        return Err(format!("GetFileInformationByHandle failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "GetFileInformationByHandle failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err("File became a reparse point.".to_string());
@@ -65,9 +71,12 @@ pub fn capture_file_stat_identity_impl(path: &Path) -> Result<FileStatIdentity, 
     let size_bytes = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
     let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    let mtime_ns = meta.modified().ok()
+    let mtime_ns = meta
+        .modified()
+        .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64).unwrap_or(0);
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
     Ok(FileStatIdentity {
         volume_id: format!("vol:{:08x}", info.dwVolumeSerialNumber),
         file_id: format!("vol:{:08x}:idx:{file_index}", info.dwVolumeSerialNumber),
@@ -100,7 +109,10 @@ pub fn verify_no_symlink_ancestors_impl(path: &Path) -> Result<(), String> {
                     continue;
                 }
             }
-            return Err(format!("Symlink detected in path component: {}", cur.display()));
+            return Err(format!(
+                "Symlink detected in path component: {}",
+                cur.display()
+            ));
         }
     }
     Ok(())
@@ -197,10 +209,7 @@ pub fn capture_file_identity_impl(path: &Path) -> Result<SourceFingerprint, Stri
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
-        return Err(format!(
-            "fstat failed: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(format!("fstat failed: {}", std::io::Error::last_os_error()));
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err("Opened descriptor is not a regular file.".to_string());

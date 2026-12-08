@@ -300,8 +300,7 @@ where
             let recipe_ref = &queue.recipe;
             let prepared_ref = &prepared;
             type ProbeSlot = Option<(Option<ProbeResult>, Option<TrackPlan>, Option<String>)>;
-            let mut results: Vec<ProbeSlot> =
-                vec![None; prepared_len];
+            let mut results: Vec<ProbeSlot> = vec![None; prepared_len];
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     let tx_w = tx.clone();
@@ -502,11 +501,7 @@ fn walk_dir_incremental<F>(
                 let rel_inner = path.strip_prefix(base_dir).unwrap_or(&path);
                 let rel = base_name.join(rel_inner);
                 let rel_disp = rel.to_string_lossy().to_string();
-                out.push((
-                    path,
-                    rel,
-                    Some(base_dir.to_string_lossy().to_string()),
-                ));
+                out.push((path, rel, Some(base_dir.to_string_lossy().to_string())));
                 if out.len() <= 5 || out.len().is_multiple_of(5) {
                     on_progress(ImportScanProgress {
                         phase: "discovering".to_string(),

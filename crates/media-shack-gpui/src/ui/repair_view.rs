@@ -1,8 +1,8 @@
-use super::app_shell::{format_bytes_pub, lucide_icon, MediaShackApp};
+use super::app_shell::{format_bytes_pub, MediaShackApp};
 use crate::db::JobRowSummary;
 use crate::integrity::IntegrityCheckRecord;
 use crate::models::{QueueTab, TabRepairItemState};
-use crate::ui::palette::modal_btn;
+use crate::ui::components::{lucide_icon, modal_btn, toggle_chip};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -108,7 +108,9 @@ impl MediaShackApp {
                                 let q = qid_refs.clone();
                                 let cur_meta = tab_meta.clone();
                                 cx.spawn(async move |this, cx| {
-                                    let Ok(Ok(Some(paths))) = rx.await else { return };
+                                    let Ok(Ok(Some(paths))) = rx.await else {
+                                        return;
+                                    };
                                     let _ = this.update(cx, |app, cx| {
                                         let mut next_refs = cur_meta.repair_refs.clone();
                                         for p in paths {
@@ -183,7 +185,7 @@ impl MediaShackApp {
                         .flex()
                         .flex_wrap()
                         .gap(px(5.0))
-                        .child(repair_toggle_chip(
+                        .child(toggle_chip(
                             "rep-opt-vo",
                             "Video Only",
                             m_vo.repair_video_only,
@@ -198,7 +200,7 @@ impl MediaShackApp {
                                 this.reload_meta_only(cx);
                             }),
                         ))
-                        .child(repair_toggle_chip(
+                        .child(toggle_chip(
                             "rep-opt-ds",
                             "Deep Bitstream Scan",
                             m_ds.repair_deep_scan,
@@ -228,7 +230,11 @@ impl MediaShackApp {
                         .items_center()
                         .justify_between()
                         .text_xs()
-                        .child(div().text_color(Palette::muted()).child(format!("Timeout: {tsecs}s")))
+                        .child(
+                            div()
+                                .text_color(Palette::muted())
+                                .child(format!("Timeout: {tsecs}s")),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -280,7 +286,10 @@ impl MediaShackApp {
                                 return;
                             }
                             this.repair_ui.busy_job_id = sids.first().cloned();
-                            this.set_status(format!("Running non-destructive recovery for {} clip(s)…", sids.len()));
+                            this.set_status(format!(
+                                "Running non-destructive recovery for {} clip(s)…",
+                                sids.len()
+                            ));
                             cx.notify();
                             let backend = this.backend.clone();
                             let q = qid_run_batch.clone();
@@ -294,7 +303,9 @@ impl MediaShackApp {
                                     app.repair_ui.busy_job_id = None;
                                     app.refresh_repair_ui_state();
                                     match res {
-                                        Ok(n) => app.set_status(format!("Completed recovery ({n} succeeded).")),
+                                        Ok(n) => app.set_status(format!(
+                                            "Completed recovery ({n} succeeded)."
+                                        )),
                                         Err(e) => app.set_error(e),
                                     }
                                     app.reload_meta_only(cx);
@@ -337,7 +348,8 @@ impl MediaShackApp {
                         )
                         .child(modal_btn(
                             "rep-pick-standalone",
-                            if self.repair_ui.busy_job_id.as_deref() == Some("standalone_diagnose") {
+                            if self.repair_ui.busy_job_id.as_deref() == Some("standalone_diagnose")
+                            {
                                 "Diagnosing…"
                             } else {
                                 "Pick Damaged File…"
@@ -351,17 +363,22 @@ impl MediaShackApp {
                                     files: true,
                                     directories: false,
                                     multiple: false,
-                                    prompt: Some("Select Damaged Video File to Diagnose/Repair".into()),
+                                    prompt: Some(
+                                        "Select Damaged Video File to Diagnose/Repair".into(),
+                                    ),
                                 });
                                 cx.spawn(async move |this, cx| {
-                                    let Ok(Ok(Some(paths))) = rx.await else { return };
+                                    let Ok(Ok(Some(paths))) = rx.await else {
+                                        return;
+                                    };
                                     let Some(p) = paths.first() else { return };
                                     let s = p.to_string_lossy().to_string();
                                     let backend = match this.update(cx, |app, cx| {
                                         app.repair_ui.standalone_path = Some(s.clone());
                                         app.repair_ui.standalone_diagnosis = None;
                                         app.repair_ui.standalone_report = None;
-                                        app.repair_ui.busy_job_id = Some("standalone_diagnose".to_string());
+                                        app.repair_ui.busy_job_id =
+                                            Some("standalone_diagnose".to_string());
                                         app.set_status(format!("Diagnosing {}…", s));
                                         cx.notify();
                                         app.backend.clone()
@@ -377,10 +394,14 @@ impl MediaShackApp {
                                         })
                                         .await;
                                     let _ = this.update(cx, |app, cx| {
-                                        if app.repair_ui.busy_job_id.as_deref() == Some("standalone_diagnose") {
+                                        if app.repair_ui.busy_job_id.as_deref()
+                                            == Some("standalone_diagnose")
+                                        {
                                             app.repair_ui.busy_job_id = None;
                                         }
-                                        if app.repair_ui.standalone_path.as_deref() == Some(s.as_str()) {
+                                        if app.repair_ui.standalone_path.as_deref()
+                                            == Some(s.as_str())
+                                        {
                                             match res {
                                                 Ok(diag) => {
                                                     app.set_status(format!(
@@ -406,64 +427,78 @@ impl MediaShackApp {
                 .when_some(standalone_path, |d, sp| {
                     let sp_run = sp.clone();
                     let meta_run = tab_meta_sa.clone();
-                    d.child(div().text_xs().text_color(Palette::muted()).truncate().child(sp))
-                        .when_some(self.repair_ui.standalone_diagnosis.as_ref(), |d2, diag| {
-                            d2.child(div().text_xs().text_color(Palette::text()).child(format!(
-                                "{:?} · {} · ftyp={} moov={} mdat={} · {} anomaly(ies)",
-                                diag.container_kind,
-                                format_bytes_pub(diag.file_size),
-                                diag.has_ftyp,
-                                diag.has_moov,
-                                diag.has_mdat,
-                                diag.anomalies.len()
-                            )))
-                        })
-                        .child(modal_btn(
-                            "rep-run-standalone",
-                            if self.repair_ui.busy_job_id.as_deref() == Some("standalone") {
-                                "Recovering…"
-                            } else {
-                                "Recover Standalone File"
-                            },
-                            true,
-                            cx.listener(move |this, _, _, cx| {
-                                if this.repair_ui.busy_job_id.is_some() {
-                                    return;
-                                }
-                                this.repair_ui.busy_job_id = Some("standalone".to_string());
-                                this.set_status("Running standalone non-destructive recovery…");
-                                cx.notify();
-                                let backend = this.backend.clone();
-                                let p = sp_run.clone();
-                                let refs = meta_run.repair_refs.clone();
-                                let vo = meta_run.repair_video_only;
-                                let ds = meta_run.repair_deep_scan;
-                                let ts = meta_run.repair_timeout_secs;
-                                cx.spawn(async move |this, cx| {
-                                    let res = cx
-                                        .background_executor()
-                                        .spawn(async move {
-                                            backend.run_standalone_repair_execute(&p, &refs, vo, ds, ts)
-                                        })
-                                        .await;
-                                    let _ = this.update(cx, |app, cx| {
-                                        app.repair_ui.busy_job_id = None;
-                                        match res {
-                                            Ok(rep) => {
-                                                app.set_status(rep.honest_summary.clone());
-                                                app.repair_ui.standalone_report = Some(rep);
-                                            }
-                                            Err(e) => app.set_error(e),
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .truncate()
+                            .child(sp),
+                    )
+                    .when_some(self.repair_ui.standalone_diagnosis.as_ref(), |d2, diag| {
+                        d2.child(div().text_xs().text_color(Palette::text()).child(format!(
+                            "{:?} · {} · ftyp={} moov={} mdat={} · {} anomaly(ies)",
+                            diag.container_kind,
+                            format_bytes_pub(diag.file_size),
+                            diag.has_ftyp,
+                            diag.has_moov,
+                            diag.has_mdat,
+                            diag.anomalies.len()
+                        )))
+                    })
+                    .child(modal_btn(
+                        "rep-run-standalone",
+                        if self.repair_ui.busy_job_id.as_deref() == Some("standalone") {
+                            "Recovering…"
+                        } else {
+                            "Recover Standalone File"
+                        },
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.repair_ui.busy_job_id.is_some() {
+                                return;
+                            }
+                            this.repair_ui.busy_job_id = Some("standalone".to_string());
+                            this.set_status("Running standalone non-destructive recovery…");
+                            cx.notify();
+                            let backend = this.backend.clone();
+                            let p = sp_run.clone();
+                            let refs = meta_run.repair_refs.clone();
+                            let vo = meta_run.repair_video_only;
+                            let ds = meta_run.repair_deep_scan;
+                            let ts = meta_run.repair_timeout_secs;
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        backend.run_standalone_repair_execute(&p, &refs, vo, ds, ts)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |app, cx| {
+                                    app.repair_ui.busy_job_id = None;
+                                    match res {
+                                        Ok(rep) => {
+                                            app.set_status(rep.honest_summary.clone());
+                                            app.repair_ui.standalone_report = Some(rep);
                                         }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            }),
-                        ))
-                        .when_some(self.repair_ui.standalone_report.as_ref(), |d2, rep| {
-                            d2.child(div().text_xs().text_color(Palette::ok()).child(rep.honest_summary.clone()))
-                        })
+                                        Err(e) => app.set_error(e),
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }),
+                    ))
+                    .when_some(
+                        self.repair_ui.standalone_report.as_ref(),
+                        |d2, rep| {
+                            d2.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::ok())
+                                    .child(rep.honest_summary.clone()),
+                            )
+                        },
+                    )
                 })
         })
         // Archival Integrity & Checksum Manifest Card
@@ -510,7 +545,9 @@ impl MediaShackApp {
                                             "json",
                                             None,
                                         ) {
-                                            Ok(n) => app.set_status(format!("Exported JSON checksum manifest ({n} entries).")),
+                                            Ok(n) => app.set_status(format!(
+                                                "Exported JSON checksum manifest ({n} entries)."
+                                            )),
                                             Err(e) => app.set_error(e),
                                         }
                                         cx.notify();
@@ -536,7 +573,9 @@ impl MediaShackApp {
                                             "sha256",
                                             None,
                                         ) {
-                                            Ok(n) => app.set_status(format!("Exported SHA-256 manifest ({n} entries).")),
+                                            Ok(n) => app.set_status(format!(
+                                                "Exported SHA-256 manifest ({n} entries)."
+                                            )),
                                             Err(e) => app.set_error(e),
                                         }
                                         cx.notify();
@@ -545,38 +584,43 @@ impl MediaShackApp {
                                 .detach();
                             }),
                         ))
-                        .when_some(self.selected_job_id.as_ref().and_then(|jid| {
-                            self.active_rows()
-                                .and_then(|rows| rows.iter().find(|r| &r.id == jid))
-                                .filter(|r| !r.source_path.starts_with("mock://"))
-                                .map(|r| r.source_path.clone())
-                        }), |d, sp| {
-                            d.child(modal_btn(
-                                "int-make-par2",
-                                "Create PAR2 Parity (10%)",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    let sp_bg = sp.clone();
-                                    let backend = this.backend.clone();
-                                    this.set_status("Creating PAR2 parity volumes…");
-                                    cx.notify();
-                                    cx.spawn(async move |this, cx| {
-                                        let res = cx
-                                            .background_executor()
-                                            .spawn(async move { backend.create_par2_parity(&sp_bg, 10) })
-                                            .await;
-                                        let _ = this.update(cx, |app, cx| {
-                                            match res {
-                                                Ok(msg) => app.set_status(msg),
-                                                Err(e) => app.set_error(e),
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
-                                }),
-                            ))
-                        }),
+                        .when_some(
+                            self.selected_job_id.as_ref().and_then(|jid| {
+                                self.active_rows()
+                                    .and_then(|rows| rows.iter().find(|r| &r.id == jid))
+                                    .filter(|r| !r.source_path.starts_with("mock://"))
+                                    .map(|r| r.source_path.clone())
+                            }),
+                            |d, sp| {
+                                d.child(modal_btn(
+                                    "int-make-par2",
+                                    "Create PAR2 Parity (10%)",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let sp_bg = sp.clone();
+                                        let backend = this.backend.clone();
+                                        this.set_status("Creating PAR2 parity volumes…");
+                                        cx.notify();
+                                        cx.spawn(async move |this, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    backend.create_par2_parity(&sp_bg, 10)
+                                                })
+                                                .await;
+                                            let _ = this.update(cx, |app, cx| {
+                                                match res {
+                                                    Ok(msg) => app.set_status(msg),
+                                                    Err(e) => app.set_error(e),
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }),
+                                ))
+                            },
+                        ),
                 )
                 .when(!self.repair_ui.integrity_history.is_empty(), |d| {
                     d.child(
@@ -596,8 +640,21 @@ impl MediaShackApp {
                                     .rounded(px(5.0))
                                     .bg(Palette::canvas())
                                     .text_size(px(10.5))
-                                    .child(div().text_color(Palette::text()).truncate().child(rec.path.clone()))
-                                    .child(div().text_color(if rec.status == "valid" { Palette::ok() } else { Palette::warn() }).child(rec.status.clone()))
+                                    .child(
+                                        div()
+                                            .text_color(Palette::text())
+                                            .truncate()
+                                            .child(rec.path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(if rec.status == "valid" {
+                                                Palette::ok()
+                                            } else {
+                                                Palette::warn()
+                                            })
+                                            .child(rec.status.clone()),
+                                    )
                             }))
                             .overflow_y_scrollbar(),
                     )
@@ -899,25 +956,4 @@ impl MediaShackApp {
 
 fn this_sheet_path(dir: &std::path::Path, fname: &str) -> PathBuf {
     dir.join(fname)
-}
-
-fn repair_toggle_chip(
-    id: &'static str,
-    label: &'static str,
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .text_xs()
-        .bg(if on { Palette::accent_soft() } else { Palette::surface() })
-        .border_1()
-        .border_color(if on { Palette::accent_border() } else { Palette::border() })
-        .text_color(if on { Palette::accent_text() } else { Palette::muted() })
-        .on_click(on_click)
-        .child(label)
 }

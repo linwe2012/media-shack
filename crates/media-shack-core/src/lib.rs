@@ -8,6 +8,7 @@ pub mod integrity;
 pub mod intelligence;
 pub mod metadata_interop;
 pub mod models;
+pub mod mpv_decoder;
 pub mod organize;
 pub mod planner;
 pub mod platform;

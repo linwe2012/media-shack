@@ -7,10 +7,8 @@ use uuid::Uuid;
 
 pub const GITHUB_REPO_API_LATEST: &str =
     "https://api.github.com/repos/linwe2012/media-shack/releases/latest";
-pub const GITHUB_RELEASES_PAGE: &str =
-    "https://github.com/linwe2012/media-shack/releases";
-const ALLOWED_DOWNLOAD_PREFIX: &str =
-    "https://github.com/linwe2012/media-shack/releases/download/";
+pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/linwe2012/media-shack/releases";
+const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/linwe2012/media-shack/releases/download/";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
@@ -256,7 +254,9 @@ pub fn check_latest_release() -> Result<UpdateCheckResult, String> {
 }
 
 /// Query GitHub Releases for the latest published release and compare against an explicit `current_version`.
-pub fn check_latest_release_for_version(current_version: &str) -> Result<UpdateCheckResult, String> {
+pub fn check_latest_release_for_version(
+    current_version: &str,
+) -> Result<UpdateCheckResult, String> {
     check_latest_release_for_product(current_version, UpdateTargetProduct::Tauri)
 }
 
@@ -554,7 +554,10 @@ fn find_app_bundle_in_dir(
     let matches_exe = |app_dir: &Path| -> bool {
         app_dir.is_dir()
             && app_dir.extension().and_then(|s| s.to_str()) == Some("app")
-            && app_dir.join("Contents/MacOS").join(expected_exe_name).is_file()
+            && app_dir
+                .join("Contents/MacOS")
+                .join(expected_exe_name)
+                .is_file()
     };
     let preferred = root.join(preferred_name);
     if matches_exe(&preferred) {
@@ -754,7 +757,8 @@ where
             mount_point: mount_point.clone(),
         };
 
-        let Some(src_app) = find_app_bundle_in_dir(&mount_point, &target_name, &expected_exe_name) else {
+        let Some(src_app) = find_app_bundle_in_dir(&mount_point, &target_name, &expected_exe_name)
+        else {
             return Err(format!(
                 "Mounted DMG does not contain a matching .app bundle with Contents/MacOS/{}.",
                 expected_exe_name.to_string_lossy()
@@ -775,7 +779,11 @@ where
         drop(_mount_guard);
     }
 
-    if !staged_app.join("Contents/MacOS").join(&expected_exe_name).is_file() {
+    if !staged_app
+        .join("Contents/MacOS")
+        .join(&expected_exe_name)
+        .is_file()
+    {
         return Err(format!(
             "Updated app bundle failed validation: missing Contents/MacOS/{}.",
             expected_exe_name.to_string_lossy()
@@ -841,7 +849,8 @@ rm -rf "$BACKUP" 2>/dev/null || true
         .map_err(|e| format!("Failed writing admin updater helper script: {e}"))?;
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&admin_script_path, std::fs::Permissions::from_mode(0o700));
+        let _ =
+            std::fs::set_permissions(&admin_script_path, std::fs::Permissions::from_mode(0o700));
     }
 
     let pid = std::process::id();
@@ -905,8 +914,7 @@ open -n "$TARGET" >/dev/null 2>&1 || open "$TARGET" >/dev/null 2>&1 || true
 
     let log_out = File::create(&log_file).ok();
     let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg(&script_path)
-        .stdin(std::process::Stdio::null());
+    cmd.arg(&script_path).stdin(std::process::Stdio::null());
     if let Some(lf) = log_out {
         if let Ok(lf_err) = lf.try_clone() {
             cmd.stdout(std::process::Stdio::from(lf))
@@ -976,7 +984,10 @@ fn is_packaged_windows_exe(exe_path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_portable_staged_root(staged_dir: &Path, expected_exe_name: &str) -> Result<PathBuf, String> {
+fn resolve_portable_staged_root(
+    staged_dir: &Path,
+    expected_exe_name: &str,
+) -> Result<PathBuf, String> {
     if staged_dir.join(expected_exe_name).is_file() {
         return Ok(staged_dir.to_path_buf());
     }
@@ -1395,9 +1406,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_bundle_lookup_and_shell_quote() {
-        assert_eq!(shell_quote("/Applications/Media Shack.app"), "'/Applications/Media Shack.app'");
+        assert_eq!(
+            shell_quote("/Applications/Media Shack.app"),
+            "'/Applications/Media Shack.app'"
+        );
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
-        assert!(find_macos_app_bundle_from_exe(Path::new("/repo/target/debug/media-shack")).is_none());
+        assert!(
+            find_macos_app_bundle_from_exe(Path::new("/repo/target/debug/media-shack")).is_none()
+        );
         let tmp = tempfile::TempDir::new().unwrap();
         let macos_dir = tmp.path().join("Media Shack.app/Contents/MacOS");
         std::fs::create_dir_all(&macos_dir).unwrap();
@@ -1413,8 +1429,12 @@ mod tests {
     #[test]
     fn windows_ps_quote_and_dev_guard() {
         assert_eq!(ps_single_quote("C:\\Media'Shack"), "'C:\\Media''Shack'");
-        assert!(!is_packaged_windows_exe(Path::new("C:\\repo\\src-tauri\\target\\debug\\media-shack.exe")));
-        assert!(is_packaged_windows_exe(Path::new("C:\\Users\\test\\AppData\\Local\\Media Shack\\media-shack.exe")));
+        assert!(!is_packaged_windows_exe(Path::new(
+            "C:\\repo\\src-tauri\\target\\debug\\media-shack.exe"
+        )));
+        assert!(is_packaged_windows_exe(Path::new(
+            "C:\\Users\\test\\AppData\\Local\\Media Shack\\media-shack.exe"
+        )));
     }
 
     #[cfg(target_os = "windows")]
@@ -1428,19 +1448,30 @@ mod tests {
 
         let flat = tempfile::TempDir::new().unwrap();
         std::fs::write(flat.path().join("media-shack.exe"), b"").unwrap();
-        assert_eq!(resolve_portable_staged_root(flat.path(), "media-shack.exe").unwrap(), flat.path());
+        assert_eq!(
+            resolve_portable_staged_root(flat.path(), "media-shack.exe").unwrap(),
+            flat.path()
+        );
 
         let nested = tempfile::TempDir::new().unwrap();
         let inner = nested.path().join("Media-Shack_0.3.10_x64-portable");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("media-shack.exe"), b"").unwrap();
-        assert_eq!(resolve_portable_staged_root(nested.path(), "media-shack.exe").unwrap(), inner);
+        assert_eq!(
+            resolve_portable_staged_root(nested.path(), "media-shack.exe").unwrap(),
+            inner
+        );
 
         let gpui_nested = tempfile::TempDir::new().unwrap();
-        let gpui_inner = gpui_nested.path().join("Media-Shack-GPUI_0.3.10_windows-x64");
+        let gpui_inner = gpui_nested
+            .path()
+            .join("Media-Shack-GPUI_0.3.10_windows-x64");
         std::fs::create_dir_all(&gpui_inner).unwrap();
         std::fs::write(gpui_inner.join("media-shack-gpui.exe"), b"").unwrap();
-        assert_eq!(resolve_portable_staged_root(gpui_nested.path(), "media-shack-gpui.exe").unwrap(), gpui_inner);
+        assert_eq!(
+            resolve_portable_staged_root(gpui_nested.path(), "media-shack-gpui.exe").unwrap(),
+            gpui_inner
+        );
         assert!(resolve_portable_staged_root(gpui_nested.path(), "media-shack.exe").is_err());
 
         let empty = tempfile::TempDir::new().unwrap();

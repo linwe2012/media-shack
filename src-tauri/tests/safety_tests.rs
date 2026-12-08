@@ -162,7 +162,14 @@ fn test_late_protection_missing_and_swapped_output_block_cleanup() {
 
     db.upsert_queue(&make_queue("q1", "Queue", TabType::Encode, 0))
         .unwrap();
-    let mut job = make_job("j-clean", "q1", &src, "original.mp4", &out, JobStatus::Completed);
+    let mut job = make_job(
+        "j-clean",
+        "q1",
+        &src,
+        "original.mp4",
+        &out,
+        JobStatus::Completed,
+    );
     job.cleanup_policy = CleanupPolicy::TrashAfterEachFile;
     job.cleanup_outcome = CleanupOutcome::Pending;
     job.full_decode_verified = true;
@@ -264,21 +271,30 @@ fn test_exact_duplicate_survivor_hardlink_and_missing_count_guards() {
     .unwrap();
     assert_eq!(all_plan.eligible_count, 0);
     assert_eq!(all_plan.blocked_count, 3);
-    assert!(all_plan
-        .items
-        .iter()
-        .any(|i| i.reason.as_deref().unwrap_or("").contains("Hard-linked")));
-    assert!(all_plan
-        .items
-        .iter()
-        .any(|i| i.reason.as_deref().unwrap_or("").contains("survive outside selection")));
+    assert!(all_plan.items.iter().any(|i| i
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Hard-linked")));
+    assert!(all_plan.items.iter().any(|i| i
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("survive outside selection")));
 
     // Missing file inside queue selection must report moved_count = 0, failed_count = 1
     db.upsert_queue(&make_queue("q1", "Org", TabType::Organize, 0))
         .unwrap();
     let ghost = lib.join("vanished.mp4");
     std::fs::write(&ghost, b"temp").unwrap();
-    let ghost_job = make_job("jg", "q1", &ghost, "vanished.mp4", &ghost, JobStatus::Queued);
+    let ghost_job = make_job(
+        "jg",
+        "q1",
+        &ghost,
+        "vanished.mp4",
+        &ghost,
+        JobStatus::Queued,
+    );
     db.upsert_job(&ghost_job).unwrap();
     std::fs::remove_file(&ghost).unwrap();
 
@@ -325,7 +341,14 @@ fn test_unified_move_subfolders_collision_cross_sync_and_safe_undo() {
     db.upsert_queue(&make_queue("q_done", "Done", TabType::Encode, 2))
         .unwrap();
 
-    let j_org = make_job("j_org", "q_org", &clip, "Day1/clip.mp4", &clip, JobStatus::Queued);
+    let j_org = make_job(
+        "j_org",
+        "q_org",
+        &clip,
+        "Day1/clip.mp4",
+        &clip,
+        JobStatus::Queued,
+    );
     let mut j_pend = make_job(
         "j_pend",
         "q_pend",
@@ -405,9 +428,16 @@ fn test_unified_move_subfolders_collision_cross_sync_and_safe_undo() {
         std::fs::canonicalize(&j_pend_after.source_path).unwrap(),
         std::fs::canonicalize(&expected_dest).unwrap()
     );
-    assert!(j_pend_after.consent_id.is_none(), "Consent must be revoked after source move");
+    assert!(
+        j_pend_after.consent_id.is_none(),
+        "Consent must be revoked after source move"
+    );
     let j_done_after = db.get_job("j_done").unwrap().unwrap();
-    assert_eq!(PathBuf::from(&j_done_after.source_path), clip, "Completed history must stay immutable");
+    assert_eq!(
+        PathBuf::from(&j_done_after.source_path),
+        clip,
+        "Completed history must stay immutable"
+    );
     assert!(is_file_protected(&db, Some(&expected_dest), None).unwrap());
 
     // 2. Undo Move when original path is occupied must refuse overwrite and keep moved file intact
@@ -450,7 +480,8 @@ fn test_undo_copy_blocks_when_original_offline_or_modified() {
     )
     .unwrap();
     let copied_path = PathBuf::from(&prev.items[0].new_path);
-    let exec = execute_batch_plan_by_id(&db, prev.plan_id.as_deref().unwrap(), "Test Copy").unwrap();
+    let exec =
+        execute_batch_plan_by_id(&db, prev.plan_id.as_deref().unwrap(), "Test Copy").unwrap();
     assert_eq!(exec.succeeded, 1);
     assert!(copied_path.exists());
 
@@ -460,11 +491,17 @@ fn test_undo_copy_blocks_when_original_offline_or_modified() {
     assert_eq!(res_offline.succeeded, 0);
     assert_eq!(res_offline.failed, 1);
     assert!(
-        res_offline.errors.iter().any(|e| e.contains("offline/missing") || e.contains("retaining")),
+        res_offline
+            .errors
+            .iter()
+            .any(|e| e.contains("offline/missing") || e.contains("retaining")),
         "Expected offline original protection, got: {:?}",
         res_offline.errors
     );
-    assert!(copied_path.exists(), "Copy must survive when original is offline");
+    assert!(
+        copied_path.exists(),
+        "Copy must survive when original is offline"
+    );
 
     // Put DIFFERENT content of the SAME size at src -> BLAKE3 mismatch must also retain the copy!
     std::fs::write(&src, vec![b'Z'; 6144]).unwrap();
@@ -472,11 +509,17 @@ fn test_undo_copy_blocks_when_original_offline_or_modified() {
     assert_eq!(res_diff.succeeded, 0);
     assert_eq!(res_diff.failed, 1);
     assert!(
-        res_diff.errors.iter().any(|e| e.contains("BLAKE3") || e.contains("changed") || e.contains("retaining")),
+        res_diff
+            .errors
+            .iter()
+            .any(|e| e.contains("BLAKE3") || e.contains("changed") || e.contains("retaining")),
         "Expected BLAKE3 mismatch protection, got: {:?}",
         res_diff.errors
     );
-    assert!(copied_path.exists(), "Copy must survive when original content changed");
+    assert!(
+        copied_path.exists(),
+        "Copy must survive when original content changed"
+    );
 }
 
 #[test]
@@ -514,7 +557,10 @@ fn test_non_destructive_restart_reconciliation_preserves_staging_files() {
     // Launch reconciliation via Scheduler::new
     let _sched = Scheduler::new(db);
 
-    assert!(!partial.exists(), "Recorded partial file should be cleaned up");
+    assert!(
+        !partial.exists(),
+        "Recorded partial file should be cleaned up"
+    );
     assert!(
         unexpected.exists(),
         "Unexpected file inside .ffq-staging MUST NOT be wiped by recursive remove_dir_all!"
@@ -539,8 +585,22 @@ fn test_listed_videos_isolated_from_queue_and_legacy_canceled_healing() {
     q.is_running = true;
     db.upsert_queue(&q).unwrap();
 
-    let j1 = make_job("jl-1", "q-sep", &v1, "ep01.mp4", &work.join("out1.mkv"), JobStatus::Listed);
-    let j2 = make_job("jl-2", "q-sep", &v2, "ep02.mp4", &work.join("out2.mkv"), JobStatus::Listed);
+    let j1 = make_job(
+        "jl-1",
+        "q-sep",
+        &v1,
+        "ep01.mp4",
+        &work.join("out1.mkv"),
+        JobStatus::Listed,
+    );
+    let j2 = make_job(
+        "jl-2",
+        "q-sep",
+        &v2,
+        "ep02.mp4",
+        &work.join("out2.mkv"),
+        JobStatus::Listed,
+    );
     let mut j_leg = make_job(
         "jl-legacy",
         "q-sep",

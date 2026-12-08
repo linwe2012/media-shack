@@ -22,14 +22,7 @@ fn gen_video(
     } else {
         format!("testsrc=size={size}:rate={fps}:duration={duration_secs}")
     };
-    cmd.args([
-        "-hide_banner",
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        &src_filter,
-    ]);
+    cmd.args(["-hide_banner", "-y", "-f", "lavfi", "-i", &src_filter]);
     if audio {
         cmd.args([
             "-f",
@@ -86,7 +79,9 @@ fn gen_video(
     }
     // Leave moov at tail (do NOT use faststart) so truncations strip moov cleanly!
     cmd.arg(out);
-    let out_res = cmd.output().expect("Failed running ffmpeg test fixture generator");
+    let out_res = cmd
+        .output()
+        .expect("Failed running ffmpeg test fixture generator");
     assert!(
         out_res.status.success(),
         "ffmpeg fixture gen failed: {}",
@@ -119,18 +114,33 @@ fn truncate_file_pct(src: &Path, dst: &Path, keep_pct: f64) {
 
 #[test]
 fn recovery_truncation_percentages_moov_removal_and_leading_cut() {
-    let (ffmpeg, ffprobe) = find_tool_pair(None, None, None).expect("FFmpeg required for recovery tests");
+    let (ffmpeg, ffprobe) =
+        find_tool_pair(None, None, None).expect("FFmpeg required for recovery tests");
     let dir = tempfile::tempdir().unwrap();
     let healthy = dir.path().join("healthy_h264.mp4");
     let healthy_ref = dir.path().join("reference_h264.mp4");
 
     // Generate 8-second 24fps H.264 + B-frames + AAC MP4 with trailing moov
-    gen_video(&ffmpeg, &healthy, "h264", 24, 8, "320x240", 2, true, false, false);
+    gen_video(
+        &ffmpeg, &healthy, "h264", 24, 8, "320x240", 2, true, false, false,
+    );
     // Reference is a distinct generated video with same codec parameters
-    gen_video(&ffmpeg, &healthy_ref, "h264", 24, 3, "320x240", 2, true, false, false);
+    gen_video(
+        &ffmpeg,
+        &healthy_ref,
+        "h264",
+        24,
+        3,
+        "320x240",
+        2,
+        true,
+        false,
+        false,
+    );
 
     // 1. Clean removal of `moov` atom + verify truncation percentages 10%, 25%, 50%, 75%, 90%
-    let moov_bounds = find_atom_bounds(&healthy, b"moov").expect("Generated MP4 should have moov atom");
+    let moov_bounds =
+        find_atom_bounds(&healthy, b"moov").expect("Generated MP4 should have moov atom");
     let no_moov = dir.path().join("no_moov.mp4");
     {
         let raw = std::fs::read(&healthy).unwrap();
@@ -158,11 +168,19 @@ fn recovery_truncation_percentages_moov_removal_and_leading_cut() {
     )
     .unwrap();
     assert!(rep_no_moov.input_untouched_verified);
-    assert_ne!(rep_no_moov.overall_status, "unrecoverable", "Summary: {}", rep_no_moov.honest_summary);
+    assert_ne!(
+        rep_no_moov.overall_status, "unrecoverable",
+        "Summary: {}",
+        rep_no_moov.honest_summary
+    );
     assert!(out_no_moov.is_file());
     assert!(rep_no_moov.contact_sheet_path.is_some());
     let best = rep_no_moov.candidates.iter().find(|c| c.succeeded).unwrap();
-    assert!(best.decoded_video_frames >= 120, "Expected >=120 frames, got {}", best.decoded_video_frames);
+    assert!(
+        best.decoded_video_frames >= 120,
+        "Expected >=120 frames, got {}",
+        best.decoded_video_frames
+    );
 
     // Truncations at 25%, 50%, 75%, 90% (and 10% which might still contain >=1 GOP at 24fps=24 frames)
     for pct in [0.10, 0.25, 0.50, 0.75, 0.90] {
@@ -191,8 +209,7 @@ fn recovery_truncation_percentages_moov_removal_and_leading_cut() {
         .unwrap();
         assert!(rep.input_untouched_verified);
         assert_ne!(
-            rep.overall_status,
-            "unrecoverable",
+            rep.overall_status, "unrecoverable",
             "Truncation {label}% failed to recover: {}",
             rep.honest_summary
         );
@@ -227,8 +244,7 @@ fn recovery_truncation_percentages_moov_removal_and_leading_cut() {
     )
     .unwrap();
     assert_ne!(
-        rep_headless.overall_status,
-        "unrecoverable",
+        rep_headless.overall_status, "unrecoverable",
         "Headless second-half recovery failed: {}",
         rep_headless.honest_summary
     );
@@ -236,7 +252,8 @@ fn recovery_truncation_percentages_moov_removal_and_leading_cut() {
 
 #[test]
 fn recovery_hevc_zero_fill_random_noise_corrupt_mdat_and_wrong_reference() {
-    let (ffmpeg, ffprobe) = find_tool_pair(None, None, None).expect("FFmpeg required for recovery tests");
+    let (ffmpeg, ffprobe) =
+        find_tool_pair(None, None, None).expect("FFmpeg required for recovery tests");
     let dir = tempfile::tempdir().unwrap();
 
     // 6-second HEVC no-audio VFR video + healthy HEVC reference + WRONG H264 reference + SBS VR metadata
@@ -244,10 +261,35 @@ fn recovery_hevc_zero_fill_random_noise_corrupt_mdat_and_wrong_reference() {
     let ref_hevc = dir.path().join("ref_hevc.mp4");
     let wrong_ref_h264 = dir.path().join("wrong_h264.mp4");
 
-    gen_video(&ffmpeg, &healthy_hevc, "hevc", 24, 6, "640x320", 1, false, true, true);
-    gen_video(&ffmpeg, &ref_hevc, "hevc", 24, 3, "640x320", 1, false, true, true);
-    media_shack_lib::recovery::isobmff::inject_st3d_box_into_mp4(&ref_hevc, "side_by_side").unwrap();
-    gen_video(&ffmpeg, &wrong_ref_h264, "h264", 30, 3, "192x144", 0, true, false, false);
+    gen_video(
+        &ffmpeg,
+        &healthy_hevc,
+        "hevc",
+        24,
+        6,
+        "640x320",
+        1,
+        false,
+        true,
+        true,
+    );
+    gen_video(
+        &ffmpeg, &ref_hevc, "hevc", 24, 3, "640x320", 1, false, true, true,
+    );
+    media_shack_lib::recovery::isobmff::inject_st3d_box_into_mp4(&ref_hevc, "side_by_side")
+        .unwrap();
+    gen_video(
+        &ffmpeg,
+        &wrong_ref_h264,
+        "h264",
+        30,
+        3,
+        "192x144",
+        0,
+        true,
+        false,
+        false,
+    );
 
     let mdat_bounds = find_atom_bounds(&healthy_hevc, b"mdat").unwrap();
     let moov_bounds = find_atom_bounds(&healthy_hevc, b"moov").unwrap();
@@ -264,7 +306,11 @@ fn recovery_hevc_zero_fill_random_noise_corrupt_mdat_and_wrong_reference() {
         // Zero-fill 16KB hole in middle
         let mid = raw.len() / 2;
         let zend = (mid + 16_384).min(raw.len().saturating_sub(4096));
-        assert!(zend > mid + 4096, "Expected large enough HEVC fixture (len={})", raw.len());
+        assert!(
+            zend > mid + 4096,
+            "Expected large enough HEVC fixture (len={})",
+            raw.len()
+        );
         raw[mid..zend].fill(0x00);
         // Repetitive 8KB 0xAA corruption near 25%
         let q1 = (raw.len() / 4).max(mdat_bounds.0 as usize + 128);
@@ -275,7 +321,10 @@ fn recovery_hevc_zero_fill_random_noise_corrupt_mdat_and_wrong_reference() {
     }
 
     let diag = diagnose_file(&damaged_hevc, None).unwrap();
-    assert!(!diag.corruption_regions.is_empty(), "Expected zero/repetitive regions detected");
+    assert!(
+        !diag.corruption_regions.is_empty(),
+        "Expected zero/repetitive regions detected"
+    );
     assert!(diag.atoms.iter().any(|a| a.tag == "mdat" && a.truncated));
 
     let out_hevc = dir.path().join("recovered_hevc.mp4");
@@ -297,8 +346,7 @@ fn recovery_hevc_zero_fill_random_noise_corrupt_mdat_and_wrong_reference() {
     .unwrap();
     assert!(rep.input_untouched_verified);
     assert_ne!(
-        rep.overall_status,
-        "unrecoverable",
+        rep.overall_status, "unrecoverable",
         "HEVC damaged recovery failed: {}",
         rep.honest_summary
     );
@@ -318,7 +366,9 @@ fn video_recover_cli_smoke_diagnose_and_batch() {
     std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
     let out_dir = dir.path().join("out_dir");
 
-    gen_video(&ffmpeg, &healthy, "h264", 24, 4, "256x192", 0, true, false, false);
+    gen_video(
+        &ffmpeg, &healthy, "h264", 24, 4, "256x192", 0, true, false, false,
+    );
     truncate_file_pct(&healthy, &broken, 0.55);
 
     // Run `video-recover` binary via CARGO_BIN_EXE_video-recover (provided automatically by Cargo!)
@@ -328,7 +378,11 @@ fn video_recover_cli_smoke_diagnose_and_batch() {
         .args(["diagnose", broken.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
-    assert!(diag_out.status.success(), "CLI diagnose failed: {}", String::from_utf8_lossy(&diag_out.stderr));
+    assert!(
+        diag_out.status.success(),
+        "CLI diagnose failed: {}",
+        String::from_utf8_lossy(&diag_out.stderr)
+    );
     let diag_json: serde_json::Value = serde_json::from_slice(&diag_out.stdout).unwrap();
     assert_eq!(diag_json["has_moov"].as_bool(), Some(false));
 
@@ -351,7 +405,11 @@ fn video_recover_cli_smoke_diagnose_and_batch() {
         String::from_utf8_lossy(&batch_out.stderr)
     );
     let rec_file = out_dir.join("clip_recovered.mp4");
-    assert!(rec_file.is_file(), "Expected batch output file {}", rec_file.display());
+    assert!(
+        rec_file.is_file(),
+        "Expected batch output file {}",
+        rec_file.display()
+    );
 }
 
 #[test]

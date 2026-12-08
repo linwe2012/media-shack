@@ -13,7 +13,9 @@ use media_shack_lib::platform::{
     fault_tolerant_replace_file, publish_staged_file, PublishOutcome,
 };
 use media_shack_lib::preview::PreviewManager;
-use media_shack_lib::runner::{run_ffmpeg_attempt, EncodeRunOutcome, PreviewPacketBuffer, RunEncodeParams};
+use media_shack_lib::runner::{
+    run_ffmpeg_attempt, EncodeRunOutcome, PreviewPacketBuffer, RunEncodeParams,
+};
 use media_shack_lib::scanner::scan_import_paths;
 use media_shack_lib::scheduler::Scheduler;
 use media_shack_lib::tools::{discover_and_probe, find_tool_pair};
@@ -27,7 +29,8 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 fn require_tools() -> (PathBuf, PathBuf) {
-    find_tool_pair(None, None, None).expect("ffmpeg and ffprobe must be installed for integration tests")
+    find_tool_pair(None, None, None)
+        .expect("ffmpeg and ffprobe must be installed for integration tests")
 }
 
 fn run_ffmpeg_gen(ffmpeg: &Path, args: &[&str]) {
@@ -70,10 +73,22 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=2",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             sdr8_mp4.to_str().unwrap(),
         ],
     );
@@ -83,9 +98,16 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1.5",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             silent_mp4.to_str().unwrap(),
         ],
     );
@@ -95,13 +117,36 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-            "-f", "lavfi", "-i", "sine=frequency=660:duration=1",
-            "-map", "0:v", "-map", "1:a", "-map", "2:a",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-            "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=jpn",
             multi_audio_mkv.to_str().unwrap(),
         ],
     );
@@ -111,11 +156,20 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=30:duration=1.2",
-            "-vf", "setpts='if(lt(N,10),N*0.02/TB,N*0.06/TB)'",
-            "-fps_mode", "vfr",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=30:duration=1.2",
+            "-vf",
+            "setpts='if(lt(N,10),N*0.02/TB,N*0.06/TB)'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             vfr_mkv.to_str().unwrap(),
         ],
     );
@@ -125,10 +179,18 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-display_rotation", "90",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-display_rotation",
+            "90",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             rotated_mp4.to_str().unwrap(),
         ],
     );
@@ -138,9 +200,16 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p10le",
             sdr10_mkv.to_str().unwrap(),
         ],
     );
@@ -150,12 +219,26 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
-            "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
-            "-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-vf",
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-x264-params",
+            "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
             hdr10_mkv.to_str().unwrap(),
         ],
     );
@@ -171,10 +254,20 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-i", ass_file.to_str().unwrap(),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:s", "ass",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-i",
+            ass_file.to_str().unwrap(),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:s",
+            "ass",
             ass_mkv.to_str().unwrap(),
         ],
     );
@@ -184,11 +277,24 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-f", "lavfi", "-i", "color=c=blue:s=128x96:r=24:d=1",
-            "-map", "0:v", "-map", "1:v",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=128x96:r=24:d=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             multi_video_mkv.to_str().unwrap(),
         ],
     );
@@ -198,9 +304,18 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=24:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
             full_faststart_mp4.to_str().unwrap(),
         ],
     );
@@ -224,10 +339,22 @@ fn generate_fixtures(ffmpeg: &Path) -> FixtureSet {
     run_ffmpeg_gen(
         ffmpeg,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-f", "lavfi", "-i", "sine=frequency=520:duration=1",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             unicode_dotted_mov.to_str().unwrap(),
         ],
     );
@@ -265,10 +392,7 @@ fn unit_planner_reserved_names_and_stem_preservation() {
         &recipe,
         &mut reserved,
     );
-    assert_eq!(
-        out1,
-        PathBuf::from("/dest/Trip/day1.walk.hevc.mkv")
-    );
+    assert_eq!(out1, PathBuf::from("/dest/Trip/day1.walk.hevc.mkv"));
     // Case-insensitive collision produces numbered free name
     let out2 = resolve_destination_path(
         Path::new("/src/Trip/DAY1.WALK.mov"),
@@ -277,10 +401,7 @@ fn unit_planner_reserved_names_and_stem_preservation() {
         &recipe,
         &mut reserved,
     );
-    assert_eq!(
-        out2,
-        PathBuf::from("/dest/Trip/DAY1.WALK.hevc (1).mkv")
-    );
+    assert_eq!(out2, PathBuf::from("/dest/Trip/DAY1.WALK.hevc (1).mkv"));
     assert_eq!(
         derive_destination_root_from_job(&out1, Path::new("Trip/day1.walk.mov")),
         PathBuf::from("/dest")
@@ -331,14 +452,18 @@ fn unit_planner_reserved_names_and_stem_preservation() {
     let stg_vid = td.path().join("staged.mp4");
     std::fs::write(&src_vid, b"old-video-bytes").unwrap();
     std::fs::write(&stg_vid, b"new-encoded-bytes").unwrap();
-    let bak = fault_tolerant_replace_file(&stg_vid, &src_vid, &src_vid, 17, None, false, true).unwrap();
+    let bak =
+        fault_tolerant_replace_file(&stg_vid, &src_vid, &src_vid, 17, None, false, true).unwrap();
     assert_eq!(std::fs::read(&src_vid).unwrap(), b"new-encoded-bytes");
     assert_eq!(std::fs::read(bak.unwrap()).unwrap(), b"old-video-bytes");
 
     let stg2 = td.path().join("staged2.mkv");
     let out2_ft = td.path().join("sub/final2.mkv");
     std::fs::write(&stg2, b"abc123").unwrap();
-    assert_eq!(publish_staged_file(&stg2, &out2_ft, true), PublishOutcome::Published);
+    assert_eq!(
+        publish_staged_file(&stg2, &out2_ft, true),
+        PublishOutcome::Published
+    );
     assert_eq!(std::fs::read(&out2_ft).unwrap(), b"abc123");
 }
 
@@ -371,12 +496,18 @@ fn integration_all_eight_archive_combos_plus_remux_and_special_fixtures() {
         for c in codecs {
             for ct in containers {
                 let recipe = EncodeRecipe::default_for(PresetFamily::Archive, v, c, ct);
-                let plan = build_track_plan(&fx.sdr8_mp4, &sdr_probe, &recipe, &CompatOverrides::default());
+                let plan = build_track_plan(
+                    &fx.sdr8_mp4,
+                    &sdr_probe,
+                    &recipe,
+                    &CompatOverrides::default(),
+                );
                 assert!(plan.is_ready, "Plan for {v:?}/{c:?}/{ct:?} should be ready");
 
-                let partial = out_dir
-                    .path()
-                    .join(format!("test_{v:?}_{c:?}_{}.{}", ct.ext(), ct.ext()));
+                let partial =
+                    out_dir
+                        .path()
+                        .join(format!("test_{v:?}_{c:?}_{}.{}", ct.ext(), ct.ext()));
                 let argv = materialize_argv(&plan.argv, &partial);
                 let out = Command::new(&ffmpeg).args(&argv).output().unwrap();
                 assert!(
@@ -395,7 +526,11 @@ fn integration_all_eight_archive_combos_plus_remux_and_special_fixtures() {
                     &plan,
                     true,
                 );
-                assert!(ver.passed, "Verify failed for {v:?}/{c:?}/{ct:?}: {}", ver.details);
+                assert!(
+                    ver.passed,
+                    "Verify failed for {v:?}/{c:?}/{ct:?}: {}",
+                    ver.details
+                );
                 assert!(ver.full_decode_verified);
             }
         }
@@ -408,39 +543,87 @@ fn integration_all_eight_archive_combos_plus_remux_and_special_fixtures() {
         VideoCodec::Hevc,
         ContainerFormat::Mkv,
     );
-    let remux_plan = build_track_plan(&fx.multi_audio_mkv, &probe_file(&ffprobe, &fx.multi_audio_mkv).unwrap(), &remux_recipe, &CompatOverrides::default());
+    let remux_plan = build_track_plan(
+        &fx.multi_audio_mkv,
+        &probe_file(&ffprobe, &fx.multi_audio_mkv).unwrap(),
+        &remux_recipe,
+        &CompatOverrides::default(),
+    );
     assert!(remux_plan.is_ready);
-    assert!(remux_plan.tracks.iter().all(|t| matches!(t.action, TrackAction::Copy)));
+    assert!(remux_plan
+        .tracks
+        .iter()
+        .all(|t| matches!(t.action, TrackAction::Copy)));
 
     // HDR10 gated on Archive, allowed via Remux
     let hdr_probe = probe_file(&ffprobe, &fx.hdr10_mkv).unwrap();
-    let hdr_plan = build_track_plan(&fx.hdr10_mkv, &hdr_probe, &EncodeRecipe::archive_balanced_default(), &CompatOverrides::default());
+    let hdr_plan = build_track_plan(
+        &fx.hdr10_mkv,
+        &hdr_probe,
+        &EncodeRecipe::archive_balanced_default(),
+        &CompatOverrides::default(),
+    );
     assert!(!hdr_plan.is_ready);
-    assert!(hdr_plan.issues.iter().any(|i| i.kind == CompatIssueKind::UnsupportedVideoFeature && i.can_remux));
+    assert!(hdr_plan
+        .issues
+        .iter()
+        .any(|i| i.kind == CompatIssueKind::UnsupportedVideoFeature && i.can_remux));
 
     // Multi-video blocked until selection
     let mv_probe = probe_file(&ffprobe, &fx.multi_video_mkv).unwrap();
-    let mv_blocked = build_track_plan(&fx.multi_video_mkv, &mv_probe, &EncodeRecipe::archive_balanced_default(), &CompatOverrides::default());
+    let mv_blocked = build_track_plan(
+        &fx.multi_video_mkv,
+        &mv_probe,
+        &EncodeRecipe::archive_balanced_default(),
+        &CompatOverrides::default(),
+    );
     assert!(!mv_blocked.is_ready);
     let mv_chosen = build_track_plan(
         &fx.multi_video_mkv,
         &mv_probe,
         &EncodeRecipe::archive_balanced_default(),
-        &CompatOverrides { selected_video_stream: Some(0), ..Default::default() },
+        &CompatOverrides {
+            selected_video_stream: Some(0),
+            ..Default::default()
+        },
     );
     assert!(mv_chosen.is_ready);
 
     // ASS subtitles incompatible with MP4 -> Use MKV resolves it -> or opt-in mov_text
     let ass_probe = probe_file(&ffprobe, &fx.ass_mkv).unwrap();
-    let mp4_recipe = EncodeRecipe::default_for(PresetFamily::Archive, PresetVariant::Balanced, VideoCodec::Hevc, ContainerFormat::Mp4);
-    let ass_mp4_plan = build_track_plan(&fx.ass_mkv, &ass_probe, &mp4_recipe, &CompatOverrides::default());
+    let mp4_recipe = EncodeRecipe::default_for(
+        PresetFamily::Archive,
+        PresetVariant::Balanced,
+        VideoCodec::Hevc,
+        ContainerFormat::Mp4,
+    );
+    let ass_mp4_plan = build_track_plan(
+        &fx.ass_mkv,
+        &ass_probe,
+        &mp4_recipe,
+        &CompatOverrides::default(),
+    );
     assert!(!ass_mp4_plan.is_ready);
-    assert!(ass_mp4_plan.issues.iter().any(|i| i.kind == CompatIssueKind::Mp4IncompatibleSubtitle && i.can_use_mkv));
-    let ass_mkv_plan = build_track_plan(&fx.ass_mkv, &ass_probe, &EncodeRecipe::archive_balanced_default(), &CompatOverrides::default());
+    assert!(ass_mp4_plan
+        .issues
+        .iter()
+        .any(|i| i.kind == CompatIssueKind::Mp4IncompatibleSubtitle && i.can_use_mkv));
+    let ass_mkv_plan = build_track_plan(
+        &fx.ass_mkv,
+        &ass_probe,
+        &EncodeRecipe::archive_balanced_default(),
+        &CompatOverrides::default(),
+    );
     assert!(ass_mkv_plan.is_ready);
 
     // 10-bit SDR preserved as yuv420p10le; Rotated footage preserves rotation with -noautorotate; VFR & silent & Unicode
-    for path in [&fx.sdr10_mkv, &fx.rotated_mp4, &fx.vfr_mkv, &fx.silent_mp4, &fx.unicode_dotted_mov] {
+    for path in [
+        &fx.sdr10_mkv,
+        &fx.rotated_mp4,
+        &fx.vfr_mkv,
+        &fx.silent_mp4,
+        &fx.unicode_dotted_mov,
+    ] {
         let p = probe_file(&ffprobe, path).unwrap();
         let rec = EncodeRecipe::archive_balanced_default();
         let pl = build_track_plan(path, &p, &rec, &CompatOverrides::default());
@@ -450,7 +633,12 @@ fn integration_all_eight_archive_combos_plus_remux_and_special_fixtures() {
         let out = Command::new(&ffmpeg).args(&argv).output().unwrap();
         assert!(out.status.success(), "Failed encoding {}", path.display());
         let ver = verify_staged_output(&ffprobe, &ffmpeg, path, &p, &part, &rec, &pl, true);
-        assert!(ver.passed, "Verification failed for {}: {}", path.display(), ver.details);
+        assert!(
+            ver.passed,
+            "Verification failed for {}: {}",
+            path.display(),
+            ver.details
+        );
     }
 
     // Unreadable input fails probe cleanly
@@ -478,7 +666,11 @@ fn integration_sample_preview_and_live_preview() {
         source_rel_path: "sdr8.mp4".to_string(),
         source_root: None,
         source_fingerprint: None,
-        destination_path: app_data.path().join("out.mkv").to_string_lossy().to_string(),
+        destination_path: app_data
+            .path()
+            .join("out.mkv")
+            .to_string_lossy()
+            .to_string(),
         dest_volume_id: None,
         output_mode: OutputMode::default(),
         replace_behavior: ReplaceBehavior::default(),
@@ -516,17 +708,32 @@ fn integration_sample_preview_and_live_preview() {
     assert_eq!(sp.status, "ready", "Sample failed: {:?}", sp.error);
     assert!(sp.measured_bytes.unwrap_or(0) > 0);
     let enc_path = PathBuf::from(sp.encoded_sample_path.as_ref().unwrap());
-    let frame = pm.decode_comparison_frame(&ffmpeg, &enc_path, 0.5, false).unwrap();
-    assert!(frame.starts_with(&[0xff, 0xd8]), "Expected valid JPEG frame");
+    let frame = pm
+        .decode_comparison_frame(&ffmpeg, &enc_path, 0.5, false)
+        .unwrap();
+    assert!(
+        frame.starts_with(&[0xff, 0xd8]),
+        "Expected valid JPEG frame"
+    );
 
     pm.mark_sample_stale_if_matching(&job.id);
     assert!(pm.sample_state.lock().unwrap().as_ref().unwrap().stale);
 
     // Live preview mid-encode test on MP4 with packet-copy branch & no reader initially
-    let mp4_recipe = EncodeRecipe::default_for(PresetFamily::Archive, PresetVariant::Balanced, VideoCodec::Hevc, ContainerFormat::Mp4);
+    let mp4_recipe = EncodeRecipe::default_for(
+        PresetFamily::Archive,
+        PresetVariant::Balanced,
+        VideoCodec::Hevc,
+        ContainerFormat::Mp4,
+    );
     let mut mp4_job = job.clone();
     mp4_job.recipe = mp4_recipe.clone();
-    mp4_job.plan = Some(build_track_plan(&fx.sdr8_mp4, mp4_job.probe.as_ref().unwrap(), &mp4_recipe, &CompatOverrides::default()));
+    mp4_job.plan = Some(build_track_plan(
+        &fx.sdr8_mp4,
+        mp4_job.probe.as_ref().unwrap(),
+        &mp4_recipe,
+        &CompatOverrides::default(),
+    ));
 
     let pbuf = PreviewPacketBuffer::new();
     let staging_dir = app_data.path().join("staging");
@@ -554,7 +761,10 @@ fn integration_sample_preview_and_live_preview() {
     #[cfg(unix)]
     {
         let snap_len = pbuf.snapshot_stream_bytes().len();
-        assert!(snap_len > 256, "Expected >256 preview bytes, got {snap_len}; diags:\n{diags}");
+        assert!(
+            snap_len > 256,
+            "Expected >256 preview bytes, got {snap_len}; diags:\n{diags}"
+        );
     }
     #[cfg(not(unix))]
     let _ = &diags;
@@ -771,7 +981,12 @@ fn integration_source_cleanup_contract_and_safety_cases() {
 
     let out_file = disp_dir.path().join("disposable.hevc.mkv");
     let argv = materialize_argv(&plan.argv, &out_file);
-    assert!(Command::new(&ffmpeg).args(&argv).output().unwrap().status.success());
+    assert!(Command::new(&ffmpeg)
+        .args(&argv)
+        .output()
+        .unwrap()
+        .status
+        .success());
     run_full_decode_check(&ffmpeg, &out_file).unwrap();
     let out_fp = capture_file_identity(&out_file).unwrap();
     let out_size = out_fp.size_bytes;
@@ -912,7 +1127,10 @@ fn integration_source_cleanup_contract_and_safety_cases() {
     let pub_dst = disp_dir.path().join("pub_dst.mkv");
     std::fs::write(&pub_src, b"new").unwrap();
     std::fs::write(&pub_dst, b"existing").unwrap();
-    assert_eq!(atomic_publish_no_replace(&pub_src, &pub_dst), PublishOutcome::DestinationExists);
+    assert_eq!(
+        atomic_publish_no_replace(&pub_src, &pub_dst),
+        PublishOutcome::DestinationExists
+    );
     assert_eq!(std::fs::read(&pub_dst).unwrap(), b"existing");
 
     // Case 8: Crash reconciliation for CleanupIntent
@@ -937,7 +1155,12 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
     // 1. Test exact 15% savings threshold math & miss -> BelowSavingsTarget
     let sdr_probe = probe_file(&ffprobe, &fx.sdr8_mp4).unwrap();
     let recipe = EncodeRecipe::archive_balanced_default();
-    let plan = build_track_plan(&fx.sdr8_mp4, &sdr_probe, &recipe, &CompatOverrides::default());
+    let plan = build_track_plan(
+        &fx.sdr8_mp4,
+        &sdr_probe,
+        &recipe,
+        &CompatOverrides::default(),
+    );
     let fp = capture_file_identity(&fx.sdr8_mp4).unwrap();
 
     // Require 99% savings (impossible on 2s testsrc2) so output misses threshold
@@ -988,7 +1211,12 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
 
     // 2. Follow with a failing job (corrupt source) and then a valid job (silent.mp4)
     let trunc_probe = probe_file(&ffprobe, &fx.truncated_mp4).unwrap();
-    let trunc_plan = build_track_plan(&fx.truncated_mp4, &trunc_probe, &recipe, &CompatOverrides::default());
+    let trunc_plan = build_track_plan(
+        &fx.truncated_mp4,
+        &trunc_probe,
+        &recipe,
+        &CompatOverrides::default(),
+    );
     let mut job_fail = job_miss.clone();
     job_fail.id = "job-fail".to_string();
     job_fail.position = 1;
@@ -1002,7 +1230,12 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
     db.upsert_job(&job_fail).unwrap();
 
     let sil_probe = probe_file(&ffprobe, &fx.silent_mp4).unwrap();
-    let sil_plan = build_track_plan(&fx.silent_mp4, &sil_probe, &recipe, &CompatOverrides::default());
+    let sil_plan = build_track_plan(
+        &fx.silent_mp4,
+        &sil_probe,
+        &recipe,
+        &CompatOverrides::default(),
+    );
     let sil_fp = capture_file_identity(&fx.silent_mp4).unwrap();
     let sil_dest = dest_dir.join("silent_ok.mkv");
     let mut job_ok = job_miss.clone();
@@ -1038,12 +1271,17 @@ fn integration_min_savings_reserve_crossing_and_failure_then_success() {
         assert!(
             std::time::Instant::now() < deadline,
             "Timed out waiting for scheduler: j1={:?} j2={:?} j3={:?}",
-            j1.status, j2.status, j3.status
+            j1.status,
+            j2.status,
+            j3.status
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    assert!(!impossible_dest.exists(), "Below-savings output must not be published");
+    assert!(
+        !impossible_dest.exists(),
+        "Below-savings output must not be published"
+    );
     assert!(sil_dest.exists(), "Valid job after failure must publish");
     let j3_done = db.get_job("job-ok").unwrap().unwrap();
     assert!(
@@ -1166,7 +1404,10 @@ fn integration_requeue_completed_job_compare_and_replace_original() {
     .unwrap();
     assert!(resp1.started);
     assert_eq!(added1.len(), 1);
-    assert_ne!(added1[0], done_job.id, "Completed job must be cloned, not overwritten");
+    assert_ne!(
+        added1[0], done_job.id,
+        "Completed job must be cloned, not overwritten"
+    );
 
     let original_after = db.get_job(&done_job.id).unwrap().unwrap();
     assert_eq!(original_after.status, JobStatus::Completed);
@@ -1207,12 +1448,18 @@ fn integration_requeue_completed_job_compare_and_replace_original() {
             .unwrap();
     assert_eq!(replaced.cleanup_outcome, CleanupOutcome::Trashed);
     let expected_replaced_path = media_dir.path().join("sample.mkv");
-    assert_eq!(PathBuf::from(&replaced.destination_path), expected_replaced_path);
+    assert_eq!(
+        PathBuf::from(&replaced.destination_path),
+        expected_replaced_path
+    );
     assert!(expected_replaced_path.exists());
     assert_eq!(
         std::fs::read(&expected_replaced_path).unwrap(),
         b"hevc-encoded-output"
     );
-    assert!(!dest_hevc.exists(), "Old encoded temp copy should be moved to replacement path");
+    assert!(
+        !dest_hevc.exists(),
+        "Old encoded temp copy should be moved to replacement path"
+    );
     let _ = app_dir;
 }

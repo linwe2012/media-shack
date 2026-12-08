@@ -114,6 +114,8 @@ pub struct EncodeRecipe {
     #[serde(default)]
     pub hevc_denoise: Option<u16>,
     #[serde(default)]
+    pub max_height: Option<u32>,
+    #[serde(default)]
     pub custom_flags: Option<String>,
     #[serde(default)]
     pub tolerant_decode: bool,
@@ -136,9 +138,7 @@ impl EncodeRecipe {
             (PresetFamily::Archive, PresetVariant::Balanced, VideoCodec::Hevc) => {
                 (20, "slow".to_string())
             }
-            (PresetFamily::Archive, PresetVariant::Best, VideoCodec::Av1) => {
-                (22, "3".to_string())
-            }
+            (PresetFamily::Archive, PresetVariant::Best, VideoCodec::Av1) => (22, "3".to_string()),
             (PresetFamily::Archive, PresetVariant::Balanced, VideoCodec::Av1) => {
                 (27, "5".to_string())
             }
@@ -157,6 +157,7 @@ impl EncodeRecipe {
             film_grain: None,
             film_grain_denoise: true,
             hevc_denoise: None,
+            max_height: None,
             custom_flags: None,
             tolerant_decode: false,
             is_custom: false,
@@ -182,7 +183,13 @@ impl EncodeRecipe {
             && self.aq_mode.is_none()
             && self.film_grain.unwrap_or(0) == 0
             && self.hevc_denoise.unwrap_or(0) == 0
-            && self.custom_flags.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && self.max_height.unwrap_or(0) == 0
+            && self
+                .custom_flags
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
             && !self.tolerant_decode
     }
 
@@ -208,6 +215,7 @@ impl EncodeRecipe {
             || self.crf != other.crf
             || !self.effort.trim().eq_ignore_ascii_case(other.effort.trim())
             || self.ten_bit != other.ten_bit
+            || self.max_height.filter(|&v| v > 0) != other.max_height.filter(|&v| v > 0)
         {
             return false;
         }
@@ -228,9 +236,48 @@ impl EncodeRecipe {
     pub fn filename_tag(&self) -> String {
         match self.family {
             PresetFamily::Remux => "remux".to_string(),
-            PresetFamily::Archive => self.codec.short_tag().to_string(),
+            PresetFamily::Archive => {
+                if let Some(mh) = self.max_height.filter(|&v| v > 0) {
+                    format!("{}.{mh}p", self.codec.short_tag())
+                } else {
+                    self.codec.short_tag().to_string()
+                }
+            }
         }
     }
+}
+
+/// Compute even target `(width, height)` when capping the video's short edge to `max_short_edge`.
+/// Preserves aspect ratio for both landscape and portrait videos and never upscales.
+pub fn compute_downsample_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_short_edge: u32,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || max_short_edge == 0 {
+        return None;
+    }
+    let short_edge = src_w.min(src_h);
+    if short_edge <= max_short_edge {
+        return None;
+    }
+    let round_even = |v: f64| -> u32 {
+        let r = (v / 2.0).round() as u32 * 2;
+        r.max(2)
+    };
+    let (dst_w, dst_h) = if src_w >= src_h {
+        let h = round_even(max_short_edge as f64);
+        let w = round_even(src_w as f64 * (h as f64 / src_h as f64));
+        (w, h)
+    } else {
+        let w = round_even(max_short_edge as f64);
+        let h = round_even(src_h as f64 * (w as f64 / src_w as f64));
+        (w, h)
+    };
+    if dst_w >= src_w && dst_h >= src_h {
+        return None;
+    }
+    Some((dst_w, dst_h))
 }
 
 /// Parse a user-supplied custom FFmpeg flags string into argv tokens,
@@ -600,7 +647,10 @@ impl JobStatus {
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            JobStatus::Failed | JobStatus::Canceled | JobStatus::Interrupted | JobStatus::NeedsAttention
+            JobStatus::Failed
+                | JobStatus::Canceled
+                | JobStatus::Interrupted
+                | JobStatus::NeedsAttention
         )
     }
 }
@@ -807,6 +857,8 @@ pub struct TrackPlan {
     pub argv: Vec<String>,
     pub printable_command: String,
     pub target_pix_fmt: Option<String>,
+    #[serde(default)]
+    pub target_dimensions: Option<(u32, u32)>,
     pub preserve_rotation: bool,
     pub muxer: String,
 }
@@ -1274,6 +1326,16 @@ pub struct TabJobSummary {
     pub total_bytes: u64,
     pub encoding_count: usize,
     pub active_count: usize,
+    #[serde(default)]
+    pub queued_count: usize,
+    #[serde(default)]
+    pub queued_bytes: u64,
+    #[serde(default)]
+    pub done_count: usize,
+    #[serde(default)]
+    pub done_bytes: u64,
+    #[serde(default)]
+    pub active_bytes: u64,
     #[serde(default)]
     pub sources: Vec<TabSourceSummary>,
 }

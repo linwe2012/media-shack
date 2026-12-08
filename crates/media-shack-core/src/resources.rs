@@ -122,10 +122,10 @@ pub fn get_resource_catalog_status(
     let face = get_face_engine_status(db).ok();
 
     let ff_caps = tools.capabilities.as_ref();
-    let ff_supported = resolve_ffmpeg_fallback_url(std::env::consts::OS, std::env::consts::ARCH).is_some();
+    let ff_supported =
+        resolve_ffmpeg_fallback_url(std::env::consts::OS, std::env::consts::ARCH).is_some();
     let par2_supported = par2_asset_suffix(std::env::consts::OS, std::env::consts::ARCH).is_some();
-    let exiftool_supported =
-        matches!(std::env::consts::OS, "macos" | "windows" | "linux");
+    let exiftool_supported = matches!(std::env::consts::OS, "macos" | "windows" | "linux");
 
     let items = vec![
         ResourceStatusItem {
@@ -260,12 +260,8 @@ pub fn download_resource_with_progress(
             .filter(|i| i.supported_on_platform && (force || !i.installed))
             .map(|i| i.id.clone())
             .collect(),
-        RESOURCE_ID_FFMPEG
-        | RESOURCE_ID_EXIFTOOL
-        | RESOURCE_ID_PAR2
-        | RESOURCE_ID_OCR
-        | RESOURCE_ID_VISION
-        | RESOURCE_ID_FACE => vec![resource_id.to_string()],
+        RESOURCE_ID_FFMPEG | RESOURCE_ID_EXIFTOOL | RESOURCE_ID_PAR2 | RESOURCE_ID_OCR
+        | RESOURCE_ID_VISION | RESOURCE_ID_FACE => vec![resource_id.to_string()],
         other => return Err(format!("Unknown resource id '{other}'.")),
     };
 
@@ -311,7 +307,9 @@ pub fn download_resource_with_progress(
             RESOURCE_ID_FFMPEG => download_ffmpeg_and_ffprobe(db, Some(&mirror_cb)),
             RESOURCE_ID_EXIFTOOL => download_exiftool(db, Some(&mirror_cb)),
             RESOURCE_ID_PAR2 => download_par2(db, Some(&mirror_cb)),
-            RESOURCE_ID_OCR => download_ppocrv6_models_with_progress(db, Some(&mirror_cb)).map(|_| ()),
+            RESOURCE_ID_OCR => {
+                download_ppocrv6_models_with_progress(db, Some(&mirror_cb)).map(|_| ())
+            }
             RESOURCE_ID_VISION => {
                 download_vision_model_with_progress(db, Some(&mirror_cb)).map(|_| ())
             }
@@ -625,8 +623,7 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
         if meta.is_dir() {
             copy_dir_no_symlinks(&sp, &dp)?;
         } else if meta.is_file() {
-            std::fs::copy(&sp, &dp)
-                .map_err(|e| format!("Failed copying {}: {e}", dp.display()))?;
+            std::fs::copy(&sp, &dp).map_err(|e| format!("Failed copying {}: {e}", dp.display()))?;
         }
     }
     Ok(())
@@ -1042,7 +1039,9 @@ fn download_exiftool(
         let src_bin = candidates
             .iter()
             .find_map(|c| found.get(*c))
-            .ok_or_else(|| "Downloaded ExifTool archive did not contain the exiftool executable.".to_string())?;
+            .ok_or_else(|| {
+                "Downloaded ExifTool archive did not contain the exiftool executable.".to_string()
+            })?;
         let src_root = src_bin
             .parent()
             .ok_or_else(|| "Missing ExifTool parent folder.".to_string())?;

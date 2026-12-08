@@ -21,7 +21,10 @@ RELEASE_NOTES=""
 LOCAL_ONLY=false
 RELAUNCH=false
 INSTALL_DEV_APPS=true
+COMPACT_QUEUE=true
 SCOPED_FILES=()
+COMPACTED_REQ_IDS=()
+TAG=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +42,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-dev-apps)
       INSTALL_DEV_APPS=false
+      shift
+      ;;
+    --no-compact)
+      COMPACT_QUEUE=false
       shift
       ;;
     --file)
@@ -91,6 +98,31 @@ done
 
 WT_DIR=""
 cleanup_release() {
+  local rc=$?
+  if (( ${#COMPACTED_REQ_IDS[@]} > 0 )); then
+    local resp_dir="$ROOT_DIR/.dev-executor/responses"
+    local finished_at
+    finished_at="$(date '+%Y-%m-%d %H:%M:%S')"
+    mkdir -p "$resp_dir"
+    local cid
+    for cid in "${COMPACTED_REQ_IDS[@]}"; do
+      {
+        echo "REQUEST_ID=$cid"
+        echo "QUEUE=sequential"
+        echo "COMPACTED_INTO=${TAG:-release}"
+        echo "FINISHED_AT=$finished_at"
+        echo "--- OUTPUT ---"
+        if (( rc == 0 )); then
+          echo "Compacted into ${TAG:-release}: ${RELEASE_NOTES}"
+        else
+          echo "Compacted release ${TAG:-release} failed (exit $rc): ${RELEASE_NOTES}"
+        fi
+        echo "--- END ---"
+        echo "EXIT_CODE=$rc"
+      } > "$resp_dir/${cid}.log"
+      printf 'done id=%s exit=%s\n' "$cid" "$rc" > "$resp_dir/${cid}.state"
+    done
+  fi
   if [[ -n "$WT_DIR" && -d "$WT_DIR" ]]; then
     rm -f "$WT_DIR/node_modules"
     git -C "$ROOT_DIR" worktree remove --force "$WT_DIR" 2>/dev/null || rm -rf "$WT_DIR"
@@ -98,6 +130,151 @@ cleanup_release() {
   rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 trap cleanup_release EXIT
+
+# Compact any additional queued `release` requests in .dev-executor/requests/ into this
+# single release run, stacking their release notes and merging --files scopes.
+TAG_NOTES="$RELEASE_NOTES"
+if [[ "$LOCAL_ONLY" == false && "$COMPACT_QUEUE" == true && -z "$NEW_VERSION" && -d "$ROOT_DIR/.dev-executor/requests" ]]; then
+  COMPACT_JSON="$(node -e '
+    const fs = require("fs");
+    const path = require("path");
+
+    const rootDir = process.argv[1];
+    const baseNotes = process.argv[2];
+    const baseRelaunch = process.argv[3] === "true";
+    const baseInstallDev = process.argv[4] === "true";
+    const baseScoped = process.argv.slice(5);
+
+    const reqDir = path.join(rootDir, ".dev-executor/requests");
+    const respDir = path.join(rootDir, ".dev-executor/responses");
+
+    function tokenize(line) {
+      const out = [];
+      let cur = "";
+      let quote = null;
+      let esc = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (esc) { cur += ch; esc = false; continue; }
+        if (ch === "\\" && quote !== "\x27") { esc = true; continue; }
+        if (quote) {
+          if (ch === quote) quote = null;
+          else cur += ch;
+          continue;
+        }
+        if (ch === "\"" || ch === "\x27") { quote = ch; continue; }
+        if (/\s/.test(ch)) {
+          if (cur.length) { out.push(cur); cur = ""; }
+          continue;
+        }
+        cur += ch;
+      }
+      if (cur.length) out.push(cur);
+      return out;
+    }
+
+    function extractCommand(text) {
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+      for (const l of lines) {
+        if (l.startsWith("COMMAND=")) return l.slice(8).trim();
+      }
+      for (const l of lines) {
+        if (/^[A-Z0-9_]+=/.test(l)) continue;
+        return l;
+      }
+      return "";
+    }
+
+    function parseReleaseArgs(tokens) {
+      if (!tokens.length) return null;
+      const bin = tokens[0];
+      const isRelease = bin === "release" || bin === "./scripts/release.sh" || bin === "scripts/release.sh" || bin.endsWith("/scripts/release.sh");
+      if (!isRelease) return null;
+      let notes = "";
+      let version = "";
+      let localOnly = false;
+      let noCompact = false;
+      let relaunch = false;
+      let installDev = true;
+      const files = [];
+      for (let i = 1; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t === "-m" || t === "--notes") { notes = tokens[++i] || ""; }
+        else if (t === "--local" || t === "--install-only") { localOnly = true; }
+        else if (t === "--no-compact") { noCompact = true; }
+        else if (t === "--relaunch") { relaunch = true; }
+        else if (t === "--skip-dev-apps") { installDev = false; }
+        else if (t === "--file") { if (tokens[i + 1]) files.push(tokens[++i]); }
+        else if (t === "--files") {
+          while (i + 1 < tokens.length && !tokens[i + 1].startsWith("-")) {
+            files.push(tokens[++i]);
+          }
+        } else if (!t.startsWith("-")) {
+          if (!version && /^v?[0-9]+\.[0-9]+\.[0-9]+$/.test(t)) version = t;
+          else if (!notes) notes = t;
+        }
+      }
+      notes = notes.trim();
+      if (localOnly || noCompact || version || !notes) return null;
+      return { notes, relaunch, installDev, files };
+    }
+
+    const entries = fs.readdirSync(reqDir).filter((f) => f.endsWith(".req")).sort();
+    const compactedIds = [];
+    const stackedNotes = [baseNotes];
+    let relaunch = baseRelaunch;
+    let installDev = baseInstallDev;
+    let unscoped = baseScoped.length === 0;
+    const mergedFiles = new Set(baseScoped);
+
+    for (const fname of entries) {
+      const full = path.join(reqDir, fname);
+      let raw;
+      try { raw = fs.readFileSync(full, "utf8"); } catch { continue; }
+      const cmd = extractCommand(raw);
+      if (!cmd) continue;
+      const parsed = parseReleaseArgs(tokenize(cmd));
+      if (!parsed) continue;
+      try { fs.unlinkSync(full); } catch { continue; }
+      const reqId = fname.slice(0, -4);
+      compactedIds.push(reqId);
+      try {
+        fs.mkdirSync(respDir, { recursive: true });
+        fs.writeFileSync(path.join(respDir, `${reqId}.state`), `running id=${reqId} compacted=1\n`);
+      } catch {}
+      if (!stackedNotes.includes(parsed.notes)) stackedNotes.push(parsed.notes);
+      if (parsed.relaunch) relaunch = true;
+      if (parsed.installDev) installDev = true;
+      if (parsed.files.length === 0) unscoped = true;
+      else for (const f of parsed.files) mergedFiles.add(f);
+    }
+
+    console.log(JSON.stringify({
+      compactedIds,
+      summary: stackedNotes.join("; "),
+      tagNotes: stackedNotes.length > 1 ? stackedNotes.map((n) => `- ${n}`).join("\n") : stackedNotes[0],
+      relaunch,
+      installDev,
+      scopedFiles: unscoped ? [] : Array.from(mergedFiles),
+    }));
+  ' "$ROOT_DIR" "$RELEASE_NOTES" "$RELAUNCH" "$INSTALL_DEV_APPS" ${SCOPED_FILES[@]+"${SCOPED_FILES[@]}"})"
+
+  COMPACTED_COUNT="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.compactedIds.length);')"
+  if (( COMPACTED_COUNT > 0 )); then
+    while IFS= read -r cid; do
+      [[ -n "$cid" ]] && COMPACTED_REQ_IDS+=("$cid")
+    done < <(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); for (const id of d.compactedIds) console.log(id);')
+    RELEASE_NOTES="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.summary);')"
+    TAG_NOTES="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.tagNotes);')"
+    RELAUNCH="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.relaunch ? "true" : "false");')"
+    INSTALL_DEV_APPS="$(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.installDev ? "true" : "false");')"
+    SCOPED_FILES=()
+    while IFS= read -r sf; do
+      [[ -n "$sf" ]] && SCOPED_FILES+=("$sf")
+    done < <(printf '%s' "$COMPACT_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); for (const f of d.scopedFiles) console.log(f);')
+    echo "Compacted ${COMPACTED_COUNT} queued release(s) into this release: ${COMPACTED_REQ_IDS[*]}"
+  fi
+fi
 
 bump_version_files() {
   local target_dir="$1"
@@ -489,7 +666,7 @@ if (( ${#SCOPED_FILES[@]} > 0 )); then
   NEW_COMMIT="$(git -C "$WT_DIR" rev-parse HEAD)"
   verify_commit_version "$WT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
 
-  git -C "$WT_DIR" tag -af "$TAG" -m "$RELEASE_NOTES"
+  git -C "$WT_DIR" tag -af "$TAG" -m "$TAG_NOTES"
 
   git -C "$WT_DIR" push origin "${NEW_COMMIT}:refs/heads/main"
   git -C "$WT_DIR" push origin "$TAG"
@@ -549,7 +726,7 @@ fi
 NEW_COMMIT="$(git rev-parse HEAD)"
 verify_commit_version "$ROOT_DIR" "$NEW_COMMIT" "$NEW_VERSION"
 
-git tag -af "$TAG" -m "$RELEASE_NOTES"
+git tag -af "$TAG" -m "$TAG_NOTES"
 git push origin main
 git push origin "$TAG"
 

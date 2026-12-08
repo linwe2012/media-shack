@@ -1,0 +1,30 @@
+//! Shared, reusable UI component primitives for the Media Shack GPUI frontend.
+//!
+//! **Agent & Contributor Rule**: Always import controls from `crate::ui::components::*`
+//! instead of hand-rolling inline `div()` buttons, checkboxes, toggle switches,
+//! segmented groups, dropdown surfaces, progress bars, cards, or modal backdrops.
+//! If a new shared variant is needed, add it here so every view stays visually
+//! and behaviorally consistent with `UI_UX_GUIDELINES.md`.
+
+pub mod buttons;
+pub mod menus;
+pub mod progress;
+pub mod segmented;
+pub mod surfaces;
+pub mod toggles;
+
+pub use buttons::{
+    add_media_segmented_group, detail_pill_btn, empty_media_actions, lucide_icon, modal_btn,
+    toolbar_control_btn, CTRL_BAR_HEIGHT, CTRL_BAR_INNER_HEIGHT, CTRL_BAR_INNER_RADIUS,
+    CTRL_BAR_RADIUS,
+};
+pub use menus::{
+    dropdown_menu_header, dropdown_menu_item, dropdown_menu_surface, dropdown_menu_surface_base,
+};
+pub use progress::{progress_bar, progress_track};
+pub use segmented::{seg_track, sidebar_seg_pair, toolbar_seg_group};
+pub use surfaces::{metric_pill, modal_backdrop, sidebar_card, status_badge, status_row};
+pub use toggles::{
+    checkbox, choice_pill, render_toggle_pill, sidebar_multi_select_chip, sidebar_multi_select_row,
+    sidebar_multi_select_row_group, sidebar_multi_select_stack, toggle_chip,
+};

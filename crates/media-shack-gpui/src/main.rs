@@ -93,13 +93,19 @@ struct CombinedAssets;
 impl AssetSource for CombinedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == "icons/brand-dark.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/brand-dark.png"))));
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/brand-dark.png"
+            ))));
         }
         if path == "icons/brand-light.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/brand-light.png"))));
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/brand-light.png"
+            ))));
         }
         if path == "icons/film-shelter.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/icon.png"))));
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/icon.png"
+            ))));
         }
         if let Some(bytes) = AppLucideIcons.load(path)? {
             return Ok(Some(bytes));
@@ -337,11 +343,7 @@ impl Render for StartupShell {
                                                 .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
                                         ),
                                 )
-                                .child(
-                                    Label::new(*stage)
-                                        .text_xs()
-                                        .text_color(Palette::muted()),
-                                ),
+                                .child(Label::new(*stage).text_xs().text_color(Palette::muted())),
                         )
                         .child(
                             div()
@@ -406,25 +408,22 @@ impl Render for StartupShell {
                                 .child(err.clone()),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id("btn-startup-quit")
-                                        .px(px(14.0))
-                                        .py(px(6.0))
-                                        .rounded(px(8.0))
-                                        .cursor_pointer()
-                                        .bg(Palette::danger_soft())
-                                        .border_1()
-                                        .border_color(Palette::danger())
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::danger())
-                                        .on_click(|_, _, cx| cx.quit())
-                                        .child("Quit"),
-                                ),
+                            div().flex().justify_end().child(
+                                div()
+                                    .id("btn-startup-quit")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::danger_soft())
+                                    .border_1()
+                                    .border_color(Palette::danger())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::danger())
+                                    .on_click(|_, _, cx| cx.quit())
+                                    .child("Quit"),
+                            ),
                         ),
                 )
                 .into_any_element(),
@@ -548,8 +547,8 @@ mod icon_asset_tests {
     #[::core::prelude::v1::test]
     fn every_used_icon_name_is_bundled_in_app_lucide_icons() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let main_rs = std::fs::read_to_string(src_dir.join("main.rs"))
-            .expect("failed to read src/main.rs");
+        let main_rs =
+            std::fs::read_to_string(src_dir.join("main.rs")).expect("failed to read src/main.rs");
         let start = main_rs
             .find("icon_assets!(")
             .expect("icon_assets! macro not found in main.rs");
@@ -563,7 +562,9 @@ mod icon_asset_tests {
             .expect("closing ']' not found in icon_assets!");
         let bundled: BTreeSet<String> = main_rs[open_bracket..close_bracket]
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|tok| !tok.is_empty() && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+            .filter(|tok| {
+                !tok.is_empty() && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            })
             .map(str::to_string)
             .collect();
 
@@ -580,7 +581,10 @@ mod icon_asset_tests {
                     .unwrap_or(rest.len());
                 let variant = &rest[..end];
                 if !variant.is_empty()
-                    && variant.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && variant
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
                     && !bundled.contains(variant)
                 {
                     missing.insert(variant.to_string());

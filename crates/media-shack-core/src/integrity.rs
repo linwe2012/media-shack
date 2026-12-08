@@ -106,7 +106,15 @@ pub fn verify_file_integrity(
     file_key: &str,
     full_decode: bool,
 ) -> Result<IntegrityCheckRecord, String> {
-    verify_file_integrity_with_hashes(db, ffmpeg_path, ffprobe_path, file_key, full_decode, None, None)
+    verify_file_integrity_with_hashes(
+        db,
+        ffmpeg_path,
+        ffprobe_path,
+        file_key,
+        full_decode,
+        None,
+        None,
+    )
 }
 
 pub fn verify_file_integrity_with_hashes(
@@ -178,7 +186,9 @@ pub fn verify_file_integrity_with_hashes(
     };
 
     // Detect unexpected checksum changes vs intentional metadata edits
-    let baseline_b3 = prior_blake3_override.as_ref().or(entry.blake3_hash.as_ref());
+    let baseline_b3 = prior_blake3_override
+        .as_ref()
+        .or(entry.blake3_hash.as_ref());
     if let Some(prev_b3) = baseline_b3 {
         if prev_b3 != &b3 {
             let synced_recently: bool = {
@@ -197,7 +207,9 @@ pub fn verify_file_integrity_with_hashes(
                 "changed"
             };
             let msg = if synced_recently {
-                format!("Checksum updated after intentional metadata modification (new BLAKE3 {b3}).")
+                format!(
+                    "Checksum updated after intentional metadata modification (new BLAKE3 {b3})."
+                )
             } else {
                 format!("Unexpected checksum change! Expected BLAKE3 {prev_b3}, got {b3}.")
             };
@@ -265,7 +277,11 @@ pub fn verify_file_integrity_with_hashes(
         db,
         &entry.file_key,
         &entry.path,
-        if full_decode { "full_decode_and_checksum" } else { "checksum_and_probe" },
+        if full_decode {
+            "full_decode_and_checksum"
+        } else {
+            "checksum_and_probe"
+        },
         "valid",
         Some(b3),
         Some(s2),
@@ -421,7 +437,10 @@ pub fn export_checksum_manifest_file(
     Ok(manifest.entry_count)
 }
 
-pub fn list_integrity_history(db: &Database, limit: usize) -> Result<Vec<IntegrityCheckRecord>, String> {
+pub fn list_integrity_history(
+    db: &Database,
+    limit: usize,
+) -> Result<Vec<IntegrityCheckRecord>, String> {
     let conn = db.lock_conn()?;
     let mut stmt = conn
         .prepare(
@@ -451,7 +470,9 @@ pub fn list_integrity_history(db: &Database, limit: usize) -> Result<Vec<Integri
             })
         })
         .map_err(|e| e.to_string())?;
-    let mut list: Vec<IntegrityCheckRecord> = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let mut list: Vec<IntegrityCheckRecord> = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     drop(stmt);
 
     let mut b3_vols: HashMap<String, usize> = HashMap::new();
@@ -459,7 +480,9 @@ pub fn list_integrity_history(db: &Database, limit: usize) -> Result<Vec<Integri
         .prepare("SELECT blake3_hash, COUNT(DISTINCT volume_id) FROM media_files WHERE blake3_hash IS NOT NULL GROUP BY blake3_hash")
         .map_err(|e| e.to_string())?;
     for row in vstmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })
         .map_err(|e| e.to_string())?
         .flatten()
     {
@@ -470,13 +493,17 @@ pub fn list_integrity_history(db: &Database, limit: usize) -> Result<Vec<Integri
             rec.backup_copy_count = *b3_vols.get(b3).unwrap_or(&1);
         }
         if rec.backup_copy_count <= 1 {
-            rec.backup_warning = Some("Single copy only (no redundant volume backup detected).".to_string());
+            rec.backup_warning =
+                Some("Single copy only (no redundant volume backup detected).".to_string());
         }
     }
     Ok(list)
 }
 
-pub fn create_par2_parity_if_available(target_path: &Path, redundancy_pct: u32) -> Result<String, String> {
+pub fn create_par2_parity_if_available(
+    target_path: &Path,
+    redundancy_pct: u32,
+) -> Result<String, String> {
     let Some(par2) = discover_par2() else {
         return Err("PAR2 parity tool (`par2`) is not installed on PATH.".to_string());
     };
@@ -484,7 +511,9 @@ pub fn create_par2_parity_if_available(target_path: &Path, redundancy_pct: u32) 
     cmd.args(["c", &format!("-r{}", redundancy_pct.clamp(5, 50))])
         .arg(to_long_fs_path(target_path));
     apply_no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("Failed launching par2: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed launching par2: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).to_string());
     }

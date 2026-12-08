@@ -177,7 +177,9 @@ pub fn apply_tool_location_settings(
         } else {
             let p = Path::new(trimmed);
             if !is_executable_file(p) {
-                return Err(format!("Selected ffmpeg is not an executable file: {trimmed}"));
+                return Err(format!(
+                    "Selected ffmpeg is not an executable file: {trimmed}"
+                ));
             }
             db.set_setting("ffmpeg_path", &trimmed)?;
         }
@@ -190,7 +192,9 @@ pub fn apply_tool_location_settings(
         } else {
             let p = Path::new(trimmed);
             if !is_executable_file(p) {
-                return Err(format!("Selected ffprobe is not an executable file: {trimmed}"));
+                return Err(format!(
+                    "Selected ffprobe is not an executable file: {trimmed}"
+                ));
             }
             db.set_setting("ffprobe_path", &trimmed)?;
         }
@@ -277,7 +281,10 @@ pub(crate) fn find_tool_pair_with_context(
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    let push_dir = |search_dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, p: PathBuf, allow_bundled: bool| {
+    let push_dir = |search_dirs: &mut Vec<PathBuf>,
+                    seen: &mut HashSet<PathBuf>,
+                    p: PathBuf,
+                    allow_bundled: bool| {
         if !p.is_absolute() {
             return;
         }
@@ -318,43 +325,114 @@ pub(crate) fn find_tool_pair_with_context(
         #[cfg(unix)]
         if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             let home_path = PathBuf::from(home);
-            push_dir(&mut search_dirs, &mut seen, home_path.join(".local").join("bin"), false);
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                home_path.join(".local").join("bin"),
+                false,
+            );
             push_dir(&mut search_dirs, &mut seen, home_path.join("bin"), false);
         }
 
         #[cfg(target_os = "macos")]
         {
-            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/opt/homebrew/bin"), false);
-            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/usr/local/bin"), false);
-            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/opt/local/bin"), false);
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                PathBuf::from("/opt/homebrew/bin"),
+                false,
+            );
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                PathBuf::from("/usr/local/bin"),
+                false,
+            );
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                PathBuf::from("/opt/local/bin"),
+                false,
+            );
         }
 
         #[cfg(target_os = "windows")]
         {
-            push_dir(&mut search_dirs, &mut seen, PathBuf::from(r"C:\ffmpeg\bin"), false);
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                PathBuf::from(r"C:\ffmpeg\bin"),
+                false,
+            );
             if let Ok(pf) = std::env::var("ProgramFiles") {
-                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&pf).join("ffmpeg").join("bin"), false);
+                push_dir(
+                    &mut search_dirs,
+                    &mut seen,
+                    PathBuf::from(&pf).join("ffmpeg").join("bin"),
+                    false,
+                );
             }
             if let Ok(la) = std::env::var("LOCALAPPDATA") {
-                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&la).join("Programs").join("ffmpeg").join("bin"), false);
-                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&la).join("Microsoft").join("WinGet").join("Links"), false);
+                push_dir(
+                    &mut search_dirs,
+                    &mut seen,
+                    PathBuf::from(&la)
+                        .join("Programs")
+                        .join("ffmpeg")
+                        .join("bin"),
+                    false,
+                );
+                push_dir(
+                    &mut search_dirs,
+                    &mut seen,
+                    PathBuf::from(&la)
+                        .join("Microsoft")
+                        .join("WinGet")
+                        .join("Links"),
+                    false,
+                );
             }
             if let Ok(up) = std::env::var("USERPROFILE") {
-                push_dir(&mut search_dirs, &mut seen, PathBuf::from(&up).join("scoop").join("shims"), false);
+                push_dir(
+                    &mut search_dirs,
+                    &mut seen,
+                    PathBuf::from(&up).join("scoop").join("shims"),
+                    false,
+                );
             }
-            push_dir(&mut search_dirs, &mut seen, PathBuf::from(r"C:\ProgramData\chocolatey\bin"), false);
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                PathBuf::from(r"C:\ProgramData\chocolatey\bin"),
+                false,
+            );
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/usr/local/bin"), false);
-            push_dir(&mut search_dirs, &mut seen, PathBuf::from("/usr/bin"), false);
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                PathBuf::from("/usr/local/bin"),
+                false,
+            );
+            push_dir(
+                &mut search_dirs,
+                &mut seen,
+                PathBuf::from("/usr/bin"),
+                false,
+            );
         }
     }
 
     // 3. Managed Resource Downloader directory under app_data_dir/tools/bin
     if let Some(data_dir) = app_data_dir {
-        push_dir(&mut search_dirs, &mut seen, managed_tools_bin_dir(data_dir), true);
+        push_dir(
+            &mut search_dirs,
+            &mut seen,
+            managed_tools_bin_dir(data_dir),
+            true,
+        );
     }
 
     // 4. Bundled app sidecars (fallback when user has not installed FFmpeg on their system)
@@ -368,7 +446,11 @@ pub(crate) fn find_tool_pair_with_context(
     // Resolve ffmpeg and ffprobe, honoring explicit choices even if their partner lives in another directory.
     let ffmpeg = explicit_ff.or_else(|| {
         if let Some(ref fp) = explicit_fp {
-            if let Some(sibling_ff) = fp.parent().map(|d| d.join(FFMPEG_BIN)).filter(|p| is_executable_file(p)) {
+            if let Some(sibling_ff) = fp
+                .parent()
+                .map(|d| d.join(FFMPEG_BIN))
+                .filter(|p| is_executable_file(p))
+            {
                 return Some(sibling_ff);
             }
         }
@@ -377,7 +459,11 @@ pub(crate) fn find_tool_pair_with_context(
 
     let ffprobe = explicit_fp.or_else(|| {
         if let Some(ref ff) = ffmpeg {
-            if let Some(sibling_fp) = ff.parent().map(|d| d.join(FFPROBE_BIN)).filter(|p| is_executable_file(p)) {
+            if let Some(sibling_fp) = ff
+                .parent()
+                .map(|d| d.join(FFPROBE_BIN))
+                .filter(|p| is_executable_file(p))
+            {
                 return Some(sibling_fp);
             }
         }
@@ -393,8 +479,12 @@ pub(crate) fn find_tool_pair_with_context(
 fn compute_pair_identity(ffmpeg: &Path, ffprobe: &Path) -> Result<String, String> {
     let ff_meta = std::fs::metadata(ffmpeg).map_err(|e| e.to_string())?;
     let fp_meta = std::fs::metadata(ffprobe).map_err(|e| e.to_string())?;
-    let ff_canon = ffmpeg.canonicalize().unwrap_or_else(|_| ffmpeg.to_path_buf());
-    let fp_canon = ffprobe.canonicalize().unwrap_or_else(|_| ffprobe.to_path_buf());
+    let ff_canon = ffmpeg
+        .canonicalize()
+        .unwrap_or_else(|_| ffmpeg.to_path_buf());
+    let fp_canon = ffprobe
+        .canonicalize()
+        .unwrap_or_else(|_| ffprobe.to_path_buf());
     let ff_mt = ff_meta
         .modified()
         .ok()
@@ -437,7 +527,11 @@ fn run_cmd_capture(bin: &Path, args: &[&str]) -> Result<String, String> {
         combined = String::from_utf8_lossy(&out.stderr).to_string();
     }
     if !out.status.success() && combined.trim().is_empty() {
-        return Err(format!("{} exited with {:?}", bin.display(), out.status.code()));
+        return Err(format!(
+            "{} exited with {:?}",
+            bin.display(),
+            out.status.code()
+        ));
     }
     Ok(combined)
 }
@@ -651,7 +745,15 @@ fn run_smoke_encode(ffmpeg: &Path, args: &[&str], out_file: &Path) -> SmokeOutco
         }
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
-            let tail: String = err.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+            let tail: String = err
+                .lines()
+                .rev()
+                .take(2)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
             SmokeOutcome {
                 passed: false,
                 details: format!("Exit {:?}: {}", o.status.code(), tail),
@@ -755,16 +857,9 @@ mod tests {
         assert_eq!(fp2, user_fp);
 
         // 3. When no user PATH binaries exist, managed/bundled sidecars still provide zero-config fallback.
-        let (ff3, fp3) = find_tool_pair_with_context(
-            None,
-            None,
-            None,
-            None,
-            &[],
-            Some(&bundled_dir),
-            false,
-        )
-        .expect("resolve bundled fallback");
+        let (ff3, fp3) =
+            find_tool_pair_with_context(None, None, None, None, &[], Some(&bundled_dir), false)
+                .expect("resolve bundled fallback");
         assert_eq!(ff3, bundled_ff);
         assert_eq!(fp3, bundled_fp);
 

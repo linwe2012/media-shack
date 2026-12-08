@@ -1,10 +1,10 @@
 pub mod common;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
-#[cfg(target_os = "linux")]
-pub mod linux;
 
 use crate::models::{ProcessPriority, SourceFingerprint};
 use std::path::{Path, PathBuf};
@@ -168,12 +168,16 @@ fn path_exists_no_follow(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("Cannot inspect destination {}: {e}", path.display())),
+        Err(e) => Err(format!(
+            "Cannot inspect destination {}: {e}",
+            path.display()
+        )),
     }
 }
 
 fn copy_and_sync_file(src: &Path, dst: &Path, expected_bytes: u64) -> Result<(), String> {
-    std::fs::copy(src, dst).map_err(|e| format!("Failed copying staged output to destination: {e}"))?;
+    std::fs::copy(src, dst)
+        .map_err(|e| format!("Failed copying staged output to destination: {e}"))?;
     if let Ok(f) = std::fs::File::open(dst) {
         let _ = f.sync_all();
     }
@@ -563,7 +567,11 @@ pub fn extract_external_mount_root(path: &str) -> Option<(String, bool)> {
 
     // Windows drive letter (non-system C:\): e.g. Z:\Movies\...
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
         let drive = (bytes[0] as char).to_ascii_uppercase();
         if drive != 'C' {
             return Some((format!("{drive}:\\"), false));
@@ -680,7 +688,10 @@ mod mount_tests {
             Some((r"Z:\".to_string(), false))
         );
         assert_eq!(extract_external_mount_root(r"C:\Users\me\clip.mp4"), None);
-        assert_eq!(extract_external_mount_root("/Users/leon/Movies/a.mp4"), None);
+        assert_eq!(
+            extract_external_mount_root("/Users/leon/Movies/a.mp4"),
+            None
+        );
         assert_eq!(
             extract_external_mount_root("/mnt/nas/videos/a.mp4"),
             Some(("/mnt/nas".to_string(), true))

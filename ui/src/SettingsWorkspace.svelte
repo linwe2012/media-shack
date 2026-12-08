@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { settingsView } from './settings-view.svelte';
+  import SwitchRow from './components/SwitchRow.svelte';
 
   const swatches = ['#3B82F6', '#8B5CF6', '#EC4899', '#14B8A6'];
   let updateMenuOpen = $state(false);
@@ -241,53 +242,41 @@
 
   <div class="hairline-h settings-divider"></div>
   <div class="settings-toggles-grid">
-    <label class="check-row-card settings-toggle-tile">
-      <div class="min-w-0">
-        <div class="check-title">Show bottom status bar</div>
-        <div class="check-sub">Power, background progress, scheduler, and FFmpeg status</div>
-      </div>
-      <input type="checkbox" class="switch-chk" checked={settingsView.showStatusBar} onchange={(event) => emit('ms-settings-show-status-bar', { enabled: event.currentTarget.checked })} />
-    </label>
-    <label class="check-row-card settings-toggle-tile">
-      <div class="min-w-0">
-        <div class="check-title">Show inline preview</div>
-        <div class="check-sub">Embedded side-panel preview and background thumbnail warming</div>
-      </div>
-      <input type="checkbox" class="switch-chk" checked={settingsView.showInlinePreview} onchange={(event) => emit('ms-settings-show-inline-preview', { enabled: event.currentTarget.checked })} />
-    </label>
-    <label class="check-row-card settings-toggle-tile">
-      <div class="min-w-0">
-        <div class="check-title">Auto-retry interrupted queue items</div>
-        <div class="check-sub">Move interrupted tasks back to Ready after app restart</div>
-      </div>
-      <input id="st-auto-retry-interrupted" type="checkbox" class="switch-chk" checked={settingsView.autoRetryInterrupted} onchange={(event) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: event.currentTarget.checked, autoResumeQueue: settingsView.autoResumeQueue })} />
-    </label>
-    <label class="check-row-card settings-toggle-tile">
-      <div class="min-w-0">
-        <div class="check-title">Auto-resume queue on launch</div>
-        <div class="check-sub">Automatically continue running/waiting queues on startup</div>
-      </div>
-      <input id="st-auto-resume-queue" type="checkbox" class="switch-chk" checked={settingsView.autoResumeQueue} onchange={(event) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: settingsView.autoRetryInterrupted, autoResumeQueue: event.currentTarget.checked })} />
-    </label>
-    <label class="check-row-card settings-toggle-tile">
-      <div class="min-w-0">
-        <div class="check-title">Confirm replace when output is larger</div>
-        <div class="check-sub">
-          {#if settingsView.confirmReplaceLarger && settingsView.confirmReplaceLargerSessionMuted}
-            Muted for this session — toggle on to re-enable immediately
-          {:else}
-            Ask before replacing an original video with a larger encoded output
-          {/if}
-        </div>
-      </div>
-      <input
-        id="st-confirm-replace-larger"
-        type="checkbox"
-        class="switch-chk"
-        checked={settingsView.confirmReplaceLarger && !settingsView.confirmReplaceLargerSessionMuted}
-        onchange={(event) => emit('ms-settings-confirm-replace-larger', { enabled: event.currentTarget.checked, sessionMuted: false })}
-      />
-    </label>
+    <SwitchRow
+      title="Show bottom status bar"
+      subtitle="Power, background progress, scheduler, and FFmpeg status"
+      checked={settingsView.showStatusBar}
+      onchange={(enabled) => emit('ms-settings-show-status-bar', { enabled })}
+    />
+    <SwitchRow
+      title="Show inline preview"
+      subtitle="Embedded side-panel preview and background thumbnail warming"
+      checked={settingsView.showInlinePreview}
+      onchange={(enabled) => emit('ms-settings-show-inline-preview', { enabled })}
+    />
+    <SwitchRow
+      id="st-auto-retry-interrupted"
+      title="Auto-retry interrupted queue items"
+      subtitle="Move interrupted tasks back to Ready after app restart"
+      checked={settingsView.autoRetryInterrupted}
+      onchange={(enabled) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: enabled, autoResumeQueue: settingsView.autoResumeQueue })}
+    />
+    <SwitchRow
+      id="st-auto-resume-queue"
+      title="Auto-resume queue on launch"
+      subtitle="Automatically continue running/waiting queues on startup"
+      checked={settingsView.autoResumeQueue}
+      onchange={(enabled) => emit('ms-settings-queue-recovery', { autoRetryInterrupted: settingsView.autoRetryInterrupted, autoResumeQueue: enabled })}
+    />
+    <SwitchRow
+      id="st-confirm-replace-larger"
+      title="Confirm replace when output is larger"
+      subtitle={settingsView.confirmReplaceLarger && settingsView.confirmReplaceLargerSessionMuted
+        ? 'Muted for this session — toggle on to re-enable immediately'
+        : 'Ask before replacing an original video with a larger encoded output'}
+      checked={settingsView.confirmReplaceLarger && !settingsView.confirmReplaceLargerSessionMuted}
+      onchange={(enabled) => emit('ms-settings-confirm-replace-larger', { enabled, sessionMuted: false })}
+    />
   </div>
   <div class="hairline-h settings-divider"></div>
   <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
@@ -400,13 +389,13 @@
   {/if}
 
   <div class="hairline-h settings-divider"></div>
-  <label class="check-row-card settings-toggle-row">
-    <div class="min-w-0">
-      <div class="check-title">Check for updates on launch</div>
-      <div class="check-sub">Automatically check for new releases when Media Shack starts</div>
-    </div>
-    <input type="checkbox" class="switch-chk" checked={settingsView.autoUpdateCheck} onchange={(event) => emit('ms-settings-auto-update', { enabled: event.currentTarget.checked })} />
-  </label>
+  <SwitchRow
+    variant="row"
+    title="Check for updates on launch"
+    subtitle="Automatically check for new releases when Media Shack starts"
+    checked={settingsView.autoUpdateCheck}
+    onchange={(enabled) => emit('ms-settings-auto-update', { enabled })}
+  />
 </div>
 
 <div class="card-panel settings-card">
@@ -897,25 +886,22 @@
 
   <div class="settings-toggle-stack">
     <div class="settings-toggles-grid">
-      <label class="check-row-card settings-toggle-tile">
-        <div class="min-w-0">
-          <div class="check-title">Anonymous Face Grouping</div>
-          <div class="check-sub">Opt-in local face clustering in Organize → People</div>
-        </div>
-        <input type="checkbox" class="switch-chk" checked={settingsView.facesEnabled} onchange={(event) => emit('ms-settings-faces-enabled', { enabled: event.currentTarget.checked })} />
-      </label>
+      <SwitchRow
+        title="Anonymous Face Grouping"
+        subtitle="Opt-in local face clustering in Organize → People"
+        checked={settingsView.facesEnabled}
+        onchange={(enabled) => emit('ms-settings-faces-enabled', { enabled })}
+      />
 
-      <label class="check-row-card settings-toggle-tile">
-        <div class="min-w-0">
-          <div class="check-title">Local LLM Assistant</div>
-          <div class="check-sub">Connect Ollama, LM Studio, or OpenAI-compat server</div>
-        </div>
-        <input type="checkbox" class="switch-chk" checked={settingsView.llm.enabled} onchange={(event) => {
-          const enabled = event.currentTarget.checked;
+      <SwitchRow
+        title="Local LLM Assistant"
+        subtitle="Connect Ollama, LM Studio, or OpenAI-compat server"
+        checked={settingsView.llm.enabled}
+        onchange={(enabled) => {
           settingsView.llm.enabled = enabled;
           if (!enabled) emit('ms-settings-save-llm', { config: { ...settingsView.llm, enabled: false } });
-        }} />
-      </label>
+        }}
+      />
     </div>
 
     {#if settingsView.llm.enabled}

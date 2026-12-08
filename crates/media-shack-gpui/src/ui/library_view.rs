@@ -1,9 +1,13 @@
-use super::app_shell::{format_bytes_pub, lucide_icon, MediaShackApp};
+use super::app_shell::{format_bytes_pub, MediaShackApp};
 use crate::analysis::BlackFrozenReport;
-use crate::catalog::{AssetDetail, CatalogFilter, CatalogPage, CatalogStats, LibraryRoot, VolumeRecord};
+use crate::catalog::{
+    AssetDetail, CatalogFilter, CatalogPage, CatalogStats, LibraryRoot, VolumeRecord,
+};
 use crate::intelligence::{LlmOrganizationProposal, SemanticSearchHit};
-use crate::organize::{CollectionRecord, FileOpPreviewResult, OperationHistoryRecord, RenameOptions};
-use crate::ui::palette::modal_btn;
+use crate::organize::{
+    CollectionRecord, FileOpPreviewResult, OperationHistoryRecord, RenameOptions,
+};
+use crate::ui::components::{checkbox, lucide_icon, modal_btn};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
@@ -46,7 +50,8 @@ pub struct LibraryUiState {
 impl LibraryUiState {
     pub fn new(window: &mut Window, cx: &mut Context<MediaShackApp>) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search catalog text, tags, codec, or visual scene…")
+            InputState::new(window, cx)
+                .placeholder("Search catalog text, tags, codec, or visual scene…")
         });
         let collection_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New Smart Collection name"));
@@ -114,7 +119,13 @@ impl MediaShackApp {
     }
 
     pub(super) fn run_library_query(&mut self, cx: &mut Context<Self>) {
-        let q = self.library_ui.search_input.read(cx).value().trim().to_string();
+        let q = self
+            .library_ui
+            .search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         if self.library_ui.semantic_mode && !q.is_empty() {
             match self.backend.semantic_search(&q, 50) {
                 Ok(hits) => self.library_ui.semantic_hits = hits,
@@ -878,34 +889,24 @@ impl MediaShackApp {
                                                 .items_center()
                                                 .gap(px(8.0))
                                                 .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!("lib-chk-{i}")))
-                                                        .w(px(15.0))
-                                                        .h(px(15.0))
-                                                        .rounded(px(4.0))
-                                                        .border_1()
-                                                        .border_color(Palette::border())
-                                                        .bg(if checked { Palette::accent() } else { Palette::canvas() })
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                                            cx.stop_propagation();
-                                                            if ev.modifiers().shift && this.library_ui.last_checked_anchor.is_none() {
-                                                                this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
-                                                            }
-                                                            MediaShackApp::apply_shift_range_selection(
-                                                                &mut this.library_ui.selected_keys,
-                                                                &mut this.library_ui.last_checked_anchor,
-                                                                &fk_chk,
-                                                                ev.modifiers().shift,
-                                                                &ord_chk,
-                                                            );
-                                                            cx.notify();
-                                                        }))
-                                                        .when(checked, |c| c.child(lucide_icon(IconName::Check, 10.0, Palette::accent_fg()))),
-                                                )
+                                                .child(checkbox(
+                                                    SharedString::from(format!("lib-chk-{i}")),
+                                                    checked,
+                                                    cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if ev.modifiers().shift && this.library_ui.last_checked_anchor.is_none() {
+                                                            this.library_ui.last_checked_anchor = this.library_ui.active_key.clone();
+                                                        }
+                                                        MediaShackApp::apply_shift_range_selection(
+                                                            &mut this.library_ui.selected_keys,
+                                                            &mut this.library_ui.last_checked_anchor,
+                                                            &fk_chk,
+                                                            ev.modifiers().shift,
+                                                            &ord_chk,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                ))
                                                 .child(div().text_xs().text_color(Palette::text()).truncate().child(e.filename))
                                                 .child(div().text_xs().text_color(Palette::muted()).child(e.video_codec.unwrap_or(e.media_type))),
                                         )

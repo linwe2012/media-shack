@@ -121,7 +121,10 @@ pub fn spawn_supervised_ffmpeg(
 ) -> Result<SupervisedChild, String> {
     let mut fds: [RawFd; 2] = [0; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(format!("pipe() failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "pipe() failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let read_fd = fds[0];
     let write_fd = fds[1];
@@ -134,11 +137,17 @@ pub fn spawn_supervised_ffmpeg(
     let mut exe = std::env::current_exe().map_err(|e| format!("current_exe error: {e}"))?;
     let mut use_supervisor = true;
     let exe_name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let parent_name = exe.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    let parent_name = exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
     let is_cargo_test_bin = parent_name == Some("deps")
         || (parent_name == Some("out") && exe.to_string_lossy().contains("/target/"))
         || (exe.to_string_lossy().contains("/target/")
-            && !matches!(exe_name, "media-shack" | "media-shack-gpui" | "video-recover"));
+            && !matches!(
+                exe_name,
+                "media-shack" | "media-shack-gpui" | "video-recover"
+            ));
     if is_cargo_test_bin {
         if let Some(candidate) = exe
             .ancestors()
@@ -418,10 +427,7 @@ pub fn atomic_publish_no_replace(staged_path: &Path, final_path: &Path) -> Publi
     if raw == libc::EEXIST {
         return PublishOutcome::DestinationExists;
     }
-    if matches!(
-        raw,
-        libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP
-    ) {
+    if matches!(raw, libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) {
         if std::fs::hard_link(staged_path, final_path).is_ok() {
             let _ = std::fs::remove_file(staged_path);
             return PublishOutcome::Published;
@@ -454,7 +460,10 @@ pub fn check_trash_support(path: &Path) -> Result<bool, String> {
         .map_err(|_| "Path contains NUL".to_string())?;
     let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut svfs) } != 0 {
-        return Err(format!("statvfs failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "statvfs failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     if (svfs.f_flag & libc::ST_RDONLY) != 0 {
         return Err("Volume is read-only; Trash is unavailable.".to_string());
@@ -466,7 +475,9 @@ pub fn check_trash_support(path: &Path) -> Result<bool, String> {
         ));
     }
     if xdg_trash_dir().is_none() {
-        return Err("HOME / XDG_DATA_HOME is not set; XDG Trash directory unavailable.".to_string());
+        return Err(
+            "HOME / XDG_DATA_HOME is not set; XDG Trash directory unavailable.".to_string(),
+        );
     }
     Ok(true)
 }
@@ -478,7 +489,10 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         .map_err(|_| "Path contains NUL".to_string())?;
     let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut svfs) } != 0 {
-        return Err(format!("statvfs failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "statvfs failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let (mount_point, fs_type) = mount_info_for_path(&existing);
     let is_local = !is_network_fs(&fs_type);
@@ -529,8 +543,8 @@ pub fn move_to_recoverable_trash_verified(
         .ok_or_else(|| "Source path has no filename.".to_string())?;
     let c_parent = CString::new(parent.as_os_str().as_encoded_bytes())
         .map_err(|_| "Parent path contains NUL".to_string())?;
-    let c_base =
-        CString::new(basename.as_encoded_bytes()).map_err(|_| "Filename contains NUL".to_string())?;
+    let c_base = CString::new(basename.as_encoded_bytes())
+        .map_err(|_| "Filename contains NUL".to_string())?;
 
     let dir_fd = unsafe {
         libc::open(

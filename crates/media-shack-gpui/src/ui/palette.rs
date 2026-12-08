@@ -1,6 +1,7 @@
-use super::app_shell::{lucide_icon, MediaShackApp};
+use super::app_shell::MediaShackApp;
 use crate::models::{ContainerFormat, PresetFamily, TabType, VideoCodec};
 use crate::queue_ops::StartQueueResponse;
+use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -57,7 +58,8 @@ impl MediaShackApp {
                     app.persist_selected_ids();
                     app.settings_open = false;
                     if let Ok(t) = app.backend.create_queue_tab(None, Some(TabType::Encode)) {
-                        app.tab_rows_cache.insert(t.id, std::sync::Arc::new(Vec::new()));
+                        app.tab_rows_cache
+                            .insert(t.id, std::sync::Arc::new(Vec::new()));
                     }
                     app.selected_ids.clear();
                     app.reload_meta_only(cx);
@@ -687,10 +689,14 @@ impl MediaShackApp {
             Ok(_) => {
                 if close_detail {
                     self.detail_job_id = None;
-                    self.set_status(format!("Replaced original \"{src_name}\" with encoded output."));
+                    self.set_status(format!(
+                        "Replaced original \"{src_name}\" with encoded output."
+                    ));
                     self.reload_meta_only(cx);
                 } else {
-                    self.set_status(format!("Replaced original \"{src_name}\" with encoded output."));
+                    self.set_status(format!(
+                        "Replaced original \"{src_name}\" with encoded output."
+                    ));
                     self.reload_active_queue_data(cx);
                 }
             }
@@ -699,6 +705,7 @@ impl MediaShackApp {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn request_replace_original_for_job(
         &mut self,
         job_id: String,
@@ -1117,56 +1124,79 @@ impl MediaShackApp {
                     div()
                         .flex()
                         .gap(px(6.0))
-                        .children([
-                            (VideoCodec::Hevc, "HEVC"),
-                            (VideoCodec::Av1, "AV1"),
-                        ]
-                        .into_iter()
-                        .map(|(codec, lbl)| {
-                            let on = r.codec == codec;
-                            div()
-                                .id(SharedString::from(format!("je-codec-{lbl}")))
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                .border_1()
-                                .border_color(if on { Palette::accent_border() } else { Palette::border() })
-                                .text_color(if on { Palette::accent_text() } else { Palette::text() })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.job_edit_recipe.codec = codec;
-                                    let (mn, mx) = codec.crf_range();
-                                    this.job_edit_recipe.crf = this.job_edit_recipe.crf.clamp(mn, mx);
-                                    cx.notify();
-                                }))
-                                .child(lbl)
-                        }))
-                        .children([
-                            (ContainerFormat::Mkv, "MKV"),
-                            (ContainerFormat::Mp4, "MP4"),
-                        ]
-                        .into_iter()
-                        .map(|(cont, lbl)| {
-                            let on = r.container == cont;
-                            div()
-                                .id(SharedString::from(format!("je-cont-{lbl}")))
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
-                                .border_1()
-                                .border_color(if on { Palette::accent_border() } else { Palette::border() })
-                                .text_color(if on { Palette::accent_text() } else { Palette::text() })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.job_edit_recipe.container = cont;
-                                    cx.notify();
-                                }))
-                                .child(lbl)
-                        })),
+                        .children(
+                            [(VideoCodec::Hevc, "HEVC"), (VideoCodec::Av1, "AV1")]
+                                .into_iter()
+                                .map(|(codec, lbl)| {
+                                    let on = r.codec == codec;
+                                    div()
+                                        .id(SharedString::from(format!("je-codec-{lbl}")))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if on {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::text()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.job_edit_recipe.codec = codec;
+                                            let (mn, mx) = codec.crf_range();
+                                            this.job_edit_recipe.crf =
+                                                this.job_edit_recipe.crf.clamp(mn, mx);
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                        )
+                        .children(
+                            [(ContainerFormat::Mkv, "MKV"), (ContainerFormat::Mp4, "MP4")]
+                                .into_iter()
+                                .map(|(cont, lbl)| {
+                                    let on = r.container == cont;
+                                    div()
+                                        .id(SharedString::from(format!("je-cont-{lbl}")))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(if on {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if on {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if on {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::text()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.job_edit_recipe.container = cont;
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -1174,7 +1204,11 @@ impl MediaShackApp {
                         .items_center()
                         .justify_between()
                         .text_xs()
-                        .child(div().text_color(Palette::muted()).child(format!("Quality CRF: {}", r.crf)))
+                        .child(
+                            div()
+                                .text_color(Palette::muted())
+                                .child(format!("Quality CRF: {}", r.crf)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1186,7 +1220,8 @@ impl MediaShackApp {
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         let (mn, _) = this.job_edit_recipe.codec.crf_range();
-                                        this.job_edit_recipe.crf = this.job_edit_recipe.crf.saturating_sub(1).max(mn);
+                                        this.job_edit_recipe.crf =
+                                            this.job_edit_recipe.crf.saturating_sub(1).max(mn);
                                         cx.notify();
                                     }),
                                 ))
@@ -1196,20 +1231,26 @@ impl MediaShackApp {
                                     false,
                                     cx.listener(|this, _, _, cx| {
                                         let (_, mx) = this.job_edit_recipe.codec.crf_range();
-                                        this.job_edit_recipe.crf = (this.job_edit_recipe.crf + 1).min(mx);
+                                        this.job_edit_recipe.crf =
+                                            (this.job_edit_recipe.crf + 1).min(mx);
                                         cx.notify();
                                     }),
                                 ))
                                 .child(modal_btn(
                                     "je-remux",
-                                    if r.family == PresetFamily::Remux { "Mode: Remux" } else { "Mode: Archive" },
+                                    if r.family == PresetFamily::Remux {
+                                        "Mode: Remux"
+                                    } else {
+                                        "Mode: Archive"
+                                    },
                                     false,
                                     cx.listener(|this, _, _, cx| {
-                                        this.job_edit_recipe.family = if this.job_edit_recipe.family == PresetFamily::Remux {
-                                            PresetFamily::Archive
-                                        } else {
-                                            PresetFamily::Remux
-                                        };
+                                        this.job_edit_recipe.family =
+                                            if this.job_edit_recipe.family == PresetFamily::Remux {
+                                                PresetFamily::Archive
+                                            } else {
+                                                PresetFamily::Remux
+                                            };
                                         cx.notify();
                                     }),
                                 )),
@@ -1220,8 +1261,15 @@ impl MediaShackApp {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(div().text_xs().text_color(Palette::muted()).child("Custom Destination Path"))
-                        .child(Input::new(&self.job_edit_dest_input).with_size(ComponentSize::Small)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(Palette::muted())
+                                .child("Custom Destination Path"),
+                        )
+                        .child(
+                            Input::new(&self.job_edit_dest_input).with_size(ComponentSize::Small),
+                        ),
                 )
                 .child(
                     div()
@@ -1243,11 +1291,16 @@ impl MediaShackApp {
                             "Apply Job Changes",
                             true,
                             cx.listener(move |this, _, _, cx| {
-                                let dest_txt = this.job_edit_dest_input.read(cx).value().trim().to_string();
+                                let dest_txt =
+                                    this.job_edit_dest_input.read(cx).value().trim().to_string();
                                 let patch = crate::queue_ops::PendingJobPatch {
                                     recipe: Some(this.job_edit_recipe.clone()),
                                     compat_overrides: None,
-                                    destination_path: if dest_txt.is_empty() { None } else { Some(dest_txt) },
+                                    destination_path: if dest_txt.is_empty() {
+                                        None
+                                    } else {
+                                        Some(dest_txt)
+                                    },
                                 };
                                 match this.backend.update_pending_job(&job_id, patch) {
                                     Ok(_) => {
@@ -1623,55 +1676,4 @@ impl MediaShackApp {
         )
         .into_any_element()
     }
-}
-
-pub fn modal_backdrop(
-    id: &'static str,
-    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    child: impl IntoElement,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x00000099))
-        .on_click(on_dismiss)
-        .child(child)
-}
-
-pub fn modal_btn(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    primary: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id.into())
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .bg(if primary {
-            Palette::accent()
-        } else {
-            Palette::surface_elevated()
-        })
-        .border_1()
-        .border_color(if primary {
-            Palette::accent()
-        } else {
-            Palette::border()
-        })
-        .text_color(if primary {
-            Palette::accent_fg()
-        } else {
-            Palette::text()
-        })
-        .on_click(on_click)
-        .child(label.into())
 }

@@ -5984,7 +5984,7 @@ export function startApp() {
               return;
             }
             if (action === "batch-forward") {
-              openForwardModal(aq, ids);
+              openForwardModal(ids);
               return;
             }
             if (action === "batch-start") {
@@ -6013,8 +6013,7 @@ export function startApp() {
               return;
             }
             if (action === "forward-single") {
-              const aq = activeQueue();
-              if (aq) openForwardModal(aq, [id]);
+              openForwardModal([id]);
               return;
             }
             if (action === "details") {

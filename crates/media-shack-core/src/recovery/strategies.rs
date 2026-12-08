@@ -1,6 +1,4 @@
-use crate::recovery::bitstream::{
-    scan_and_extract_streams, to_segment_infos, VideoBitstreamCodec,
-};
+use crate::recovery::bitstream::{scan_and_extract_streams, to_segment_infos, VideoBitstreamCodec};
 use crate::recovery::evaluator::{evaluate_candidate, generate_contact_sheet};
 use crate::recovery::isobmff::{inject_st3d_box_into_mp4, write_patched_mdat_copy};
 use crate::recovery::{
@@ -88,7 +86,8 @@ pub fn run_recovery_pipeline(
     }
 
     // Strategy A2: Working copy with patched truncated `mdat` header + remux (if `moov` or `moof` present)
-    if (diag.has_moov || diag.has_moof) && diag.atoms.iter().any(|a| a.truncated && a.tag == "mdat") {
+    if (diag.has_moov || diag.has_moof) && diag.atoms.iter().any(|a| a.truncated && a.tag == "mdat")
+    {
         let patched_in = work_dir.join("working_patched_mdat.mp4");
         if write_patched_mdat_copy(&opts.input_path, &patched_in, diag).unwrap_or(false) {
             let cand_a2 = work_dir.join("cand_a2_patched_remux.mp4");
@@ -145,7 +144,8 @@ pub fn run_recovery_pipeline(
                         crate::analysis::apply_no_window(&mut cmd);
                         if let Ok(out) = cmd.output() {
                             // Untrunc often outputs `<input>_fixed.mp4` beside work copy if -dst wasn't used
-                            let fixed_default = work_dir.join(format!("untrunc_work_{r_idx}.mp4_fixed.mp4"));
+                            let fixed_default =
+                                work_dir.join(format!("untrunc_work_{r_idx}.mp4_fixed.mp4"));
                             let actual_out = if out_cand.is_file() {
                                 out_cand.clone()
                             } else if fixed_default.is_file() {
@@ -207,10 +207,7 @@ pub fn run_recovery_pipeline(
         )? {
             gaps = scan_out.gaps.clone();
             timing_note = Some(scan_out.timing_note.clone());
-            has_b_frames = scan_out
-                .segments
-                .iter()
-                .any(|s| s.has_b_frames_hint);
+            has_b_frames = scan_out.segments.iter().any(|s| s.has_b_frames_hint);
 
             let fps_opt = best_ref.and_then(|r| r.fps).or(Some(25.0));
 
@@ -352,7 +349,8 @@ pub fn run_recovery_pipeline(
 
                 // Evaluate the highest-frame recovered segment cleanly + concatenated candidate if valid
                 if let Some(best_seg) = scan_out.segments.iter().max_by_key(|s| s.frame_count) {
-                    let best_seg_mp4 = work_dir.join(format!("cand_f_seg_{:03}.mp4", best_seg.index));
+                    let best_seg_mp4 =
+                        work_dir.join(format!("cand_f_seg_{:03}.mp4", best_seg.index));
                     if best_seg_mp4.is_file() {
                         let eval_f = evaluate_candidate(
                             "Strategy F (Partial segment recovery — longest decodable segment + clips)",
@@ -372,11 +370,17 @@ pub fn run_recovery_pipeline(
             }
 
             // Strategy G: Last-resort transcode ONLY if no stream-copy candidate succeeded cleanly
-            let any_stream_copy_passed = candidates.iter().any(|c| c.succeeded && c.decoded_video_frames > 0);
-            let within_budget = opts.timeout_secs == 0 || start_ts.elapsed().as_secs() < opts.timeout_secs;
+            let any_stream_copy_passed = candidates
+                .iter()
+                .any(|c| c.succeeded && c.decoded_video_frames > 0);
+            let within_budget =
+                opts.timeout_secs == 0 || start_ts.elapsed().as_secs() < opts.timeout_secs;
             if !any_stream_copy_passed && within_budget {
                 if let Some(seg0) = scan_out.segments.iter().max_by_key(|s| s.frame_count) {
-                    emit("recovery", "Strategy G: Last-resort high-quality HEVC CRF 18 transcode");
+                    emit(
+                        "recovery",
+                        "Strategy G: Last-resort high-quality HEVC CRF 18 transcode",
+                    );
                     let cand_g = work_dir.join("cand_g_transcode_hevc.mp4");
                     if transcode_last_resort_hevc(
                         ffmpeg_path,
@@ -405,9 +409,11 @@ pub fn run_recovery_pipeline(
 
     // Rank candidates by multi-factor evaluation score (never size alone!)
     candidates.sort_by(|a, b| {
-        b.succeeded
-            .cmp(&a.succeeded)
-            .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+        b.succeeded.cmp(&a.succeeded).then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
 
     let best = candidates.iter().find(|c| c.succeeded).cloned();
@@ -459,8 +465,12 @@ pub fn run_recovery_pipeline(
         super::validate_recovery_output_path(&opts.input_path, &opts.output_path)?;
         if let Some(parent) = opts.output_path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create output directory {}: {e}", parent.display()))?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create output directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
             }
         }
         let parent_dir = opts.output_path.parent().unwrap_or_else(|| Path::new("."));
@@ -547,7 +557,8 @@ pub fn run_recovery_pipeline(
             irrecoverable.push("Audio track omitted (either absent, video-only priority requested, or raw AAC boundaries unverified)".into());
         }
     } else {
-        irrecoverable.push("No playable video stream could be verified from physical input bytes".into());
+        irrecoverable
+            .push("No playable video stream could be verified from physical input bytes".into());
     }
 
     if used_reference {
@@ -572,7 +583,10 @@ pub fn run_recovery_pipeline(
         ));
     }
     if selected_has_b_frames {
-        inferred_metadata.push("Source uses B-frames; timestamps rebuilt sequentially with estimated frame cadence".into());
+        inferred_metadata.push(
+            "Source uses B-frames; timestamps rebuilt sequentially with estimated frame cadence"
+                .into(),
+        );
     }
 
     // VR / Stereoscopic status tracking
@@ -643,7 +657,9 @@ fn run_ffmpeg_remux(ffmpeg_path: &Path, input: &Path, out: &Path, video_only: bo
     }
     cmd.args(["-c", "copy", "-movflags", "+faststart"]).arg(out);
     crate::analysis::apply_no_window(&mut cmd);
-    cmd.output().map(|o| o.status.success() && out.is_file()).unwrap_or(false)
+    cmd.output()
+        .map(|o| o.status.success() && out.is_file())
+        .unwrap_or(false)
 }
 
 fn mux_annex_b_video(
@@ -655,7 +671,16 @@ fn mux_annex_b_video(
     reference: Option<&ReferenceProfile>,
     preserve_vr: bool,
 ) -> bool {
-    mux_annex_b_video_diag(ffmpeg_path, annex_b, codec, out_mp4, fps_opt, reference, preserve_vr).is_ok()
+    mux_annex_b_video_diag(
+        ffmpeg_path,
+        annex_b,
+        codec,
+        out_mp4,
+        fps_opt,
+        reference,
+        preserve_vr,
+    )
+    .is_ok()
 }
 
 fn mux_annex_b_video_diag(
@@ -673,9 +698,11 @@ fn mux_annex_b_video_diag(
     };
     let fps_str = format!("{:.6}", fps_opt.unwrap_or(25.0).max(1.0));
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-v", "error", "-y", "-fflags", "+genpts", "-r", &fps_str, "-f", fmt, "-i"])
-        .arg(annex_b)
-        .args(["-c:v", "copy", "-movflags", "+faststart"]);
+    cmd.args([
+        "-v", "error", "-y", "-fflags", "+genpts", "-r", &fps_str, "-f", fmt, "-i",
+    ])
+    .arg(annex_b)
+    .args(["-c:v", "copy", "-movflags", "+faststart"]);
     append_color_and_vr_flags(&mut cmd, reference, preserve_vr);
     cmd.arg(out_mp4);
     crate::analysis::apply_no_window(&mut cmd);
@@ -688,7 +715,11 @@ fn mux_annex_b_video_diag(
         }
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(240).collect())
+        Err(String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .chars()
+            .take(240)
+            .collect())
     }
 }
 
@@ -707,26 +738,31 @@ fn mux_annex_b_and_aac(
     };
     let fps_str = format!("{:.6}", fps_opt.unwrap_or(25.0).max(1.0));
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-v", "error", "-y", "-fflags", "+genpts", "-r", &fps_str, "-f", fmt, "-i"])
-        .arg(annex_b)
-        .args(["-f", "aac", "-i"])
-        .arg(aac_adts)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "copy",
-            "-movflags",
-            "+faststart",
-        ]);
+    cmd.args([
+        "-v", "error", "-y", "-fflags", "+genpts", "-r", &fps_str, "-f", fmt, "-i",
+    ])
+    .arg(annex_b)
+    .args(["-f", "aac", "-i"])
+    .arg(aac_adts)
+    .args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+    ]);
     append_color_and_vr_flags(&mut cmd, reference, true);
     cmd.arg(out_mp4);
     crate::analysis::apply_no_window(&mut cmd);
-    let ok = cmd.output().map(|o| o.status.success() && out_mp4.is_file()).unwrap_or(false);
+    let ok = cmd
+        .output()
+        .map(|o| o.status.success() && out_mp4.is_file())
+        .unwrap_or(false);
     if ok {
         if let Some(mode) = reference.and_then(|r| r.vr_info.stereo_mode.as_deref()) {
             let _ = inject_st3d_box_into_mp4(out_mp4, mode);
@@ -748,13 +784,37 @@ fn transcode_last_resort_hevc(
     };
     let fps_str = format!("{:.6}", fps_opt.unwrap_or(25.0).max(1.0));
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-v", "error", "-y", "-err_detect", "ignore_err", "-r", &fps_str, "-f", fmt, "-i"])
-        .arg(annex_b)
-        .args(["-c:v", "libx265", "-crf", "18", "-preset", "fast", "-tag:v", "hvc1", "-movflags", "+faststart"]);
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-err_detect",
+        "ignore_err",
+        "-r",
+        &fps_str,
+        "-f",
+        fmt,
+        "-i",
+    ])
+    .arg(annex_b)
+    .args([
+        "-c:v",
+        "libx265",
+        "-crf",
+        "18",
+        "-preset",
+        "fast",
+        "-tag:v",
+        "hvc1",
+        "-movflags",
+        "+faststart",
+    ]);
     append_color_and_vr_flags(&mut cmd, reference, true);
     cmd.arg(out_mp4);
     crate::analysis::apply_no_window(&mut cmd);
-    cmd.output().map(|o| o.status.success() && out_mp4.is_file()).unwrap_or(false)
+    cmd.output()
+        .map(|o| o.status.success() && out_mp4.is_file())
+        .unwrap_or(false)
 }
 
 fn append_color_and_vr_flags(

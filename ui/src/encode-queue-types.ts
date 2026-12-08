@@ -7,6 +7,7 @@ export type EncodeQueueRow = {
   sourcePath: string;
   relativePath: string;
   posterUrl?: string;
+  posterError?: string | null;
   metricPercent: number;
   metricLabel: string;
   shared: string;

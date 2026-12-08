@@ -78,10 +78,17 @@ pub struct DuplicateGroup {
     pub edges: Vec<DuplicateEdgeInfo>,
 }
 
-pub fn compute_file_hashes(path: &Path, also_sha256: bool) -> Result<(String, Option<String>), String> {
+pub fn compute_file_hashes(
+    path: &Path,
+    also_sha256: bool,
+) -> Result<(String, Option<String>), String> {
     let mut f = File::open(to_long_fs_path(path)).map_err(|e| format!("Open failed: {e}"))?;
     let mut b3 = blake3::Hasher::new();
-    let mut s2 = if also_sha256 { Some(Sha256::new()) } else { None };
+    let mut s2 = if also_sha256 {
+        Some(Sha256::new())
+    } else {
+        None
+    };
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let n = f.read(&mut buf).map_err(|e| format!("Read failed: {e}"))?;
@@ -174,7 +181,9 @@ pub fn detect_exact_duplicates_with_progress(
             continue;
         }
         for e in &grp {
-            if e.blake3_hash.is_none() && seen_physical_ids.insert((e.volume_id.clone(), e.os_file_id.clone())) {
+            if e.blake3_hash.is_none()
+                && seen_physical_ids.insert((e.volume_id.clone(), e.os_file_id.clone()))
+            {
                 to_hash.push((
                     e.file_key.clone(),
                     e.path.clone(),
@@ -197,31 +206,44 @@ pub fn detect_exact_duplicates_with_progress(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let hashed_results: Vec<(String, String, String, String, Option<String>)> = pool.install(|| {
-        to_hash
-            .par_iter()
-            .filter_map(|(fkey, path, vol, oid)| {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let p = Path::new(path);
-                let sz = std::fs::metadata(to_long_fs_path(p)).map(|m| m.len()).unwrap_or(0);
-                let out = if let Ok((b3, s2)) = compute_file_hashes(p, also_sha256) {
-                    bytes_hashed.fetch_add(sz, Ordering::Relaxed);
-                    Some((fkey.clone(), vol.clone(), oid.clone(), b3, s2))
-                } else {
-                    None
-                };
-                let done_now = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                if let Some(cb) = progress_cb {
-                    let frac = if total_to_hash > 0 { done_now as f64 / total_to_hash as f64 } else { 1.0 };
-                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    cb("Exact hashing", 5.0 + frac * 30.0, done_now, total_to_hash, fname);
-                }
-                out
-            })
-            .collect()
-    });
+    let hashed_results: Vec<(String, String, String, String, Option<String>)> =
+        pool.install(|| {
+            to_hash
+                .par_iter()
+                .filter_map(|(fkey, path, vol, oid)| {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let p = Path::new(path);
+                    let sz = std::fs::metadata(to_long_fs_path(p))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let out = if let Ok((b3, s2)) = compute_file_hashes(p, also_sha256) {
+                        bytes_hashed.fetch_add(sz, Ordering::Relaxed);
+                        Some((fkey.clone(), vol.clone(), oid.clone(), b3, s2))
+                    } else {
+                        None
+                    };
+                    let done_now = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(cb) = progress_cb {
+                        let frac = if total_to_hash > 0 {
+                            done_now as f64 / total_to_hash as f64
+                        } else {
+                            1.0
+                        };
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        cb(
+                            "Exact hashing",
+                            5.0 + frac * 30.0,
+                            done_now,
+                            total_to_hash,
+                            fname,
+                        );
+                    }
+                    out
+                })
+                .collect()
+        });
 
     // Persist computed hashes across all hard-linked siblings sharing (volume_id, os_file_id)
     let now = Utc::now().timestamp();
@@ -263,7 +285,8 @@ pub fn detect_exact_duplicates_with_progress(
         let anchor = &grp[0].file_key;
         for other in &grp[1..] {
             let (a, b) = ordered_pair(anchor, &other.file_key);
-            let same_physical = grp[0].volume_id == other.volume_id && grp[0].os_file_id == other.os_file_id;
+            let same_physical =
+                grp[0].volume_id == other.volume_id && grp[0].os_file_id == other.os_file_id;
             let details = serde_json::json!({
                 "blake3": b3,
                 "hard_linked": same_physical
@@ -285,7 +308,11 @@ pub fn detect_exact_duplicates_with_progress(
 }
 
 fn ordered_pair<'a>(x: &'a str, y: &'a str) -> (&'a str, &'a str) {
-    if x <= y { (x, y) } else { (y, x) }
+    if x <= y {
+        (x, y)
+    } else {
+        (y, x)
+    }
 }
 
 /// Compute normalized encoded-stream hashes using FFmpeg `-f md5 -` with Annex-B normalization
@@ -318,14 +345,22 @@ pub fn compute_encoded_stream_hashes_with_codec(
             return None;
         }
         let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if txt.is_empty() { None } else { Some(txt) }
+        if txt.is_empty() {
+            None
+        } else {
+            Some(txt)
+        }
     };
 
     let bsf = video_codec.and_then(|c| {
         let lower = c.to_ascii_lowercase();
         if lower.contains("h264") || lower.contains("avc") {
             Some("h264_mp4toannexb")
-        } else if lower.contains("hevc") || lower.contains("h265") || lower.contains("hev") || lower.contains("hvc") {
+        } else if lower.contains("hevc")
+            || lower.contains("h265")
+            || lower.contains("hev")
+            || lower.contains("hvc")
+        {
             Some("hevc_mp4toannexb")
         } else {
             None
@@ -333,7 +368,13 @@ pub fn compute_encoded_stream_hashes_with_codec(
     });
 
     let video_hash = run_map("0:v:0", bsf)
-        .or_else(|| if bsf.is_some() { run_map("0:v:0", None) } else { None })
+        .or_else(|| {
+            if bsf.is_some() {
+                run_map("0:v:0", None)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| "No moving video stream hash available".to_string())?;
     let audio_hash = run_map("0:a", None);
     let sub_hash = run_map("0:s", None);
@@ -373,8 +414,18 @@ pub fn detect_equivalent_encoded_media_with_progress(
             break;
         }
         if let Some(cb) = progress_cb {
-            let frac = if total_entries > 0 { (idx + 1) as f64 / total_entries as f64 } else { 1.0 };
-            cb("Stream signatures", 35.0 + frac * 25.0, idx + 1, total_entries, &e.filename);
+            let frac = if total_entries > 0 {
+                (idx + 1) as f64 / total_entries as f64
+            } else {
+                1.0
+            };
+            cb(
+                "Stream signatures",
+                35.0 + frac * 25.0,
+                idx + 1,
+                total_entries,
+                &e.filename,
+            );
         }
         let cached: Option<String> = {
             let conn = db.lock_conn()?;
@@ -391,7 +442,10 @@ pub fn detect_equivalent_encoded_media_with_progress(
         let (vh, ah, sh) = if let Some(json) = cached {
             let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
             (
-                v.get("v").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                v.get("v")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 v.get("a").and_then(|x| x.as_str()).map(str::to_string),
                 v.get("s").and_then(|x| x.as_str()).map(str::to_string),
             )
@@ -630,8 +684,14 @@ pub fn align_perceptual_sequences(
                 let score = 1.0 - ((p_dist.min(d_dist) as f64) / 32.0);
                 let dt_bin = (fb.timestamp_secs - fa.timestamp_secs).round() as i64;
                 offset_bins.entry(dt_bin).or_default().push((i, j, score));
-                offset_bins.entry(dt_bin + 1).or_default().push((i, j, score * 0.9));
-                offset_bins.entry(dt_bin - 1).or_default().push((i, j, score * 0.9));
+                offset_bins
+                    .entry(dt_bin + 1)
+                    .or_default()
+                    .push((i, j, score * 0.9));
+                offset_bins
+                    .entry(dt_bin - 1)
+                    .or_default()
+                    .push((i, j, score * 0.9));
             }
         }
     }
@@ -753,7 +813,8 @@ pub fn detect_perceptual_similarities_with_progress(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, usize), String> {
-    let (perc, part, _) = detect_perceptual_similarities_detailed(db, ffmpeg_path, cancel_flag, progress_cb)?;
+    let (perc, part, _) =
+        detect_perceptual_similarities_detailed(db, ffmpeg_path, cancel_flag, progress_cb)?;
     Ok((perc, part))
 }
 
@@ -790,9 +851,13 @@ fn infer_ffprobe_sibling(ffmpeg_path: &Path) -> Option<PathBuf> {
 
 fn install_tool_shim(shim_path: &Path, target_bin: &Path) -> Result<(), String> {
     if !target_bin.is_file() {
-        return Err(format!("Configured binary does not exist: {}", target_bin.display()));
+        return Err(format!(
+            "Configured binary does not exist: {}",
+            target_bin.display()
+        ));
     }
-    let canon_target = std::fs::canonicalize(target_bin).unwrap_or_else(|_| target_bin.to_path_buf());
+    let canon_target =
+        std::fs::canonicalize(target_bin).unwrap_or_else(|_| target_bin.to_path_buf());
 
     #[cfg(unix)]
     {
@@ -808,15 +873,19 @@ fn install_tool_shim(shim_path: &Path, target_bin: &Path) -> Result<(), String> 
 
     #[cfg(windows)]
     {
-        let needs_update = match (std::fs::metadata(shim_path), std::fs::metadata(&canon_target)) {
+        let needs_update = match (
+            std::fs::metadata(shim_path),
+            std::fs::metadata(&canon_target),
+        ) {
             (Ok(sm), Ok(tm)) => sm.len() != tm.len() || sm.modified().ok() != tm.modified().ok(),
             _ => true,
         };
         if needs_update {
             let _ = std::fs::remove_file(shim_path);
             if std::fs::hard_link(&canon_target, shim_path).is_err() {
-                std::fs::copy(&canon_target, shim_path)
-                    .map_err(|e| format!("Failed creating tool shim {}: {e}", shim_path.display()))?;
+                std::fs::copy(&canon_target, shim_path).map_err(|e| {
+                    format!("Failed creating tool shim {}: {e}", shim_path.display())
+                })?;
             }
         }
     }
@@ -834,19 +903,16 @@ pub fn ensure_similario_tool_shims(
     ffprobe_path: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let _guard = SIMILARIO_SHIM_LOCK.lock().map_err(|e| e.to_string())?;
-    let shim_dir = SIMILARIO_PATH_INIT
-        .get()
-        .cloned()
-        .unwrap_or_else(|| {
-            let candidate = db.app_data_dir.join("tool_shims").join("similario");
-            if std::fs::create_dir_all(&candidate).is_ok() {
-                candidate
-            } else {
-                let fallback = std::env::temp_dir().join("media-shack-similario-shims");
-                let _ = std::fs::create_dir_all(&fallback);
-                fallback
-            }
-        });
+    let shim_dir = SIMILARIO_PATH_INIT.get().cloned().unwrap_or_else(|| {
+        let candidate = db.app_data_dir.join("tool_shims").join("similario");
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            candidate
+        } else {
+            let fallback = std::env::temp_dir().join("media-shack-similario-shims");
+            let _ = std::fs::create_dir_all(&fallback);
+            fallback
+        }
+    });
     std::fs::create_dir_all(&shim_dir)
         .map_err(|e| format!("Failed creating similario shim dir: {e}"))?;
 
@@ -954,10 +1020,7 @@ pub fn set_similario_settings(
 
 /// Blocks while `pause_flag` is true (unless `cancel_flag` becomes true).
 /// Returns `true` if the operation was canceled.
-pub fn wait_while_paused(
-    cancel_flag: &AtomicBool,
-    pause_flag: Option<&AtomicBool>,
-) -> bool {
+pub fn wait_while_paused(cancel_flag: &AtomicBool, pause_flag: Option<&AtomicBool>) -> bool {
     if cancel_flag.load(Ordering::Relaxed) {
         return true;
     }
@@ -1246,21 +1309,23 @@ where
         .build()
         .map_err(|e| e.to_string())?;
 
-    let computed: Vec<(similario_core::VideoSignature, Option<FileCacheMeta>)> = pool.install(|| {
-        uncached
-            .par_iter()
-            .filter_map(|(_, path, meta)| {
-                if wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
-                    return None;
-                }
-                let res = similario_core::VideoSignature::from_path(path, &sig_cfg, cancel_flag).ok();
-                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                progress_cb(d, total, fname);
-                res.map(|sig| (sig, meta.clone()))
-            })
-            .collect()
-    });
+    let computed: Vec<(similario_core::VideoSignature, Option<FileCacheMeta>)> =
+        pool.install(|| {
+            uncached
+                .par_iter()
+                .filter_map(|(_, path, meta)| {
+                    if wait_while_paused(cancel_flag, pause_flag.map(|p| p.as_ref())) {
+                        return None;
+                    }
+                    let res =
+                        similario_core::VideoSignature::from_path(path, &sig_cfg, cancel_flag).ok();
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    progress_cb(d, total, fname);
+                    res.map(|sig| (sig, meta.clone()))
+                })
+                .collect()
+        });
 
     if use_hash_cache {
         for (sig, meta) in &computed {
@@ -1300,10 +1365,8 @@ where
     for (idx, p) in video_paths.iter().enumerate() {
         path_to_indices.entry(p.clone()).or_default().push(idx);
     }
-    let sig_by_path: HashMap<PathBuf, &similario_core::VideoSignature> = all_sigs
-        .iter()
-        .map(|s| (s.path.clone(), s))
-        .collect();
+    let sig_by_path: HashMap<PathBuf, &similario_core::VideoSignature> =
+        all_sigs.iter().map(|s| (s.path.clone(), s)).collect();
 
     let cmp_cfg = similario_compare_config_with_settings(threshold_pct, &settings);
     let groups = similario_core::compare::find_similar(&all_sigs, &cmp_cfg);
@@ -1327,7 +1390,8 @@ where
         if let Some(rep_sig) = grp.files.first().and_then(|p| sig_by_path.get(p)) {
             for other_p in grp.files.iter().skip(1) {
                 if let Some(other_sig) = sig_by_path.get(other_p) {
-                    best_score = best_score.max(compute_similario_pair_score(rep_sig, other_sig, &grp.kind));
+                    best_score =
+                        best_score.max(compute_similario_pair_score(rep_sig, other_sig, &grp.kind));
                 }
             }
         }
@@ -1367,7 +1431,13 @@ pub fn detect_perceptual_similarities_detailed(
     cancel_flag: &Arc<AtomicBool>,
     progress_cb: Option<&DuplicateProgressCb>,
 ) -> Result<(usize, usize, usize), String> {
-    detect_perceptual_similarities_detailed_controlled(db, ffmpeg_path, cancel_flag, None, progress_cb)
+    detect_perceptual_similarities_detailed_controlled(
+        db,
+        ffmpeg_path,
+        cancel_flag,
+        None,
+        progress_cb,
+    )
 }
 
 pub fn detect_perceptual_similarities_detailed_controlled(
@@ -1408,8 +1478,18 @@ pub fn detect_perceptual_similarities_detailed_controlled(
             }
             processed += 1;
             if let Some(cb) = progress_cb {
-                let frac = if total_media > 0 { processed as f64 / total_media as f64 } else { 1.0 };
-                cb("Perceptual 3D-DCT (similario)", 60.0 + frac * 30.0, processed, total_media, &e.filename);
+                let frac = if total_media > 0 {
+                    processed as f64 / total_media as f64
+                } else {
+                    1.0
+                };
+                cb(
+                    "Perceptual 3D-DCT (similario)",
+                    60.0 + frac * 30.0,
+                    processed,
+                    total_media,
+                    &e.filename,
+                );
             }
             if let Ok(sig) = extract_or_load_similario_signature_with_settings(
                 db,
@@ -1461,8 +1541,14 @@ pub fn detect_perceptual_similarities_detailed_controlled(
                         continue;
                     }
                     let confidence = compute_similario_pair_score(sig_a, sig_b, &grp.kind);
-                    let dur_a = ea.duration_secs.unwrap_or(sig_a.duration_ms as f64 / 1000.0).max(1.0);
-                    let dur_b = eb.duration_secs.unwrap_or(sig_b.duration_ms as f64 / 1000.0).max(1.0);
+                    let dur_a = ea
+                        .duration_secs
+                        .unwrap_or(sig_a.duration_ms as f64 / 1000.0)
+                        .max(1.0);
+                    let dur_b = eb
+                        .duration_secs
+                        .unwrap_or(sig_b.duration_ms as f64 / 1000.0)
+                        .max(1.0);
 
                     let (is_partial, sa, ea_t, sb, eb_t, pa, pb, kind_tag) = match &grp.kind {
                         similario_core::SimilarityKind::SubClip { offset_ms, clip_is } => {
@@ -1491,7 +1577,8 @@ pub fn detect_perceptual_similarities_detailed_controlled(
                         }
                     };
 
-                    let (k1, k2, o_sa, o_ea, o_sb, o_eb, o_pa, o_pb) = if ea.file_key <= eb.file_key {
+                    let (k1, k2, o_sa, o_ea, o_sb, o_eb, o_pa, o_pb) = if ea.file_key <= eb.file_key
+                    {
                         (&ea.file_key, &eb.file_key, sa, ea_t, sb, eb_t, pa, pb)
                     } else {
                         (&eb.file_key, &ea.file_key, sb, eb_t, sa, ea_t, pb, pa)
@@ -1560,8 +1647,18 @@ pub fn detect_perceptual_similarities_detailed_controlled(
             }
             processed += 1;
             if let Some(cb) = progress_cb {
-                let frac = if total_media > 0 { processed as f64 / total_media as f64 } else { 1.0 };
-                cb("Perceptual images", 60.0 + frac * 30.0, processed, total_media, &e.filename);
+                let frac = if total_media > 0 {
+                    processed as f64 / total_media as f64
+                } else {
+                    1.0
+                };
+                cb(
+                    "Perceptual images",
+                    60.0 + frac * 30.0,
+                    processed,
+                    total_media,
+                    &e.filename,
+                );
             }
             if let Ok(seq) = extract_or_load_perceptual_sequence(db, ffmpeg_path, &e.file_key) {
                 if !seq.is_empty() {
@@ -1707,7 +1804,14 @@ pub fn run_full_duplicate_scan(
     include_perceptual: bool,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<DuplicateScanSummary, String> {
-    run_full_duplicate_scan_with_progress(db, ffmpeg_path, also_sha256, include_perceptual, cancel_flag, None)
+    run_full_duplicate_scan_with_progress(
+        db,
+        ffmpeg_path,
+        also_sha256,
+        include_perceptual,
+        cancel_flag,
+        None,
+    )
 }
 
 pub fn run_full_duplicate_scan_with_progress(
@@ -1790,7 +1894,10 @@ pub fn run_full_duplicate_scan_with_progress_controlled(
 }
 
 /// Group similarity edges into connected components with balanced retention recommendations.
-pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> Result<Vec<DuplicateGroup>, String> {
+pub fn list_duplicate_groups(
+    db: &Database,
+    match_kind_filter: Option<&str>,
+) -> Result<Vec<DuplicateGroup>, String> {
     let edges: Vec<DuplicateEdgeInfo> = {
         let conn = db.lock_conn()?;
         let mut stmt = conn
@@ -1822,12 +1929,17 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
     };
 
     let filtered_edges: Vec<DuplicateEdgeInfo> = edges
         .into_iter()
-        .filter(|e| match_kind_filter.map(|f| f == "all" || e.match_kind == f).unwrap_or(true))
+        .filter(|e| {
+            match_kind_filter
+                .map(|f| f == "all" || e.match_kind == f)
+                .unwrap_or(true)
+        })
         .collect();
     if filtered_edges.is_empty() {
         return Ok(Vec::new());
@@ -1862,7 +1974,9 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
         map
     };
 
-    let build_group = |mut comp_entries: Vec<CatalogEntry>, comp_edges: Vec<DuplicateEdgeInfo>| -> Option<DuplicateGroup> {
+    let build_group = |mut comp_entries: Vec<CatalogEntry>,
+                       comp_edges: Vec<DuplicateEdgeInfo>|
+     -> Option<DuplicateGroup> {
         if comp_entries.len() < 2 || comp_edges.is_empty() {
             return None;
         }
@@ -1872,10 +1986,18 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
         comp_entries.sort_by(|a, b| {
             let score = |e: &CatalogEntry| -> i64 {
                 let mut s = 0i64;
-                if e.is_online { s += 1000; }
-                if e.integrity_status == "valid" { s += 500; }
-                if e.integrity_status == "corrupted" { s -= 1000; }
-                if !rel_notes.contains_key(&e.file_key) { s += 200; }
+                if e.is_online {
+                    s += 1000;
+                }
+                if e.integrity_status == "valid" {
+                    s += 500;
+                }
+                if e.integrity_status == "corrupted" {
+                    s -= 1000;
+                }
+                if !rel_notes.contains_key(&e.file_key) {
+                    s += 200;
+                }
                 s += (e.duration_secs.unwrap_or(0.0) * 10.0) as i64;
                 s += (e.tags.len() as i64) * 20;
                 s
@@ -1893,7 +2015,8 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
         } else {
             0
         };
-        let avg_conf = comp_edges.iter().map(|e| e.confidence).sum::<f64>() / comp_edges.len() as f64;
+        let avg_conf =
+            comp_edges.iter().map(|e| e.confidence).sum::<f64>() / comp_edges.len() as f64;
 
         let members = comp_entries
             .into_iter()
@@ -1903,7 +2026,8 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
                 let rel = rel_notes.get(&e.file_key).cloned();
                 let reason = if is_keep {
                     if rel.is_none() {
-                        "Suggested keep (verified/primary copy with longest duration & tags)".to_string()
+                        "Suggested keep (verified/primary copy with longest duration & tags)"
+                            .to_string()
                     } else {
                         "Suggested keep (highest completeness/integrity score)".to_string()
                     }
@@ -1940,8 +2064,14 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
     let mut pairwise_edge_idxs: Vec<usize> = Vec::new();
     for (idx, e) in filtered_edges.iter().enumerate() {
         if matches!(e.match_kind.as_str(), "exact" | "equivalent_stream") {
-            transitive_adj.entry(e.file_key_a.clone()).or_default().push(idx);
-            transitive_adj.entry(e.file_key_b.clone()).or_default().push(idx);
+            transitive_adj
+                .entry(e.file_key_a.clone())
+                .or_default()
+                .push(idx);
+            transitive_adj
+                .entry(e.file_key_b.clone())
+                .or_default()
+                .push(idx);
         } else {
             pairwise_edge_idxs.push(idx);
         }
@@ -1990,7 +2120,10 @@ pub fn list_duplicate_groups(db: &Database, match_kind_filter: Option<&str>) -> 
     // 2. Perceptual & partial_overlap edges stay strictly pairwise (A~B and B~C must NOT imply A~C)
     for idx in pairwise_edge_idxs {
         let edge = filtered_edges[idx].clone();
-        if let (Some(ea), Some(eb)) = (entry_map.get(&edge.file_key_a), entry_map.get(&edge.file_key_b)) {
+        if let (Some(ea), Some(eb)) = (
+            entry_map.get(&edge.file_key_a),
+            entry_map.get(&edge.file_key_b),
+        ) {
             if let Some(g) = build_group(vec![ea.clone(), eb.clone()], vec![edge]) {
                 groups.push(g);
             }
@@ -2081,10 +2214,17 @@ mod tests {
         }
 
         let groups = list_duplicate_groups(&db, Some("perceptual")).unwrap();
-        assert_eq!(groups.len(), 2, "A~B and B~C must remain 2 separate pairwise groups, not 1 transitive cluster");
+        assert_eq!(
+            groups.len(),
+            2,
+            "A~B and B~C must remain 2 separate pairwise groups, not 1 transitive cluster"
+        );
         for g in &groups {
             assert_eq!(g.members.len(), 2);
-            assert!(g.members.iter().all(|m| !m.suggested_keep), "perceptual pairs must require manual review");
+            assert!(
+                g.members.iter().all(|m| !m.suggested_keep),
+                "perceptual pairs must require manual review"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2174,10 +2314,16 @@ mod tests {
             metadata: None,
         };
 
-        let score_same =
-            compute_similario_pair_score(&sig_a, &sig_same, &similario_core::SimilarityKind::Identical);
-        let score_diff =
-            compute_similario_pair_score(&sig_a, &sig_inv, &similario_core::SimilarityKind::Similar);
+        let score_same = compute_similario_pair_score(
+            &sig_a,
+            &sig_same,
+            &similario_core::SimilarityKind::Identical,
+        );
+        let score_diff = compute_similario_pair_score(
+            &sig_a,
+            &sig_inv,
+            &similario_core::SimilarityKind::Similar,
+        );
         assert!((score_same - 1.0).abs() < 1e-6);
         assert!(score_diff < 0.01);
     }

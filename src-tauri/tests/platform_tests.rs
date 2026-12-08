@@ -1,15 +1,15 @@
-use media_shack_lib::analysis::{detect_black_and_frozen_frames, extract_sampled_frames, SamplingMode};
+use media_shack_lib::analysis::{
+    detect_black_and_frozen_frames, extract_sampled_frames, SamplingMode,
+};
 use media_shack_lib::catalog::{
-    add_library_root, get_asset_detail, get_catalog_stats, mark_volume_offline_state, query_catalog,
-    register_derived_file, scan_library_root, CatalogFilter,
+    add_library_root, get_asset_detail, get_catalog_stats, mark_volume_offline_state,
+    query_catalog, register_derived_file, scan_library_root, CatalogFilter,
 };
 use media_shack_lib::db::Database;
 use media_shack_lib::duplicates::{
     list_duplicate_groups, merge_tags_from_copies, run_full_duplicate_scan,
 };
-use media_shack_lib::integrity::{
-    export_checksum_manifest_file, verify_file_integrity,
-};
+use media_shack_lib::integrity::{export_checksum_manifest_file, verify_file_integrity};
 use media_shack_lib::intelligence::{
     index_semantic_embeddings, is_face_grouping_enabled, label_face_group, list_face_groups,
     purge_all_biometric_data, review_ocr_detections_batch, run_face_grouping_for_files,
@@ -38,7 +38,10 @@ fn require_tools() -> (PathBuf, PathBuf) {
 }
 
 fn gen_video(ffmpeg: &Path, args: &[&str]) {
-    let out = Command::new(ffmpeg).args(args).output().expect("run ffmpeg");
+    let out = Command::new(ffmpeg)
+        .args(args)
+        .output()
+        .expect("run ffmpeg");
     assert!(
         out.status.success(),
         "ffmpeg failed {:?}: {}",
@@ -59,9 +62,16 @@ fn test_catalog_identity_renames_hardlinks_offline_and_backup() {
     gen_video(
         &_ff,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=24:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             video_a.to_str().unwrap(),
         ],
     );
@@ -140,9 +150,16 @@ fn test_tags_collections_batch_rename_cycles_move_and_undo() {
         gen_video(
             &ff,
             &[
-                "-hide_banner", "-y",
-                "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-hide_banner",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=128x96:rate=24:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
                 f.to_str().unwrap(),
             ],
         );
@@ -159,7 +176,14 @@ fn test_tags_collections_batch_rename_cycles_move_and_undo() {
     let aids: Vec<String> = page.items.iter().map(|e| e.asset_id.clone()).collect();
 
     // Tagging, aliases, merging, and manual precedence over AI suggestions
-    assign_tags_bulk(&db, &aids, &["creator:Alice".to_string(), "format:VR180".to_string()], "manual", 1.0).unwrap();
+    assign_tags_bulk(
+        &db,
+        &aids,
+        &["creator:Alice".to_string(), "format:VR180".to_string()],
+        "manual",
+        1.0,
+    )
+    .unwrap();
     let cols = list_collections(&db).unwrap();
     assert!(cols.len() >= 7);
     let saved_col = save_collection(
@@ -179,7 +203,14 @@ fn test_tags_collections_batch_rename_cycles_move_and_undo() {
     // Tag merge
     let t_old = media_shack_lib::organize::create_or_get_tag(&db, "old_tag", None).unwrap();
     let t_new = media_shack_lib::organize::create_or_get_tag(&db, "new_tag", None).unwrap();
-    assign_tags_bulk(&db, &[aids[0].clone()], &["old_tag".to_string()], "manual", 1.0).unwrap();
+    assign_tags_bulk(
+        &db,
+        &[aids[0].clone()],
+        &["old_tag".to_string()],
+        "manual",
+        1.0,
+    )
+    .unwrap();
     merge_tags(&db, &t_old.id, &t_new.id).unwrap();
 
     // Rename cycle test: swap alpha.mp4 <-> beta.mp4 via batch rename
@@ -236,7 +267,8 @@ fn test_tags_collections_batch_rename_cycles_move_and_undo() {
     )
     .unwrap();
     assert_eq!(mv_prev.valid_count, 2);
-    let mv_exec = execute_batch_file_operations(&db, &mv_prev.items, "Organize into creator dir").unwrap();
+    let mv_exec =
+        execute_batch_file_operations(&db, &mv_prev.items, "Organize into creator dir").unwrap();
     assert_eq!(mv_exec.succeeded, 2);
     assert!(!f_a.exists());
     assert!(dst_dir.join("Alice").exists());
@@ -260,10 +292,22 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=192x144:rate=24:duration=4",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=192x144:rate=24:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             orig_mp4.to_str().unwrap(),
         ],
     );
@@ -277,9 +321,12 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-i", orig_mp4.to_str().unwrap(),
-            "-c", "copy",
+            "-hide_banner",
+            "-y",
+            "-i",
+            orig_mp4.to_str().unwrap(),
+            "-c",
+            "copy",
             remux_mkv.to_str().unwrap(),
         ],
     );
@@ -289,11 +336,20 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-i", orig_mp4.to_str().unwrap(),
-            "-vf", "scale=128:96",
-            "-c:v", "libx265", "-crf", "24", "-preset", "ultrafast",
-            "-c:a", "copy",
+            "-hide_banner",
+            "-y",
+            "-i",
+            orig_mp4.to_str().unwrap(),
+            "-vf",
+            "scale=128:96",
+            "-c:v",
+            "libx265",
+            "-crf",
+            "24",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "copy",
             trans_mp4.to_str().unwrap(),
         ],
     );
@@ -303,10 +359,18 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-ss", "1.0", "-t", "2.0",
-            "-i", orig_mp4.to_str().unwrap(),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-ss",
+            "1.0",
+            "-t",
+            "2.0",
+            "-i",
+            orig_mp4.to_str().unwrap(),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             clip_mp4.to_str().unwrap(),
         ],
     );
@@ -316,9 +380,16 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "color=c=blue:s=160x120:r=24:d=4",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x120:r=24:d=4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             unrelated_mp4.to_str().unwrap(),
         ],
     );
@@ -330,7 +401,10 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
 
     let sum = run_full_duplicate_scan(&db, Some(&ff), true, true, &cancel).unwrap();
     assert_eq!(sum.exact_groups_found, 1, "Exact duplicate group expected");
-    assert!(sum.equivalent_pairs_found >= 1, "Equivalent remuxed MKV pair expected");
+    assert!(
+        sum.equivalent_pairs_found >= 1,
+        "Equivalent remuxed MKV pair expected"
+    );
     assert!(
         sum.perceptual_pairs_found + sum.partial_overlaps_found >= 1,
         "Perceptual / partial matches expected: {sum:?}"
@@ -341,7 +415,10 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     // Unrelated blue video should not appear in exact or equivalent groups
     for g in &groups {
         if g.match_kind == "exact" || g.match_kind == "equivalent_stream" {
-            assert!(!g.members.iter().any(|m| m.entry.filename == "unrelated_blue.mp4"));
+            assert!(!g
+                .members
+                .iter()
+                .any(|m| m.entry.filename == "unrelated_blue.mp4"));
         }
     }
 
@@ -349,7 +426,14 @@ fn test_duplicates_exact_equivalent_perceptual_partial_and_false_positives() {
     let page = query_catalog(&db, &CatalogFilter::default()).unwrap();
     let a1 = &page.items[0].asset_id;
     let a2 = &page.items[1].asset_id;
-    assign_tags_bulk(&db, std::slice::from_ref(a1), &["tag_from_copy".to_string()], "manual", 1.0).unwrap();
+    assign_tags_bulk(
+        &db,
+        std::slice::from_ref(a1),
+        &["tag_from_copy".to_string()],
+        "manual",
+        1.0,
+    )
+    .unwrap();
     let merged = merge_tags_from_copies(&db, std::slice::from_ref(a1), a2).unwrap();
     assert!(merged >= 1);
 }
@@ -362,9 +446,16 @@ fn test_metadata_interop_sidecars_exiftool_and_os_tags() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=128x96:rate=24:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             mp4.to_str().unwrap(),
         ],
     );
@@ -373,9 +464,22 @@ fn test_metadata_interop_sidecars_exiftool_and_os_tags() {
     let root = add_library_root(&db, dir.path(), None, false, vec![], false, 1).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     scan_library_root(&db, &root.id, Some(&fp), Some(1), &cancel, None).unwrap();
-    let entry = query_catalog(&db, &CatalogFilter::default()).unwrap().items.remove(0);
+    let entry = query_catalog(&db, &CatalogFilter::default())
+        .unwrap()
+        .items
+        .remove(0);
 
-    assign_tags_bulk(&db, std::slice::from_ref(&entry.asset_id), &["location:Colorado".to_string(), "activity:Skiing".to_string()], "manual", 1.0).unwrap();
+    assign_tags_bulk(
+        &db,
+        std::slice::from_ref(&entry.asset_id),
+        &[
+            "location:Colorado".to_string(),
+            "activity:Skiing".to_string(),
+        ],
+        "manual",
+        1.0,
+    )
+    .unwrap();
 
     // Sidecar JSON + XMP export & conflict detection
     let exported = export_sidecars_for_file(&db, &entry.file_key, true, true).unwrap();
@@ -389,7 +493,8 @@ fn test_metadata_interop_sidecars_exiftool_and_os_tags() {
     sc["tags"] = serde_json::json!(["external:EditedTag"]);
     std::fs::write(&exported[0], serde_json::to_string_pretty(&sc).unwrap()).unwrap();
 
-    let conflict_rep = import_sidecar_for_file(&db, &entry.file_key, ConflictPolicy::Manual).unwrap();
+    let conflict_rep =
+        import_sidecar_for_file(&db, &entry.file_key, ConflictPolicy::Manual).unwrap();
     assert_eq!(conflict_rep.status, "conflict");
 
     let merge_rep = import_sidecar_for_file(&db, &entry.file_key, ConflictPolicy::Merge).unwrap();
@@ -410,7 +515,8 @@ fn test_metadata_interop_sidecars_exiftool_and_os_tags() {
     assert!(msg.contains("lossless") || msg.contains("exiftool") || msg.contains("ffmpeg"));
 
     // OS native tag sync probe (Windows IPropertyStore or macOS Finder) — must not crash even if handler is unsupported
-    let os_rep = sync_os_tags_for_file(&db, &entry.file_key, "push", ConflictPolicy::Merge).unwrap();
+    let os_rep =
+        sync_os_tags_for_file(&db, &entry.file_key, "push", ConflictPolicy::Merge).unwrap();
     assert!(["synced", "unsupported"].contains(&os_rep.status.as_str()));
 }
 
@@ -426,9 +532,18 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=24:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
             healthy_mp4.to_str().unwrap(),
         ],
     );
@@ -444,11 +559,22 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "color=c=blue:s=160x120:r=24:d=2",
-            "-i", srt.to_str().unwrap(),
-            "-vf", "drawbox=x=5:y=5:w=30:h=12:color=white:t=fill",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:s", "mov_text",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x120:r=24:d=2",
+            "-i",
+            srt.to_str().unwrap(),
+            "-vf",
+            "drawbox=x=5:y=5:w=30:h=12:color=white:t=fill",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:s",
+            "mov_text",
             ocean_mp4.to_str().unwrap(),
         ],
     );
@@ -459,11 +585,22 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     scan_library_root(&db, &root.id, Some(&fp), Some(1), &cancel, None).unwrap();
 
     let page = query_catalog(&db, &CatalogFilter::default()).unwrap();
-    let healthy_entry = page.items.iter().find(|e| e.filename == "healthy.mp4").unwrap().clone();
-    let ocean_entry = page.items.iter().find(|e| e.filename == "ocean_scene.mp4").unwrap().clone();
+    let healthy_entry = page
+        .items
+        .iter()
+        .find(|e| e.filename == "healthy.mp4")
+        .unwrap()
+        .clone();
+    let ocean_entry = page
+        .items
+        .iter()
+        .find(|e| e.filename == "ocean_scene.mp4")
+        .unwrap()
+        .clone();
 
     // 1. Integrity verification + tamper detection
-    let v1 = verify_file_integrity(&db, Some(&ff), Some(&fp), &healthy_entry.file_key, true).unwrap();
+    let v1 =
+        verify_file_integrity(&db, Some(&ff), Some(&fp), &healthy_entry.file_key, true).unwrap();
     assert_eq!(v1.status, "valid");
 
     // Corrupt a byte in healthy.mp4 -> unexpected checksum change detected!
@@ -471,7 +608,8 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     let mid = h_bytes.len() / 2;
     h_bytes[mid] ^= 0xFF;
     std::fs::write(&healthy_mp4, &h_bytes).unwrap();
-    let v2 = verify_file_integrity(&db, Some(&ff), Some(&fp), &healthy_entry.file_key, false).unwrap();
+    let v2 =
+        verify_file_integrity(&db, Some(&ff), Some(&fp), &healthy_entry.file_key, false).unwrap();
     assert_eq!(v2.status, "changed");
 
     let manifest_p = dir.path().join("manifest.json");
@@ -489,26 +627,53 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     gen_video(
         &ff,
         &[
-            "-hide_banner", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=24:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
             ref_mp4.to_str().unwrap(),
         ],
     );
     let rep_out_dir = dir.path().join("repaired");
-    let rep_res = repair_damaged_video(&db, &ff, &fp, &damaged_mp4, Some(&ref_mp4), Some(&rep_out_dir), None).unwrap();
+    let rep_res = repair_damaged_video(
+        &db,
+        &ff,
+        &fp,
+        &damaged_mp4,
+        Some(&ref_mp4),
+        Some(&rep_out_dir),
+        None,
+    )
+    .unwrap();
     assert!(rep_res.verified_decoded);
     assert!(Path::new(&rep_res.output_path).exists());
 
     // 3. Shared frames + black/frozen check + OCR/watermark + Semantic search
-    let frames = extract_sampled_frames(&db, &ff, &ocean_entry.file_key, &SamplingMode::Percentage { count: 4 }).unwrap();
+    let frames = extract_sampled_frames(
+        &db,
+        &ff,
+        &ocean_entry.file_key,
+        &SamplingMode::Percentage { count: 4 },
+    )
+    .unwrap();
     assert!(!frames.is_empty());
     let bf = detect_black_and_frozen_frames(&db, &ff, &ocean_entry.file_key).unwrap();
     assert!(!bf.is_mostly_black);
 
     save_creator_alias(&db, "@ocean_user", "OceanUser").unwrap();
     let ocr_dets = run_ocr_and_watermark_analysis(&db, &ff, &ocean_entry.file_key).unwrap();
-    assert!(!ocr_dets.is_empty(), "Expected subtitle and/or persistent overlay detection");
+    assert!(
+        !ocr_dets.is_empty(),
+        "Expected subtitle and/or persistent overlay detection"
+    );
     let det_ids: Vec<String> = ocr_dets.iter().map(|d| d.id.clone()).collect();
     review_ocr_detections_batch(&db, &det_ids, true, Some("creator")).unwrap();
 
@@ -521,7 +686,8 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
     // 4. Opt-in Face Grouping + Biometric Purge
     assert!(!is_face_grouping_enabled(&db).unwrap());
     set_face_grouping_enabled(&db, true).unwrap();
-    let _ = run_face_grouping_for_files(&db, &ff, std::slice::from_ref(&ocean_entry.file_key)).unwrap();
+    let _ =
+        run_face_grouping_for_files(&db, &ff, std::slice::from_ref(&ocean_entry.file_key)).unwrap();
     let _fgrps = list_face_groups(&db).unwrap();
     if let Some(g) = _fgrps.first() {
         label_face_group(&db, &g.id, "Person A").unwrap();
@@ -550,7 +716,8 @@ fn test_integrity_repair_ocr_semantic_faces_and_1000_perf() {
         let p = perf_dir.join(format!("clip_{i:04}.mp4"));
         std::fs::write(&p, format!("dummy-media-payload-{i:04}")).unwrap();
     }
-    let perf_root = add_library_root(&db, &perf_dir, Some("Perf1000"), true, vec![], false, 0).unwrap();
+    let perf_root =
+        add_library_root(&db, &perf_dir, Some("Perf1000"), true, vec![], false, 0).unwrap();
     let rep_perf = scan_library_root(&db, &perf_root.id, None, Some(0), &cancel, None).unwrap();
     assert_eq!(rep_perf.discovered_files, 1000);
     let t_q = std::time::Instant::now();

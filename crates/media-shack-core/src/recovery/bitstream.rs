@@ -66,7 +66,8 @@ pub fn scan_and_extract_streams(
     progress_cb: Option<&ProgressCallback>,
     start_ts: Instant,
 ) -> Result<Option<BitstreamScanOutput>, String> {
-    let mut file = File::open(input_path).map_err(|e| format!("Cannot open {}: {e}", input_path.display()))?;
+    let mut file =
+        File::open(input_path).map_err(|e| format!("Cannot open {}: {e}", input_path.display()))?;
     let total_bytes: u64 = ranges.iter().map(|(s, e)| e.saturating_sub(*s)).sum();
     if total_bytes == 0 {
         return Ok(None);
@@ -171,7 +172,9 @@ pub fn probe_dominant_bitstream_codec(path: &Path, ranges: &[(u64, u64)]) -> Opt
         while pos + (nls as usize) + 4 <= sample.len() {
             if let Some(p) = parse_nal_at(&sample, pos, s + pos as u64, codec, nls) {
                 let end = pos + p.len_prefix_bytes + p.payload_len;
-                if end <= sample.len() && confirm_follow_on(&sample, end, s, codec, nls, 16 * 1024).is_some() {
+                if end <= sample.len()
+                    && confirm_follow_on(&sample, end, s, codec, nls, 16 * 1024).is_some()
+                {
                     hits += 1;
                     pos = end;
                     if hits >= 24 {
@@ -204,8 +207,10 @@ fn detect_best_codec_and_nls(
     let (s, e) = ranges[0];
     let probe_len = (e - s).min(4 * 1024 * 1024) as usize;
     let mut sample = vec![0u8; probe_len];
-    file.seek(SeekFrom::Start(s)).map_err(|err| err.to_string())?;
-    file.read_exact(&mut sample).map_err(|err| err.to_string())?;
+    file.seek(SeekFrom::Start(s))
+        .map_err(|err| err.to_string())?;
+    file.read_exact(&mut sample)
+        .map_err(|err| err.to_string())?;
 
     let mut best = candidates[0];
     let mut best_score = 0usize;
@@ -215,7 +220,9 @@ fn detect_best_codec_and_nls(
         while pos + (nls as usize) + 4 <= sample.len() {
             if let Some(p) = parse_nal_at(&sample, pos, s + pos as u64, codec, nls) {
                 let end = pos + p.len_prefix_bytes + p.payload_len;
-                if end <= sample.len() && confirm_follow_on(&sample, end, s, codec, nls, 16 * 1024).is_some() {
+                if end <= sample.len()
+                    && confirm_follow_on(&sample, end, s, codec, nls, 16 * 1024).is_some()
+                {
                     hits += 1;
                     pos = end;
                     if hits >= 24 {
@@ -241,7 +248,8 @@ fn has_dense_annex_b(file: &mut File, ranges: &[(u64, u64)]) -> Result<bool, Str
         return Ok(false);
     }
     let mut buf = vec![0u8; probe_len];
-    file.seek(SeekFrom::Start(s)).map_err(|err| err.to_string())?;
+    file.seek(SeekFrom::Start(s))
+        .map_err(|err| err.to_string())?;
     file.read_exact(&mut buf).map_err(|err| err.to_string())?;
     let count = buf.windows(4).filter(|w| *w == [0, 0, 0, 1]).count();
     Ok(count >= 8)
@@ -348,8 +356,10 @@ fn scan_length_prefixed_stream(
             if avail < (nls as usize) + 3 {
                 break;
             }
-            file.seek(SeekFrom::Start(cursor)).map_err(|e| e.to_string())?;
-            file.read_exact(&mut buf[..avail]).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(cursor))
+                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut buf[..avail])
+                .map_err(|e| e.to_string())?;
 
             let mut off = 0usize;
             let safe_limit = if avail == WINDOW_BYTES {
@@ -365,7 +375,9 @@ fn scan_length_prefixed_stream(
                     break;
                 }
 
-                if let Some(parsed) = parse_nal_at(&buf[..avail], off, cursor + off as u64, codec, nls) {
+                if let Some(parsed) =
+                    parse_nal_at(&buf[..avail], off, cursor + off as u64, codec, nls)
+                {
                     let nal_total = parsed.len_prefix_bytes + parsed.payload_len;
                     let nal_payload_end_in_buf = off + nal_total;
 
@@ -393,7 +405,10 @@ fn scan_length_prefixed_stream(
                         continue;
                     }
 
-                    let non_idr_huge = !parsed.is_idr && !parsed.is_param_set && parsed.payload_len > 512 * 1024 && !direct_adjacent;
+                    let non_idr_huge = !parsed.is_idr
+                        && !parsed.is_param_set
+                        && parsed.payload_len > 512 * 1024
+                        && !direct_adjacent;
                     let any_insane = parsed.payload_len > 3_500_000 && !direct_adjacent;
                     if non_idr_huge || any_insane {
                         off += 1;
@@ -406,11 +421,21 @@ fn scan_length_prefixed_stream(
                         let mut subsumed = false;
                         let mut p2 = off + 1;
                         while p2 + (nls as usize) + 4 <= scan_lim {
-                            if let Some(n2) = parse_nal_at(&buf[..avail], p2, cursor + p2 as u64, codec, nls) {
+                            if let Some(n2) =
+                                parse_nal_at(&buf[..avail], p2, cursor + p2 as u64, codec, nls)
+                            {
                                 let end2 = p2 + n2.len_prefix_bytes + n2.payload_len;
                                 if end2 < nal_payload_end_in_buf
                                     && (n2.is_first_slice || n2.is_param_set)
-                                    && confirm_chain_depth(&buf[..avail], p2, cursor, codec, nls, 3, 8192)
+                                    && confirm_chain_depth(
+                                        &buf[..avail],
+                                        p2,
+                                        cursor,
+                                        codec,
+                                        nls,
+                                        3,
+                                        8192,
+                                    )
                                 {
                                     subsumed = true;
                                     break;
@@ -446,9 +471,25 @@ fn scan_length_prefixed_stream(
                         // If we were unlocked, acquire lock only when chain has >= 3 hits or starts with IDR/SPS
                         if !locked {
                             let chain_ok = if parsed.is_idr || parsed.is_param_set {
-                                confirm_chain_depth(&buf[..avail], off, cursor, codec, nls, 2, 32 * 1024)
+                                confirm_chain_depth(
+                                    &buf[..avail],
+                                    off,
+                                    cursor,
+                                    codec,
+                                    nls,
+                                    2,
+                                    32 * 1024,
+                                )
                             } else if nal_payload_end_in_buf <= avail {
-                                confirm_chain_depth(&buf[..avail], off, cursor, codec, nls, 3, 32 * 1024)
+                                confirm_chain_depth(
+                                    &buf[..avail],
+                                    off,
+                                    cursor,
+                                    codec,
+                                    nls,
+                                    3,
+                                    32 * 1024,
+                                )
                             } else {
                                 false
                             };
@@ -488,9 +529,11 @@ fn scan_length_prefixed_stream(
                                         source_byte_start: gs,
                                         source_byte_end: parsed.file_offset,
                                         reason: if cur_writer.is_none() {
-                                            "Unaligned/non-keyframe prefix or unidentifiable bytes".into()
+                                            "Unaligned/non-keyframe prefix or unidentifiable bytes"
+                                                .into()
                                         } else {
-                                            "Stream discontinuity / damaged gap resynchronized".into()
+                                            "Stream discontinuity / damaged gap resynchronized"
+                                                .into()
                                         },
                                     });
                                 }
@@ -499,17 +542,20 @@ fn scan_length_prefixed_stream(
 
                         // Check interstitial audio chunk between previous confirmed video NAL end and this NAL start
                         if let Some(prev_end) = last_nal_end {
-                            if parsed.file_offset > prev_end && (parsed.file_offset - prev_end) <= 32 * 1024 {
-                                if let (Some(ref mut aw), Some(r)) = (&mut cur_aac_writer, reference) {
+                            if parsed.file_offset > prev_end
+                                && (parsed.file_offset - prev_end) <= 32 * 1024
+                            {
+                                if let (Some(ref mut aw), Some(r)) =
+                                    (&mut cur_aac_writer, reference)
+                                {
                                     let gap_sz = (parsed.file_offset - prev_end) as usize;
-                                    if prev_end >= cursor && (parsed.file_offset - cursor) as usize <= avail {
+                                    if prev_end >= cursor
+                                        && (parsed.file_offset - cursor) as usize <= avail
+                                    {
                                         let rel_s = (prev_end - cursor) as usize;
                                         let rel_e = (parsed.file_offset - cursor) as usize;
-                                        let aac_written = try_extract_interstitial_aac(
-                                            &buf[rel_s..rel_e],
-                                            r,
-                                            aw,
-                                        );
+                                        let aac_written =
+                                            try_extract_interstitial_aac(&buf[rel_s..rel_e], r, aw);
                                         if aac_written > 0 {
                                             cur_aac_frames += aac_written as u64;
                                             total_recognized_audio_bytes += gap_sz as u64;
@@ -534,7 +580,11 @@ fn scan_length_prefixed_stream(
                                 continue;
                             }
                             let seg_idx = segments.len() + 1;
-                            let seg_ext = if codec == VideoBitstreamCodec::H264 { "h264" } else { "h265" };
+                            let seg_ext = if codec == VideoBitstreamCodec::H264 {
+                                "h264"
+                            } else {
+                                "h265"
+                            };
                             let sp = work_dir.join(format!("seg_{seg_idx:03}.{seg_ext}"));
                             let ap = work_dir.join(format!("seg_{seg_idx:03}.aac"));
                             let wf = File::create(&sp).map_err(|e| e.to_string())?;
@@ -576,10 +626,13 @@ fn scan_length_prefixed_stream(
                             }
 
                             // Write Annex B start code + payload (from buf or direct file read if very large NAL)
-                            w.write_all(&[0x00, 0x00, 0x00, 0x01]).map_err(|e| e.to_string())?;
+                            w.write_all(&[0x00, 0x00, 0x00, 0x01])
+                                .map_err(|e| e.to_string())?;
                             if nal_payload_end_in_buf <= avail {
-                                w.write_all(&buf[off + parsed.len_prefix_bytes..nal_payload_end_in_buf])
-                                    .map_err(|e| e.to_string())?;
+                                w.write_all(
+                                    &buf[off + parsed.len_prefix_bytes..nal_payload_end_in_buf],
+                                )
+                                .map_err(|e| e.to_string())?;
                             } else {
                                 write_payload_from_file(
                                     file,
@@ -598,8 +651,11 @@ fn scan_length_prefixed_stream(
                             if total_nals.is_multiple_of(500) {
                                 cb(RecoveryProgress {
                                     stage: "bitstream_scan".into(),
-                                    current_strategy: "Strategy C: Custom NAL/AU binary scan".into(),
-                                    bytes_scanned: (prior_ranges_scanned + (parsed.file_offset - range_start)).min(total_bytes),
+                                    current_strategy: "Strategy C: Custom NAL/AU binary scan"
+                                        .into(),
+                                    bytes_scanned: (prior_ranges_scanned
+                                        + (parsed.file_offset - range_start))
+                                        .min(total_bytes),
                                     total_bytes,
                                     recognized_packets: total_nals,
                                     recovered_frames: cur_frames
@@ -671,7 +727,8 @@ fn scan_length_prefixed_stream(
     );
 
     let timing_note = if has_b_frames {
-        "Video timing reconstructed from reference framerate/PTS order (B-frame reordering present)".into()
+        "Video timing reconstructed from reference framerate/PTS order (B-frame reordering present)"
+            .into()
     } else {
         "Video timing inferred from reference or default 25fps/30fps constant cadence".into()
     };
@@ -700,10 +757,16 @@ fn scan_annex_b_stream(
     start_ts: Instant,
     _total_bytes: u64,
 ) -> Result<BitstreamScanOutput, String> {
-    let seg_ext = if codec == VideoBitstreamCodec::H264 { "h264" } else { "h265" };
+    let seg_ext = if codec == VideoBitstreamCodec::H264 {
+        "h264"
+    } else {
+        "h265"
+    };
     let sp = work_dir.join(format!("seg_001.{seg_ext}"));
     let mut writer = BufWriter::new(File::create(&sp).map_err(|e| e.to_string())?);
-    let mut param_sets = reference.map(|r| r.parameter_sets_annex_b.clone()).unwrap_or_default();
+    let mut param_sets = reference
+        .map(|r| r.parameter_sets_annex_b.clone())
+        .unwrap_or_default();
     if !param_sets.is_empty() {
         writer.write_all(&param_sets).map_err(|e| e.to_string())?;
     }
@@ -723,8 +786,11 @@ fn scan_annex_b_stream(
                 break;
             }
             let to_read = (re - pos).min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..to_read]).map_err(|e| e.to_string())?;
-            writer.write_all(&buf[..to_read]).map_err(|e| e.to_string())?;
+            file.read_exact(&mut buf[..to_read])
+                .map_err(|e| e.to_string())?;
+            writer
+                .write_all(&buf[..to_read])
+                .map_err(|e| e.to_string())?;
             for w in buf[..to_read].windows(5) {
                 if w[0..4] == [0, 0, 0, 1] {
                     if codec == VideoBitstreamCodec::H264 {
@@ -806,14 +872,17 @@ fn confirm_follow_on(
                 // Verify this candidate itself continues cleanly so random bytes inside gaps never look valid
                 let p_end = probe + p.len_prefix_bytes + p.payload_len;
                 if p_end + (nls as usize) + 3 <= buf.len() {
-                    if parse_nal_at(buf, p_end, buf_file_base + p_end as u64, codec, nls).is_some() {
+                    if parse_nal_at(buf, p_end, buf_file_base + p_end as u64, codec, nls).is_some()
+                    {
                         return Some(probe);
                     }
                     // Allow 1 AAC gap after `probe` up to 8 KiB
                     let mut p2 = p_end + 1;
                     let lim2 = buf.len().min(p_end.saturating_add(8 * 1024));
                     while p2 + (nls as usize) + 3 <= lim2 {
-                        if let Some(q) = parse_nal_at(buf, p2, buf_file_base + p2 as u64, codec, nls) {
+                        if let Some(q) =
+                            parse_nal_at(buf, p2, buf_file_base + p2 as u64, codec, nls)
+                        {
                             if q.is_first_slice || q.is_param_set {
                                 return Some(probe);
                             }
@@ -887,16 +956,19 @@ fn write_payload_from_file(
     writer: &mut BufWriter<File>,
 ) -> Result<(), String> {
     let saved = file.stream_position().unwrap_or(0);
-    file.seek(SeekFrom::Start(payload_offset)).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(payload_offset))
+        .map_err(|e| e.to_string())?;
     let mut rem = payload_len;
     let mut tmp = vec![0u8; 65536];
     while rem > 0 {
         let chunk = rem.min(tmp.len());
-        file.read_exact(&mut tmp[..chunk]).map_err(|e| e.to_string())?;
+        file.read_exact(&mut tmp[..chunk])
+            .map_err(|e| e.to_string())?;
         writer.write_all(&tmp[..chunk]).map_err(|e| e.to_string())?;
         rem -= chunk;
     }
-    file.seek(SeekFrom::Start(saved)).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(saved))
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -984,7 +1056,23 @@ fn parse_nal_at(
                     }
                     if nal_type == 7 && rbsp_avail >= 3 {
                         let profile = buf[p_off + 1];
-                        if !matches!(profile, 44 | 66 | 77 | 83 | 86 | 88 | 100 | 110 | 118 | 122 | 128 | 134 | 138 | 144 | 244) {
+                        if !matches!(
+                            profile,
+                            44 | 66
+                                | 77
+                                | 83
+                                | 86
+                                | 88
+                                | 100
+                                | 110
+                                | 118
+                                | 122
+                                | 128
+                                | 134
+                                | 138
+                                | 144
+                                | 244
+                        ) {
                             return None;
                         }
                     }
@@ -1266,7 +1354,10 @@ fn write_adts_frame(
     Ok(())
 }
 
-pub fn to_segment_infos(streams: &[ExtractedSegmentStream], paths: &[String]) -> Vec<RecoveredSegmentInfo> {
+pub fn to_segment_infos(
+    streams: &[ExtractedSegmentStream],
+    paths: &[String],
+) -> Vec<RecoveredSegmentInfo> {
     streams
         .iter()
         .enumerate()

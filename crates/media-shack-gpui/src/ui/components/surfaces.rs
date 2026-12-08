@@ -1,0 +1,94 @@
+use crate::ui::theme::Palette;
+use gpui_kit::*;
+
+/// Shared single-layer sidebar card matching Transcode's `Queue Setup` cards (`Palette::surface()`).
+pub fn sidebar_card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap(px(10.0))
+        .p(px(12.0))
+        .rounded(px(10.0))
+        .bg(Palette::surface())
+        .border_1()
+        .border_color(Palette::border())
+}
+
+/// Shared modal overlay backdrop that centers its child and dismisses on backdrop click.
+pub fn modal_backdrop(
+    id: &'static str,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    child: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000099))
+        .on_click(on_dismiss)
+        .child(child)
+}
+
+/// Compact accent pill badge used for metrics (PSNR/SSIM/VMAF, etc.).
+pub fn metric_pill(label: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(Palette::accent_soft())
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(Palette::accent_text())
+        .child(label.into())
+}
+
+/// Compact rounded status pill (`ok` = success tint, otherwise neutral bordered pill).
+pub fn status_badge(label: impl Into<SharedString>, ok: bool) -> Div {
+    div()
+        .min_w_0()
+        .max_w_full()
+        .truncate()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded_full()
+        .bg(if ok {
+            Palette::ok_soft()
+        } else {
+            Palette::seg_track()
+        })
+        .border_1()
+        .border_color(if ok {
+            rgba(0x00000000)
+        } else {
+            Palette::border()
+        })
+        .text_size(px(10.5))
+        .text_color(if ok { Palette::ok() } else { Palette::muted() })
+        .child(label.into())
+}
+
+/// Sidebar status row with bold label on the left and a `status_badge` on the right.
+pub fn status_row(label: &str, badge: &str, ok: bool) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.0))
+        .text_xs()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Palette::text())
+                .child(label.to_string()),
+        )
+        .child(status_badge(badge.to_string(), ok))
+}

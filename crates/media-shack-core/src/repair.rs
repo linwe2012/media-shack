@@ -67,7 +67,13 @@ pub fn inspect_mp4_atoms(path: &Path) -> Result<Vec<Mp4AtomInfo>, String> {
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let box_type: String = hdr[4..8]
             .iter()
-            .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' })
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '?'
+                }
+            })
             .collect();
 
         let size = if size32 == 1 {
@@ -185,7 +191,11 @@ pub fn diagnose_media_file(
     };
 
     if let Some(fk) = file_key {
-        let status = if container_integrity == "healthy" { "valid" } else { "corrupted" };
+        let status = if container_integrity == "healthy" {
+            "valid"
+        } else {
+            "corrupted"
+        };
         let now = Utc::now().timestamp();
         let conn = db.lock_conn()?;
         conn.execute(
@@ -233,7 +243,10 @@ pub fn repair_damaged_video(
 ) -> Result<RepairResult, String> {
     let long_src = to_long_fs_path(damaged_path);
     if !long_src.exists() {
-        return Err(format!("Damaged source does not exist: {}", damaged_path.display()));
+        return Err(format!(
+            "Damaged source does not exist: {}",
+            damaged_path.display()
+        ));
     }
 
     let stem = damaged_path
@@ -255,7 +268,10 @@ pub fn repair_damaged_video(
 
     let mut logs: Vec<String> = Vec::new();
     let diag = diagnose_media_file(db, ffmpeg_path, ffprobe_path, damaged_path, source_file_key)?;
-    logs.push(format!("Diagnosis: {} ({})", diag.container_integrity, diag.summary));
+    logs.push(format!(
+        "Diagnosis: {} ({})",
+        diag.container_integrity, diag.summary
+    ));
 
     let ext = damaged_path
         .extension()
@@ -272,7 +288,9 @@ pub fn repair_damaged_video(
             timeout_secs: 240,
             generate_contact_sheet: false,
         };
-        if let Ok(report) = crate::recovery::recover_file(&rec_opts, ffmpeg_path, ffprobe_path, None) {
+        if let Ok(report) =
+            crate::recovery::recover_file(&rec_opts, ffmpeg_path, ffprobe_path, None)
+        {
             logs.push(format!("recovery engine status: {}", report.honest_summary));
             if report.overall_status != "unrecoverable" && out_path.exists() {
                 let strategy = report
@@ -295,7 +313,9 @@ pub fn repair_damaged_video(
 
     // Strategy 1: If readable by ffprobe, try lossless stream-copy remux first
     if diag.ffprobe_readable {
-        logs.push("Attempting lossless stream-copy remux (-c copy -fflags +genpts+igndts)...".to_string());
+        logs.push(
+            "Attempting lossless stream-copy remux (-c copy -fflags +genpts+igndts)...".to_string(),
+        );
         let mut cmd = Command::new(ffmpeg_path);
         cmd.args([
             "-hide_banner",
@@ -313,7 +333,9 @@ pub fn repair_damaged_video(
         .arg(to_long_fs_path(&out_path));
         apply_no_window(&mut cmd);
         if let Ok(out) = cmd.output() {
-            if out.status.success() && verify_repaired_output(ffmpeg_path, ffprobe_path, &out_path, &mut logs) {
+            if out.status.success()
+                && verify_repaired_output(ffmpeg_path, ffprobe_path, &out_path, &mut logs)
+            {
                 return finalize_repair(
                     db,
                     ffprobe_path,
@@ -332,7 +354,10 @@ pub fn repair_damaged_video(
     // Strategy 2: Untrunc-style reference-guided MP4 recovery (missing moov / corrupted header)
     if let Some(ref_p) = reference_path {
         if let Some(untrunc_bin) = discover_untrunc() {
-            logs.push(format!("Using external untrunc binary: {}", untrunc_bin.display()));
+            logs.push(format!(
+                "Using external untrunc binary: {}",
+                untrunc_bin.display()
+            ));
             let mut cmd = Command::new(untrunc_bin);
             cmd.arg(to_long_fs_path(ref_p)).arg(&long_src);
             apply_no_window(&mut cmd);
@@ -341,7 +366,8 @@ pub fn repair_damaged_video(
                 // untrunc writes <damaged>_fixed.mp4 next to damaged_path
                 let candidate = PathBuf::from(format!("{}_fixed.mp4", damaged_path.display()));
                 if candidate.exists() {
-                    let _ = std::fs::rename(to_long_fs_path(&candidate), to_long_fs_path(&out_path));
+                    let _ =
+                        std::fs::rename(to_long_fs_path(&candidate), to_long_fs_path(&out_path));
                     if verify_repaired_output(ffmpeg_path, ffprobe_path, &out_path, &mut logs) {
                         return finalize_repair(
                             db,
@@ -360,8 +386,18 @@ pub fn repair_damaged_video(
         }
 
         // Built-in Rust Annex-B NAL / mdat payload recovery guided by reference ffprobe parameters
-        logs.push("Running built-in reference-guided H.264/HEVC mdat Annex-B stream salvage...".to_string());
-        if let Ok(true) = recover_mdat_with_reference(ffmpeg_path, ffprobe_path, damaged_path, ref_p, &out_path, &mut logs) {
+        logs.push(
+            "Running built-in reference-guided H.264/HEVC mdat Annex-B stream salvage..."
+                .to_string(),
+        );
+        if let Ok(true) = recover_mdat_with_reference(
+            ffmpeg_path,
+            ffprobe_path,
+            damaged_path,
+            ref_p,
+            &out_path,
+            &mut logs,
+        ) {
             if verify_repaired_output(ffmpeg_path, ffprobe_path, &out_path, &mut logs) {
                 return finalize_repair(
                     db,
@@ -394,11 +430,24 @@ pub fn repair_damaged_video(
             "-i",
         ])
         .arg(&long_src)
-        .args(["-c:v", "libx264", "-crf", "18", "-preset", "fast", "-c:a", "aac", "-movflags", "+faststart"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "fast",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
         .arg(to_long_fs_path(&out_path));
         apply_no_window(&mut cmd);
         if let Ok(out) = cmd.output() {
-            if out.status.success() && verify_repaired_output(ffmpeg_path, ffprobe_path, &out_path, &mut logs) {
+            if out.status.success()
+                && verify_repaired_output(ffmpeg_path, ffprobe_path, &out_path, &mut logs)
+            {
                 return finalize_repair(
                     db,
                     ffprobe_path,
@@ -457,7 +506,9 @@ fn recover_mdat_with_reference(
         .ok_or_else(|| "Reference file has no video stream.".to_string())?;
     let codec = ref_video.codec_name.as_str();
     if codec != "h264" && codec != "hevc" {
-        logs.push(format!("Reference codec {codec} not supported by Annex-B mdat salvage."));
+        logs.push(format!(
+            "Reference codec {codec} not supported by Annex-B mdat salvage."
+        ));
         return Ok(false);
     }
 
@@ -465,14 +516,27 @@ fn recover_mdat_with_reference(
     let tmp_dir = std::env::temp_dir().join(format!("ms_repair_{}", Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     let raw_ext = if codec == "hevc" { "h265" } else { "h264" };
-    let bsf = if codec == "hevc" { "hevc_mp4toannexb" } else { "h264_mp4toannexb" };
+    let bsf = if codec == "hevc" {
+        "hevc_mp4toannexb"
+    } else {
+        "h264_mp4toannexb"
+    };
     let ref_annexb = tmp_dir.join(format!("ref.{raw_ext}"));
 
     let mut ref_cmd = Command::new(ffmpeg_path);
     ref_cmd
         .args(["-hide_banner", "-y", "-i"])
         .arg(to_long_fs_path(reference_path))
-        .args(["-frames:v", "1", "-c:v", "copy", "-bsf:v", bsf, "-f", raw_ext])
+        .args([
+            "-frames:v",
+            "1",
+            "-c:v",
+            "copy",
+            "-bsf:v",
+            bsf,
+            "-f",
+            raw_ext,
+        ])
         .arg(&ref_annexb);
     apply_no_window(&mut ref_cmd);
     let _ = ref_cmd.output();
@@ -496,7 +560,12 @@ fn recover_mdat_with_reference(
     let mut pos = 0usize;
     let mut nal_count = 0usize;
     while pos + 5 <= payload.len() {
-        let len = u32::from_be_bytes([payload[pos], payload[pos + 1], payload[pos + 2], payload[pos + 3]]) as usize;
+        let len = u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]) as usize;
         if (2..=2 * 1024 * 1024).contains(&len) && pos + 4 + len <= payload.len() {
             let nal_header = payload[pos + 4];
             let valid_nal = if codec == "h264" {
@@ -510,7 +579,9 @@ fn recover_mdat_with_reference(
             };
             if valid_nal {
                 out_f.write_all(&[0, 0, 0, 1]).map_err(|e| e.to_string())?;
-                out_f.write_all(&payload[pos + 4..pos + 4 + len]).map_err(|e| e.to_string())?;
+                out_f
+                    .write_all(&payload[pos + 4..pos + 4 + len])
+                    .map_err(|e| e.to_string())?;
                 pos += 4 + len;
                 nal_count += 1;
                 continue;
@@ -519,7 +590,9 @@ fn recover_mdat_with_reference(
         pos += 1;
     }
     drop(out_f);
-    logs.push(format!("Extracted {nal_count} candidate NAL units from damaged mdat."));
+    logs.push(format!(
+        "Extracted {nal_count} candidate NAL units from damaged mdat."
+    ));
 
     if nal_count == 0 {
         let _ = std::fs::remove_dir_all(&tmp_dir);

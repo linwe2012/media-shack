@@ -45,11 +45,19 @@ impl MediaSlider {
     }
 
     fn thumb_diameter(&self) -> f32 {
-        if self.compact { 11.0 } else { 15.0 }
+        if self.compact {
+            11.0
+        } else {
+            15.0
+        }
     }
 
     fn container_height(&self) -> f32 {
-        if self.compact { 16.0 } else { 20.0 }
+        if self.compact {
+            16.0
+        } else {
+            20.0
+        }
     }
 
     fn nudge(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -80,8 +88,8 @@ impl MediaSlider {
 
     pub fn sync_range_and_value(&mut self, min: f32, max: f32, value: f32, cx: &mut Context<Self>) {
         let next_max = max.max(min + 0.1);
-        let range_changed = (self.min - min).abs() > f32::EPSILON
-            || (self.max - next_max).abs() > f32::EPSILON;
+        let range_changed =
+            (self.min - min).abs() > f32::EPSILON || (self.max - next_max).abs() > f32::EPSILON;
         self.min = min;
         self.max = next_max;
         if self.dragging.get() {
@@ -171,7 +179,11 @@ impl Render for MediaSlider {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                let mult = if ev.keystroke.modifiers.shift { 5.0 } else { 1.0 };
+                let mult = if ev.keystroke.modifiers.shift {
+                    5.0
+                } else {
+                    1.0
+                };
                 match ev.keystroke.key.as_str() {
                     "left" | "down" => this.nudge(-this.step * mult, cx),
                     "right" | "up" => this.nudge(this.step * mult, cx),
@@ -220,17 +232,9 @@ impl Render for MediaSlider {
                     .bg(track_bg)
                     .overflow_hidden()
                     .child(if has_bounds {
-                        div()
-                            .h_full()
-                            .w(px(fill_w_px))
-                            .rounded_full()
-                            .bg(accent)
+                        div().h_full().w(px(fill_w_px)).rounded_full().bg(accent)
                     } else {
-                        div()
-                            .h_full()
-                            .w(relative(ratio))
-                            .rounded_full()
-                            .bg(accent)
+                        div().h_full().w(relative(ratio)).rounded_full().bg(accent)
                     }),
             )
             // Circular white thumb with 2px accent ring

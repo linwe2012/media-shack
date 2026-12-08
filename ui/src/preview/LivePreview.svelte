@@ -3,6 +3,7 @@
   import type { JobProgressEvent } from '../app-domain';
   import { formatBytes, formatDuration } from '../format-media';
   import ComparisonPane from './ComparisonPane.svelte';
+  import DirectVideoCompare from './DirectVideoCompare.svelte';
   import { runLivePreviewCommand } from './live-session';
   import type {
     ComparisonPane as Pane,
@@ -20,7 +21,8 @@
   } = $props();
 
   let availability = $state<JobComparisonAvailability | null>(null);
-  let mode = $state<'checking' | 'live' | 'finished' | 'unavailable'>('checking');
+  let mode = $state<'checking' | 'direct' | 'live' | 'finished' | 'unavailable'>('checking');
+  let directAvailability = $state<JobComparisonAvailability | null>(null);
   let bundle = $state<LiveComparison | null>(null);
   let staticPair = $state<FrameComparison | null>(null);
   let initialInfo = $state<LivePreviewInfo | null>(null);
@@ -41,6 +43,9 @@
   let seekPending = false;
   let pollInterval: ReturnType<typeof setInterval> | undefined;
   let liveSessionStarted = false;
+  let persistentDecoder = false;
+  let snapshotOnly = false;
+  let decoderLease = false;
 
   const info = $derived(bundle?.info ?? initialInfo);
   const totalDuration = $derived(progress?.duration_secs || availability?.duration_secs || duration || 0);
@@ -118,6 +123,7 @@
     if (!value && solo === 'delta') solo = null;
     ++version;
     if (mode === 'finished') void loadFinishedFrame();
+    else if (snapshotOnly) void seek(pinned);
     else void poll();
   }
 
@@ -176,11 +182,80 @@
     }
   }
 
+  async function startLegacyDecoder(avail: JobComparisonAvailability) {
+    directAvailability = null;
+    if (avail.is_encoding || (jobStatus === 'encoding' && avail.original_available)) {
+      mode = 'live';
+      try {
+        await window.__TAURI__.core.invoke('acquire_persistent_comparison_decoder');
+        decoderLease = true;
+        const initial = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
+          jobId,
+          timestampSecs: null,
+          deltaGain: showDelta ? gain : null,
+        });
+        if (destroyed) return;
+        persistentDecoder = true;
+        bundle = initial;
+        ready = true;
+        pollInterval = setInterval(() => void poll(), 550);
+        return;
+      } catch {
+        // No frame timer fallback: a missing native decoder must not spawn FFmpeg per tick.
+        if (decoderLease) {
+          decoderLease = false;
+          void window.__TAURI__.core.invoke('release_persistent_comparison_decoder').catch(() => {});
+        }
+      }
+      try {
+        const snapshot = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_snapshot', {
+          jobId,
+          timestampSecs: null,
+          deltaGain: showDelta ? gain : null,
+        });
+        if (destroyed) return;
+        snapshotOnly = true;
+        bundle = snapshot;
+        ready = true;
+        error = snapshot.info?.limitation || 'Still frame inspection; live playback requires a native decoder.';
+      } catch (reason) {
+        if (!destroyed) error = String(reason);
+      }
+    } else if (avail.can_compare && avail.encoded_path) {
+      mode = 'finished';
+      try {
+        await window.__TAURI__.core.invoke('acquire_persistent_comparison_decoder');
+        decoderLease = true;
+      } catch {
+        // The one-shot stopped-frame path remains available without libmpv.
+      }
+      const dur = avail.duration_secs || duration || 0;
+      staticTs = dur > 4 ? Math.min(2, dur * 0.25) : 0;
+      void loadFinishedFrame(staticTs);
+    } else {
+      mode = 'unavailable';
+      error = avail.reason || 'Original or encoded video is unavailable.';
+    }
+  }
+
   async function poll() {
-    if (mode !== 'live' || !ready || polling || seekPending || destroyed) return;
+    if (mode !== 'live' || !ready || polling || seekPending || destroyed || snapshotOnly) return;
     polling = true;
     const request = version;
     try {
+      if (persistentDecoder) {
+        const next = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
+          jobId,
+          timestampSecs: null,
+          deltaGain: showDelta ? gain : null,
+        });
+        if (!destroyed && request === version && next) {
+          if (!next.info?.active) { await switchToFinishedIfAvailable(); return; }
+          bundle = next;
+          error = '';
+        }
+        return;
+      }
       const next = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_bundle', {
         includeDelta: showDelta,
         deltaGain: gain,
@@ -214,6 +289,27 @@
     seekPending = true;
     const request = ++version;
     try {
+      if (snapshotOnly) {
+        const next = await window.__TAURI__.core.invoke<LiveComparison>('get_live_comparison_snapshot', {
+          jobId,
+          timestampSecs: timestamp,
+          deltaGain: showDelta ? gain : null,
+        });
+        if (!destroyed && request === version && next) {
+          bundle = next;
+          if (next.info && !next.info.active) await switchToFinishedIfAvailable();
+        }
+        return;
+      }
+      if (persistentDecoder) {
+        const next = await window.__TAURI__.core.invoke<LiveComparison>('get_persistent_live_comparison_bundle', {
+          jobId,
+          timestampSecs: timestamp,
+          deltaGain: showDelta ? gain : null,
+        });
+        if (!destroyed && request === version && next) bundle = next;
+        return;
+      }
       const next = await runLivePreviewCommand<LiveComparison>('seek_live_preview', {
         jobId,
         timestampSecs: timestamp,
@@ -234,6 +330,11 @@
       .then((avail) => {
         if (destroyed) return;
         availability = avail;
+        if (avail.can_compare && avail.original_available) {
+          directAvailability = avail;
+          mode = 'direct';
+          return;
+        }
         if (avail.is_encoding || (jobStatus === 'encoding' && avail.original_available)) {
           mode = 'live';
           liveSessionStarted = true;
@@ -273,6 +374,10 @@
         liveSessionStarted = false;
         void runLivePreviewCommand('stop_live_preview').catch(() => {});
       }
+      if (decoderLease) {
+        decoderLease = false;
+        void window.__TAURI__.core.invoke('release_persistent_comparison_decoder').catch(() => {});
+      }
     };
   });
 </script>
@@ -295,6 +400,7 @@
       gain = Number(event.currentTarget.value);
       ++version;
       if (mode === 'finished') void loadFinishedFrame();
+      else if (snapshotOnly) void seek(pinned);
       else void poll();
     }}>
       <option value={4}>4× diff</option><option value={8}>8× diff</option><option value={16}>16× diff</option>
@@ -307,6 +413,16 @@
     <div style="font-size:13px;font-weight:600;margin-bottom:6px;">Live Delta Unavailable</div>
     <div class="muted" style="font-size:12px;">{error || availability?.reason || 'Original video is not available on disk.'}</div>
   </div>
+{:else if mode === 'direct' && directAvailability}
+  <DirectVideoCompare
+    {jobId}
+    duration={directAvailability.duration_secs || duration}
+    live={directAvailability.is_encoding}
+    onFallback={(reason) => {
+      error = reason;
+      void startLegacyDecoder(directAvailability!);
+    }}
+  />
 {:else}
   <div id="lp-player-bar" class="lp-player-bar">
     {#if mode === 'live'}

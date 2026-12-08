@@ -1,8 +1,5 @@
 use super::app_shell::{
-    format_bitrate, format_bytes_pub, format_thousands, lucide_icon, render_toggle_pill,
-    sidebar_card, sidebar_multi_select_chip, sidebar_multi_select_row,
-    sidebar_multi_select_row_group, sidebar_multi_select_stack, sidebar_seg_pair, MediaShackApp,
-    SidebarTab,
+    format_bitrate, format_bytes_pub, format_thousands, MediaShackApp, SidebarTab,
 };
 use crate::backend_ext::{OrganizeOpKind, OrganizeOpProgress};
 use crate::db::JobRowSummary;
@@ -13,7 +10,11 @@ use crate::models::{
     MoveByTagResult, QueueTab, RemovalReason, TabOrganizeOverview, TrashPreviewPlan,
 };
 use crate::organize::{FileOpPreviewResult, OperationHistoryRecord, RenameOptions};
-use crate::ui::palette::modal_btn;
+use crate::ui::components::{
+    checkbox, choice_pill, empty_media_actions, lucide_icon, modal_btn, progress_bar,
+    render_toggle_pill, sidebar_card, sidebar_multi_select_chip, sidebar_multi_select_row,
+    sidebar_multi_select_row_group, sidebar_multi_select_stack, sidebar_seg_pair, status_row,
+};
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -158,18 +159,21 @@ impl OrganizeUiState {
         .detach();
         let dur_init = initial_similario.duration_tolerance_pct.clamp(5.0, 100.0) as f32;
         let duration_tol_slider = cx.new(|_| MediaSlider::new(5.0, 100.0, 5.0, dur_init));
-        cx.subscribe(&duration_tol_slider, |this, _, ev: &MediaSliderEvent, cx| {
-            let MediaSliderEvent::Change(val) = *ev;
-            this.organize_ui.similario_settings.duration_tolerance_pct =
-                (val as f64).round().clamp(5.0, 100.0);
-            if let Err(e) = this
-                .backend
-                .set_similario_settings(&this.organize_ui.similario_settings)
-            {
-                this.set_error(e);
-            }
-            cx.notify();
-        })
+        cx.subscribe(
+            &duration_tol_slider,
+            |this, _, ev: &MediaSliderEvent, cx| {
+                let MediaSliderEvent::Change(val) = *ev;
+                this.organize_ui.similario_settings.duration_tolerance_pct =
+                    (val as f64).round().clamp(5.0, 100.0);
+                if let Err(e) = this
+                    .backend
+                    .set_similario_settings(&this.organize_ui.similario_settings)
+                {
+                    this.set_error(e);
+                }
+                cx.notify();
+            },
+        )
         .detach();
         Self {
             side_tab: OrganizeSideTab::Largest,
@@ -240,11 +244,9 @@ fn tag_origin_badge(source: &str) -> (&'static str, Rgba, Rgba) {
     match source {
         "ocr_watermark" => ("OCR Watermark", Palette::warn_soft(), Palette::warn()),
         "ocr_text" => ("OCR Text", Palette::surface_elevated(), Palette::muted()),
-        "ai_vision" | "ai_vision_accepted" => (
-            "Visual AI",
-            Palette::accent_soft(),
-            Palette::accent_text(),
-        ),
+        "ai_vision" | "ai_vision_accepted" => {
+            ("Visual AI", Palette::accent_soft(), Palette::accent_text())
+        }
         "ai_suggested" => ("Learned", Palette::ok_soft(), Palette::ok()),
         "face_group" => ("Face", Palette::accent_soft(), Palette::accent_text()),
         _ => ("Manual", Palette::surface_elevated(), Palette::muted()),
@@ -338,7 +340,11 @@ impl MediaShackApp {
             0.25 + 0.5 * (1.0 - (2.0 * phase - 1.0).abs())
         };
         let count_str = if prog.total > 0 {
-            format!("{}/{}", format_thousands(prog.done), format_thousands(prog.total))
+            format!(
+                "{}/{}",
+                format_thousands(prog.done),
+                format_thousands(prog.total)
+            )
         } else {
             String::new()
         };
@@ -352,30 +358,31 @@ impl MediaShackApp {
         } else {
             prog.started_at.elapsed().as_secs_f64()
         };
-        let (speed_str, eta_str) = if !is_paused && completed >= 1 && elapsed >= 0.25 && prog.total > 0 {
-            let rate = completed as f64 / elapsed;
-            let spd = if rate >= 1.0 {
-                format!("{rate:.1} files/s")
-            } else {
-                format!("{:.1} files/min", rate * 60.0)
-            };
-            let rem = prog.total.saturating_sub(completed);
-            let eta = if rem > 0 && rate > 0.0 {
-                let secs = (rem as f64 / rate).round() as u64;
-                if secs >= 3600 {
-                    format!("ETA {}h {:02}m", secs / 3600, (secs % 3600) / 60)
-                } else if secs >= 60 {
-                    format!("ETA {}m {:02}s", secs / 60, secs % 60)
+        let (speed_str, eta_str) =
+            if !is_paused && completed >= 1 && elapsed >= 0.25 && prog.total > 0 {
+                let rate = completed as f64 / elapsed;
+                let spd = if rate >= 1.0 {
+                    format!("{rate:.1} files/s")
                 } else {
-                    format!("ETA {secs}s")
-                }
+                    format!("{:.1} files/min", rate * 60.0)
+                };
+                let rem = prog.total.saturating_sub(completed);
+                let eta = if rem > 0 && rate > 0.0 {
+                    let secs = (rem as f64 / rate).round() as u64;
+                    if secs >= 3600 {
+                        format!("ETA {}h {:02}m", secs / 3600, (secs % 3600) / 60)
+                    } else if secs >= 60 {
+                        format!("ETA {}m {:02}s", secs / 60, secs % 60)
+                    } else {
+                        format!("ETA {secs}s")
+                    }
+                } else {
+                    String::new()
+                };
+                (spd, eta)
             } else {
-                String::new()
+                (String::new(), String::new())
             };
-            (spd, eta)
-        } else {
-            (String::new(), String::new())
-        };
         let pct_str = if is_paused {
             "Paused".to_string()
         } else {
@@ -457,7 +464,10 @@ impl MediaShackApp {
                                         .bg(Palette::ok_soft())
                                         .text_size(px(10.0))
                                         .text_color(Palette::ok())
-                                        .child(format!("{} cached", format_thousands(prog.cached_count))),
+                                        .child(format!(
+                                            "{} cached",
+                                            format_thousands(prog.cached_count)
+                                        )),
                                 )
                             })
                             .when(!speed_str.is_empty(), |d| {
@@ -553,25 +563,15 @@ impl MediaShackApp {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .h(px(5.0))
-                    .w_full()
-                    .rounded_full()
-                    .bg(Palette::canvas())
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(fill_ratio))
-                            .rounded_full()
-                            .bg(if is_paused {
-                                Palette::warn()
-                            } else {
-                                Palette::accent()
-                            }),
-                    ),
-            )
+            .child(progress_bar(
+                fill_ratio,
+                5.0,
+                if is_paused {
+                    Palette::warn()
+                } else {
+                    Palette::accent()
+                },
+            ))
             .when(!prog.current_file.is_empty(), |d| {
                 d.child(
                     div()
@@ -728,8 +728,14 @@ impl MediaShackApp {
     /// paired with the active Organize pane on the right.
     pub(super) fn render_organize_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tab = self.active_tab().cloned();
-        let qid = active_tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
-        let rows = self.active_rows().cloned().unwrap_or_else(|| Arc::new(Vec::new()));
+        let qid = active_tab
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
+        let rows = self
+            .active_rows()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Vec::new()));
         let total_count = self.cached_active_count.max(rows.len());
         let ov = self
             .organize_ui
@@ -746,14 +752,20 @@ impl MediaShackApp {
         let org = &self.organize_ui;
         let fmt_running = |p: &OrganizeOpProgress| -> (String, StatusTone) {
             match p.pct {
-                Some(pct) => (format!("{:.0}%", pct.clamp(0.0, 100.0)), StatusTone::Running),
+                Some(pct) => (
+                    format!("{:.0}%", pct.clamp(0.0, 100.0)),
+                    StatusTone::Running,
+                ),
                 None => ("Running…".to_string(), StatusTone::Running),
             }
         };
         let dedupe_status = if let Some(p) = org.active_ops.get(&OrganizeOpKind::TabDuplicates) {
             fmt_running(p)
         } else if !groups.is_empty() {
-            (format!("{} grp", format_thousands(groups.len())), StatusTone::Done)
+            (
+                format!("{} grp", format_thousands(groups.len())),
+                StatusTone::Done,
+            )
         } else if org.dedupe_completed {
             ("Clean · 0".to_string(), StatusTone::Done)
         } else {
@@ -793,10 +805,14 @@ impl MediaShackApp {
             ("No tags".to_string(), StatusTone::Idle)
         };
 
-        let cat_dup_status = if let Some(p) = org.active_ops.get(&OrganizeOpKind::CatalogDuplicates) {
+        let cat_dup_status = if let Some(p) = org.active_ops.get(&OrganizeOpKind::CatalogDuplicates)
+        {
             fmt_running(p)
         } else if org.catalog_dup_scanned || !org.catalog_dup_groups.is_empty() {
-            (format!("{} grp", org.catalog_dup_groups.len()), StatusTone::Done)
+            (
+                format!("{} grp", org.catalog_dup_groups.len()),
+                StatusTone::Done,
+            )
         } else {
             ("Not started".to_string(), StatusTone::Idle)
         };
@@ -813,7 +829,12 @@ impl MediaShackApp {
             ("Idle".to_string(), StatusTone::Idle)
         };
 
-        type SideTabItem<'a> = (OrganizeSideTab, &'a str, IconName, Option<(String, StatusTone)>);
+        type SideTabItem<'a> = (
+            OrganizeSideTab,
+            &'a str,
+            IconName,
+            Option<(String, StatusTone)>,
+        );
         let tab_items: Vec<SideTabItem<'_>> = vec![
             (
                 OrganizeSideTab::Largest,
@@ -847,17 +868,26 @@ impl MediaShackApp {
             ),
         ];
 
-        let mut tool_items: Vec<SideTabItem<'_>> =
-            vec![
-                (OrganizeSideTab::Library, "Library", IconName::Database, None),
-                (
-                    OrganizeSideTab::CatalogDups,
-                    "Catalog Duplicates",
-                    IconName::Layers,
-                    Some(cat_dup_status),
-                ),
-                (OrganizeSideTab::Batch, "Batch Rename", IconName::Pencil, None),
-            ];
+        let mut tool_items: Vec<SideTabItem<'_>> = vec![
+            (
+                OrganizeSideTab::Library,
+                "Library",
+                IconName::Database,
+                None,
+            ),
+            (
+                OrganizeSideTab::CatalogDups,
+                "Catalog Duplicates",
+                IconName::Layers,
+                Some(cat_dup_status),
+            ),
+            (
+                OrganizeSideTab::Batch,
+                "Batch Rename",
+                IconName::Pencil,
+                None,
+            ),
+        ];
         if self.ui_settings.faces_enabled {
             tool_items.push((
                 OrganizeSideTab::CatalogPeople,
@@ -906,7 +936,11 @@ impl MediaShackApp {
 
         let side_rail = div()
             .id("org-side-rail")
-            .w(if sidebar_collapsed { px(48.0) } else { px(214.0) })
+            .w(if sidebar_collapsed {
+                px(48.0)
+            } else {
+                px(214.0)
+            })
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -978,19 +1012,17 @@ impl MediaShackApp {
                 OrganizeSideTab::Watermarks => self
                     .render_org_watermarks_pane(&qid, &rows, ov, cx)
                     .into_any_element(),
-                OrganizeSideTab::Faces => self
-                    .render_org_faces_pane(&qid, ov, cx)
-                    .into_any_element(),
-                OrganizeSideTab::Folder => self
-                    .render_org_folder_pane(&qid, ov, cx)
-                    .into_any_element(),
+                OrganizeSideTab::Faces => {
+                    self.render_org_faces_pane(&qid, ov, cx).into_any_element()
+                }
+                OrganizeSideTab::Folder => {
+                    self.render_org_folder_pane(&qid, ov, cx).into_any_element()
+                }
                 OrganizeSideTab::Library => self.render_library_view(cx).into_any_element(),
                 OrganizeSideTab::CatalogDups => {
                     self.render_org_catalog_dups_pane(cx).into_any_element()
                 }
-                OrganizeSideTab::Batch => {
-                    self.render_org_batch_pane(&rows, cx).into_any_element()
-                }
+                OrganizeSideTab::Batch => self.render_org_batch_pane(&rows, cx).into_any_element(),
                 OrganizeSideTab::CatalogPeople => {
                     self.render_org_catalog_people_pane(cx).into_any_element()
                 }
@@ -1179,29 +1211,16 @@ impl MediaShackApp {
                             .text_color(Palette::muted())
                             .child("Attach videos or a folder to analyze largest files, duplicates, watermarks, faces, and tag sorting — or pick a global tool under Library & Tools on the left."),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .pt(px(4.0))
-                            .child(modal_btn(
-                                "org-empty-folder",
-                                "Browse Folder…",
-                                true,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_add_folder(cx);
-                                }),
-                            ))
-                            .child(modal_btn(
-                                "org-empty-files",
-                                "Add Files…",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.trigger_add_files(cx);
-                                }),
-                            )),
-                    ),
+                    .child(empty_media_actions(
+                        "org-empty-folder",
+                        "org-empty-files",
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_add_folder(cx);
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_add_files(cx);
+                        }),
+                    )),
             )
     }
 
@@ -1232,9 +1251,8 @@ impl MediaShackApp {
         let qid_trash = qid.to_string();
         let sel_for_trash = sel_ids.clone();
         let sorted_arc = Arc::new(sorted_indices);
-        let job_tags_arc: Arc<HashMap<String, Vec<String>>> = Arc::new(
-            ov.map(|o| o.job_tags.clone()).unwrap_or_default(),
-        );
+        let job_tags_arc: Arc<HashMap<String, Vec<String>>> =
+            Arc::new(ov.map(|o| o.job_tags.clone()).unwrap_or_default());
         let item_count = sorted_arc.len();
 
         div()
@@ -1412,43 +1430,18 @@ impl MediaShackApp {
                                                     .bg(Palette::accent_bar_fill()),
                                             )
                                             .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "org-lg-chk-{pos}"
-                                                    )))
-                                                    .w(px(15.0))
-                                                    .h(px(15.0))
-                                                    .rounded(px(4.0))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .border_1()
-                                                    .border_color(if is_checked {
-                                                        Palette::accent()
-                                                    } else {
-                                                        Palette::border_strong()
-                                                    })
-                                                    .bg(if is_checked {
-                                                        Palette::accent()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                    })
-                                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                                checkbox(
+                                                    SharedString::from(format!("org-lg-chk-{pos}")),
+                                                    is_checked,
+                                                    cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                                         cx.stop_propagation();
                                                         this.toggle_job_selection_with_shift(&jid_chk, ev.modifiers().shift, &ord_chk);
                                                         cx.notify();
-                                                    }))
-                                                    .when(is_checked, |c| {
-                                                        c.child(lucide_icon(
-                                                            IconName::Check,
-                                                            10.5,
-                                                            Palette::accent_fg(),
-                                                        ))
                                                     }),
+                                                )
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                }),
                                             )
                                             .child(
                                                 div()
@@ -1596,9 +1589,7 @@ impl MediaShackApp {
             .filter(|g| g.match_type.starts_with("Exact"))
             .flat_map(|g| g.items.iter())
             .filter(|it| {
-                it.role == "trash"
-                    && !it.trashed
-                    && !protected_set.contains(it.path.as_str())
+                it.role == "trash" && !it.trashed && !protected_set.contains(it.path.as_str())
             })
             .map(|it| it.job_id.clone())
             .collect();
@@ -1936,46 +1927,23 @@ impl MediaShackApp {
                                             .flex_1()
                                             .when(!item.trashed && !is_prot, |d| {
                                                 d.child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
+                                                    checkbox(
+                                                        SharedString::from(format!(
                                                             "org-dg-chk-{gi}-{mi}"
-                                                        )))
-                                                        .w(px(14.0))
-                                                        .h(px(14.0))
-                                                        .rounded(px(3.5))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .border_1()
-                                                        .border_color(if is_checked {
-                                                            Palette::accent()
-                                                        } else {
-                                                            Palette::border_strong()
-                                                        })
-                                                        .bg(if is_checked {
-                                                            Palette::accent()
-                                                        } else {
-                                                            rgba(0x00000000)
-                                                        })
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .on_click(cx.listener(
+                                                        )),
+                                                        is_checked,
+                                                        cx.listener(
                                                             move |this, ev: &ClickEvent, _, cx| {
                                                                 cx.stop_propagation();
                                                                 this.toggle_job_selection_with_shift(&jid_chk, ev.modifiers().shift, &ord_chk);
                                                                 cx.notify();
                                                             },
-                                                        ))
-                                                        .when(is_checked, |c| {
-                                                            c.child(lucide_icon(
-                                                                IconName::Check,
-                                                                10.0,
-                                                                Palette::accent_fg(),
-                                                            ))
-                                                        }),
+                                                        ),
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    ),
                                                 )
                                             })
                                             .child(
@@ -3762,7 +3730,7 @@ impl MediaShackApp {
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
-                            .child(org_toggle(
+                            .child(choice_pill(
                                 "org-fld-copy",
                                 "Copy Only",
                                 org.move_copy_only,
@@ -3773,7 +3741,7 @@ impl MediaShackApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(org_toggle(
+                            .child(choice_pill(
                                 "org-fld-sub",
                                 "Preserve Subfolders",
                                 org.move_preserve_subfolders,
@@ -3792,7 +3760,7 @@ impl MediaShackApp {
                                 ]
                                 .into_iter()
                                 .map(|(pol, lbl)| {
-                                    org_toggle(
+                                    choice_pill(
                                         match pol {
                                             "number" => "org-fld-col-num",
                                             "skip" => "org-fld-col-skip",
@@ -4333,14 +4301,13 @@ impl MediaShackApp {
     // =========================================================================
     // LIBRARY & TOOLS — Batch Rename, Move/Copy & History/Undo
     // =========================================================================
-    fn render_org_batch_pane(&self, _rows: &[JobRowSummary], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_org_batch_pane(
+        &self,
+        _rows: &[JobRowSummary],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let org = &self.organize_ui;
-        let selected_keys: Vec<String> = self
-            .library_ui
-            .selected_keys
-            .iter()
-            .cloned()
-            .collect();
+        let selected_keys: Vec<String> = self.library_ui.selected_keys.iter().cloned().collect();
         let keys_preview = selected_keys.clone();
         let mode = org.batch_mode;
 
@@ -4559,7 +4526,7 @@ impl MediaShackApp {
                                 .flex_1()
                                 .child(Input::new(&org.batch_dest_input).with_size(ComponentSize::XSmall)),
                         )
-                        .child(org_toggle(
+                        .child(choice_pill(
                             "org-bm-copy",
                             "Copy Only",
                             org.batch_copy_only,
@@ -4878,7 +4845,11 @@ impl MediaShackApp {
     // =========================================================================
     // LIBRARY & TOOLS — Integrity & PAR2
     // =========================================================================
-    fn render_org_integrity_pane(&self, rows: &[JobRowSummary], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_org_integrity_pane(
+        &self,
+        rows: &[JobRowSummary],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let org = &self.organize_ui;
         let selected_path = self
             .selected_job_id
@@ -5053,7 +5024,10 @@ impl MediaShackApp {
         active_tab: Option<QueueTab>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let qid = active_tab.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        let qid = active_tab
+            .as_ref()
+            .map(|t| t.id.clone())
+            .unwrap_or_default();
         let org = &self.organize_ui;
         let side_tab = org.side_tab;
         let ov = org
@@ -5082,7 +5056,7 @@ impl MediaShackApp {
 
                 el = el
                     .child(
-                        org_sb_card()
+                        sidebar_card()
                             .child(
                                 div()
                                     .flex()
@@ -5351,7 +5325,7 @@ impl MediaShackApp {
                                                                 .gap(px(2.0))
                                                                 .children([3usize, 5, 7, 10].into_iter().map(|w| {
                                                                     let active = org.similario_settings.window_count == w;
-                                                                    org_choice_pill(
+                                                                    choice_pill(
                                                                         SharedString::from(format!("org-sb-win-{w}")),
                                                                         format!("{w}"),
                                                                         active,
@@ -5387,7 +5361,7 @@ impl MediaShackApp {
                                                                 .gap(px(2.0))
                                                                 .children([0u64, 5, 15, 30].into_iter().map(|sec| {
                                                                     let active = (org.similario_settings.skip_secs - sec as f64).abs() < 0.5;
-                                                                    org_choice_pill(
+                                                                    choice_pill(
                                                                         SharedString::from(format!("org-sb-skip-{sec}")),
                                                                         format!("{sec}s"),
                                                                         active,
@@ -5503,7 +5477,7 @@ impl MediaShackApp {
                             }),
                     )
                     .child(
-                        org_sb_card()
+                        sidebar_card()
                             .child(
                                 div()
                                     .text_xs()
@@ -5559,7 +5533,7 @@ impl MediaShackApp {
 
                 el = el
                     .child(
-                        org_sb_card()
+                        sidebar_card()
                             .child(
                                 div()
                                     .text_xs()
@@ -5585,7 +5559,7 @@ impl MediaShackApp {
                             ),
                     )
                     .child(
-                        org_sb_card()
+                        sidebar_card()
                             .child(
                                 div()
                                     .text_xs()
@@ -5593,14 +5567,22 @@ impl MediaShackApp {
                                     .text_color(Palette::text())
                                     .child("Media Tools (Global)"),
                             )
-                            .child(org_sb_status_row(
+                            .child(status_row(
                                 "ExifTool",
-                                if exif_ok { "Available" } else { "Not installed" },
+                                if exif_ok {
+                                    "Available"
+                                } else {
+                                    "Not installed"
+                                },
                                 exif_ok,
                             ))
-                            .child(org_sb_status_row(
+                            .child(status_row(
                                 "PAR2 Parity",
-                                if par2_ok { "Available" } else { "Not installed" },
+                                if par2_ok {
+                                    "Available"
+                                } else {
+                                    "Not installed"
+                                },
                                 par2_ok,
                             ))
                             .child(modal_btn(
@@ -5635,7 +5617,10 @@ impl MediaShackApp {
                     .as_ref()
                     .map(|e| e.active_engine_label.clone())
                     .unwrap_or_else(|| "Checking…".to_string());
-                let ocr_ready = ocr_eng.as_ref().map(|e| e.rust_models_ready).unwrap_or(false);
+                let ocr_ready = ocr_eng
+                    .as_ref()
+                    .map(|e| e.rust_models_ready)
+                    .unwrap_or(false);
                 let ocr_bytes = ocr_eng.as_ref().map(|e| e.rust_models_bytes).unwrap_or(0);
 
                 let vis_eng = self.vision_engine.clone();
@@ -5651,13 +5636,16 @@ impl MediaShackApp {
                     .as_ref()
                     .map(|e| e.active_engine_label.clone())
                     .unwrap_or_else(|| "Checking…".to_string());
-                let vis_ready = vis_eng.as_ref().map(|e| e.rust_model_ready).unwrap_or(false);
+                let vis_ready = vis_eng
+                    .as_ref()
+                    .map(|e| e.rust_model_ready)
+                    .unwrap_or(false);
                 let vis_bytes = vis_eng.as_ref().map(|e| e.rust_model_bytes).unwrap_or(0);
 
                 el = el
                     .child(
-                        org_sb_card()
-                            .child(org_sb_status_row("Text & Watermark Recognition", &ocr_label, ocr_ai_active))
+                        sidebar_card()
+                            .child(status_row("Text & Watermark Recognition", &ocr_label, ocr_ai_active))
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -5738,8 +5726,8 @@ impl MediaShackApp {
                             }),
                     )
                     .child(
-                        org_sb_card()
-                            .child(org_sb_status_row(
+                        sidebar_card()
+                            .child(status_row(
                                 "Visual Tag Suggestions",
                                 &vis_label,
                                 vis_ai_active,
@@ -5948,8 +5936,8 @@ impl MediaShackApp {
                     .unwrap_or(0);
 
                 el = el.child(
-                    org_sb_card()
-                        .child(org_sb_status_row(
+                    sidebar_card()
+                        .child(status_row(
                             "People & Face Grouping (Global)",
                             &face_label,
                             face_ai_active,
@@ -6151,7 +6139,7 @@ impl MediaShackApp {
                     .unwrap_or_else(|| "Checking…".to_string());
 
                 el = el.child(
-                    org_sb_card()
+                    sidebar_card()
                         .child(
                             div()
                                 .text_xs()
@@ -6159,14 +6147,14 @@ impl MediaShackApp {
                                 .text_color(Palette::text())
                                 .child("Metadata & Local AI (Global)"),
                         )
-                        .child(org_sb_status_row(
+                        .child(status_row(
                             "ExifTool Metadata",
                             if exif_ok { "Available" } else { "Optional" },
                             exif_ok,
                         ))
-                        .child(org_sb_status_row("Local LLM Assistant", &llm_lbl, llm_on))
-                        .child(org_sb_status_row("AI OCR Engine", &ocr_lbl, ocr_ai_active))
-                        .child(org_sb_status_row("Visual Tagging", &vis_lbl, vis_ai_active)),
+                        .child(status_row("Local LLM Assistant", &llm_lbl, llm_on))
+                        .child(status_row("AI OCR Engine", &ocr_lbl, ocr_ai_active))
+                        .child(status_row("Visual Tagging", &vis_lbl, vis_ai_active)),
                 );
                 if side_tab == OrganizeSideTab::Folder {
                     el = el.child(org_sb_tags_card(&tags));
@@ -6176,7 +6164,7 @@ impl MediaShackApp {
                 let exif_ok = self.optional_tools.exiftool_path.is_some();
                 let par2_ok = self.optional_tools.par2_path.is_some();
                 el = el.child(
-                    org_sb_card()
+                    sidebar_card()
                         .child(
                             div()
                                 .text_xs()
@@ -6184,12 +6172,12 @@ impl MediaShackApp {
                                 .text_color(Palette::text())
                                 .child("Archival Tools (Global)"),
                         )
-                        .child(org_sb_status_row(
+                        .child(status_row(
                             "ExifTool",
                             if exif_ok { "Available" } else { "Optional" },
                             exif_ok,
                         ))
-                        .child(org_sb_status_row(
+                        .child(status_row(
                             "PAR2 Parity",
                             if par2_ok { "Available" } else { "Optional" },
                             par2_ok,
@@ -6292,42 +6280,34 @@ impl MediaShackApp {
                                 .text_color(Palette::text())
                                 .child("Assigned Tags (click × to remove)"),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(4.0))
-                                .children(job_tags.into_iter().enumerate().map(|(i, t)| {
-                                    let j2 = jid_u.clone();
-                                    let q2 = q_u.clone();
-                                    let t2 = t.clone();
-                                    div()
-                                        .id(SharedString::from(format!("jd-untag-{i}")))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Palette::accent_soft())
-                                        .text_xs()
-                                        .text_color(Palette::accent_text())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) = this.backend.tab_untag_resource(&j2, &t2) {
-                                                this.set_error(e);
-                                            }
-                                            this.refresh_organize_overview(&q2);
-                                            cx.notify();
-                                        }))
-                                        .child(t)
-                                        .child(lucide_icon(
-                                            IconName::X,
-                                            10.0,
-                                            Palette::accent_text(),
-                                        ))
-                                })),
-                        )
+                        .child(div().flex().flex_wrap().gap(px(4.0)).children(
+                            job_tags.into_iter().enumerate().map(|(i, t)| {
+                                let j2 = jid_u.clone();
+                                let q2 = q_u.clone();
+                                let t2 = t.clone();
+                                div()
+                                    .id(SharedString::from(format!("jd-untag-{i}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(Palette::accent_soft())
+                                    .text_xs()
+                                    .text_color(Palette::accent_text())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Err(e) = this.backend.tab_untag_resource(&j2, &t2) {
+                                            this.set_error(e);
+                                        }
+                                        this.refresh_organize_overview(&q2);
+                                        cx.notify();
+                                    }))
+                                    .child(t)
+                                    .child(lucide_icon(IconName::X, 10.0, Palette::accent_text()))
+                            }),
+                        ))
                         .into_any_element(),
                 );
             }
@@ -6388,99 +6368,8 @@ fn org_label_with_hint(
         )
 }
 
-/// Unified ChatGPT-style minimal pill choice button: borderless muted text when
-/// inactive, soft elevated rounded pill with crisp text when active.
-fn org_choice_pill(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(9.0))
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .bg(if active {
-            Palette::seg_active()
-        } else {
-            rgba(0x00000000)
-        })
-        .text_color(if active {
-            Palette::text()
-        } else {
-            Palette::muted()
-        })
-        .when(!active, |el| {
-            el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
-        })
-        .on_click(on_click)
-        .child(label.into())
-}
-
-fn org_toggle(
-    id: &'static str,
-    label: &str,
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    org_choice_pill(id, label.to_string(), on, on_click)
-}
-
-fn org_sb_card() -> Div {
-    sidebar_card()
-}
-
-fn org_sb_status_row(label: &str, badge: &str, ok: bool) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .min_w_0()
-        .gap(px(6.0))
-        .text_xs()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(Palette::text())
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .max_w_full()
-                .truncate()
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded_full()
-                .bg(if ok {
-                    Palette::ok_soft()
-                } else {
-                    Palette::seg_track()
-                })
-                .border_1()
-                .border_color(if ok {
-                    rgba(0x00000000)
-                } else {
-                    Palette::border()
-                })
-                .text_size(px(10.5))
-                .text_color(if ok { Palette::ok() } else { Palette::muted() })
-                .child(badge.to_string()),
-        )
-}
-
 fn org_sb_tags_card(tags: &[String]) -> Div {
-    org_sb_card()
+    sidebar_card()
         .child(
             div()
                 .text_xs()
@@ -6498,7 +6387,9 @@ fn org_sb_tags_card(tags: &[String]) -> Div {
                         div()
                             .text_size(px(11.0))
                             .text_color(Palette::muted())
-                            .child("No tags yet — extract watermarks, group faces, or add tags manually."),
+                            .child(
+                            "No tags yet — extract watermarks, group faces, or add tags manually.",
+                        ),
                     )
                 })
                 .children(tags.iter().map(|t| {
@@ -6513,8 +6404,6 @@ fn org_sb_tags_card(tags: &[String]) -> Div {
                 })),
         )
 }
-
-
 
 impl MediaShackApp {
     pub(super) fn start_model_download_poll_timer(&mut self, cx: &mut Context<Self>) {
@@ -6579,7 +6468,11 @@ impl MediaShackApp {
                 p.file_label
             };
             let bytes_part = match p.total_bytes {
-                Some(total) => format!("{} / {}", fmt_dl_bytes(p.downloaded_bytes), fmt_dl_bytes(total)),
+                Some(total) => format!(
+                    "{} / {}",
+                    fmt_dl_bytes(p.downloaded_bytes),
+                    fmt_dl_bytes(total)
+                ),
                 None => fmt_dl_bytes(p.downloaded_bytes),
             };
             format!("{file_part} · {bytes_part}")

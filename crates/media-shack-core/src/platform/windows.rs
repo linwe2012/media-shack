@@ -320,7 +320,8 @@ pub fn disk_space_for_path(path: &Path) -> Result<VolumeStats, String> {
         .ok_or_else(|| format!("No existing ancestor for {}", path.display()))?;
     let wide = to_wide_null(existing.as_os_str());
     let mut vol_root = vec![0u16; 260];
-    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32) };
+    let ok =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32) };
     if ok == 0 {
         return Err(format!(
             "GetVolumePathNameW failed: {}",
@@ -365,7 +366,10 @@ pub fn disk_space_for_path(path: &Path) -> Result<VolumeStats, String> {
         ));
     }
 
-    let end = vol_root.iter().position(|&c| c == 0).unwrap_or(vol_root.len());
+    let end = vol_root
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_root.len());
     let mount_point = String::from_utf16_lossy(&vol_root[..end]);
 
     Ok(VolumeStats {
@@ -405,7 +409,10 @@ pub fn atomic_publish_no_replace(staged_path: &Path, final_path: &Path) -> Publi
         return PublishOutcome::Published;
     }
     let err = std::io::Error::last_os_error();
-    if err.kind() == std::io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(183) || err.raw_os_error() == Some(80) {
+    if err.kind() == std::io::ErrorKind::AlreadyExists
+        || err.raw_os_error() == Some(183)
+        || err.raw_os_error() == Some(80)
+    {
         return PublishOutcome::DestinationExists;
     }
     PublishOutcome::Error(format!("MoveFileExW failed: {err}"))
@@ -434,7 +441,13 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
         .ok_or_else(|| format!("Path does not exist: {}", path.display()))?;
     let w_path = to_wide_null(existing.as_os_str());
     let mut vol_root = vec![0u16; 260];
-    let ok = unsafe { GetVolumePathNameW(w_path.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32) };
+    let ok = unsafe {
+        GetVolumePathNameW(
+            w_path.as_ptr(),
+            vol_root.as_mut_ptr(),
+            vol_root.len() as u32,
+        )
+    };
     if ok == 0 {
         return Err(format!(
             "GetVolumePathNameW failed: {}",
@@ -465,7 +478,10 @@ pub fn destination_capabilities(path: &Path) -> Result<DestinationCapabilities, 
     const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
     let fs_end = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
     let fs_type = String::from_utf16_lossy(&fs_buf[..fs_end]).to_ascii_lowercase();
-    let mp_end = vol_root.iter().position(|&c| c == 0).unwrap_or(vol_root.len());
+    let mp_end = vol_root
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(vol_root.len());
     let mount_point = String::from_utf16_lossy(&vol_root[..mp_end]);
     let is_local = !mount_point.starts_with("\\\\");
     let is_read_only = (flags & FILE_READ_ONLY_VOLUME) != 0;

@@ -26,10 +26,14 @@ pub fn analyze_references(
             if let Some(ref vc) = p.video_codec {
                 if vc == dc {
                     p.compatibility_score = (p.compatibility_score + 20.0).min(100.0);
-                    p.compatibility_notes.push(format!("Video codec `{vc}` matches damaged bitstream NAL syntax"));
+                    p.compatibility_notes.push(format!(
+                        "Video codec `{vc}` matches damaged bitstream NAL syntax"
+                    ));
                 } else {
                     p.compatibility_score = (p.compatibility_score - 50.0).max(0.0);
-                    p.compatibility_notes.push(format!("Mismatch: reference is `{vc}` while damaged bitstream looks like `{dc}`"));
+                    p.compatibility_notes.push(format!(
+                        "Mismatch: reference is `{vc}` while damaged bitstream looks like `{dc}`"
+                    ));
                 }
             }
         }
@@ -123,8 +127,7 @@ pub fn analyze_single_reference(
             ])
             .arg(path);
         crate::analysis::apply_no_window(&mut fp_cmd);
-        if let Ok(out) = fp_cmd.output()
-        {
+        if let Ok(out) = fp_cmd.output() {
             if out.status.success() {
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                     apply_ffprobe_streams(&json, &mut prof);
@@ -146,8 +149,7 @@ pub fn analyze_single_reference(
             ])
             .arg(path);
         crate::analysis::apply_no_window(&mut pkt_cmd);
-        if let Ok(pkt_out) = pkt_cmd.output()
-        {
+        if let Ok(pkt_out) = pkt_cmd.output() {
             if pkt_out.status.success() {
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&pkt_out.stdout) {
                     apply_packet_stats(&json, &mut prof);
@@ -180,7 +182,13 @@ pub fn analyze_single_reference(
     if matches!(prof.video_codec.as_deref(), Some("h264") | Some("hevc")) {
         score += 15.0;
     }
-    if diag.has_ftyp && path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("mp4") || s.eq_ignore_ascii_case("mov")).unwrap_or(false) {
+    if diag.has_ftyp
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("mp4") || s.eq_ignore_ascii_case("mov"))
+            .unwrap_or(false)
+    {
         score += 10.0;
         prof.compatibility_notes
             .push("Matches MP4/MOV container family".into());
@@ -206,18 +214,42 @@ fn apply_ffprobe_streams(json: &serde_json::Value, prof: &mut ReferenceProfile) 
     for s in streams {
         let ctype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
         if ctype == "video" && prof.video_codec.is_none() {
-            prof.video_codec = s.get("codec_name").and_then(|v| v.as_str()).map(str::to_string);
-            prof.codec_tag = s.get("codec_tag_string").and_then(|v| v.as_str()).map(str::to_string);
+            prof.video_codec = s
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            prof.codec_tag = s
+                .get("codec_tag_string")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             prof.width = s.get("width").and_then(|v| v.as_u64()).map(|v| v as u32);
             prof.height = s.get("height").and_then(|v| v.as_u64()).map(|v| v as u32);
             prof.has_b_frames = s.get("has_b_frames").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
-            prof.pix_fmt = s.get("pix_fmt").and_then(|v| v.as_str()).map(str::to_string);
-            prof.profile = s.get("profile").and_then(|v| v.as_str()).map(str::to_string);
+            prof.pix_fmt = s
+                .get("pix_fmt")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            prof.profile = s
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             prof.level = s.get("level").and_then(|v| v.as_i64()).map(|v| v as i32);
-            prof.color_primaries = s.get("color_primaries").and_then(|v| v.as_str()).map(str::to_string);
-            prof.color_transfer = s.get("color_transfer").and_then(|v| v.as_str()).map(str::to_string);
-            prof.color_space = s.get("color_space").and_then(|v| v.as_str()).map(str::to_string);
-            prof.color_range = s.get("color_range").and_then(|v| v.as_str()).map(str::to_string);
+            prof.color_primaries = s
+                .get("color_primaries")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            prof.color_transfer = s
+                .get("color_transfer")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            prof.color_space = s
+                .get("color_space")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            prof.color_range = s
+                .get("color_range")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             prof.sample_aspect_ratio = s
                 .get("sample_aspect_ratio")
                 .and_then(|v| v.as_str())
@@ -266,7 +298,10 @@ fn apply_ffprobe_streams(json: &serde_json::Value, prof: &mut ReferenceProfile) 
             // Detect spherical / stereo3d side data from FFprobe
             if let Some(sd_list) = s.get("side_data_list").and_then(|v| v.as_array()) {
                 for sd in sd_list {
-                    let stype = sd.get("side_data_type").and_then(|v| v.as_str()).unwrap_or("");
+                    let stype = sd
+                        .get("side_data_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     if stype.contains("Stereo 3D") {
                         prof.vr_info.is_stereoscopic = true;
                         if let Some(mode) = sd.get("type").and_then(|v| v.as_str()) {
@@ -306,7 +341,10 @@ fn apply_ffprobe_streams(json: &serde_json::Value, prof: &mut ReferenceProfile) 
                 }
             }
         } else if ctype == "audio" && prof.audio_codec.is_none() {
-            prof.audio_codec = s.get("codec_name").and_then(|v| v.as_str()).map(str::to_string);
+            prof.audio_codec = s
+                .get("codec_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             prof.audio_sample_rate = s
                 .get("sample_rate")
                 .and_then(|v| v.as_str())
@@ -418,7 +456,18 @@ pub fn extract_annex_b_param_sets_via_ffmpeg(
     let mut cmd = Command::new(ffmpeg_path);
     cmd.args(["-v", "error", "-y", "-i"])
         .arg(ref_path)
-        .args(["-map", "0:v:0", "-c:v", "copy", "-frames:v", "1", "-bsf:v", bsf, "-f", fmt])
+        .args([
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-frames:v",
+            "1",
+            "-bsf:v",
+            bsf,
+            "-f",
+            fmt,
+        ])
         .arg(tmp.path());
     crate::analysis::apply_no_window(&mut cmd);
     let out = cmd.output().ok()?;

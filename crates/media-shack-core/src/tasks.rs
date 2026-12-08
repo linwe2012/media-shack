@@ -280,10 +280,9 @@ impl TaskManager {
         for t in tasks {
             if matches!(t.state.as_str(), "queued" | "running" | "paused")
                 && policy_group_for_task(&t.task_type, &t.category) == group
+                && self.cancel_task(&t.id).is_ok()
             {
-                if self.cancel_task(&t.id).is_ok() {
-                    count += 1;
-                }
+                count += 1;
             }
         }
         Ok(count)
@@ -293,10 +292,10 @@ impl TaskManager {
         let tasks = self.list_tasks()?;
         let mut count = 0usize;
         for t in tasks {
-            if matches!(t.state.as_str(), "queued" | "running") {
-                if self.pause_task(&t.id).is_ok() {
-                    count += 1;
-                }
+            if matches!(t.state.as_str(), "queued" | "running")
+                && self.pause_task(&t.id).is_ok()
+            {
+                count += 1;
             }
         }
         Ok(count)
@@ -309,10 +308,11 @@ impl TaskManager {
         for t in tasks {
             if t.state == "paused" {
                 let group = policy_group_for_task(&t.task_type, &t.category);
-                if policy.is_group_enabled(group) && !policy.is_group_paused(group) {
-                    if self.resume_task(&t.id).is_ok() {
-                        count += 1;
-                    }
+                if policy.is_group_enabled(group)
+                    && !policy.is_group_paused(group)
+                    && self.resume_task(&t.id).is_ok()
+                {
+                    count += 1;
                 }
             }
         }
@@ -1065,7 +1065,8 @@ mod tests {
                 serde_json::json!({}),
             )
             .expect("analysis enabled");
-        let _ = tm.mark_running(&t.id);
+        tm.update_task_progress(&t.id, "running", 0.0, None, None)
+            .expect("transition task to running");
 
         let mut p = def.clone();
         p.analysis_paused = true;

@@ -52,7 +52,10 @@ pub fn discover_exiftool(explicit_path: Option<&str>) -> Option<PathBuf> {
     discover_exiftool_in(explicit_path, &[])
 }
 
-pub fn discover_exiftool_in(explicit_path: Option<&str>, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+pub fn discover_exiftool_in(
+    explicit_path: Option<&str>,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     if let Some(p) = explicit_path {
         let pb = PathBuf::from(p);
         if pb.is_file() {
@@ -129,7 +132,9 @@ pub fn windows_read_keywords(path: &Path) -> Result<Vec<String>, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringVectorAlloc;
-    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::UI::Shell::PropertiesSystem::{
         IPropertyStore, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName, GPS_DEFAULT,
         PROPERTYKEY,
@@ -138,20 +143,24 @@ pub fn windows_read_keywords(path: &Path) -> Result<Vec<String>, String> {
     unsafe {
         let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let did_init = hr_init.is_ok();
-        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let wide_key: Vec<u16> = "System.Keywords".encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_key: Vec<u16> = "System.Keywords"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
 
         let res = (|| -> Result<Vec<String>, String> {
             let mut pkey = PROPERTYKEY::default();
             PSGetPropertyKeyFromName(PCWSTR(wide_key.as_ptr()), &mut pkey)
                 .map_err(|e| format!("PSGetPropertyKeyFromName failed: {e}"))?;
 
-            let store: IPropertyStore = SHGetPropertyStoreFromParsingName(
-                PCWSTR(wide_path.as_ptr()),
-                None,
-                GPS_DEFAULT,
-            )
-            .map_err(|e| format!("Property handler unavailable for reading: {e}"))?;
+            let store: IPropertyStore =
+                SHGetPropertyStoreFromParsingName(PCWSTR(wide_path.as_ptr()), None, GPS_DEFAULT)
+                    .map_err(|e| format!("Property handler unavailable for reading: {e}"))?;
 
             let pv = store
                 .GetValue(&pkey)
@@ -160,7 +169,8 @@ pub fn windows_read_keywords(path: &Path) -> Result<Vec<String>, String> {
             let mut count = 0u32;
             let mut ptrs: *mut windows::core::PWSTR = std::ptr::null_mut();
             let mut out = Vec::new();
-            if PropVariantToStringVectorAlloc(&pv, &mut ptrs, &mut count).is_ok() && !ptrs.is_null() {
+            if PropVariantToStringVectorAlloc(&pv, &mut ptrs, &mut count).is_ok() && !ptrs.is_null()
+            {
                 let slice = std::slice::from_raw_parts(ptrs, count as usize);
                 for pw in slice {
                     if let Ok(s) = pw.to_string() {
@@ -197,8 +207,15 @@ pub fn windows_write_keywords(path: &Path, keywords: &[String]) -> Result<(), St
     unsafe {
         let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let did_init = hr_init.is_ok();
-        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let wide_key: Vec<u16> = "System.Keywords".encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_key: Vec<u16> = "System.Keywords"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
 
         let res = (|| -> Result<(), String> {
             let mut pkey = PROPERTYKEY::default();
@@ -210,19 +227,24 @@ pub fn windows_write_keywords(path: &Path, keywords: &[String]) -> Result<(), St
                 None,
                 GPS_READWRITE,
             )
-            .map_err(|e| format!("Windows property handler does not support writing tags for this format: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Windows property handler does not support writing tags for this format: {e}"
+                )
+            })?;
 
             let wide_vecs: Vec<Vec<u16>> = keywords
                 .iter()
                 .map(|k| k.encode_utf16().chain(std::iter::once(0)).collect())
                 .collect();
             let ptrs: Vec<PCWSTR> = wide_vecs.iter().map(|v| PCWSTR(v.as_ptr())).collect();
-            let pv = InitPropVariantFromStringVector(if ptrs.is_empty() { None } else { Some(&ptrs) })
-                .map_err(|e| format!("InitPropVariantFromStringVector failed: {e}"))?;
+            let pv =
+                InitPropVariantFromStringVector(if ptrs.is_empty() { None } else { Some(&ptrs) })
+                    .map_err(|e| format!("InitPropVariantFromStringVector failed: {e}"))?;
 
-            store
-                .SetValue(&pkey, &pv)
-                .map_err(|e| format!("Windows property handler rejected System.Keywords write: {e}"))?;
+            store.SetValue(&pkey, &pv).map_err(|e| {
+                format!("Windows property handler rejected System.Keywords write: {e}")
+            })?;
             store
                 .Commit()
                 .map_err(|e| format!("IPropertyStore::Commit failed: {e}"))?;
@@ -319,7 +341,9 @@ pub fn macos_write_finder_tags(path: &Path, tags: &[String]) -> Result<(), Strin
         .map_err(|e| format!("xattr write failed: {e}"))?;
     if !set_out.status.success() {
         let err = String::from_utf8_lossy(&set_out.stderr);
-        return Err(format!("Filesystem does not support Finder tag xattr: {err}"));
+        return Err(format!(
+            "Filesystem does not support Finder tag xattr: {err}"
+        ));
     }
     Ok(())
 }
@@ -343,10 +367,20 @@ pub fn read_embedded_keywords(exiftool: Option<&Path>, path: &Path) -> Result<Ve
         return Err("ExifTool not installed or configured.".to_string());
     };
     let mut cmd = Command::new(et);
-    cmd.args(["-json", "-Keywords", "-Subject", "-Category", "-XPKeywords", "-Artist", "-Title"])
-        .arg(to_long_fs_path(path));
+    cmd.args([
+        "-json",
+        "-Keywords",
+        "-Subject",
+        "-Category",
+        "-XPKeywords",
+        "-Artist",
+        "-Title",
+    ])
+    .arg(to_long_fs_path(path));
     crate::analysis::apply_no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("Failed running exiftool: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed running exiftool: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).to_string());
     }
@@ -423,7 +457,9 @@ pub fn write_embedded_metadata_lossless(
         }
         cmd.arg(&long_target);
         crate::analysis::apply_no_window(&mut cmd);
-        let out = cmd.output().map_err(|e| format!("ExifTool launch failed: {e}"))?;
+        let out = cmd
+            .output()
+            .map_err(|e| format!("ExifTool launch failed: {e}"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!("ExifTool refused write for .{ext}: {stderr}"));
@@ -441,7 +477,16 @@ pub fn write_embedded_metadata_lossless(
             "-i",
         ])
         .arg(&long_target)
-        .args(["-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]);
+        .args([
+            "-map",
+            "0",
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "0",
+            "-c",
+            "copy",
+        ]);
         if let Some(t) = title {
             cmd.args(["-metadata", &format!("title={t}")]);
         }
@@ -453,7 +498,9 @@ pub fn write_embedded_metadata_lossless(
         }
         cmd.arg(to_long_fs_path(&tmp));
         crate::analysis::apply_no_window(&mut cmd);
-        let out = cmd.output().map_err(|e| format!("FFmpeg metadata remux failed: {e}"))?;
+        let out = cmd
+            .output()
+            .map_err(|e| format!("FFmpeg metadata remux failed: {e}"))?;
         if !out.status.success() {
             let _ = std::fs::remove_file(to_long_fs_path(&tmp));
             return Err(format!(
@@ -465,7 +512,9 @@ pub fn write_embedded_metadata_lossless(
             .map_err(|e| format!("Failed replacing file after metadata remux: {e}"))?;
         "ffmpeg_stream_copy"
     } else {
-        return Err("Neither ExifTool nor FFmpeg is available to write embedded metadata.".to_string());
+        return Err(
+            "Neither ExifTool nor FFmpeg is available to write embedded metadata.".to_string(),
+        );
     };
 
     // Because metadata edits alter container bytes, update identity & invalidate old content hashes
@@ -482,7 +531,9 @@ pub fn write_embedded_metadata_lossless(
         .map_err(|e| e.to_string())?;
     }
 
-    Ok(format!("Updated embedded metadata via {method_used} (streams preserved losslessly)."))
+    Ok(format!(
+        "Updated embedded metadata via {method_used} (streams preserved losslessly)."
+    ))
 }
 
 // ============================================================================
@@ -646,7 +697,11 @@ pub fn import_sidecar_for_file(
         .collect();
     let ext_set: HashSet<String> = sc.tags.iter().cloned().collect();
 
-    if db_set != ext_set && !db_set.is_empty() && !ext_set.is_empty() && policy == ConflictPolicy::Manual {
+    if db_set != ext_set
+        && !db_set.is_empty()
+        && !ext_set.is_empty()
+        && policy == ConflictPolicy::Manual
+    {
         let conflict = serde_json::json!({
             "db_tags": db_set.iter().collect::<Vec<_>>(),
             "external_tags": sc.tags,
@@ -676,8 +731,19 @@ pub fn import_sidecar_for_file(
         }
         ConflictPolicy::PreferExternal => {
             let all_db_tag_ids: Vec<String> = entry.tags.iter().map(|t| t.id.clone()).collect();
-            crate::organize::remove_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &all_db_tag_ids, false)?;
-            assign_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &sc.tags, "imported", 1.0)?;
+            crate::organize::remove_tags_bulk(
+                db,
+                std::slice::from_ref(&entry.asset_id),
+                &all_db_tag_ids,
+                false,
+            )?;
+            assign_tags_bulk(
+                db,
+                std::slice::from_ref(&entry.asset_id),
+                &sc.tags,
+                "imported",
+                1.0,
+            )?;
             crate::catalog::update_asset_metadata_fields(
                 db,
                 &entry.asset_id,
@@ -688,7 +754,13 @@ pub fn import_sidecar_for_file(
             )?;
         }
         ConflictPolicy::Merge | ConflictPolicy::Manual => {
-            assign_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &sc.tags, "imported", 1.0)?;
+            assign_tags_bulk(
+                db,
+                std::slice::from_ref(&entry.asset_id),
+                &sc.tags,
+                "imported",
+                1.0,
+            )?;
             crate::catalog::update_asset_metadata_fields(
                 db,
                 &entry.asset_id,
@@ -717,19 +789,27 @@ fn parse_xmp_sidecar(raw: &str, entry: &crate::catalog::CatalogEntry) -> Portabl
         let inner = cap.get(1)?.as_str();
         if let Ok(li_re) = regex::Regex::new(r"(?s)<rdf:li[^>]*>(.*?)</rdf:li>") {
             if let Some(li_cap) = li_re.captures(inner) {
-                let v = xml_unescape(li_cap.get(1).map(|m| m.as_str()).unwrap_or("")).trim().to_string();
+                let v = xml_unescape(li_cap.get(1).map(|m| m.as_str()).unwrap_or(""))
+                    .trim()
+                    .to_string();
                 return if v.is_empty() { None } else { Some(v) };
             }
         }
         let v = xml_unescape(inner).trim().to_string();
-        if v.is_empty() { None } else { Some(v) }
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
     };
     let mut tags = Vec::new();
     if let Ok(subj_re) = regex::Regex::new(r"(?s)<dc:subject>(.*?)</dc:subject>") {
         if let Some(cap) = subj_re.captures(raw) {
             if let Ok(li_re) = regex::Regex::new(r"(?s)<rdf:li[^>]*>(.*?)</rdf:li>") {
                 for m in li_re.captures_iter(cap.get(1).map(|x| x.as_str()).unwrap_or("")) {
-                    let t = xml_unescape(m.get(1).map(|x| x.as_str()).unwrap_or("")).trim().to_string();
+                    let t = xml_unescape(m.get(1).map(|x| x.as_str()).unwrap_or(""))
+                        .trim()
+                        .to_string();
                     if !t.is_empty() && !tags.contains(&t) {
                         tags.push(t);
                     }
@@ -798,17 +878,29 @@ pub fn sync_os_tags_for_file(
     if direction == "pull" {
         let db_set: HashSet<&String> = db_tags.iter().collect();
         let ext_set: HashSet<&String> = ext_tags.iter().collect();
-        if db_set != ext_set && !db_tags.is_empty() && !ext_tags.is_empty() && policy == ConflictPolicy::Manual {
+        if db_set != ext_set
+            && !db_tags.is_empty()
+            && !ext_tags.is_empty()
+            && policy == ConflictPolicy::Manual
+        {
             return Ok(MetadataSyncReport {
                 file_key: file_key.to_string(),
                 target: target.to_string(),
                 status: "conflict".to_string(),
-                message: "Conflict between DB tags and OS tags; choose merge, prefer DB, or prefer OS.".to_string(),
+                message:
+                    "Conflict between DB tags and OS tags; choose merge, prefer DB, or prefer OS."
+                        .to_string(),
                 db_tags,
                 external_tags: ext_tags,
             });
         }
-        assign_tags_bulk(db, std::slice::from_ref(&entry.asset_id), &ext_tags, "imported", 1.0)?;
+        assign_tags_bulk(
+            db,
+            std::slice::from_ref(&entry.asset_id),
+            &ext_tags,
+            "imported",
+            1.0,
+        )?;
         return Ok(MetadataSyncReport {
             file_key: file_key.to_string(),
             target: target.to_string(),

@@ -106,15 +106,13 @@ mod macos_backdrop {
         }
 
         let bounds = content_view.bounds();
-        let mask =
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+        let mask = NSAutoresizingMaskOptions::ViewWidthSizable
+            | NSAutoresizingMaskOptions::ViewHeightSizable;
 
         let macos_major = NSProcessInfo::processInfo()
             .operatingSystemVersion()
             .majorVersion;
-        let backdrop_view: Retained<NSView> = if material == MAT_LIQUID_GLASS
-            && macos_major >= 26
-        {
+        let backdrop_view: Retained<NSView> = if material == MAT_LIQUID_GLASS && macos_major >= 26 {
             if let Some(glass_cls) = AnyClass::get(c"NSGlassEffectView") {
                 unsafe {
                     let allocated: Allocated<AnyObject> = msg_send![glass_cls, alloc];
@@ -157,10 +155,7 @@ mod macos_backdrop {
     ) -> Retained<NSView> {
         // Keep `CAChameleonLayer` and default vibrancy saturation intact (unlike GPUI's
         // `BlurredView`) so behind-window wallpaper/window light shines cleanly through glass UI.
-        let effect = NSVisualEffectView::initWithFrame(
-            mtm.alloc::<NSVisualEffectView>(),
-            bounds,
-        );
+        let effect = NSVisualEffectView::initWithFrame(mtm.alloc::<NSVisualEffectView>(), bounds);
         effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
         effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         effect.setState(NSVisualEffectState::Active);
@@ -496,7 +491,11 @@ impl Palette {
 
     pub fn accent_soft() -> Rgba {
         let base = ACCENT_RGB.load(Ordering::Relaxed);
-        let alpha = if Self::mode() == MODE_LIGHT { 0x22 } else { 0x26 };
+        let alpha = if Self::mode() == MODE_LIGHT {
+            0x22
+        } else {
+            0x26
+        };
         rgba((base << 8) | alpha)
     }
 
@@ -504,7 +503,11 @@ impl Palette {
     /// when using a colored accent, keeping full `accent_soft` opacity for neutral.
     pub fn accent_bar_fill() -> Rgba {
         let base = ACCENT_RGB.load(Ordering::Relaxed);
-        let alpha = if Self::mode() == MODE_LIGHT { 0x22 } else { 0x26 };
+        let alpha = if Self::mode() == MODE_LIGHT {
+            0x22
+        } else {
+            0x26
+        };
         let final_alpha = if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
             alpha
         } else {

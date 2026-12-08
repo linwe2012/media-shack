@@ -32,6 +32,7 @@ export interface EncodeRecipe {
   film_grain?: number | null;
   film_grain_denoise?: boolean;
   hevc_denoise?: number | null;
+  max_height?: number | null;
   custom_flags?: string | null;
   tolerant_decode?: boolean;
   is_custom: boolean;
@@ -264,6 +265,11 @@ export interface TabJobSummary {
   total_bytes: number;
   encoding_count: number;
   active_count: number;
+  queued_count?: number;
+  queued_bytes?: number;
+  done_count?: number;
+  done_bytes?: number;
+  active_bytes?: number;
   sources?: TabSourceSummary[];
 }
 
