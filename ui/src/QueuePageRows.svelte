@@ -2,7 +2,7 @@
   import { flushSync, untrack } from 'svelte';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { showToast } from './chrome/chrome.svelte';
-  import type { QueuePageRow, QueuePageViewState } from './queue-page-types';
+  import type { QueuePageGroupSummary, QueuePageRow, QueuePageViewState } from './queue-page-types';
 
   type Props = QueuePageViewState & {
     onToggle: (id: string, checked: boolean) => void;
@@ -12,20 +12,63 @@
     onBatchAction?: (ids: string[], action: string) => void;
   };
 
+  type DisplayChunk =
+    | { type: 'single'; key: string; row: QueuePageRow }
+    | { type: 'group'; key: string; summary: QueuePageGroupSummary; rows: QueuePageRow[] };
+
   let props: Props = $props();
   let rows: QueuePageRow[] = $state.raw(untrack(() => props.rows));
   let allChecked = $state(untrack(() => props.allChecked));
   let someChecked = $state(untrack(() => props.someChecked));
   let visibleCols = $state(untrack(() => props.visibleCols));
-  let visibleColCount = $derived(3 + (visibleCols.rank ? 1 : 0) + (visibleCols.recipe ? 1 : 0) + (visibleCols.source ? 1 : 0) + (visibleCols.compression ? 1 : 0) + (visibleCols.status ? 1 : 0));
+  let visibleColCount = $derived(3 + (visibleCols.rank ? 1 : 0) + (visibleCols.recipe ? 1 : 0) + (visibleCols.source ? 1 : 0) + (visibleCols.compression ? 1 : 0) + (visibleCols.bitrate ? 1 : 0) + (visibleCols.status ? 1 : 0));
   let hasVisibleRows = $derived(rows.some((row) => row.visible));
   let hasSelectableVisible = $derived(rows.some((row) => row.visible && !row.busy));
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
   let ctxMenu = $state<{ x: number; y: number; rowId: string; batchIds: string[] } | null>(null);
   const openLogRowIds = new SvelteSet<string>();
+  const collapsedGroupKeys = new SvelteSet<string>();
   const inFlightRowActions = new SvelteSet<string>();
-  const queueColumnFallback = ['chk', 'rank', 'video', 'recipe', 'source', 'compression', 'status', 'actions'];
+  const queueColumnFallback = ['chk', 'rank', 'video', 'recipe', 'source', 'compression', 'bitrate', 'status', 'actions'];
+
+  let displayChunks = $derived.by<DisplayChunk[]>(() => {
+    const out: DisplayChunk[] = [];
+    let i = 0;
+    while (i < rows.length) {
+      const row = rows[i];
+      if (row.visible && row.groupKey && row.groupSummary && (row.groupSize ?? 1) >= 2) {
+        const key = row.groupKey;
+        const summary = row.groupSummary;
+        const groupRows: QueuePageRow[] = [row];
+        i += 1;
+        while (i < rows.length && rows[i].visible && rows[i].groupKey === key) {
+          groupRows.push(rows[i]);
+          i += 1;
+        }
+        out.push({ type: 'group', key, summary, rows: groupRows });
+      } else {
+        out.push({ type: 'single', key: row.id, row });
+        i += 1;
+      }
+    }
+    return out;
+  });
+
+  function toggleGroupCollapsed(key: string): void {
+    if (collapsedGroupKeys.has(key)) collapsedGroupKeys.delete(key);
+    else collapsedGroupKeys.add(key);
+    queueMicrotask(() => applyColumnOrder());
+  }
+
+  function setIndeterminate(node: HTMLInputElement, value: boolean) {
+    node.indeterminate = value;
+    return {
+      update(next: boolean) {
+        node.indeterminate = next;
+      },
+    };
+  }
 
   function readColumnOrder(): string[] {
     try {
@@ -52,8 +95,9 @@
     const header = table.tHead?.rows[0];
     if (header) place(header, ':scope > th[data-column]');
     for (const body of Array.from(table.tBodies)) {
-      const row = body.querySelector<HTMLTableRowElement>('tr.tc-row');
-      if (row) place(row, ':scope > td[data-column]');
+      for (const row of Array.from(body.querySelectorAll<HTMLTableRowElement>('tr.tc-row'))) {
+        place(row, ':scope > td[data-column]');
+      }
     }
     const colgroup = table.querySelector(':scope > colgroup');
     if (colgroup) {
@@ -117,8 +161,14 @@
   let table: HTMLTableElement;
   const progressById = new SvelteMap<string, NonNullable<QueuePageRow['progress']>>();
   const compressionById = new SvelteMap<string, QueuePageRow['compression']>();
+  const bitrateById = new SvelteMap<string, QueuePageRow['bitrateDiff']>();
 
   $effect(() => { if (master) master.indeterminate = someChecked; });
+  $effect(() => {
+    void collapsedGroupKeys.size;
+    void visibleCols;
+    queueMicrotask(() => applyColumnOrder());
+  });
 
   export function update(next: QueuePageViewState): void {
     flushSync(() => {
@@ -129,18 +179,21 @@
         if (row.progress) progressById.set(row.id, row.progress);
         else progressById.delete(row.id);
         compressionById.set(row.id, row.compression);
+        bitrateById.set(row.id, row.bitrateDiff);
       }
       for (const id of progressById.keys()) if (!ids.has(id)) progressById.delete(id);
       for (const id of compressionById.keys()) if (!ids.has(id)) compressionById.delete(id);
+      for (const id of bitrateById.keys()) if (!ids.has(id)) bitrateById.delete(id);
       if (openMenuRowId && !ids.has(openMenuRowId)) closeMenu();
     });
     applyColumnOrder();
   }
 
-  export function updateProgress(id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression']): void {
+  export function updateProgress(id: string, progress: QueuePageRow['progress'], compression: QueuePageRow['compression'], bitrateDiff?: QueuePageRow['bitrateDiff']): void {
     if (progress) progressById.set(id, progress);
     else progressById.delete(id);
     compressionById.set(id, compression);
+    if (bitrateDiff) bitrateById.set(id, bitrateDiff);
   }
 
   export function updateSelected(id: string | null): void {
@@ -263,128 +316,428 @@
     {#if visibleCols.recipe}<th class="col-th" data-column="recipe" ondragstart={(event) => handleColumnDragStart(event, 'recipe')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'recipe')}>Target Recipe<span class="col-resize-handle" data-resize-col="recipe" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.source}<th class="col-th" data-column="source" style="text-align:right;" ondragstart={(event) => handleColumnDragStart(event, 'source')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'source')}>Source<span class="col-resize-handle" data-resize-col="source" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.compression}<th class="col-th" data-column="compression" ondragstart={(event) => handleColumnDragStart(event, 'compression')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'compression')}>Compression &amp; Output<span class="col-resize-handle" data-resize-col="compression" title="Drag to resize · Double-click to reset"></span></th>{/if}
+    {#if visibleCols.bitrate}<th class="col-th" data-column="bitrate" ondragstart={(event) => handleColumnDragStart(event, 'bitrate')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'bitrate')}>Bitrate Δ<span class="col-resize-handle" data-resize-col="bitrate" title="Drag to resize · Double-click to reset"></span></th>{/if}
     {#if visibleCols.status}<th class="col-th qp-status-draggable" data-column="status" draggable="true" title="Drag to move this column" ondragstart={(event) => handleColumnDragStart(event, 'status')} ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'status')}>Status<span class="col-resize-handle" data-resize-col="status" title="Drag to resize · Double-click to reset"></span></th>{/if}
     <th class="col-th" data-column="actions" style="text-align:left;" ondragover={(event) => { if (event.dataTransfer?.types.includes('text/plain')) event.preventDefault(); }} ondrop={(event) => handleColumnDrop(event, 'actions')}>Actions<span class="col-resize-handle" data-resize-col="actions" title="Drag to resize · Double-click to reset"></span></th>
   </tr></thead>
-  {#each rows as row (row.id)}
-    {@const progress = progressById.get(row.id) ?? row.progress}
-    {@const compression = compressionById.get(row.id) ?? row.compression}
-    <tbody>
-      {#if row.visible && row.groupStart}
-        <tr class="qp-source-group-heading">
-          <td colspan={visibleColCount} title={row.groupPath}>
-            <span class="qp-source-group-name truncate">{row.groupLabel}</span>
-            <span class="qp-source-group-count tabular-nums">{row.groupSize} {row.groupSize === 1 ? 'output' : 'outputs'}</span>
-          </td>
-        </tr>
-      {/if}
-      <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
-        if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
-        props.onSelect(row.id);
-      }}>
-        <td class="col-chk" data-column="chk" onclick={(event) => {
-          if (event.target instanceof Element && event.target.closest('input')) return;
-          if (!row.busy) props.onToggle(row.id, !row.checked);
-        }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
-        {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
-          {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
-          {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
-        </div></td>{/if}
-        <td class="min-w-0" data-column="video"><div class="inline-row" style="gap:6px;">
-          {#if row.sameSourceCount > 1}
-            <button
-              type="button"
-              class="job-status-icon job-same-video-marker"
-              class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)}
-              class:done={row.jobStatus === 'completed'}
-              class:failed={['failed','needs_attention'].includes(row.jobStatus)}
-              class:paused={['interrupted','canceled'].includes(row.jobStatus)}
-              class:is-active={row.sameSourceFilterActive}
-              title={row.sameSourceFilterActive
-                ? `Showing only this video (${row.sameSourceCount} encodes · ${row.sameSourcePresetCount} ${row.sameSourcePresetCount === 1 ? 'preset' : 'presets'}) — click to show all`
-                : `Encoded ${row.sameSourceCount}× in queue (${row.sameSourcePresetCount} ${row.sameSourcePresetCount === 1 ? 'preset' : 'presets'}) — click to filter to this video`}
-              aria-label={`Filter queue to ${row.name} (${row.sameSourceCount} encodes)`}
-              aria-pressed={row.sameSourceFilterActive}
-              onclick={(event) => { event.stopPropagation(); props.onAction(row.id, 'filter-same-video'); }}
-            >
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-              <span class="tabular-nums">{row.sameSourceCount}</span>
-            </button>
-          {:else}
-            <span class="job-status-icon" class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)} class:done={row.jobStatus === 'completed'} class:failed={['failed','needs_attention'].includes(row.jobStatus)} class:paused={['interrupted','canceled'].includes(row.jobStatus)} aria-hidden="true">
-              {#if row.jobStatus === 'completed'}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
-              {:else if ['failed','needs_attention'].includes(row.jobStatus)}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
-              {:else if ['probing','encoding','verifying','publishing'].includes(row.jobStatus) && progress}<svg class="ms-spinner" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
-              {:else}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>{/if}
-            </span>
-          {/if}
-          <div class="min-w-0" style="flex:1;">
-            <div class="truncate"><strong title={row.sourcePath}>{row.name}</strong></div>
-            <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
-          </div>
-        </div></td>
-        {#if visibleCols.recipe}<td class="min-w-0" data-column="recipe"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>{/if}
-        {#if visibleCols.source}<td class="tabular-nums" data-column="source" style="text-align:right;font-weight:600;">{row.sourceSize}</td>{/if}
-        {#if visibleCols.compression}<td data-column="compression" data-q-ratio-cell><div class="tabular-nums">
-          <div class="truncate" style:font-weight="600" style:color={compression.warn ? 'var(--warn, #f59e0b)' : compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={compression.label}>{compression.label}</div>
-          {#if compression.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={compression.detail}>{compression.detail}</div>{/if}
-        </div></td>{/if}
-        {#if visibleCols.status}<td data-column="status" data-q-status-cell>
-          {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
-          {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
-        </td>{/if}
-        <td class="col-actions" data-column="actions" style="text-align:left;">
-          <div class="qp-actions-slots">
-            <div class="qp-act-left">
-              {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
-                {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
-                <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>{action.label}</button>
-              {/each}
-            </div>
-            <div class="qp-act-right">
-              {#each row.actions.filter((a) => a.id.startsWith('replace-') || a.id.startsWith('jump-replaced:') || a.id === 'stop' || a.id === 'reveal-source' || a.id === 'remove') as action (action.id)}
-                {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
-                <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>
-                  {#if action.id === 'reveal-source'}
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
-                  {:else}{action.label}{/if}
+  {#each displayChunks as chunk (chunk.key)}
+    {#if chunk.type === 'group'}
+      {@const summary = chunk.summary}
+      {@const first = chunk.rows[0]}
+      {@const collapsed = collapsedGroupKeys.has(chunk.key)}
+      <tbody class="qp-group-tbody" class:is-collapsed={collapsed}>
+        {#if collapsed}
+          <tr class="tc-row qp-group-folded-row" data-job-id={first.id} style="cursor:pointer;" onclick={(event) => {
+            if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk')) return;
+            toggleGroupCollapsed(chunk.key);
+          }}>
+            <td class="col-chk" data-column="chk" onclick={(event) => {
+              if (event.target instanceof Element && event.target.closest('input')) return;
+              if (summary.selectableIds.length > 0) {
+                props.onBatchAction?.(summary.selectableIds, summary.allChecked ? 'batch-deselect' : 'batch-select');
+              }
+            }}>
+              <input
+                type="checkbox"
+                class="qp-row-chk"
+                checked={summary.allChecked}
+                disabled={summary.selectableIds.length === 0}
+                use:setIndeterminate={summary.someChecked}
+                title={summary.selectableIds.length === 0 ? 'All variants are currently active' : summary.allChecked ? `Deselect all ${summary.size} variants` : `Select all ${summary.size} variants`}
+                aria-label={`Select all ${summary.size} variants of ${summary.label}`}
+                onchange={() => {
+                  if (summary.selectableIds.length > 0) {
+                    props.onBatchAction?.(summary.selectableIds, summary.allChecked ? 'batch-deselect' : 'batch-select');
+                  }
+                }}
+              />
+            </td>
+            {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><span class="muted">{first.rank}</span></td>{/if}
+            <td class="min-w-0" data-column="video">
+              <div class="qp-group-video-head">
+                <button
+                  type="button"
+                  class="qp-group-chevron"
+                  aria-expanded="false"
+                  title="Expand variants"
+                  onclick={(event) => { event.stopPropagation(); toggleGroupCollapsed(chunk.key); }}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
                 </button>
-              {/each}
-            </div>
-            <div class="qp-act-menu">
-              {#if row.overflowActions && row.overflowActions.length > 0}
-                <div class="qp-row-menu-wrap">
-                  <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
-                  {#if openMenuRowId === row.id}
-                    <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
-                      {#each row.overflowActions as action (action.id)}
-                        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove' || action.id === 'delete-output'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
-                      {/each}
+                <div class="min-w-0" style="flex:1;">
+                  <div class="qp-group-title-line">
+                    <strong class="truncate" title={summary.sourcePath}>{summary.label}</strong>
+                    <span class="qp-group-count-pill tabular-nums" title={`${summary.size} queued variants`}>
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                      <span>{summary.size}</span>
+                    </span>
+                  </div>
+                  <div class="mono muted truncate" style="font-size:10.5px;">{first.mediaSummary}</div>
+                </div>
+              </div>
+            </td>
+            {#if visibleCols.recipe}
+              <td class="min-w-0" data-column="recipe">
+                <div class="truncate" style="font-weight:600;">{summary.size} variants</div>
+                <div class="mono muted truncate" style="font-size:10.5px;">
+                  {summary.bestSummary ? `Best: ${summary.bestSummary.recipeLabel}` : first.target}
+                </div>
+              </td>
+            {/if}
+            {#if visibleCols.source}
+              <td class="tabular-nums" data-column="source" style="text-align:right;font-weight:600;">{first.sourceSize}</td>
+            {/if}
+            {#if visibleCols.compression}
+              <td data-column="compression">
+                {#if summary.bestSummary}
+                  <div class="tabular-nums">
+                    <div class="truncate" style="font-weight:600;" style:color={summary.bestSummary.warn ? 'var(--warn, #f59e0b)' : 'var(--ok)'}>
+                      Best: {summary.bestSummary.ratioLabel}
+                    </div>
+                    <div class="mono muted truncate" style="font-size:11px;">({summary.bestSummary.outputSize})</div>
+                  </div>
+                {:else if summary.statusCounts.active > 0}
+                  <span style="font-weight:600;color:var(--accent-text);">Encoding…</span>
+                {:else}
+                  <span class="muted">—</span>
+                {/if}
+              </td>
+            {/if}
+            {#if visibleCols.bitrate}
+              <td data-column="bitrate">
+                {#if summary.bestSummary?.bitrateLabel}
+                  <div class="tabular-nums">
+                    <div class="truncate" style="font-weight:600;" style:color={summary.bestSummary.bitrateWarn ? 'var(--warn, #f59e0b)' : 'var(--ok)'} title={summary.bestSummary.bitrateLabel}>{summary.bestSummary.bitrateLabel}</div>
+                    {#if summary.bestSummary.bitrateDetail}<div class="mono muted truncate" style="font-size:10.5px;" title={summary.bestSummary.bitrateDetail}>{summary.bestSummary.bitrateDetail}</div>{/if}
+                  </div>
+                {:else if summary.statusCounts.active > 0}
+                  <span style="font-weight:600;color:var(--accent-text);">Encoding…</span>
+                {:else}
+                  <span class="muted">—</span>
+                {/if}
+              </td>
+            {/if}
+            {#if visibleCols.status}
+              <td data-column="status">
+                <div class="qp-group-status-stack tabular-nums">
+                  {#if summary.statusCounts.done > 0}<span class="qp-gst-done">{summary.statusCounts.done} done</span>{/if}
+                  {#if summary.statusCounts.active > 0}<span class="qp-gst-active">{summary.statusCounts.active} active</span>{/if}
+                  {#if summary.statusCounts.queued > 0}<span class="qp-gst-queued">{summary.statusCounts.queued} queued</span>{/if}
+                  {#if summary.statusCounts.stopped > 0}<span class="qp-gst-stopped">{summary.statusCounts.stopped} stopped</span>{/if}
+                  {#if summary.statusCounts.failed > 0}<span class="qp-gst-failed">{summary.statusCounts.failed} failed</span>{/if}
+                </div>
+              </td>
+            {/if}
+            <td class="col-actions" data-column="actions" style="text-align:left;">
+              <div class="inline-row" style="gap:6px;">
+                {#if summary.completedCount >= 2}
+                  <button type="button" class="btn btn-sm btn-secondary qp-group-compare-btn" title="Compare completed outputs for this video" onclick={(event) => { event.stopPropagation(); triggerRowAction(first.id, 'compare-group'); }}>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="12" x2="12" y1="3" y2="21"/></svg>
+                    <span>Compare ({summary.completedCount})</span>
+                  </button>
+                {/if}
+                <button type="button" class="btn btn-sm btn-ghost" onclick={(event) => { event.stopPropagation(); toggleGroupCollapsed(chunk.key); }}>Expand</button>
+              </div>
+            </td>
+          </tr>
+        {:else}
+          {#each chunk.rows as row, rowIdx (row.id)}
+            {@const progress = progressById.get(row.id) ?? row.progress}
+            {@const compression = compressionById.get(row.id) ?? row.compression}
+            {@const bitrateDiff = bitrateById.get(row.id) ?? row.bitrateDiff}
+            {@const isLastInGroup = rowIdx === chunk.rows.length - 1}
+            {@const logOpen = openLogRowIds.has(row.id)}
+            <tr
+              class="tc-row qp-group-variant-row"
+              class:qp-group-first={rowIdx === 0}
+              class:qp-group-last={isLastInGroup}
+              class:selected={row.selected}
+              class:qp-row-highlight={Boolean(row.highlighted)}
+              class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id}
+              data-job-id={row.id}
+              style="cursor:pointer;"
+              oncontextmenu={(event) => openContextMenu(event, row)}
+              onclick={(event) => {
+                if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap, .qp-merged-video-cell')) return;
+                props.onSelect(row.id);
+              }}
+            >
+              <td class="col-chk" data-column="chk" onclick={(event) => {
+                if (event.target instanceof Element && event.target.closest('input')) return;
+                if (!row.busy) props.onToggle(row.id, !row.checked);
+              }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
+              {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
+                {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
+                {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
+              </div></td>{/if}
+              {#if rowIdx === 0}
+                <td class="min-w-0 qp-merged-video-cell" data-column="video" rowspan={chunk.rows.length}>
+                  <div class="qp-group-video-body">
+                    <button
+                      type="button"
+                      class="qp-group-chevron"
+                      aria-expanded="true"
+                      title="Collapse variants"
+                      onclick={(event) => { event.stopPropagation(); toggleGroupCollapsed(chunk.key); }}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                    <div class="qp-group-video-meta min-w-0">
+                      <div class="qp-group-title-line">
+                        <strong class="truncate" title={summary.sourcePath}>{summary.label}</strong>
+                        <span class="qp-group-count-pill tabular-nums" title={`${summary.size} queued variants`}>
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                          <span>{summary.size}</span>
+                        </span>
+                      </div>
+                      <div class="mono muted truncate" style="font-size:10.5px;">{first.mediaSummary}</div>
+                      {#if summary.selectableIds.length > 0}
+                        <button
+                          type="button"
+                          class="qp-group-select-link"
+                          onclick={(event) => {
+                            event.stopPropagation();
+                            props.onBatchAction?.(summary.selectableIds, summary.allChecked ? 'batch-deselect' : 'batch-select');
+                          }}
+                        >
+                          {summary.allChecked ? `Deselect all ${summary.size}` : `Select all ${summary.size}`}
+                        </button>
+                      {/if}
+                      {#if summary.completedCount >= 2}
+                        <div class="qp-group-compare-wrap">
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-secondary qp-group-compare-btn"
+                            title="Compare completed outputs for this video"
+                            onclick={(event) => { event.stopPropagation(); triggerRowAction(first.id, 'compare-group'); }}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><line x1="12" x2="12" y1="3" y2="21"/></svg>
+                            <span>Compare ({summary.completedCount})</span>
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
+                  </div>
+                </td>
+              {/if}
+              {#if visibleCols.recipe}
+                <td class="min-w-0 qp-group-recipe-cell" data-column="recipe">
+                  <div class="qp-tree-row">
+                    <span class="qp-tree-branch" aria-hidden="true">{isLastInGroup ? '└' : '├'}</span>
+                    <div class="min-w-0" style="flex:1;">
+                      <div class="truncate" style="font-weight:600;">{row.target}</div>
+                      <div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div>
+                    </div>
+                  </div>
+                </td>
+              {/if}
+              {#if visibleCols.source && rowIdx === 0}
+                <td class="tabular-nums qp-merged-source-cell" data-column="source" rowspan={chunk.rows.length}>{first.sourceSize}</td>
+              {/if}
+              {#if visibleCols.compression}
+                <td data-column="compression" data-q-ratio-cell>
+                  {#if row.error && compression.kind === 'empty'}
+                    <div class="qp-inline-err-row">
+                      <span class="truncate" style:font-size="11.5px" style:font-weight="600" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'} title={row.error.message}>{row.error.message}</span>
+                      {#if row.error.diagnostics || row.error.command}
+                        <button type="button" class="btn btn-sm btn-ghost qp-inline-log-btn" onclick={(event) => { event.stopPropagation(); toggleLogRow(row.id); }}>&gt;_ {logOpen ? 'Hide' : 'Log'}</button>
+                      {/if}
+                    </div>
+                  {:else}
+                    <div class="tabular-nums">
+                      <div class="qp-comp-head-line">
+                        <span class="truncate" style:font-weight="600" style:color={compression.warn ? 'var(--warn, #f59e0b)' : compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={compression.label}>{compression.label}</span>
+                        {#if row.isBestInGroup}
+                          <span class="qp-best-badge">BEST</span>
+                        {/if}
+                      </div>
+                      {#if compression.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={compression.detail}>{compression.detail}</div>{/if}
+                    </div>
+                    {#if row.error}
+                      <div class="qp-inline-err-row" style="margin-top:3px;">
+                        <span class="truncate" style:font-size="11px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'} title={row.error.message}>{row.error.message}</span>
+                        {#if row.error.diagnostics || row.error.command}
+                          <button type="button" class="btn btn-sm btn-ghost qp-inline-log-btn" onclick={(event) => { event.stopPropagation(); toggleLogRow(row.id); }}>&gt;_ {logOpen ? 'Hide' : 'Log'}</button>
+                        {/if}
+                      </div>
+                    {/if}
+                  {/if}
+                  {#if row.error && logOpen && (row.error.diagnostics || row.error.command)}
+                    <div class="tc-error-log-wrap" style="margin-top:6px;">
+                      <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:4px;">
+                        <span class="muted" style="font-size:10.5px;font-weight:600;">FFmpeg Output (last 80 lines)</span>
+                        <button type="button" class="btn-link" style="font-size:11px;" onclick={(event) => { event.stopPropagation(); row.error && copyFfmpegLog(row.error); }}>Copy Log</button>
+                      </div>
+                      {#if row.error.command}<pre class="mono muted tc-error-log-cmd">{row.error.command}</pre>{/if}
+                      {#if row.error.diagnostics}<pre class="mono tc-error-log-pre">{row.error.diagnostics}</pre>{/if}
                     </div>
                   {/if}
-                </div>
+                </td>
               {/if}
+              {#if visibleCols.bitrate}<td data-column="bitrate"><div class="tabular-nums">
+                <div class="truncate" style:font-weight="600" style:color={bitrateDiff.warn ? 'var(--warn, #f59e0b)' : bitrateDiff.kind === 'done' ? 'var(--ok)' : bitrateDiff.kind === 'live' ? 'var(--accent-text)' : bitrateDiff.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={bitrateDiff.label}>{bitrateDiff.label}</div>
+                {#if bitrateDiff.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={bitrateDiff.detail}>{bitrateDiff.detail}</div>{/if}
+              </div></td>{/if}
+              {#if visibleCols.status}<td data-column="status" data-q-status-cell>
+                {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
+                {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
+              </td>{/if}
+              <td class="col-actions" data-column="actions" style="text-align:left;">
+                <div class="qp-actions-slots">
+                  <div class="qp-act-left">
+                    {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
+                      {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
+                      <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>{action.label}</button>
+                    {/each}
+                  </div>
+                  <div class="qp-act-right">
+                    {#each row.actions.filter((a) => a.id.startsWith('replace-') || a.id.startsWith('jump-replaced:') || a.id === 'stop' || a.id === 'reveal-source' || a.id === 'remove') as action (action.id)}
+                      {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
+                      <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>
+                        {#if action.id === 'reveal-source'}
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                        {:else}{action.label}{/if}
+                      </button>
+                    {/each}
+                  </div>
+                  <div class="qp-act-menu">
+                    {#if row.overflowActions && row.overflowActions.length > 0}
+                      <div class="qp-row-menu-wrap">
+                        <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
+                        {#if openMenuRowId === row.id}
+                          <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
+                            {#each row.overflowActions as action (action.id)}
+                              <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove' || action.id === 'delete-output'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+              </td>
+            </tr>
+          {/each}
+        {/if}
+      </tbody>
+    {:else}
+      {@const row = chunk.row}
+      {@const progress = progressById.get(row.id) ?? row.progress}
+      {@const compression = compressionById.get(row.id) ?? row.compression}
+      {@const bitrateDiff = bitrateById.get(row.id) ?? row.bitrateDiff}
+      <tbody>
+        <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
+          if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap')) return;
+          props.onSelect(row.id);
+        }}>
+          <td class="col-chk" data-column="chk" onclick={(event) => {
+            if (event.target instanceof Element && event.target.closest('input')) return;
+            if (!row.busy) props.onToggle(row.id, !row.checked);
+          }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
+          {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" style="gap:2px;"><span class="muted" style="min-width:16px;">{row.rank}</span>
+            {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
+            {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
+          </div></td>{/if}
+          <td class="min-w-0" data-column="video"><div class="inline-row" style="gap:6px;">
+            {#if row.sameSourceCount > 1}
+              <button
+                type="button"
+                class="job-status-icon job-same-video-marker"
+                class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)}
+                class:done={row.jobStatus === 'completed'}
+                class:failed={['failed','needs_attention'].includes(row.jobStatus)}
+                class:paused={['interrupted','canceled'].includes(row.jobStatus)}
+                class:is-active={row.sameSourceFilterActive}
+                title={row.sameSourceFilterActive
+                  ? `Showing only this video (${row.sameSourceCount} encodes · ${row.sameSourcePresetCount} ${row.sameSourcePresetCount === 1 ? 'preset' : 'presets'}) — click to show all`
+                  : `Encoded ${row.sameSourceCount}× in queue (${row.sameSourcePresetCount} ${row.sameSourcePresetCount === 1 ? 'preset' : 'presets'}) — click to filter to this video`}
+                aria-label={`Filter queue to ${row.name} (${row.sameSourceCount} encodes)`}
+                aria-pressed={row.sameSourceFilterActive}
+                onclick={(event) => { event.stopPropagation(); props.onAction(row.id, 'filter-same-video'); }}
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                <span class="tabular-nums">{row.sameSourceCount}</span>
+              </button>
+            {:else}
+              <span class="job-status-icon" class:running={['probing','encoding','verifying','publishing'].includes(row.jobStatus)} class:done={row.jobStatus === 'completed'} class:failed={['failed','needs_attention'].includes(row.jobStatus)} class:paused={['interrupted','canceled'].includes(row.jobStatus)} aria-hidden="true">
+                {#if row.jobStatus === 'completed'}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><polyline points="22 4 12 14.01 9 11.01" /></svg>
+                {:else if ['failed','needs_attention'].includes(row.jobStatus)}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
+                {:else if ['probing','encoding','verifying','publishing'].includes(row.jobStatus) && progress}<svg class="ms-spinner" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-6.219-8.56" stroke-linecap="round" /></svg>
+                {:else}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9" /><polyline points="12 7 12 12 15 14" /></svg>{/if}
+              </span>
+            {/if}
+            <div class="min-w-0" style="flex:1;">
+              <div class="truncate"><strong title={row.sourcePath}>{row.name}</strong></div>
+              <div class="mono muted truncate" style="font-size:10.5px;">{row.mediaSummary}</div>
             </div>
+          </div></td>
+          {#if visibleCols.recipe}<td class="min-w-0" data-column="recipe"><div class="truncate">{row.target}</div><div class="mono muted truncate" style="font-size:10.5px;" title={row.destinationPath}>→ {row.destinationName}</div></td>{/if}
+          {#if visibleCols.source}<td class="tabular-nums" data-column="source" style="text-align:right;font-weight:600;">{row.sourceSize}</td>{/if}
+          {#if visibleCols.compression}<td data-column="compression" data-q-ratio-cell><div class="tabular-nums">
+            <div class="truncate" style:font-weight="600" style:color={compression.warn ? 'var(--warn, #f59e0b)' : compression.kind === 'done' ? 'var(--ok)' : compression.kind === 'live' ? 'var(--accent-text)' : compression.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={compression.label}>{compression.label}</div>
+            {#if compression.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={compression.detail}>{compression.detail}</div>{/if}
+          </div></td>{/if}
+          {#if visibleCols.bitrate}<td data-column="bitrate"><div class="tabular-nums">
+            <div class="truncate" style:font-weight="600" style:color={bitrateDiff.warn ? 'var(--warn, #f59e0b)' : bitrateDiff.kind === 'done' ? 'var(--ok)' : bitrateDiff.kind === 'live' ? 'var(--accent-text)' : bitrateDiff.kind === 'known' ? 'var(--warn, #f59e0b)' : undefined} title={bitrateDiff.label}>{bitrateDiff.label}</div>
+            {#if bitrateDiff.detail}<div class="mono muted truncate" style="font-size:10.5px;" title={bitrateDiff.detail}>{bitrateDiff.detail}</div>{/if}
+          </div></td>{/if}
+          {#if visibleCols.status}<td data-column="status" data-q-status-cell>
+            {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><div class="progress-track" style="height:5px;margin-top:3px;"><div class="progress-fill" style:width={`${progress.percent}%`}></div></div></div>
+            {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
+          </td>{/if}
+          <td class="col-actions" data-column="actions" style="text-align:left;">
+            <div class="qp-actions-slots">
+              <div class="qp-act-left">
+                {#each row.actions.filter((a) => !a.id.startsWith('replace-') && !a.id.startsWith('jump-replaced:') && a.id !== 'stop' && a.id !== 'reveal-source' && a.id !== 'remove') as action (action.id)}
+                  {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
+                  <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>{action.label}</button>
+                {/each}
+              </div>
+              <div class="qp-act-right">
+                {#each row.actions.filter((a) => a.id.startsWith('replace-') || a.id.startsWith('jump-replaced:') || a.id === 'stop' || a.id === 'reveal-source' || a.id === 'remove') as action (action.id)}
+                  {@const actionBusy = inFlightRowActions.has(`${row.id}::${action.id}`)}
+                  <button type="button" class={action.className} title={actionBusy ? 'Working…' : action.title} aria-label={action.title} disabled={Boolean(action.disabled) || actionBusy} onclick={(event) => { event.stopPropagation(); if (!action.disabled && !actionBusy) triggerRowAction(row.id, action.id); }}>
+                    {#if action.id === 'reveal-source'}
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                    {:else}{action.label}{/if}
+                  </button>
+                {/each}
+              </div>
+              <div class="qp-act-menu">
+                {#if row.overflowActions && row.overflowActions.length > 0}
+                  <div class="qp-row-menu-wrap">
+                    <button type="button" class="btn btn-sm btn-ghost qp-row-menu-trigger" aria-haspopup="menu" aria-expanded={openMenuRowId === row.id} title="More actions" onclick={(event) => { event.stopPropagation(); toggleRowMenu(row.id, event.currentTarget); }}>⋯</button>
+                    {#if openMenuRowId === row.id}
+                      <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
+                        {#each row.overflowActions as action (action.id)}
+                          <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove' || action.id === 'delete-output'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            </div>
+          </td>
+        </tr>
+        {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
+          {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
+          {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::retry-tolerant`)} title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts" onclick={() => triggerRowAction(row.id, 'retry-tolerant')}>Retry Tolerant</button>{/if}
+          {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => triggerRowAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::resolve-same`)} onclick={() => triggerRowAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
+        </div></div>
+        {#if logOpen && (row.error.diagnostics || row.error.command)}
+          <div class="tc-error-log-wrap">
+            <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:4px;">
+              <span class="muted" style="font-size:10.5px;font-weight:600;">FFmpeg Output (last 80 lines)</span>
+              <button type="button" class="btn-link" style="font-size:11px;" onclick={() => row.error && copyFfmpegLog(row.error)}>Copy Log</button>
+            </div>
+            {#if row.error.command}<pre class="mono muted tc-error-log-cmd">{row.error.command}</pre>{/if}
+            {#if row.error.diagnostics}<pre class="mono tc-error-log-pre">{row.error.diagnostics}</pre>{/if}
           </div>
-        </td>
-      </tr>
-      {#if row.error}{@const logOpen = openLogRowIds.has(row.id)}<tr class="tc-subrow" hidden={!row.visible}><td colspan={visibleColCount}><div class="inline-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;"><span style:font-size="11.5px" style:color={row.error.isFailed ? 'var(--danger, var(--err))' : 'var(--warn)'}><strong>{row.error.message}</strong></span><div class="inline-row" style="gap:6px;">
-        {#if row.error.diagnostics || row.error.command}<button type="button" class="btn btn-sm btn-ghost" onclick={() => toggleLogRow(row.id)}>{logOpen ? 'Hide FFmpeg Log' : 'FFmpeg Log'}</button>{/if}
-        {#if row.error.canRetryTolerant}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::retry-tolerant`)} title="Retry omitting -xerror and adding -err_detect ignore_err -fflags +discardcorrupt+genpts" onclick={() => triggerRowAction(row.id, 'retry-tolerant')}>Retry Tolerant</button>{/if}
-        {#if row.error.recoverable}<button type="button" class="btn btn-sm btn-secondary" onclick={() => triggerRowAction(row.id, 'open-staged')}>Open Staged Folder</button>{#if row.error.sameCount > 1}<button type="button" class="btn btn-sm btn-secondary" disabled={inFlightRowActions.has(`${row.id}::resolve-same`)} onclick={() => triggerRowAction(row.id, 'resolve-same')}>Resolve All {row.error.sameCount} Same…</button>{/if}{/if}
-      </div></div>
-      {#if logOpen && (row.error.diagnostics || row.error.command)}
-        <div class="tc-error-log-wrap">
-          <div class="inline-row" style="justify-content:space-between;gap:8px;margin-bottom:4px;">
-            <span class="muted" style="font-size:10.5px;font-weight:600;">FFmpeg Output (last 80 lines)</span>
-            <button type="button" class="btn-link" style="font-size:11px;" onclick={() => row.error && copyFfmpegLog(row.error)}>Copy Log</button>
-          </div>
-          {#if row.error.command}<pre class="mono muted tc-error-log-cmd">{row.error.command}</pre>{/if}
-          {#if row.error.diagnostics}<pre class="mono tc-error-log-pre">{row.error.diagnostics}</pre>{/if}
-        </div>
-      {/if}
-      </td></tr>{/if}
-    </tbody>
+        {/if}
+        </td></tr>{/if}
+      </tbody>
+    {/if}
   {/each}
   {#if rows.length > 0 && !hasVisibleRows}
     <tbody>

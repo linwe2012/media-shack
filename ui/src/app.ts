@@ -15,7 +15,7 @@ import type { EncodeQueueRow, EncodeQueueSurfaceState } from './encode-queue-typ
 import { tasksView } from './tasks-view.svelte';
 import QueuePageRows from './QueuePageRows.svelte';
 import { renderEmptyMediaActionsHtml } from './components/mediaActionsHtml';
-import type { QueuePageRow, QueuePageViewState, QueuePageVisibleCols } from './queue-page-types';
+import type { QueuePageGroupSummary, QueuePageRow, QueuePageViewState, QueuePageVisibleCols } from './queue-page-types';
 
 export function startApp() {
   const { core, event, dialog, window: tauriWindow } = window.__TAURI__;
@@ -1178,7 +1178,7 @@ export function startApp() {
   let queuePageVisibleIds = new Set<string>();
   let queuePageAllJobs: JobRecord[] = [];
   let queueTableCols: QueuePageVisibleCols = (() => {
-    const defaults: QueuePageVisibleCols = { rank: true, recipe: true, source: true, compression: true, status: true };
+    const defaults: QueuePageVisibleCols = { rank: true, recipe: true, source: true, compression: true, bitrate: true, status: true };
     try {
       const raw = localStorage.getItem("ms_queue_table_cols");
       if (raw) {
@@ -1194,8 +1194,9 @@ export function startApp() {
     if (queueTableCols.recipe) visible.add("recipe");
     if (queueTableCols.source) visible.add("source");
     if (queueTableCols.compression) visible.add("compression");
+    if (queueTableCols.bitrate) visible.add("bitrate");
     if (queueTableCols.status) visible.add("status");
-    const fallback = ["chk", "rank", "video", "recipe", "source", "compression", "status", "actions"];
+    const fallback = ["chk", "rank", "video", "recipe", "source", "compression", "bitrate", "status", "actions"];
     let saved: unknown;
     try { saved = JSON.parse(localStorage.getItem("ms_queue_col_order") || "null"); } catch {}
     const order = Array.isArray(saved) ? saved.filter((key): key is string => typeof key === "string" && fallback.includes(key)) : [];
@@ -1204,7 +1205,7 @@ export function startApp() {
   }
 
   const ENCODE_COL_DEFAULTS = { chk: 32, rowNum: 38, preview: 84, file: 280, codec: 86, res: 106, duration: 104, size: 74, bitrate: 86, status: 140, actions: 300 };
-  const QUEUE_COL_DEFAULTS = { chk: 32, rank: 42, video: 190, recipe: 150, source: 76, compression: 156, status: 92, actions: 204 };
+  const QUEUE_COL_DEFAULTS = { chk: 32, rank: 42, video: 190, recipe: 150, source: 76, compression: 156, bitrate: 136, status: 92, actions: 204 };
   const loadColWidths = <T extends Record<string, number>>(key: string, defs: T): T => {
     try {
       const raw = localStorage.getItem(key);
@@ -6324,6 +6325,58 @@ export function startApp() {
     return { label: "—", detail: "", kind: "empty" };
   }
 
+  function fmtBitrateVal(mbps: number): string {
+    if (mbps >= 10) return `${mbps.toFixed(1)} Mbps`;
+    if (mbps >= 1) return `${mbps.toFixed(2)} Mbps`;
+    return `${Math.round(mbps * 1000)} kbps`;
+  }
+
+  function jobInputBitrateMbps(job: JobRecord): number | null {
+    const br = job.probe?.format?.bit_rate;
+    if (br && br > 0) return br / 1_000_000;
+    const dur = job.probe?.format?.duration_secs;
+    if (dur && dur > 0 && job.input_bytes > 0) return (job.input_bytes * 8) / (dur * 1_000_000);
+    return null;
+  }
+
+  function buildQueueBitrateDiffView(job: JobRecord, prog: JobProgressEvent | null): QueuePageRow['bitrateDiff'] {
+    const inMbps = jobInputBitrateMbps(job);
+    const dur = job.probe?.format?.duration_secs && job.probe.format.duration_secs > 0 ? job.probe.format.duration_secs : null;
+    const knownOut = knownJobOutputBytes(job);
+    const formatPair = (inB: number, outB: number, live: boolean) => {
+      const diff = outB - inB;
+      const pct = Math.round((diff / inB) * 100);
+      const isLarger = diff > 0.005;
+      const sign = isLarger ? "+" : diff < -0.005 ? "−" : "";
+      const pctSign = pct > 0 ? "+" : pct < 0 ? "−" : "";
+      const prefix = live ? "~" : "";
+      return {
+        label: `${prefix}${sign}${fmtBitrateVal(Math.abs(diff))} (${pctSign}${Math.abs(pct)}%)`,
+        detail: `${fmtBitrateVal(inB)} → ${fmtBitrateVal(outB)}`,
+        warn: isLarger,
+      };
+    };
+    if (job.status === "completed" && knownOut > 0 && inMbps && dur) {
+      const outMbps = (knownOut * 8) / (dur * 1_000_000);
+      return { ...formatPair(inMbps, outMbps, false), kind: "done" };
+    }
+    if (prog?.job_id === job.id && inMbps) {
+      const ratio = prog.est_final_ratio && prog.est_final_ratio > 0 ? prog.est_final_ratio : null;
+      const estOutMbps = ratio
+        ? inMbps / ratio
+        : (prog.out_time_secs >= 2 && prog.bytes_written > 0 ? (prog.bytes_written * 8) / (prog.out_time_secs * 1_000_000) : null);
+      if (estOutMbps && estOutMbps > 0) {
+        return { ...formatPair(inMbps, estOutMbps, true), kind: "live" };
+      }
+      return { label: "Estimating…", detail: `In ${fmtBitrateVal(inMbps)}`, kind: "live" };
+    }
+    if (knownOut > 0 && inMbps && dur) {
+      const outMbps = (knownOut * 8) / (dur * 1_000_000);
+      return { ...formatPair(inMbps, outMbps, false), kind: "known" };
+    }
+    return { label: "—", detail: inMbps ? `In ${fmtBitrateVal(inMbps)}` : "", kind: "empty" };
+  }
+
   function renderSingleMetricChartSvg(pts, opts) {
     const {
       getVal,
@@ -6978,7 +7031,7 @@ export function startApp() {
     if (!progress?.job_id) return;
     const job = queueJobsById.get(progress.job_id);
     if (!job || job.status !== "encoding") return;
-    queuePageRowsController?.updateProgress(job.id, buildProgressSummary(progress, true), buildQueueCompressionView(job, progress));
+    queuePageRowsController?.updateProgress(job.id, buildProgressSummary(progress, true), buildQueueCompressionView(job, progress), buildQueueBitrateDiffView(job, progress));
   }
 
   function openEnqueueConsentModal(q, resp, jobIds) {
@@ -7257,7 +7310,7 @@ export function startApp() {
         sameSourcePresetCount,
         sameSourceFilterActive: Boolean(activeSameVideoPath && srcKey && activeSameVideoPath === srcKey),
         progress: (active && !isSuspended) ? buildProgressSummary(active, true) : null,
-        compression: buildQueueCompressionView(job, active), actions, overflowActions,
+        compression: buildQueueCompressionView(job, active), bitrateDiff: buildQueueBitrateDiffView(job, active), actions, overflowActions,
         error: ((
           ["failed", "needs_attention", "interrupted", "below_savings_target"].includes(job.status)
           || (job.status === "canceled" && job.status_reason !== "Not selected")
@@ -7468,6 +7521,7 @@ export function startApp() {
               <button type="button" class="qp-row-menu-item ${queueTableCols.recipe ? "active" : ""}" data-qp-col="recipe" role="menuitemcheckbox" aria-checked="${queueTableCols.recipe}">${queueTableCols.recipe ? "✓ " : "   "}Target Recipe</button>
               <button type="button" class="qp-row-menu-item ${queueTableCols.source ? "active" : ""}" data-qp-col="source" role="menuitemcheckbox" aria-checked="${queueTableCols.source}">${queueTableCols.source ? "✓ " : "   "}Source</button>
               <button type="button" class="qp-row-menu-item ${queueTableCols.compression ? "active" : ""}" data-qp-col="compression" role="menuitemcheckbox" aria-checked="${queueTableCols.compression}">${queueTableCols.compression ? "✓ " : "   "}Compression &amp; Output</button>
+              <button type="button" class="qp-row-menu-item ${queueTableCols.bitrate ? "active" : ""}" data-qp-col="bitrate" role="menuitemcheckbox" aria-checked="${queueTableCols.bitrate}">${queueTableCols.bitrate ? "✓ " : "   "}Bitrate Δ</button>
               <button type="button" class="qp-row-menu-item ${queueTableCols.status ? "active" : ""}" data-qp-col="status" role="menuitemcheckbox" aria-checked="${queueTableCols.status}">${queueTableCols.status ? "✓ " : "   "}Status</button>
               <div class="enc-actions-menu-sep" role="separator"></div>
               <button type="button" id="qp-reset-col-widths" class="qp-row-menu-item" role="menuitem">Reset Column Widths</button>
@@ -7956,10 +8010,78 @@ export function startApp() {
         const first = group.rows[0];
         const path = first.sourcePath.trim();
         const label = path.split(/[\\/]/).pop() || first.name;
-        first.groupStart = true;
-        first.groupLabel = label;
-        first.groupPath = path;
-        first.groupSize = group.rows.length;
+        if (group.rows.length >= 2) {
+          let bestRow: QueuePageRow | null = null;
+          let bestOutBytes = Number.POSITIVE_INFINITY;
+          let bestInputBytes = 0;
+          let completedCount = 0;
+          const statusCounts = { done: 0, active: 0, queued: 0, stopped: 0, failed: 0 };
+          const selectableIds: string[] = [];
+          for (const row of group.rows) {
+            const job = queueJobsById.get(row.id);
+            if (!row.busy) selectableIds.push(row.id);
+            if (row.jobStatus === "completed") {
+              statusCounts.done += 1;
+              if (job && job.destination_path && !job.source_path.startsWith("mock://")) {
+                completedCount += 1;
+              }
+              const outB = job ? knownJobOutputBytes(job) : 0;
+              const inB = job?.input_bytes || 0;
+              if (outB > 0 && inB > 0 && outB < bestOutBytes) {
+                bestOutBytes = outB;
+                bestInputBytes = inB;
+                bestRow = row;
+              }
+            } else if (["probing", "encoding", "verifying", "publishing"].includes(row.jobStatus)) {
+              statusCounts.active += 1;
+            } else if (["queued", "ready"].includes(row.jobStatus)) {
+              statusCounts.queued += 1;
+            } else if (row.jobStatus === "failed") {
+              statusCounts.failed += 1;
+            } else {
+              statusCounts.stopped += 1;
+            }
+          }
+          const checkedSelectableCount = selectableIds.filter((id) => queueCheckedIds.has(id)).length;
+          let bestSummary: QueuePageGroupSummary["bestSummary"] = null;
+          if (bestRow && bestOutBytes < Number.POSITIVE_INFINITY && bestInputBytes > 0) {
+            const ratio = (bestInputBytes / bestOutBytes).toFixed(2);
+            const pct = Math.round((1 - bestOutBytes / bestInputBytes) * 100);
+            const pctText = pct >= 0 ? `−${pct}%` : `+${Math.abs(pct)}%`;
+            bestSummary = {
+              ratioLabel: `${ratio}:1 · ${pctText}`,
+              outputSize: fmtBytes(bestOutBytes),
+              recipeLabel: bestRow.target,
+              bitrateLabel: bestRow.bitrateDiff.kind !== "empty" ? bestRow.bitrateDiff.label : undefined,
+              bitrateDetail: bestRow.bitrateDiff.kind !== "empty" ? bestRow.bitrateDiff.detail : undefined,
+              bitrateWarn: bestRow.bitrateDiff.warn,
+              warn: bestOutBytes > bestInputBytes,
+            };
+          }
+          const groupSummary: QueuePageGroupSummary = {
+            key: group.key,
+            label,
+            sourcePath: path,
+            size: group.rows.length,
+            completedCount,
+            selectableIds,
+            allChecked: selectableIds.length > 0 && checkedSelectableCount === selectableIds.length,
+            someChecked: checkedSelectableCount > 0 && checkedSelectableCount < selectableIds.length,
+            bestJobId: bestRow?.id ?? null,
+            bestSummary,
+            statusCounts,
+          };
+          group.rows.forEach((row, idx) => {
+            row.groupKey = group.key;
+            row.groupIndex = idx;
+            row.groupStart = idx === 0;
+            row.groupLabel = label;
+            row.groupPath = path;
+            row.groupSize = group.rows.length;
+            row.isBestInGroup = bestRow?.id === row.id;
+            row.groupSummary = groupSummary;
+          });
+        }
         visibleGroupedRows.push(...group.rows);
       }
       queueRows.splice(0, queueRows.length, ...visibleGroupedRows, ...queueRows.filter((row) => !row.visible));
@@ -7995,7 +8117,13 @@ export function startApp() {
       },
       onBatchAction: async (ids: string[], action: string) => {
         if (!ids.length) return;
-        if (action === "batch-clear-selection") {
+        if (action === "batch-select") {
+          for (const id of ids) queueCheckedIds.add(id);
+          renderTabQueueView(activeQueue(), activeQueueJobs());
+          renderSidebar();
+          return;
+        }
+        if (action === "batch-deselect" || action === "batch-clear-selection") {
           for (const id of ids) queueCheckedIds.delete(id);
           renderTabQueueView(activeQueue(), activeQueueJobs());
           renderSidebar();
@@ -8035,6 +8163,17 @@ export function startApp() {
             queuePageSameVideoPath = sp;
             queuePageFilter = "all";
           }
+          renderTabQueueView(currentQueue, activeQueueJobs());
+          return;
+        }
+        if (action === "compare-group") {
+          const sp = (job.source_path || "").trim();
+          if (!sp) return;
+          queuePageSameVideoPath = sp;
+          multiCodecIncludeDecided = true;
+          queuePageFilter = "actionable";
+          queuePageActionableSubFilter = "multi_codec";
+          persistActiveTabFiltersIfChanged(currentQueue);
           renderTabQueueView(currentQueue, activeQueueJobs());
           return;
         }

@@ -1,5 +1,33 @@
 export type QueuePageAction = { id: string; label: string; title: string; className: string; disabled?: boolean };
 
+export type QueuePageGroupSummary = {
+  key: string;
+  label: string;
+  sourcePath: string;
+  size: number;
+  completedCount: number;
+  selectableIds: string[];
+  allChecked: boolean;
+  someChecked: boolean;
+  bestJobId: string | null;
+  bestSummary: {
+    ratioLabel: string;
+    outputSize: string;
+    recipeLabel: string;
+    bitrateLabel?: string;
+    bitrateDetail?: string;
+    bitrateWarn?: boolean;
+    warn: boolean;
+  } | null;
+  statusCounts: {
+    done: number;
+    active: number;
+    queued: number;
+    stopped: number;
+    failed: number;
+  };
+};
+
 export type QueuePageRow = {
   id: string;
   rank: number;
@@ -8,9 +36,13 @@ export type QueuePageRow = {
   selected: boolean;
   highlighted?: boolean;
   groupStart?: boolean;
+  groupKey?: string;
+  groupIndex?: number;
   groupLabel?: string;
   groupPath?: string;
   groupSize?: number;
+  isBestInGroup?: boolean;
+  groupSummary?: QueuePageGroupSummary;
   busy: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
@@ -30,6 +62,7 @@ export type QueuePageRow = {
   sameSourceFilterActive: boolean;
   progress: { percent: number; summary: string } | null;
   compression: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'starting' | 'empty'; warn?: boolean };
+  bitrateDiff: { label: string; detail: string; kind: 'done' | 'live' | 'known' | 'empty'; warn?: boolean };
   actions: QueuePageAction[];
   overflowActions?: QueuePageAction[];
   error: {
@@ -48,6 +81,7 @@ export type QueuePageVisibleCols = {
   recipe: boolean;
   source: boolean;
   compression: boolean;
+  bitrate: boolean;
   status: boolean;
 };
 

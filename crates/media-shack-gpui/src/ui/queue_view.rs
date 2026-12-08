@@ -23,6 +23,14 @@ fn default_video_col_w() -> f32 {
     220.0
 }
 
+fn default_bitrate_col_w() -> f32 {
+    136.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct QueuePageColWidths {
     pub rank: f32,
@@ -31,6 +39,8 @@ pub(super) struct QueuePageColWidths {
     pub recipe: f32,
     pub source: f32,
     pub compression: f32,
+    #[serde(default = "default_bitrate_col_w")]
+    pub bitrate: f32,
     pub status: f32,
     pub actions: f32,
 }
@@ -43,6 +53,7 @@ impl Default for QueuePageColWidths {
             recipe: 132.0,
             source: 68.0,
             compression: 148.0,
+            bitrate: default_bitrate_col_w(),
             status: 118.0,
             actions: 242.0,
         }
@@ -55,6 +66,8 @@ pub(super) struct QueuePageVisibleCols {
     pub recipe: bool,
     pub source: bool,
     pub compression: bool,
+    #[serde(default = "default_true")]
+    pub bitrate: bool,
     pub status: bool,
 }
 
@@ -65,6 +78,7 @@ impl Default for QueuePageVisibleCols {
             recipe: true,
             source: true,
             compression: true,
+            bitrate: true,
             status: true,
         }
     }
@@ -85,6 +99,9 @@ impl QueuePageColWidths {
         if vis.compression {
             w += self.compression + 6.0;
         }
+        if vis.bitrate {
+            w += self.bitrate + 6.0;
+        }
         if vis.status {
             w += self.status + 6.0;
         }
@@ -95,6 +112,7 @@ impl QueuePageColWidths {
 pub(super) struct QueuePageState {
     pub filter_by_tab: HashMap<String, &'static str>,
     pub group_by_filename_by_tab: HashMap<String, bool>,
+    pub collapsed_source_groups_by_tab: HashMap<String, HashSet<String>>,
     pub actionable_subfilter_by_tab: HashMap<String, &'static str>,
     pub same_video_filter_by_tab: HashMap<String, String>,
     pub multi_codec_include_decided: bool,
@@ -125,6 +143,7 @@ impl Default for QueuePageState {
         Self {
             filter_by_tab: HashMap::new(),
             group_by_filename_by_tab: HashMap::new(),
+            collapsed_source_groups_by_tab: HashMap::new(),
             actionable_subfilter_by_tab: HashMap::new(),
             same_video_filter_by_tab: HashMap::new(),
             multi_codec_include_decided: true,
@@ -454,6 +473,244 @@ fn group_queue_jobs_by_source(jobs: Vec<JobRecord>) -> Vec<(String, Vec<JobRecor
     groups
 }
 
+#[derive(Debug, Clone)]
+struct SourceGroupSummary {
+    best_job_id: Option<String>,
+    best_ratio_label: Option<String>,
+    best_output_size: Option<String>,
+    best_recipe_label: Option<String>,
+    best_bitrate_diff: Option<(String, String, bool)>,
+    best_is_larger: bool,
+    completed_count: usize,
+    done_count: usize,
+    active_count: usize,
+    queued_count: usize,
+    stopped_count: usize,
+    failed_count: usize,
+    selectable_ids: Vec<String>,
+    all_checked: bool,
+    some_checked: bool,
+}
+
+fn fmt_bitrate_mbps(mbps: f64) -> String {
+    if mbps >= 10.0 {
+        format!("{mbps:.1} Mbps")
+    } else if mbps >= 1.0 {
+        format!("{mbps:.2} Mbps")
+    } else {
+        format!("{:.0} kbps", mbps * 1000.0)
+    }
+}
+
+fn job_input_bitrate_mbps(job: &JobRecord) -> Option<f64> {
+    if let Some(br) = job.probe.as_ref().and_then(|p| p.format.bit_rate) {
+        if br > 0 {
+            return Some(br as f64 / 1_000_000.0);
+        }
+    }
+    if let Some(dur) = job.probe.as_ref().and_then(|p| p.format.duration_secs) {
+        if dur > 0.0 && job.input_bytes > 0 {
+            return Some((job.input_bytes as f64 * 8.0) / (dur * 1_000_000.0));
+        }
+    }
+    None
+}
+
+fn compute_bitrate_diff_parts(
+    job: &JobRecord,
+    row_prog: Option<&JobProgressEvent>,
+) -> (String, String, Rgba, bool) {
+    let in_mbps = job_input_bitrate_mbps(job);
+    let dur = job
+        .probe
+        .as_ref()
+        .and_then(|p| p.format.duration_secs)
+        .filter(|d| *d > 0.0);
+    let known_out = known_output_bytes(job);
+
+    let format_pair = |in_b: f64, out_b: f64, live: bool| -> (String, String, bool) {
+        let diff = out_b - in_b;
+        let pct = ((diff / in_b) * 100.0).round() as i64;
+        let is_larger = diff > 0.005;
+        let sign = if is_larger {
+            "+"
+        } else if diff < -0.005 {
+            "−"
+        } else {
+            ""
+        };
+        let pct_sign = if pct > 0 {
+            "+"
+        } else if pct < 0 {
+            "−"
+        } else {
+            ""
+        };
+        let prefix = if live { "~" } else { "" };
+        let main = format!(
+            "{prefix}{sign}{} ({pct_sign}{}%)",
+            fmt_bitrate_mbps(diff.abs()),
+            pct.abs()
+        );
+        let detail = format!("{} → {}", fmt_bitrate_mbps(in_b), fmt_bitrate_mbps(out_b));
+        (main, detail, is_larger)
+    };
+
+    if job.status == JobStatus::Completed && known_out > 0 {
+        if let (Some(in_b), Some(d)) = (in_mbps, dur) {
+            let out_b = (known_out as f64 * 8.0) / (d * 1_000_000.0);
+            let (main, detail, is_larger) = format_pair(in_b, out_b, false);
+            let col = if is_larger { Palette::warn() } else { Palette::ok() };
+            return (main, detail, col, is_larger);
+        }
+    } else if let Some(p) = row_prog {
+        if let Some(in_b) = in_mbps {
+            let est_out_b = p
+                .est_final_ratio
+                .filter(|r| *r > 0.0 && r.is_finite())
+                .map(|r| in_b / r)
+                .or_else(|| {
+                    (p.out_time_secs >= 2.0 && p.bytes_written > 0)
+                        .then(|| (p.bytes_written as f64 * 8.0) / (p.out_time_secs * 1_000_000.0))
+                });
+            if let Some(out_b) = est_out_b {
+                let (main, detail, is_larger) = format_pair(in_b, out_b, true);
+                let col = if is_larger {
+                    Palette::warn()
+                } else {
+                    Palette::accent_text()
+                };
+                return (main, detail, col, is_larger);
+            }
+            return (
+                "Estimating…".to_string(),
+                format!("In {}", fmt_bitrate_mbps(in_b)),
+                Palette::accent_text(),
+                false,
+            );
+        }
+    } else if known_out > 0 {
+        if let (Some(in_b), Some(d)) = (in_mbps, dur) {
+            let out_b = (known_out as f64 * 8.0) / (d * 1_000_000.0);
+            let (main, detail, is_larger) = format_pair(in_b, out_b, false);
+            return (main, detail, Palette::warn(), is_larger);
+        }
+    }
+
+    let detail = in_mbps
+        .map(|b| format!("In {}", fmt_bitrate_mbps(b)))
+        .unwrap_or_default();
+    ("—".to_string(), detail, Palette::muted(), false)
+}
+
+fn summarize_source_group(
+    jobs: &[JobRecord],
+    checked_ids: &HashSet<String>,
+) -> SourceGroupSummary {
+    let mut best_job: Option<&JobRecord> = None;
+    let mut best_out_bytes = u64::MAX;
+    let mut completed_count = 0usize;
+    let mut done_count = 0usize;
+    let mut active_count = 0usize;
+    let mut queued_count = 0usize;
+    let mut stopped_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut selectable_ids = Vec::new();
+
+    for job in jobs {
+        let is_busy = matches!(
+            job.status,
+            JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+        );
+        if !is_busy {
+            selectable_ids.push(job.id.clone());
+        }
+        match job.status {
+            JobStatus::Completed => {
+                done_count += 1;
+                if !job.destination_path.is_empty() && !job.source_path.starts_with("mock://") {
+                    completed_count += 1;
+                }
+                let out_b = known_output_bytes(job);
+                if out_b > 0 && job.input_bytes > 0 && out_b < best_out_bytes {
+                    best_out_bytes = out_b;
+                    best_job = Some(job);
+                }
+            }
+            JobStatus::Probing
+            | JobStatus::Encoding
+            | JobStatus::Verifying
+            | JobStatus::Publishing => {
+                active_count += 1;
+            }
+            JobStatus::Queued | JobStatus::Ready => {
+                queued_count += 1;
+            }
+            JobStatus::Failed => {
+                failed_count += 1;
+            }
+            _ => {
+                stopped_count += 1;
+            }
+        }
+    }
+
+    let checked_selectable = selectable_ids
+        .iter()
+        .filter(|id| checked_ids.contains(id.as_str()))
+        .count();
+    let all_checked = !selectable_ids.is_empty() && checked_selectable == selectable_ids.len();
+    let some_checked = checked_selectable > 0 && checked_selectable < selectable_ids.len();
+
+    let (
+        best_job_id,
+        best_ratio_label,
+        best_output_size,
+        best_recipe_label,
+        best_bitrate_diff,
+        best_is_larger,
+    ) = if let Some(best) = best_job {
+        let ratio = best.input_bytes as f64 / best_out_bytes as f64;
+        let pct = ((1.0 - (best_out_bytes as f64 / best.input_bytes as f64)) * 100.0).round()
+            as i64;
+        let pct_txt = if pct >= 0 {
+            format!("−{pct}%")
+        } else {
+            format!("+{}%", -pct)
+        };
+        let (br_main, br_sub, _, br_larger) = compute_bitrate_diff_parts(best, None);
+        let br_diff = (br_main != "—").then_some((br_main, br_sub, br_larger));
+        (
+            Some(best.id.clone()),
+            Some(format!("{ratio:.2}:1 · {pct_txt}")),
+            Some(format_bytes_pub(best_out_bytes)),
+            Some(recipe_summary(best)),
+            br_diff,
+            best_out_bytes > best.input_bytes,
+        )
+    } else {
+        (None, None, None, None, None, false)
+    };
+
+    SourceGroupSummary {
+        best_job_id,
+        best_ratio_label,
+        best_output_size,
+        best_recipe_label,
+        best_bitrate_diff,
+        best_is_larger,
+        completed_count,
+        done_count,
+        active_count,
+        queued_count,
+        stopped_count,
+        failed_count,
+        selectable_ids,
+        all_checked,
+        some_checked,
+    }
+}
+
 impl MediaShackApp {
     pub(super) fn active_queue_page_filter(&self) -> &'static str {
         let qid = self.active_queue_id();
@@ -543,6 +800,7 @@ impl MediaShackApp {
                         recipe: parsed.recipe.clamp(96.0, 420.0),
                         source: parsed.source.clamp(56.0, 180.0),
                         compression: parsed.compression.clamp(112.0, 380.0),
+                        bitrate: parsed.bitrate.clamp(104.0, 320.0),
                         status: if is_legacy_v3 {
                             parsed.status.max(118.0)
                         } else {
@@ -1100,6 +1358,9 @@ impl MediaShackApp {
                             "source" => this.queue_ui.col_widths.source = next.clamp(56.0, 180.0),
                             "compression" => {
                                 this.queue_ui.col_widths.compression = next.clamp(112.0, 380.0)
+                            }
+                            "bitrate" => {
+                                this.queue_ui.col_widths.bitrate = next.clamp(104.0, 320.0)
                             }
                             "status" => this.queue_ui.col_widths.status = next.clamp(96.0, 280.0),
                             "actions" => {
@@ -1784,47 +2045,26 @@ impl MediaShackApp {
                     for (group_idx, (source_key, jobs)) in
                         group_queue_jobs_by_source(visible_jobs).into_iter().enumerate()
                     {
-                        let Some(first) = jobs.first() else { continue };
-                        let file_name = job_file_name(first).to_string();
-                        let group_count = jobs.len();
-                        table_rows.push(
-                            div()
-                                .id(SharedString::from(format!("qp-source-group-{group_idx}")))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .px(px(11.0))
-                                .py(px(6.0))
-                                .bg(Palette::surface_elevated())
-                                .border_t_1()
-                                .border_color(Palette::border())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .min_w_0()
-                                        .child(lucide_icon(IconName::Layers, 12.0, Palette::accent_text()))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Palette::text())
-                                                .truncate()
-                                                .child(file_name),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(Palette::muted())
-                                        .child(format!("{group_count} outputs")),
+                        if jobs.len() >= 2 {
+                            table_rows.push(
+                                self.render_grouped_source_block(
+                                    group_idx,
+                                    &qid,
+                                    source_key,
+                                    jobs,
+                                    tab_is_paused,
+                                    cols,
+                                    vis,
+                                    &scheduler_rank_by_id,
+                                    &replaced_by_source,
+                                    &sel_vis_arc,
+                                    &waiting_ids_arc,
+                                    &waiting_pos_map,
+                                    cx,
                                 )
                                 .into_any_element(),
-                        );
-                        for job in jobs {
+                            );
+                        } else if let Some(job) = jobs.into_iter().next() {
                             let row_i = scheduler_rank_by_id
                                 .get(job.id.as_str())
                                 .copied()
@@ -1862,7 +2102,6 @@ impl MediaShackApp {
                                 .into_any_element(),
                             );
                         }
-                        let _ = source_key;
                     }
                 } else {
                     for job in visible_jobs {
@@ -1979,11 +2218,12 @@ impl MediaShackApp {
     fn render_queue_columns_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.queue_ui.cols_menu_open;
         let vis = self.queue_ui.visible_cols;
-        let col_items: [(&'static str, &'static str, bool); 5] = [
+        let col_items: [(&'static str, &'static str, bool); 6] = [
             ("rank", "Row #", vis.rank),
             ("recipe", "Target Recipe", vis.recipe),
             ("source", "Source", vis.source),
             ("compression", "Compression & Output", vis.compression),
+            ("bitrate", "Bitrate Δ", vis.bitrate),
             ("status", "Status", vis.status),
         ];
         div()
@@ -2084,6 +2324,10 @@ impl MediaShackApp {
                                             "compression" => {
                                                 this.queue_ui.visible_cols.compression =
                                                     !this.queue_ui.visible_cols.compression
+                                            }
+                                            "bitrate" => {
+                                                this.queue_ui.visible_cols.bitrate =
+                                                    !this.queue_ui.visible_cols.bitrate
                                             }
                                             "status" => {
                                                 this.queue_ui.visible_cols.status =
@@ -4090,6 +4334,18 @@ impl MediaShackApp {
                         .child(self.render_col_resize_handle("compression", cols.compression, cx)),
                 )
             })
+            .when(vis.bitrate, |el| {
+                el.child(
+                    div()
+                        .w(px(cols.bitrate))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("Bitrate Δ")
+                        .child(self.render_col_resize_handle("bitrate", cols.bitrate, cx)),
+                )
+            })
             .when(vis.status, |el| {
                 el.child(
                     div()
@@ -4167,6 +4423,9 @@ impl MediaShackApp {
             JobStatus::Interrupted | JobStatus::Canceled => (IconName::Pause, Palette::warn()),
             _ => (IconName::Clock, Palette::muted()),
         };
+
+        // Bitrate Δ cell
+        let (br_main, br_sub, br_col, _) = compute_bitrate_diff_parts(&job, row_prog.as_ref());
 
         // Compression & Output cell
         let known_out = known_output_bytes(&job);
@@ -4959,6 +5218,35 @@ impl MediaShackApp {
                                             .text_color(Palette::muted())
                                             .truncate()
                                             .child(comp_sub),
+                                    )
+                                }),
+                        )
+                    })
+                    // Bitrate Δ
+                    .when(vis.bitrate, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.bitrate))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(br_col)
+                                        .truncate()
+                                        .child(br_main),
+                                )
+                                .when(!br_sub.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .truncate()
+                                            .child(br_sub),
                                     )
                                 }),
                         )
@@ -5998,6 +6286,1832 @@ impl MediaShackApp {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_grouped_source_block(
+        &self,
+        group_idx: usize,
+        qid: &str,
+        source_key: String,
+        jobs: Vec<JobRecord>,
+        tab_is_paused: bool,
+        cols: QueuePageColWidths,
+        vis: QueuePageVisibleCols,
+        scheduler_rank_by_id: &HashMap<&str, usize>,
+        replaced_by_source: &HashMap<String, (String, usize)>,
+        sel_vis_arc: &Arc<Vec<String>>,
+        waiting_ids_arc: &Arc<Vec<String>>,
+        waiting_pos_map: &HashMap<String, (usize, usize)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const VARIANT_ROW_H: f32 = 54.0;
+        let first = &jobs[0];
+        let file_name = job_file_name(first).to_string();
+        let media_str = media_summary(first);
+        let source_size_str = format_bytes_pub(first.input_bytes);
+        let first_rank = scheduler_rank_by_id
+            .get(first.id.as_str())
+            .copied()
+            .unwrap_or(1);
+        let group_count = jobs.len();
+        let summary = summarize_source_group(&jobs, &self.queue_checked_ids);
+        let is_collapsed = self
+            .queue_ui
+            .collapsed_source_groups_by_tab
+            .get(qid)
+            .is_some_and(|set| set.contains(&source_key));
+
+        let qid_toggle = qid.to_string();
+        let key_toggle = source_key.clone();
+        let qid_compare = qid.to_string();
+        let src_compare = first.source_path.trim().to_string();
+        let selectable_for_chk = summary.selectable_ids.clone();
+        let all_chk = summary.all_checked;
+        let some_chk = summary.some_checked;
+
+        if is_collapsed {
+            let qid_row_exp = qid_toggle.clone();
+            let key_row_exp = key_toggle.clone();
+            let qid_btn_exp = qid_toggle.clone();
+            let key_btn_exp = key_toggle.clone();
+            let first_recipe = recipe_summary(first);
+            let recipe_sub = summary
+                .best_recipe_label
+                .as_ref()
+                .map(|r| format!("Best: {r}"))
+                .unwrap_or(first_recipe);
+
+            let mut status_lines: Vec<(String, Rgba)> = Vec::new();
+            if summary.done_count > 0 {
+                status_lines.push((format!("{} done", summary.done_count), Palette::ok()));
+            }
+            if summary.active_count > 0 {
+                status_lines.push((
+                    format!("{} active", summary.active_count),
+                    Palette::accent_text(),
+                ));
+            }
+            if summary.queued_count > 0 {
+                status_lines.push((format!("{} queued", summary.queued_count), Palette::muted()));
+            }
+            if summary.stopped_count > 0 {
+                status_lines.push((format!("{} stopped", summary.stopped_count), Palette::warn()));
+            }
+            if summary.failed_count > 0 {
+                status_lines.push((format!("{} failed", summary.failed_count), Palette::danger()));
+            }
+
+            return div()
+                .id(SharedString::from(format!("qp-grp-fold-{group_idx}")))
+                .flex()
+                .items_center()
+                .w_full()
+                .min_h(px(52.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .gap(px(6.0))
+                .bg(Palette::surface())
+                .hover(|s| s.bg(Palette::surface_elevated()))
+                .border_b_1()
+                .border_color(Palette::border())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let set = this
+                        .queue_ui
+                        .collapsed_source_groups_by_tab
+                        .entry(qid_row_exp.clone())
+                        .or_default();
+                    set.remove(&key_row_exp);
+                    cx.notify();
+                }))
+                // Group Checkbox
+                .child(
+                    div()
+                        .w(px(26.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("qp-grp-chk-{group_idx}")))
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.5))
+                                .border_1()
+                                .border_color(if selectable_for_chk.is_empty() {
+                                    Palette::border()
+                                } else if all_chk || some_chk {
+                                    Palette::accent()
+                                } else {
+                                    Palette::border_strong()
+                                })
+                                .bg(if (all_chk || some_chk) && !selectable_for_chk.is_empty() {
+                                    Palette::accent()
+                                } else {
+                                    Palette::surface()
+                                })
+                                .when(!selectable_for_chk.is_empty(), |d| {
+                                    d.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if all_chk {
+                                                for id in &selectable_for_chk {
+                                                    this.queue_checked_ids.remove(id);
+                                                }
+                                            } else {
+                                                for id in &selectable_for_chk {
+                                                    this.queue_checked_ids.insert(id.clone());
+                                                }
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                })
+                                .when(all_chk, |d| {
+                                    d.child(lucide_icon(
+                                        IconName::Check,
+                                        11.0,
+                                        Palette::accent_fg(),
+                                    ))
+                                })
+                                .when(some_chk, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(8.0))
+                                            .h(px(2.0))
+                                            .rounded_full()
+                                            .bg(Palette::accent_fg()),
+                                    )
+                                }),
+                        ),
+                )
+                // Rank
+                .when(vis.rank, |el| {
+                    el.child(
+                        div()
+                            .w(px(cols.rank))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(Palette::muted())
+                            .child(format!("{first_rank}")),
+                    )
+                })
+                // Video (chevron + filename + count pill + media summary)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_1()
+                        .min_w(px(cols.video))
+                        .child(
+                            div()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .child(lucide_icon(IconName::ChevronRight, 13.0, Palette::muted())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(Palette::text())
+                                                .truncate()
+                                                .child(file_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.5))
+                                                .h(px(19.0))
+                                                .px(px(6.0))
+                                                .rounded(px(5.5))
+                                                .flex_shrink_0()
+                                                .bg(Palette::ok_soft())
+                                                .border_1()
+                                                .border_color(Palette::ok().opacity(0.45))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(Palette::ok())
+                                                .child(lucide_icon(
+                                                    IconName::Layers,
+                                                    10.5,
+                                                    Palette::ok(),
+                                                ))
+                                                .child(format!("{group_count}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::muted())
+                                        .truncate()
+                                        .child(media_str),
+                                ),
+                        ),
+                )
+                // Target Recipe summary
+                .when(vis.recipe, |el| {
+                    el.child(
+                        div()
+                            .w(px(cols.recipe))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .truncate()
+                                    .child(format!("{group_count} variants")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::muted())
+                                    .truncate()
+                                    .child(recipe_sub),
+                            ),
+                    )
+                })
+                // Source size
+                .when(vis.source, |el| {
+                    el.child(
+                        div()
+                            .w(px(cols.source))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .flex()
+                            .justify_end()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Palette::text())
+                            .child(source_size_str),
+                    )
+                })
+                // Compression & Output (Best summary)
+                .when(vis.compression, |el| {
+                    el.child(
+                        div()
+                            .w(px(cols.compression))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(if let Some(ref ratio_lbl) = summary.best_ratio_label {
+                                let out_lbl = summary
+                                    .best_output_size
+                                    .as_deref()
+                                    .map(|s| format!("({s})"))
+                                    .unwrap_or_default();
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if summary.best_is_larger {
+                                                Palette::warn()
+                                            } else {
+                                                Palette::ok()
+                                            })
+                                            .truncate()
+                                            .child(format!("Best: {ratio_lbl}")),
+                                    )
+                                    .when(!out_lbl.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .truncate()
+                                                .child(out_lbl),
+                                        )
+                                    })
+                                    .into_any_element()
+                            } else if summary.active_count > 0 {
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::accent_text())
+                                    .child("Encoding…")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("—")
+                                    .into_any_element()
+                            }),
+                    )
+                })
+                // Bitrate Δ (Best summary)
+                .when(vis.bitrate, |el| {
+                    el.child(
+                        div()
+                            .w(px(cols.bitrate))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(if let Some((ref br_lbl, ref br_det, br_larger)) = summary.best_bitrate_diff {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if br_larger {
+                                                Palette::warn()
+                                            } else {
+                                                Palette::ok()
+                                            })
+                                            .truncate()
+                                            .child(br_lbl.clone()),
+                                    )
+                                    .when(!br_det.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Palette::muted())
+                                                .truncate()
+                                                .child(br_det.clone()),
+                                        )
+                                    })
+                                    .into_any_element()
+                            } else if summary.active_count > 0 {
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::accent_text())
+                                    .child("Encoding…")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child("—")
+                                    .into_any_element()
+                            }),
+                    )
+                })
+                // Status (stacked per-state counts)
+                .when(vis.status, |el| {
+                    el.child(
+                        div()
+                            .w(px(cols.status))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .children(status_lines.into_iter().map(|(txt, col)| {
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(col)
+                                    .truncate()
+                                    .child(txt)
+                            })),
+                    )
+                })
+                // Actions
+                .child(
+                    div()
+                        .w(px(cols.actions))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .when(summary.completed_count >= 2, |d| {
+                            let cmp_cnt = summary.completed_count;
+                            let qid_c = qid_compare.clone();
+                            let src_c = src_compare.clone();
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("qp-grp-fcmp-{group_idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border_strong())
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !qid_c.is_empty() && !src_c.is_empty() {
+                                            this.queue_ui
+                                                .same_video_filter_by_tab
+                                                .insert(qid_c.clone(), src_c.clone());
+                                            this.queue_ui.multi_codec_include_decided = true;
+                                            this.set_active_queue_page_filter("actionable");
+                                            this.set_active_actionable_subfilter("multi_codec");
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(lucide_icon(IconName::Columns2, 11.5, Palette::ok()))
+                                    .child(format!("Compare ({cmp_cnt})")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("qp-grp-expbtn-{group_idx}")))
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(Palette::surface_elevated())
+                                .border_1()
+                                .border_color(Palette::border())
+                                .hover(|s| s.bg(Palette::hover_bg()))
+                                .text_size(px(11.0))
+                                .text_color(Palette::muted())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let set = this
+                                        .queue_ui
+                                        .collapsed_source_groups_by_tab
+                                        .entry(qid_btn_exp.clone())
+                                        .or_default();
+                                    set.remove(&key_btn_exp);
+                                    cx.notify();
+                                }))
+                                .child("Expand"),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        // Expanded multi-variant group with merged Video and Source cells
+        let mut left_slots: Vec<AnyElement> = Vec::with_capacity(group_count);
+        let mut recipe_slots: Vec<AnyElement> = Vec::with_capacity(group_count);
+        let mut right_slots: Vec<AnyElement> = Vec::with_capacity(group_count);
+        let mut open_log_panels: Vec<AnyElement> = Vec::new();
+
+        for (v_idx, job) in jobs.iter().enumerate() {
+            let is_last = v_idx + 1 == group_count;
+            let row_i = scheduler_rank_by_id
+                .get(job.id.as_str())
+                .copied()
+                .unwrap_or(1)
+                .saturating_sub(1);
+            let is_busy = matches!(
+                job.status,
+                JobStatus::Probing
+                    | JobStatus::Encoding
+                    | JobStatus::Verifying
+                    | JobStatus::Publishing
+            );
+            let is_waiting = matches!(job.status, JobStatus::Ready | JobStatus::Queued);
+            let is_stoppable = is_busy || is_waiting;
+            let is_sel = self.selected_job_id.as_deref() == Some(job.id.as_str());
+            let is_highlighted = self.queue_ui.highlighted_job_id.as_deref() == Some(job.id.as_str());
+            let is_checked = self.queue_checked_ids.contains(&job.id);
+            let is_best = summary.best_job_id.as_deref() == Some(job.id.as_str());
+            let recoverable = is_publish_recoverable(job);
+            let menu_open = self.queue_ui.open_menu_job_id.as_deref() == Some(job.id.as_str());
+            let slot_bg = if is_highlighted || is_sel || is_checked {
+                Palette::accent_soft()
+            } else {
+                Palette::surface()
+            };
+
+            let wait_pos = waiting_pos_map.get(&job.id).copied();
+            let can_move_up = wait_pos.is_some_and(|(pos, _)| pos > 0);
+            let can_move_down = wait_pos.is_some_and(|(pos, total)| pos + 1 < total);
+
+            let jid_chk = job.id.clone();
+            let jid_up = job.id.clone();
+            let jid_dn = job.id.clone();
+            let sel_vis_chk = Arc::clone(sel_vis_arc);
+            let wait_ids_up = Arc::clone(waiting_ids_arc);
+            let wait_ids_dn = Arc::clone(waiting_ids_arc);
+
+            // Col 1 slot: checkbox + optional rank
+            left_slots.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(VARIANT_ROW_H))
+                    .gap(px(6.0))
+                    .bg(slot_bg)
+                    .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                    .child(
+                        div()
+                            .w(px(26.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("qp-gchk-{group_idx}-{v_idx}")))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.5))
+                                    .border_1()
+                                    .border_color(if is_busy {
+                                        Palette::border()
+                                    } else if is_checked {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::border_strong()
+                                    })
+                                    .bg(if is_checked && !is_busy {
+                                        Palette::accent()
+                                    } else {
+                                        Palette::surface()
+                                    })
+                                    .when(!is_busy, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, ev: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_queue_selection_with_shift(
+                                                    &jid_chk,
+                                                    ev.modifiers().shift,
+                                                    &sel_vis_chk,
+                                                );
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .when(is_checked && !is_busy, |d| {
+                                        d.child(lucide_icon(
+                                            IconName::Check,
+                                            11.0,
+                                            Palette::accent_fg(),
+                                        ))
+                                    }),
+                            ),
+                    )
+                    .when(vis.rank, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.rank))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .w(px(22.0))
+                                        .text_xs()
+                                        .text_color(Palette::muted())
+                                        .child(format!("{}", row_i + 1)),
+                                )
+                                .when(can_move_up, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "qp-gup-{group_idx}-{v_idx}"
+                                            )))
+                                            .p(px(2.5))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.reorder_waiting_queue_job(
+                                                    &jid_up,
+                                                    &wait_ids_up,
+                                                    true,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::ArrowUp,
+                                                11.0,
+                                                Palette::muted(),
+                                            )),
+                                    )
+                                })
+                                .when(can_move_down, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "qp-gdn-{group_idx}-{v_idx}"
+                                            )))
+                                            .p(px(2.5))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.reorder_waiting_queue_job(
+                                                    &jid_dn,
+                                                    &wait_ids_dn,
+                                                    false,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::ArrowDown,
+                                                11.0,
+                                                Palette::muted(),
+                                            )),
+                                    )
+                                }),
+                        )
+                    })
+                    .into_any_element(),
+            );
+
+            // Col 3 slot: Target Recipe with tree connector
+            let jid_sel_recipe = job.id.clone();
+            if vis.recipe {
+                recipe_slots.push(
+                    div()
+                        .id(SharedString::from(format!("qp-grec-{group_idx}-{v_idx}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(VARIANT_ROW_H))
+                        .w(px(cols.recipe))
+                        .overflow_hidden()
+                        .bg(slot_bg)
+                        .hover(|s| s.bg(Palette::surface_elevated()))
+                        .cursor_pointer()
+                        .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_job_id = Some(jid_sel_recipe.clone());
+                            if let Some(rows) = this.active_rows() {
+                                this.selected_job_index =
+                                    rows.iter().position(|r| r.id == jid_sel_recipe);
+                            }
+                            this.sidebar_tab = SidebarTab::JobDetails;
+                            this.sidebar_open = true;
+                            this.ensure_detail_job_loaded(&jid_sel_recipe, cx);
+                            this.sync_inline_preview_for_selected(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(13.0))
+                                .text_color(Palette::muted())
+                                .opacity(0.65)
+                                .child(if is_last { "└" } else { "├" }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::text())
+                                        .truncate()
+                                        .child(recipe_summary(job)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::muted())
+                                        .truncate()
+                                        .child(format!("→ {}", dest_file_name(job))),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            // Col 5 slot: Compression & Output + Status + Actions
+            let row_prog = self.active_progresses.get(&job.id).cloned().or_else(|| {
+                self.active_progress
+                    .as_ref()
+                    .filter(|p| p.job_id == job.id)
+                    .cloned()
+            });
+            let (br_main, br_sub, br_col, _) = compute_bitrate_diff_parts(job, row_prog.as_ref());
+            let known_out = known_output_bytes(job);
+            let show_inline_err = (matches!(
+                job.status,
+                JobStatus::Failed
+                    | JobStatus::NeedsAttention
+                    | JobStatus::Interrupted
+                    | JobStatus::BelowSavingsTarget
+            ) || (job.status == JobStatus::Canceled
+                && job.status_reason.as_deref() != Some("Not selected")))
+                && known_out == 0
+                && row_prog.is_none()
+                && (job.error_message.is_some()
+                    || job.status_reason.is_some()
+                    || job.diagnostics.is_some());
+            let err_is_failure = matches!(job.status, JobStatus::Failed | JobStatus::NeedsAttention);
+            let err_msg_short = if show_inline_err {
+                job.error_message
+                    .as_deref()
+                    .or(job.status_reason.as_deref())
+                    .unwrap_or(status_label_str(job.status))
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let has_log_content = job
+                .diagnostics
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                || job
+                    .plan
+                    .as_ref()
+                    .is_some_and(|p| !p.printable_command.is_empty());
+            let log_open = self.queue_ui.open_log_job_ids.contains(&job.id);
+            if log_open && has_log_content {
+                let diag_tail = job
+                    .diagnostics
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let lines: Vec<&str> = s.lines().collect();
+                        let start = lines.len().saturating_sub(80);
+                        lines[start..].join("\n")
+                    });
+                let cmd_opt = job
+                    .plan
+                    .as_ref()
+                    .map(|p| p.printable_command.clone())
+                    .filter(|c| !c.is_empty());
+                let jid_close_log = job.id.clone();
+                open_log_panels.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .bg(Palette::canvas())
+                        .border_b_1()
+                        .border_color(Palette::border())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::muted())
+                                        .child(format!(
+                                            "FFmpeg Log · #{} {}",
+                                            row_i + 1,
+                                            recipe_summary(job)
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "qp-glog-close-{group_idx}-{v_idx}"
+                                        )))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::surface_elevated())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::muted())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.queue_ui.open_log_job_ids.remove(&jid_close_log);
+                                            cx.notify();
+                                        }))
+                                        .child("Hide Log"),
+                                ),
+                        )
+                        .when_some(cmd_opt, |d, cmd| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::muted())
+                                    .child(cmd),
+                            )
+                        })
+                        .when_some(diag_tail, |d, tail| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(Palette::text())
+                                    .child(tail),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+
+            let (comp_main, comp_sub, comp_col) = if job.status == JobStatus::Completed
+                && known_out > 0
+            {
+                let ratio_warn = job.input_bytes > 0 && known_out > job.input_bytes;
+                let time_s = fmt_encode_time(job.encode_elapsed_secs);
+                let detail = if !time_s.is_empty() {
+                    format!("Out {} · {time_s}", format_bytes_pub(known_out))
+                } else {
+                    format!("Out {}", format_bytes_pub(known_out))
+                };
+                (
+                    fmt_ratio(job.input_bytes, known_out),
+                    detail,
+                    if ratio_warn {
+                        Palette::warn()
+                    } else {
+                        Palette::ok()
+                    },
+                )
+            } else if let Some(ref p) = row_prog {
+                let ratio = p.est_final_ratio.filter(|r| *r > 0.0);
+                let saved = ratio.map(|r| ((1.0 - 1.0 / r) * 100.0).round() as i64);
+                let lbl = match (ratio, saved) {
+                    (Some(r), Some(s)) => {
+                        let delta = if s >= 0 {
+                            format!("{s}% smaller")
+                        } else {
+                            format!("+{}% larger", -s)
+                        };
+                        format!("{r:.2}:1 · {delta}")
+                    }
+                    _ => "Estimating…".to_string(),
+                };
+                let detail = format!(
+                    "Now {} · ETA {}",
+                    if p.bytes_written > 0 {
+                        format_bytes_pub(p.bytes_written)
+                    } else {
+                        "0 B".to_string()
+                    },
+                    p.eta_secs.map(fmt_dur).unwrap_or_else(|| "—".to_string())
+                );
+                let col = if saved.is_some_and(|s| s < 0) {
+                    Palette::warn()
+                } else {
+                    Palette::accent_text()
+                };
+                (lbl, detail, col)
+            } else if known_out > 0 {
+                let time_s = fmt_encode_time(job.encode_elapsed_secs);
+                let detail = if !time_s.is_empty() {
+                    format!("Out {} · {time_s}", format_bytes_pub(known_out))
+                } else {
+                    format!("Out {}", format_bytes_pub(known_out))
+                };
+                (fmt_ratio(job.input_bytes, known_out), detail, Palette::warn())
+            } else if matches!(
+                job.status,
+                JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+            ) {
+                ("Starting…".to_string(), String::new(), Palette::muted())
+            } else {
+                ("—".to_string(), String::new(), Palette::muted())
+            };
+
+            let is_suspended = job.status == JobStatus::Encoding
+                && self
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.suspended_job_ids.iter().any(|id| id == &job.id));
+            let live_bar: Option<(f32, String)> = if is_suspended {
+                None
+            } else {
+                row_prog.as_ref().map(|p| {
+                    let dur = p
+                        .duration_secs
+                        .or_else(|| job.probe.as_ref().and_then(|pr| pr.format.duration_secs))
+                        .unwrap_or(1.0)
+                        .max(0.1);
+                    let pct = ((p.out_time_secs / dur) * 100.0).clamp(0.0, 100.0);
+                    let mut parts = vec![format!("{pct:.1}%")];
+                    if let Some(sp) = p.speed {
+                        parts.push(format!("{sp:.2}x"));
+                    }
+                    ((pct / 100.0) as f32, parts.join(" · "))
+                })
+            };
+            let (st_lbl, st_bg, st_fg) = if job.status == JobStatus::Completed {
+                ("Done", Palette::ok_soft(), Palette::ok())
+            } else if is_suspended {
+                ("Suspended", Palette::warn_soft(), Palette::warn())
+            } else if is_busy {
+                (
+                    status_label_str(job.status),
+                    Palette::accent_soft(),
+                    Palette::accent_text(),
+                )
+            } else if is_waiting {
+                if tab_is_paused {
+                    ("Paused", Palette::warn_soft(), Palette::warn())
+                } else {
+                    ("Queued", Palette::accent_soft(), Palette::accent_text())
+                }
+            } else if job.status == JobStatus::Failed {
+                ("Failed", Palette::danger_soft(), Palette::danger())
+            } else if matches!(
+                job.status,
+                JobStatus::NeedsAttention
+                    | JobStatus::Interrupted
+                    | JobStatus::BelowSavingsTarget
+                    | JobStatus::Canceled
+            ) {
+                (
+                    status_label_str(job.status),
+                    Palette::warn_soft(),
+                    Palette::warn(),
+                )
+            } else {
+                (
+                    status_label_str(job.status),
+                    Palette::surface_elevated(),
+                    Palette::muted(),
+                )
+            };
+
+            let can_delta_inline = !job.source_path.starts_with("mock://")
+                && (job.status == JobStatus::Encoding
+                    || (job.status == JobStatus::Completed
+                        && job.cleanup_outcome != CleanupOutcome::Trashed
+                        && !job.destination_path.is_empty()
+                        && job.destination_path != job.source_path)
+                    || (matches!(
+                        job.status,
+                        JobStatus::Canceled | JobStatus::Interrupted | JobStatus::Failed
+                    ) && job
+                        .staged_path
+                        .as_deref()
+                        .is_some_and(|p| !p.is_empty())));
+            let can_replace_orig = job.status == JobStatus::Completed
+                && job.cleanup_outcome != CleanupOutcome::Trashed
+                && !job.destination_path.is_empty()
+                && job.destination_path != job.source_path;
+            let src_trimmed = job.source_path.trim();
+            let replaced_sibling = replaced_by_source
+                .get(src_trimmed)
+                .filter(|(rid, _)| rid != &job.id)
+                .cloned();
+            let is_larger_than_original =
+                known_out > 0 && job.input_bytes > 0 && known_out > job.input_bytes;
+
+            let mut overflow_items: Vec<(String, String, bool)> = Vec::new();
+            if job.status == JobStatus::Completed {
+                if !job.destination_path.is_empty() && !job.source_path.starts_with("mock://") {
+                    overflow_items.push((
+                        "reveal-output".to_string(),
+                        "Reveal Output".to_string(),
+                        false,
+                    ));
+                }
+                overflow_items.push((
+                    "requeue".to_string(),
+                    "Re-queue with current setup".to_string(),
+                    false,
+                ));
+                if can_replace_orig {
+                    overflow_items.push((
+                        "delete-output-trash".to_string(),
+                        "Delete Output (Move to Trash)".to_string(),
+                        true,
+                    ));
+                }
+                overflow_items.push((
+                    "remove".to_string(),
+                    "Remove from Queue (Keep File)".to_string(),
+                    true,
+                ));
+            } else {
+                if job.status == JobStatus::Failed && !recoverable && !job.recipe.tolerant_decode {
+                    overflow_items.push((
+                        "retry-tolerant".to_string(),
+                        "Retry Tolerant".to_string(),
+                        false,
+                    ));
+                }
+                overflow_items.push((
+                    "requeue".to_string(),
+                    "Re-queue with current setup".to_string(),
+                    false,
+                ));
+                if !is_busy {
+                    overflow_items.push((
+                        "remove".to_string(),
+                        "Remove from Queue".to_string(),
+                        true,
+                    ));
+                }
+            }
+
+            let jid_sel_right = job.id.clone();
+            let jid_log_toggle = job.id.clone();
+            let jid_delta = job.id.clone();
+            let jid_stop = job.id.clone();
+            let jid_retry = job.id.clone();
+            let jid_retry_r = job.id.clone();
+            let jid_replace = job.id.clone();
+            let jid_replace_name = job_file_name(job).to_string();
+            let jid_replace_dest = dest_file_name(job).to_string();
+            let jid_replace_in = job.input_bytes;
+            let jid_replace_out = known_out;
+            let jid_resolve = job.id.clone();
+            let jid_menu_toggle = job.id.clone();
+            let jid_menu_job = job.clone();
+
+            right_slots.push(
+                div()
+                    .id(SharedString::from(format!("qp-gright-{group_idx}-{v_idx}")))
+                    .flex()
+                    .items_center()
+                    .h(px(VARIANT_ROW_H))
+                    .gap(px(6.0))
+                    .bg(slot_bg)
+                    .hover(|s| s.bg(Palette::surface_elevated()))
+                    .cursor_pointer()
+                    .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.queue_ui.open_menu_job_id = None;
+                        this.selected_job_id = Some(jid_sel_right.clone());
+                        if let Some(rows) = this.active_rows() {
+                            this.selected_job_index =
+                                rows.iter().position(|r| r.id == jid_sel_right);
+                        }
+                        this.sidebar_tab = SidebarTab::JobDetails;
+                        this.sidebar_open = true;
+                        this.ensure_detail_job_loaded(&jid_sel_right, cx);
+                        this.sync_inline_preview_for_selected(cx);
+                        cx.notify();
+                    }))
+                    // Compression & Output
+                    .when(vis.compression, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.compression))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(if show_inline_err {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if err_is_failure {
+                                                    Palette::danger()
+                                                } else {
+                                                    Palette::warn()
+                                                })
+                                                .truncate()
+                                                .child(err_msg_short),
+                                        )
+                                        .when(has_log_content, |d| {
+                                            d.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "qp-glog-{group_idx}-{v_idx}"
+                                                    )))
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .cursor_pointer()
+                                                    .bg(Palette::surface_elevated())
+                                                    .border_1()
+                                                    .border_color(Palette::border())
+                                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                                    .text_size(px(10.0))
+                                                    .text_color(Palette::muted())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if this
+                                                            .queue_ui
+                                                            .open_log_job_ids
+                                                            .contains(&jid_log_toggle)
+                                                        {
+                                                            this.queue_ui
+                                                                .open_log_job_ids
+                                                                .remove(&jid_log_toggle);
+                                                        } else {
+                                                            this.queue_ui
+                                                                .open_log_job_ids
+                                                                .insert(jid_log_toggle.clone());
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if log_open { ">_ Hide" } else { ">_ Log" }),
+                                            )
+                                        })
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(comp_col)
+                                                        .truncate()
+                                                        .child(comp_main),
+                                                )
+                                                .when(is_best, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(0.5))
+                                                            .rounded(px(4.5))
+                                                            .bg(Palette::ok_soft())
+                                                            .border_1()
+                                                            .border_color(Palette::ok().opacity(0.5))
+                                                            .text_size(px(9.5))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(Palette::ok())
+                                                            .child("BEST"),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!comp_sub.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(Palette::muted())
+                                                    .truncate()
+                                                    .child(comp_sub),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }),
+                        )
+                    })
+                    // Bitrate Δ
+                    .when(vis.bitrate, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.bitrate))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(br_col)
+                                        .truncate()
+                                        .child(br_main),
+                                )
+                                .when(!br_sub.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .truncate()
+                                            .child(br_sub),
+                                    )
+                                }),
+                        )
+                    })
+                    // Status
+                    .when(vis.status, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.status))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .child(if let Some((frac, summary_txt)) = live_bar {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::accent_text())
+                                                .truncate()
+                                                .child(summary_txt),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(5.0))
+                                                .w_full()
+                                                .rounded_full()
+                                                .bg(Palette::canvas())
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(frac))
+                                                        .rounded_full()
+                                                        .bg(Palette::accent()),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(st_bg)
+                                        .text_xs()
+                                        .text_color(st_fg)
+                                        .child(st_lbl)
+                                        .into_any_element()
+                                }),
+                        )
+                    })
+                    // Actions
+                    .child(
+                        div()
+                            .w(px(cols.actions))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(5.0))
+                            .when(can_delta_inline, |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "qp-gdelta-{group_idx}-{v_idx}"
+                                        )))
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::accent_soft())
+                                        .border_1()
+                                        .border_color(Palette::accent_border())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::accent_text())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_preview_compare_for_job(&jid_delta, cx);
+                                        }))
+                                        .child("Delta"),
+                                )
+                            })
+                            .when(job.status != JobStatus::Completed && recoverable, |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "qp-gres-{group_idx}-{v_idx}"
+                                        )))
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::accent())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Palette::accent_fg())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_batch_resolve_modal(
+                                                vec![jid_resolve.clone()],
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Resolve…"),
+                                )
+                            })
+                            .when(is_stoppable, |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "qp-gstop-{group_idx}-{v_idx}"
+                                        )))
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(Palette::danger_soft())
+                                        .border_1()
+                                        .border_color(Palette::danger())
+                                        .text_size(px(10.5))
+                                        .text_color(Palette::danger())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Err(e) = this.backend.cancel_job_file(&jid_stop)
+                                            {
+                                                this.set_error(e);
+                                            } else {
+                                                this.reload_active_queue_data(cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Stop"),
+                                )
+                            })
+                            .when(
+                                !recoverable
+                                    && matches!(
+                                        job.status,
+                                        JobStatus::Failed
+                                            | JobStatus::Interrupted
+                                            | JobStatus::Canceled
+                                            | JobStatus::NeedsAttention
+                                    ),
+                                |d| {
+                                    let retry_id = if can_delta_inline {
+                                        jid_retry_r
+                                    } else {
+                                        jid_retry
+                                    };
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "qp-gret-{group_idx}-{v_idx}"
+                                            )))
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::surface_elevated())
+                                            .border_1()
+                                            .border_color(Palette::border())
+                                            .hover(|s| s.bg(Palette::hover_bg()))
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::text())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                match this
+                                                    .backend
+                                                    .retry_jobs(std::slice::from_ref(&retry_id))
+                                                {
+                                                    Ok(_) => this.reload_active_queue_data(cx),
+                                                    Err(e) => this.set_error(e),
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Retry"),
+                                    )
+                                },
+                            )
+                            .when(job.status == JobStatus::Completed && can_replace_orig, |d| {
+                                if let Some((target_id, target_rank)) = replaced_sibling {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "qp-gjmp-{group_idx}-{v_idx}"
+                                            )))
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(Palette::warn_soft())
+                                            .border_1()
+                                            .border_color(Palette::warn())
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Palette::warn())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.selected_job_id = Some(target_id.clone());
+                                                this.sidebar_tab = SidebarTab::JobDetails;
+                                                this.sidebar_open = true;
+                                                this.ensure_detail_job_loaded(&target_id, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(format!("Replaced #{target_rank} ↗")),
+                                    )
+                                } else {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "qp-grep-{group_idx}-{v_idx}"
+                                            )))
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if is_larger_than_original {
+                                                Palette::warn().opacity(0.14)
+                                            } else {
+                                                Palette::accent_soft()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_larger_than_original {
+                                                Palette::warn().opacity(0.5)
+                                            } else {
+                                                Palette::accent_border()
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_larger_than_original {
+                                                Palette::warn()
+                                            } else {
+                                                Palette::accent_text()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.request_replace_original_for_job(
+                                                    jid_replace.clone(),
+                                                    jid_replace_name.clone(),
+                                                    jid_replace_dest.clone(),
+                                                    jid_replace_in,
+                                                    jid_replace_out,
+                                                    false,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Replace"),
+                                    )
+                                }
+                            })
+                            .when(!overflow_items.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .relative()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "qp-gmenu-{group_idx}-{v_idx}"
+                                                )))
+                                                .w(px(24.0))
+                                                .h(px(24.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .text_xs()
+                                                .text_color(Palette::muted())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if this.queue_ui.open_menu_job_id.as_deref()
+                                                        == Some(jid_menu_toggle.as_str())
+                                                    {
+                                                        this.queue_ui.open_menu_job_id = None;
+                                                    } else {
+                                                        this.queue_ui.open_menu_job_id =
+                                                            Some(jid_menu_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("⋯"),
+                                        )
+                                        .when(menu_open, |m| {
+                                            let job_for_menu = jid_menu_job.clone();
+                                            m.child(
+                                                deferred(
+                                                    dropdown_menu_surface(216.0)
+                                                        .absolute()
+                                                        .top(px(26.0))
+                                                        .right_0()
+                                                        .children(overflow_items.into_iter().map(
+                                                            |(act_id, act_lbl, is_danger)| {
+                                                                let j_clone = job_for_menu.clone();
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "qp-gm-{group_idx}-{v_idx}-{act_id}"
+                                                                    )))
+                                                                    .px(px(8.0))
+                                                                    .py(px(5.0))
+                                                                    .rounded(px(6.0))
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .text_color(if is_danger {
+                                                                        Palette::danger()
+                                                                    } else {
+                                                                        Palette::text()
+                                                                    })
+                                                                    .hover(|s| {
+                                                                        s.bg(Palette::hover_bg())
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.queue_ui
+                                                                                .open_menu_job_id =
+                                                                                None;
+                                                                            this.handle_queue_row_overflow_action(
+                                                                                &j_clone,
+                                                                                &act_id,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(act_lbl)
+                                                            },
+                                                        )),
+                                                )
+                                                .with_priority(3),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let selectable_for_link = summary.selectable_ids.clone();
+        let all_sel_link = summary.all_checked;
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(
+                div()
+                    .id(SharedString::from(format!("qp-source-group-{group_idx}")))
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .w_full()
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .bg(Palette::surface())
+                    .border_b_1()
+                    .border_color(Palette::border_strong())
+                    // Col 1: Stacked checkbox + rank
+                    .child(div().flex().flex_col().flex_shrink_0().children(left_slots))
+                    // Col 2: Merged Video cell
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(cols.video))
+                            .items_start()
+                            .gap(px(7.0))
+                            .py(px(10.0))
+                            .pr(px(8.0))
+                            .border_r_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("qp-grp-chev-{group_idx}")))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(Palette::hover_bg()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let set = this
+                                            .queue_ui
+                                            .collapsed_source_groups_by_tab
+                                            .entry(qid_toggle.clone())
+                                            .or_default();
+                                        set.insert(key_toggle.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        IconName::ChevronDown,
+                                        13.0,
+                                        Palette::muted(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(Palette::text())
+                                                    .truncate()
+                                                    .child(file_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.5))
+                                                    .h(px(19.0))
+                                                    .px(px(6.0))
+                                                    .rounded(px(5.5))
+                                                    .flex_shrink_0()
+                                                    .bg(Palette::ok_soft())
+                                                    .border_1()
+                                                    .border_color(Palette::ok().opacity(0.45))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(Palette::ok())
+                                                    .child(lucide_icon(
+                                                        IconName::Layers,
+                                                        10.5,
+                                                        Palette::ok(),
+                                                    ))
+                                                    .child(format!("{group_count}")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(Palette::muted())
+                                            .truncate()
+                                            .child(media_str),
+                                    )
+                                    .when(!selectable_for_link.is_empty(), |d| {
+                                        let lbl = if all_sel_link {
+                                            format!("Deselect all {group_count}")
+                                        } else {
+                                            format!("Select all {group_count}")
+                                        };
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "qp-grp-selall-{group_idx}"
+                                                )))
+                                                .mt(px(2.0))
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::muted())
+                                                .underline()
+                                                .hover(|s| s.text_color(Palette::text()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if all_sel_link {
+                                                        for id in &selectable_for_link {
+                                                            this.queue_checked_ids.remove(id);
+                                                        }
+                                                    } else {
+                                                        for id in &selectable_for_link {
+                                                            this.queue_checked_ids
+                                                                .insert(id.clone());
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl),
+                                        )
+                                    })
+                                    .when(summary.completed_count >= 2, |d| {
+                                        let cmp_cnt = summary.completed_count;
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .mt(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "qp-grp-cmp-{group_idx}"
+                                                        )))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .px(px(9.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.5))
+                                                        .cursor_pointer()
+                                                        .bg(Palette::surface_elevated())
+                                                        .border_1()
+                                                        .border_color(Palette::border_strong())
+                                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Palette::text())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if !qid_compare.is_empty()
+                                                                    && !src_compare.is_empty()
+                                                                {
+                                                                    this.queue_ui
+                                                                        .same_video_filter_by_tab
+                                                                        .insert(
+                                                                            qid_compare.clone(),
+                                                                            src_compare.clone(),
+                                                                        );
+                                                                    this.queue_ui
+                                                                        .multi_codec_include_decided =
+                                                                        true;
+                                                                    this.set_active_queue_page_filter(
+                                                                        "actionable",
+                                                                    );
+                                                                    this.set_active_actionable_subfilter(
+                                                                        "multi_codec",
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(lucide_icon(
+                                                            IconName::Columns2,
+                                                            12.0,
+                                                            Palette::ok(),
+                                                        ))
+                                                        .child(format!("Compare ({cmp_cnt})")),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // Col 3: Stacked Target Recipe
+                    .when(vis.recipe, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.recipe))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .children(recipe_slots),
+                        )
+                    })
+                    // Col 4: Merged Source size (vertically centered)
+                    .when(vis.source, |el| {
+                        el.child(
+                            div()
+                                .w(px(cols.source))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .px(px(4.0))
+                                .border_l_1()
+                                .border_r_1()
+                                .border_color(Palette::border())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::text())
+                                .child(source_size_str),
+                        )
+                    })
+                    // Col 5: Stacked Compression + Status + Actions
+                    .child(div().flex().flex_col().flex_shrink_0().children(right_slots)),
+            )
+            .children(open_log_panels)
+            .into_any_element()
+    }
+
     fn render_multi_codec_groups(
         &self,
         groups: &[(String, Vec<JobRecord>, bool)],
@@ -6692,5 +8806,67 @@ mod tests {
             .map(|j| j.id)
             .collect();
         assert_eq!(ordered_ids, vec!["a1", "b1", "a2", "c1", "b2", "a3"]);
+    }
+
+    #[test]
+    fn summarize_source_group_picks_best_and_counts_statuses() {
+        let mk = |id: &str, status: JobStatus, input_bytes: u64, output_bytes: Option<u64>| {
+            JobRecord {
+                id: id.to_string(),
+                queue_id: "q1".to_string(),
+                batch_id: "b1".to_string(),
+                position: 0,
+                source_path: "/v/compare.mp4".to_string(),
+                source_rel_path: "compare.mp4".to_string(),
+                source_root: None,
+                source_fingerprint: None,
+                destination_path: format!("/v/{id}.mkv"),
+                dest_volume_id: None,
+                output_mode: crate::models::OutputMode::TemplateFolder,
+                replace_behavior: crate::models::ReplaceBehavior::AutoDeleteOriginal,
+                staged_path: None,
+                staged_bytes: None,
+                recipe: crate::models::EncodeRecipe::archive_balanced_default(),
+                compat_overrides: crate::models::CompatOverrides::default(),
+                status,
+                status_reason: None,
+                probe: None,
+                plan: None,
+                input_bytes,
+                output_bytes,
+                output_fingerprint: None,
+                error_stage: None,
+                error_message: None,
+                diagnostics: None,
+                cleanup_policy: crate::models::CleanupPolicy::KeepOriginal,
+                cleanup_outcome: crate::models::CleanupOutcome::Pending,
+                min_savings_enabled: false,
+                min_savings_pct: 0.0,
+                min_savings_mb: 0.0,
+                tool_versions: None,
+                current_attempt_id: None,
+                encode_elapsed_secs: Some(3.5),
+                created_at: 1,
+                updated_at: 1,
+                completed_at: None,
+            }
+        };
+        let jobs = vec![
+            mk("j1", JobStatus::Completed, 147_000, Some(53_000)),
+            mk("j2", JobStatus::Completed, 147_000, Some(80_700)),
+            mk("j3", JobStatus::Canceled, 147_000, None),
+        ];
+        let mut checked = std::collections::HashSet::new();
+        checked.insert("j1".to_string());
+        let summary = super::summarize_source_group(&jobs, &checked);
+        assert_eq!(summary.best_job_id.as_deref(), Some("j1"));
+        assert_eq!(summary.best_ratio_label.as_deref(), Some("2.77:1 · −64%"));
+        assert_eq!(summary.completed_count, 2);
+        assert_eq!(summary.done_count, 2);
+        assert_eq!(summary.stopped_count, 1);
+        assert_eq!(summary.failed_count, 0);
+        assert!(!summary.all_checked);
+        assert!(summary.some_checked);
+        assert_eq!(summary.selectable_ids.len(), 3);
     }
 }
