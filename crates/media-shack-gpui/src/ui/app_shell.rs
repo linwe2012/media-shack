@@ -3776,7 +3776,7 @@ impl MediaShackApp {
                         changed = true;
                     }
                     if self.preview_popup_open {
-                        self.preview_popup_open = false;
+                        self.close_preview_popup_modal(cx);
                         changed = true;
                     }
                     if self.preview_compare_open {
@@ -6447,6 +6447,7 @@ impl MediaShackApp {
             .id("status-encode-popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .flex_col()
             .items_start()
@@ -6660,6 +6661,7 @@ impl MediaShackApp {
             .id("status-lineage-popover-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .flex_col()
             .items_center()
@@ -12606,6 +12608,18 @@ impl MediaShackApp {
         }
     }
 
+    fn close_preview_popup_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_popup_open {
+            return;
+        }
+        self.preview_popup_open = false;
+        if self.preview_playing {
+            self.stop_inline_preview();
+        }
+        self.sync_preview_seek_slider(cx);
+        cx.notify();
+    }
+
     pub(super) fn release_inline_preview_handles(&mut self) {
         self.preview_playing = false;
         self.preview_frame_loading = false;
@@ -13204,8 +13218,9 @@ impl MediaShackApp {
             job.duration_secs.unwrap_or(60.0).max(1.0)
         };
         let cur_t = if is_same { self.preview_time_secs } else { 0.0 };
-        let playing = is_same && self.preview_playing;
-        let render_img = if is_same {
+        let popup_open = self.preview_popup_open;
+        let playing = is_same && self.preview_playing && !popup_open;
+        let render_img = if is_same && !popup_open {
             self.preview_render_image.clone()
         } else {
             None
@@ -13307,7 +13322,7 @@ impl MediaShackApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(!is_mock, |el| {
+                    .when(!is_mock && !popup_open, |el| {
                         el.cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_inline_preview_play(
@@ -13323,10 +13338,39 @@ impl MediaShackApp {
                     })
                     .when(render_img.is_none(), |el| {
                         el.when_some(frame_path.clone(), |el2, p| {
-                            el2.child(img(p).w_full().h_full().object_fit(ObjectFit::Contain))
+                            el2.child(
+                                img(p)
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .when(popup_open, |im| im.opacity(0.35)),
+                            )
                         })
                     })
-                    .when(has_visual && !playing && !is_mock, |el| {
+                    .when(popup_open && !is_mock, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(rgba(0x000000A8))
+                                .border_1()
+                                .border_color(rgba(0xFFFFFF2E))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .text_color(rgb(0xE4E4E7))
+                                .child(lucide_icon(IconName::Maximize2, 12.0, rgb(0xFFFFFF)))
+                                .child(if is_same && self.preview_playing {
+                                    "Playing in popup"
+                                } else {
+                                    "Open in popup"
+                                }),
+                        )
+                    })
+                    .when(has_visual && !playing && !popup_open && !is_mock, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -13350,7 +13394,7 @@ impl MediaShackApp {
                                 )),
                         )
                     })
-                    .when(!is_mock, |el| {
+                    .when(!is_mock && !popup_open, |el| {
                         el.child(
                             div()
                                 .id("btn-inline-expand-popup")
@@ -13379,7 +13423,7 @@ impl MediaShackApp {
                                 .child(lucide_icon(IconName::Maximize2, 13.0, rgb(0xFFFFFF))),
                         )
                     })
-                    .when(!has_visual, |el| {
+                    .when(!has_visual && !popup_open, |el| {
                         let has_err = frame_err.is_some();
                         let msg = if is_mock {
                             "Synthetic mock video (no disk media to play).".to_string()
@@ -13794,8 +13838,7 @@ impl MediaShackApp {
         modal_backdrop(
             "preview-popup-backdrop",
             cx.listener(|this, _, _, cx| {
-                this.preview_popup_open = false;
-                cx.notify();
+                this.close_preview_popup_modal(cx);
             }),
             div()
                 .id("preview-popup-dialog")
@@ -13917,8 +13960,7 @@ impl MediaShackApp {
                                         .cursor_pointer()
                                         .hover(|s| s.bg(Palette::hover_bg()))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preview_popup_open = false;
-                                            cx.notify();
+                                            this.close_preview_popup_modal(cx);
                                         }))
                                         .child(lucide_icon(IconName::X, 14.0, Palette::muted())),
                                 ),
@@ -16011,12 +16053,49 @@ impl MediaShackApp {
                             .when(is_av1, |d| {
                                 let fg_val = recipe.film_grain.unwrap_or(0);
                                 let fg_denoise = recipe.film_grain_denoise;
-                                let fgs_presets: [(u8, &str); 4] = [
+                                let fgs_presets: [(u8, &str); 6] = [
                                     (0, "Off"),
-                                    (8, "Light (8)"),
-                                    (15, "Med (15)"),
-                                    (25, "Heavy (25)"),
+                                    (4, "4"),
+                                    (8, "8"),
+                                    (15, "15"),
+                                    (25, "25"),
+                                    (40, "40"),
                                 ];
+                                let fgs_step_btn = |id: &'static str, delta: i16, label: &'static str, tab_s: QueueTab, cx: &mut Context<Self>| {
+                                    let target_val = (fg_val as i16 + delta).clamp(0, 50) as u8;
+                                    let disabled = target_val == fg_val;
+                                    div()
+                                        .id(id)
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(Palette::canvas())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if disabled {
+                                            Palette::muted().opacity(0.45)
+                                        } else {
+                                            Palette::text()
+                                        })
+                                        .when(!disabled, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.bg(Palette::hover_bg()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let mut next = tab_s.clone();
+                                                    next.recipe.film_grain = if target_val > 0 {
+                                                        Some(target_val)
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if this.backend.update_queue_tab(&next).is_ok() {
+                                                        this.reload_meta_only(cx);
+                                                    }
+                                                }))
+                                        })
+                                        .child(label)
+                                };
                                 let tab_fgs_toggle = tab_fgs.clone();
                                 d.child(
                                     div()
@@ -16028,6 +16107,7 @@ impl MediaShackApp {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
+                                                .gap(px(6.0))
                                                 .child(
                                                     div()
                                                         .flex()
@@ -16046,18 +16126,31 @@ impl MediaShackApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(if fg_val > 0 {
-                                                            Palette::accent_text()
-                                                        } else {
-                                                            Palette::muted()
-                                                        })
-                                                        .child(if fg_val > 0 {
-                                                            format!("Level {fg_val}")
-                                                        } else {
-                                                            "Off".to_string()
-                                                        }),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .child(fgs_step_btn("fgs-dec-5", -5, "-5", tab_fgs.clone(), cx))
+                                                        .child(fgs_step_btn("fgs-dec-1", -1, "-", tab_fgs.clone(), cx))
+                                                        .child(
+                                                            div()
+                                                                .min_w(px(46.0))
+                                                                .flex()
+                                                                .justify_center()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(if fg_val > 0 {
+                                                                    Palette::accent_text()
+                                                                } else {
+                                                                    Palette::muted()
+                                                                })
+                                                                .child(if fg_val > 0 {
+                                                                    format!("Lv {fg_val}")
+                                                                } else {
+                                                                    "Off".to_string()
+                                                                }),
+                                                        )
+                                                        .child(fgs_step_btn("fgs-inc-1", 1, "+", tab_fgs.clone(), cx))
+                                                        .child(fgs_step_btn("fgs-inc-5", 5, "+5", tab_fgs.clone(), cx)),
                                                 ),
                                         )
                                         .child(
@@ -23143,6 +23236,7 @@ impl MediaShackApp {
             .id("status-bg-tasks-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .flex_col()
             .items_start()

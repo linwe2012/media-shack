@@ -1445,30 +1445,36 @@ impl MediaShackApp {
                 this.close_preview_compare_modal(cx);
             }),
             div()
-                .w(px(1020.0))
-                .max_w(px(1160.0))
-                .max_h(px(740.0))
+                .w(px(1040.0))
+                .max_w(relative(0.94))
+                .h(px(720.0))
+                .max_h(relative(0.90))
+                .overflow_hidden()
                 .p(px(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .rounded(px(12.0))
                 .bg(Palette::surface())
                 .border_1()
                 .border_color(Palette::border_strong())
                 .shadow_lg()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Row 1: Title, metrics, and pinned Close button (never wraps or overflows)
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
+                                .min_w_0()
+                                .flex_1()
                                 .child(lucide_icon(
                                     IconName::Columns2,
                                     16.0,
@@ -1479,24 +1485,44 @@ impl MediaShackApp {
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::text())
+                                        .truncate()
                                         .child(if cs.live_mode {
                                             "Live Delta Window"
                                         } else {
                                             "Live Delta Window (Finished Output)"
                                         }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
+                                )
                                 .when_some(frames.and_then(|f| f.psnr_db), |d, psnr| {
                                     d.child(metric_pill(format!("PSNR {psnr:.1} dB")))
                                 })
                                 .when_some(frames.and_then(|f| f.mae_pct), |d, mae| {
                                     d.child(metric_pill(format!("Delta MAE {mae:.2}%")))
-                                })
+                                }),
+                        )
+                        .child(modal_btn(
+                            "cmp-close",
+                            "Close",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_preview_compare_modal(cx);
+                            }),
+                        )),
+                )
+                // Row 2: Delta visualization, gain, layout, and resolution controls
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
                                 .child(modal_btn(
                                     "cmp-toggle-delta",
                                     if cs.show_delta {
@@ -1570,7 +1596,13 @@ impl MediaShackApp {
                                             )
                                         }),
                                     )
-                                })
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .child(modal_btn(
                                     "cmp-toggle-expand",
                                     match cs.expanded_pane {
@@ -1621,14 +1653,6 @@ impl MediaShackApp {
                                             this.fetch_sample_comparison_frames(cx);
                                         }
                                         cx.notify();
-                                    }),
-                                ))
-                                .child(modal_btn(
-                                    "cmp-close",
-                                    "Close",
-                                    false,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.close_preview_compare_modal(cx);
                                     }),
                                 )),
                         ),
@@ -1699,7 +1723,9 @@ impl MediaShackApp {
                     div()
                         .flex()
                         .flex_1()
-                        .min_h(px(340.0))
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
                         .gap(px(10.0))
                         .when(cs.expanded_pane == CompareExpandedPane::Wipe, |d| {
                             d.child(frame_pane(
@@ -1962,7 +1988,9 @@ fn frame_pane(
         .flex()
         .flex_col()
         .flex_1()
+        .h_full()
         .min_w_0()
+        .min_h_0()
         .rounded(px(9.0))
         .bg(Palette::canvas())
         .border_1()
@@ -1970,6 +1998,7 @@ fn frame_pane(
         .overflow_hidden()
         .child(
             div()
+                .flex_shrink_0()
                 .px(px(10.0))
                 .py(px(6.0))
                 .bg(Palette::surface_elevated())
@@ -1982,20 +2011,37 @@ fn frame_pane(
         )
         .child(
             div()
+                .relative()
                 .flex()
                 .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
                 .items_center()
                 .justify_center()
-                .min_h(px(280.0))
                 .p(px(6.0))
                 .when_some(image_opt, |d, rimg| {
-                    d.child(img(rimg).w_full().h_full().object_fit(ObjectFit::Contain))
+                    d.child(
+                        img(rimg)
+                            .w_full()
+                            .h_full()
+                            .max_w_full()
+                            .max_h_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
                 })
                 .when(loading, |d| {
                     d.child(
                         div()
+                            .absolute()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(rgba(0x000000A8))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF2E))
                             .text_xs()
-                            .text_color(Palette::muted())
+                            .text_color(rgb(0xE4E4E7))
                             .child("Decoding frame…"),
                     )
                 }),

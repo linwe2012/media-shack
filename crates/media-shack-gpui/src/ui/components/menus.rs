@@ -5,6 +5,7 @@ use gpui_kit::*;
 /// Base floating dropdown / popover menu surface to be wrapped in `deferred(...)`.
 pub fn dropdown_menu_surface_base() -> Div {
     div()
+        .occlude()
         .p(px(4.0))
         .rounded(px(8.0))
         .bg(Palette::surface())

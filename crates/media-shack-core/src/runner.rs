@@ -595,7 +595,6 @@ pub fn run_ffmpeg_attempt_with_pid(
         if should_terminate {
             if is_suspended {
                 let _ = supervised.resume_group();
-                is_suspended = false;
             }
             if was_canceled {
                 if let Some(mut stdin) = stdin_opt.take() {

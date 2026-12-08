@@ -50,6 +50,8 @@ pub fn modal_btn(
 ) -> impl IntoElement {
     div()
         .id(id.into())
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(12.0))
         .py(px(6.0))
         .rounded(px(7.0))

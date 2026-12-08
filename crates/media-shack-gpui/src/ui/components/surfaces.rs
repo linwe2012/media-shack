@@ -27,6 +27,7 @@ pub fn modal_backdrop(
         .id(id)
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
