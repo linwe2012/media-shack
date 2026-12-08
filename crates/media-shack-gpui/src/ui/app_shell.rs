@@ -2984,7 +2984,6 @@ impl MediaShackApp {
                 if app.poster_tab_preload_gen == preload_gen {
                     app.poster_bg_loading_active = false;
                     app.poster_prewarm_active_qid = None;
-                    app.poster_warm_sources.clear();
                     if app.poster_inflight_keys.is_empty() {
                         app.poster_warm_total = 0;
                         app.poster_warm_done = 0;
@@ -23250,9 +23249,20 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::border())
                                             .overflow_hidden()
-                                            .when(self.poster_bg_loading_active, |el| {
-                                                let done = self.poster_warm_done;
-                                                let total = self.poster_warm_total.max(1);
+                                            .when(!self.poster_warm_sources.is_empty(), |el| {
+                                                let done = if self.poster_bg_loading_active {
+                                                    self.poster_warm_done
+                                                } else {
+                                                    self.poster_warm_sources.iter().filter(|source| {
+                                                        self.poster_cache_paths.contains_key(*source)
+                                                            || self.poster_error_by_source.contains_key(*source)
+                                                    }).count()
+                                                };
+                                                let total = if self.poster_bg_loading_active {
+                                                    self.poster_warm_total.max(self.poster_warm_sources.len()).max(1)
+                                                } else {
+                                                    self.poster_warm_sources.len().max(1)
+                                                };
                                                 let pct = (done as f32 / total as f32).clamp(0.03, 1.0);
                                                 el.child(
                                                     div()
@@ -23273,7 +23283,7 @@ impl MediaShackApp {
                                                                         .text_color(Palette::text())
                                                                         .child(format!("Preview Thumbnails · {done}/{total}")),
                                                                 )
-                                                                .child(
+                                                                .child(if self.poster_bg_loading_active {
                                                                     div()
                                                                         .id("bg-stop-previews-live")
                                                                         .px(px(6.0))
@@ -23291,10 +23301,21 @@ impl MediaShackApp {
                                                                             this.poster_prewarm_active_qid = None;
                                                                             cx.notify();
                                                                         }))
-                                                                        .child("Stop"),
-                                                                ),
+                                                                        .child("Stop")
+                                                                        .into_any_element()
+                                                                } else {
+                                                                    div()
+                                                                        .px(px(6.0))
+                                                                        .py(px(2.0))
+                                                                        .rounded(px(5.0))
+                                                                        .bg(Palette::surface())
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(Palette::muted())
+                                                                        .child("Complete")
+                                                                        .into_any_element()
+                                                                }),
                                                         )
-                                                        .child(
+                                                        .when(self.poster_bg_loading_active, |el| el.child(
                                                             div()
                                                                 .h(px(4.0))
                                                                 .w_full()
@@ -23308,6 +23329,53 @@ impl MediaShackApp {
                                                                         .rounded_full()
                                                                         .bg(Palette::accent()),
                                                                 ),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(3.0))
+                                                                .mt(px(3.0))
+                                                                .children(self.poster_warm_sources.iter().cloned().enumerate().map(|(job_idx, source)| {
+                                                                    let name = std::path::Path::new(&source)
+                                                                        .file_name()
+                                                                        .map(|s| s.to_string_lossy().to_string())
+                                                                        .unwrap_or_else(|| source.clone());
+                                                                    let failed = self.poster_error_by_source.get(&source).cloned();
+                                                                    let state = if failed.is_some() {
+                                                                        "Failed"
+                                                                    } else if self.poster_cache_paths.contains_key(&source) {
+                                                                        "Ready"
+                                                                    } else if self.poster_inflight_keys.contains(&source) {
+                                                                        "Working"
+                                                                    } else {
+                                                                        "Queued"
+                                                                    };
+                                                                    let retry_source = source.clone();
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(8.0))
+                                                                        .text_size(px(10.5))
+                                                                        .child(div().flex_1().truncate().text_color(Palette::text()).child(name))
+                                                                        .child(div().text_color(if failed.is_some() { Palette::danger() } else { Palette::muted() }).child(state))
+                                                                        .when_some(failed, |el, error| {
+                                                                            el.child(div().flex_1().truncate().text_color(Palette::danger()).child(error.clone()))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .id(SharedString::from(format!("bg-preview-retry-{job_idx}")))
+                                                                                        .px(px(5.0))
+                                                                                        .py(px(2.0))
+                                                                                        .rounded(px(4.0))
+                                                                                        .cursor_pointer()
+                                                                                        .text_color(Palette::accent())
+                                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                            this.retry_poster_for_source(retry_source.clone(), None, cx);
+                                                                                        }))
+                                                                                        .child("Retry"),
+                                                                                )
+                                                                        })
+                                                                }))
                                                         ),
                                                 )
                                             })

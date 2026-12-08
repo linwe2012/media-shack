@@ -1378,6 +1378,110 @@ export function startApp() {
     return outBytes > 0 && job.input_bytes > 0 && outBytes > job.input_bytes;
   }
 
+  function jobHasDeletableOutput(job: JobRecord): boolean {
+    const hasSeparateCompleted = job.status === "completed"
+      && job.cleanup_outcome !== "trashed"
+      && Boolean(job.destination_path)
+      && job.destination_path !== job.source_path;
+    const hasPreservedPartial = Boolean(job.staged_path && job.staged_path.trim().length > 0);
+    return hasSeparateCompleted || hasPreservedPartial;
+  }
+
+  function deletableOutputBytes(job: JobRecord): number {
+    if (job.staged_path && job.staged_path.trim().length > 0) return Number(job.staged_bytes || 0);
+    return knownJobOutputBytes(job);
+  }
+
+  function confirmAndDeleteJobOutputs(jobs: JobRecord[], heading = "Delete Encoded Output") {
+    const targets = jobs.filter(jobHasDeletableOutput);
+    if (!targets.length) {
+      showToast("No separate encoded output files found to delete.", "info");
+      return;
+    }
+    const totalBytes = targets.reduce((acc, j) => acc + deletableOutputBytes(j), 0);
+    const body = document.createElement("div");
+    body.innerHTML = `
+      <p style="margin:0 0 8px;font-size:12.5px;line-height:1.5;">
+        Remove <strong>${targets.length}</strong> unused encoded output file${targets.length === 1 ? "" : "s"}${totalBytes > 0 ? ` (${escapeHtml(fmtBytes(totalBytes))})` : ""} from disk? Your original or replaced video files will remain untouched.
+      </p>
+      <p class="muted" style="margin:0;font-size:11.5px;line-height:1.45;">
+        <strong>Move to Trash</strong> is recoverable. <strong>Delete Permanently</strong> immediately frees disk space (and works on network/external volumes without Trash).
+      </p>
+    `;
+    const runDelete = async (moveToTrash: boolean) => {
+      closeModal();
+      try {
+        await releaseActiveVideoHandles();
+        const res = await invoke<ReviewResult[]>("delete_job_outputs", {
+          jobIds: targets.map((j) => j.id),
+          moveToTrash,
+        });
+        const errs = (res || []).flatMap(([, r]) => "Err" in r ? [r.Err] : []);
+        const okCnt = (res || []).length - errs.length;
+        if (errs.length > 0) {
+          showToast(`Deleted ${okCnt}/${targets.length}: ${errs[0]}`, "warn");
+        } else {
+          showToast(
+            moveToTrash
+              ? `Moved ${okCnt} encoded output${okCnt === 1 ? "" : "s"} to Trash.`
+              : `Permanently deleted ${okCnt} encoded output${okCnt === 1 ? "" : "s"}.`,
+            "success"
+          );
+        }
+      } catch (err) {
+        showToast(String(err), "warn");
+      }
+    };
+    openModalEl(heading, body, [
+      { label: "Cancel", cls: "btn", onClick: closeModal },
+      { label: "Delete Permanently", cls: "btn btn-danger", onClick: () => { void runDelete(false); } },
+      { label: "Move to Trash", cls: "btn btn-primary", onClick: () => { void runDelete(true); } },
+    ]);
+  }
+
+  async function confirmAndDequeueJobs(jobs: JobRecord[], onAfter?: (removedCount: number) => void) {
+    if (!jobs.length) return;
+    const ids = jobs.map((j) => j.id);
+    const withOutputs = jobs.filter(jobHasDeletableOutput);
+    const runDequeue = async (deleteOutputs: boolean | null) => {
+      try {
+        if (deleteOutputs !== null) await releaseActiveVideoHandles();
+        await invoke("dequeue_jobs", { jobIds: ids, deleteOutputs });
+        ids.forEach((id) => queueCheckedIds.delete(id));
+        if (deleteOutputs === true) {
+          showToast(`Removed ${ids.length} item(s) from Queue and moved ${withOutputs.length} unused output(s) to Trash.`, "success");
+        } else if (deleteOutputs === false) {
+          showToast(`Removed ${ids.length} item(s) from Queue and permanently deleted ${withOutputs.length} unused output(s).`, "success");
+        } else {
+          showToast(`Removed ${ids.length} item(s) from Queue (files kept on disk).`, "info");
+        }
+        onAfter?.(ids.length);
+      } catch (err) {
+        showToast(String(err), "warn");
+      }
+    };
+    if (!withOutputs.length) {
+      await runDequeue(null);
+      return;
+    }
+    const totalBytes = withOutputs.reduce((acc, j) => acc + deletableOutputBytes(j), 0);
+    const body = document.createElement("div");
+    body.innerHTML = `
+      <p style="margin:0 0 8px;font-size:12.5px;line-height:1.5;">
+        <strong>${withOutputs.length}</strong> of the ${ids.length} item${ids.length === 1 ? "" : "s"} you are removing still ${withOutputs.length === 1 ? "has" : "have"} an unused encoded or partial output file on disk${totalBytes > 0 ? ` (${escapeHtml(fmtBytes(totalBytes))})` : ""}.
+      </p>
+      <p class="muted" style="margin:0;font-size:11.5px;line-height:1.45;">
+        Choose whether to also clean up those output files or keep them on disk.
+      </p>
+    `;
+    openModalEl("Remove from Queue", body, [
+      { label: "Cancel", cls: "btn", onClick: closeModal },
+      { label: "Keep Files (Queue Only)", cls: "btn btn-secondary", onClick: () => { closeModal(); void runDequeue(null); } },
+      { label: "Delete Permanently", cls: "btn btn-danger", onClick: () => { closeModal(); void runDequeue(false); } },
+      { label: "Move Outputs to Trash", cls: "btn btn-primary", onClick: () => { closeModal(); void runDequeue(true); } },
+    ]);
+  }
+
   async function executeReplaceOriginalWithCompletedJob(job: JobRecord, srcName: string, destName: string) {
     try {
       await releaseActiveVideoHandles();
@@ -2409,8 +2513,10 @@ export function startApp() {
 
   let lastWarmedPosterTabSig = "";
   let activePreviewTask: { active: boolean; job_id: string; file_name: string } | null = null;
-  let activePosterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean } | null = null;
+  let activePosterWarm: { queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][] } | null = null;
+  let lastPosterWarmState: typeof chromeState.posterWarm = null;
   const posterWarmErrors = new Map<string, string>();
+  const posterWarmDoneJobs = new Set<string>();
 
   function findJobById(jobId: string | null, q: QueueTab | null = activeQueue(), fallbackJobs?: JobRecord[]): JobRecord | null {
     if (jobId) {
@@ -2870,7 +2976,7 @@ export function startApp() {
           </div>
           <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
             ${m.activeJob && !inQueuePage ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-live>Live</button>` : ""}
-            ${m.completedJobs.length > 0 ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-show>Show Output</button><button type="button" class="btn btn-sm btn-primary" data-dual-review>Review Originals…</button>` : ""}
+            ${m.completedJobs.length > 0 ? `<button type="button" class="btn btn-sm btn-secondary" data-dual-show>Show Output</button><button type="button" class="btn btn-sm btn-primary" data-dual-review>Manage Files…</button>` : ""}
           </div>
         </div>
         <div class="dual-prog-bars">
@@ -7063,6 +7169,9 @@ export function startApp() {
           overflowActions.push({ id: "show", label: "Reveal Output", title: "Reveal encoded output file in file manager", className: "btn btn-sm btn-ghost" });
         }
         overflowActions.push({ id: "requeue", label: "Re-queue with current setup", title: "Re-queue with current setup to compare format/size/time", className: "btn btn-sm btn-secondary" });
+        if (jobHasDeletableOutput(job)) {
+          overflowActions.push({ id: "delete-output", label: "Delete Output…", title: "Move this encoded output to Trash or delete it permanently (keeps original/replaced file)", className: "btn btn-sm btn-danger-outline" });
+        }
         overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
       } else {
         if (job.status === "below_savings_target") {
@@ -7082,6 +7191,7 @@ export function startApp() {
         }
         if (job.staged_path && !job.source_path?.startsWith("mock://")) {
           overflowActions.push({ id: "open-staged", label: "Reveal Output", title: "Reveal staged output file in file manager", className: "btn btn-sm btn-ghost" });
+          overflowActions.push({ id: "delete-output", label: "Delete Partial Output…", title: "Delete the preserved partial file from this stopped encode", className: "btn btn-sm btn-danger-outline" });
         }
         if (!isBusy) {
           if (actions.length >= 1) {
@@ -7187,33 +7297,9 @@ export function startApp() {
     }
     persistActiveTabFiltersIfChanged(q);
 
-    const groupQueueJobsBySource = (jobs: JobRecord[]): JobRecord[] => {
-      const order: string[] = [];
-      const buckets = new Map<string, JobRecord[]>();
-      for (const job of jobs) {
-        const trimmed = (job.source_path || "").trim();
-        const key = trimmed ? trimmed : `__job__:${job.id}`;
-        let list = buckets.get(key);
-        if (!list) {
-          list = [];
-          buckets.set(key, list);
-          order.push(key);
-        }
-        list.push(job);
-      }
-      const grouped: JobRecord[] = [];
-      for (const key of order) {
-        const list = buckets.get(key);
-        if (list) grouped.push(...list);
-      }
-      return grouped;
-    };
-
-    const allQueued = groupQueueJobsBySource(
-      (tabJobs || [])
-        .filter(isQueuedJob)
-        .sort((a, b) => (a.position || 0) - (b.position || 0) || (a.created_at || 0) - (b.created_at || 0) || a.id.localeCompare(b.id))
-    );
+    const allQueued = (tabJobs || [])
+      .filter(isQueuedJob)
+      .sort((a, b) => a.position - b.position || a.created_at - b.created_at || a.id.localeCompare(b.id));
     const runOrderByJobId = new Map(allQueued.map((job, index) => [job.id, index + 1] as const));
 
     if (queuePageSameVideoPath && !allQueued.some((j) => (j.source_path || "").trim() === queuePageSameVideoPath)) {
@@ -7385,15 +7471,20 @@ export function startApp() {
         </div>
       </div>
 
-      ${isActionableView ? `
+      ${isActionableView ? (() => {
+        const decidedUnusedJobs = allMultiCodecGroups
+          .filter((g) => g.decided)
+          .flatMap((g) => g.jobs.filter(jobHasDeletableOutput));
+        return `
         <div class="qp-actionable-subbar" role="group" aria-label="Actionable filter">
           <div class="qp-actionable-seg" role="tablist" aria-label="Actionable view">
             <button type="button" class="qp-actionable-pill ${!isMultiCodecView ? "active" : ""}" data-qp-act-sub="undecided" role="tab" aria-selected="${!isMultiCodecView}" title="Completed encodes awaiting your keep/replace decision">Undecided <span class="qp-filter-cnt tabular-nums">${undecidedList.length}</span></button>
             <button type="button" class="qp-actionable-pill ${isMultiCodecView ? "active" : ""}" data-qp-act-sub="multi_codec" role="tab" aria-selected="${isMultiCodecView}" title="Compare multiple encoding presets for the same file and pick one to replace">Multiple Codec <span class="qp-filter-cnt tabular-nums">${visibleMultiCodecGroups.length}</span></button>
           </div>
-          ${isMultiCodecView ? `<label class="qp-mc-toggle" title="Show or hide files that have already been replaced"><input type="checkbox" id="qp-mc-include-decided" class="switch-chk" ${multiCodecIncludeDecided ? "checked" : ""} /><span>Include decided</span></label>` : ""}
+          ${isMultiCodecView ? `<div class="inline-row" style="gap:10px;align-items:center;">${decidedUnusedJobs.length > 0 ? `<button type="button" id="qp-mc-clean-all-unused" class="btn btn-sm btn-danger-outline" title="Delete all unused sibling outputs for videos that already have a decided replacement">Clean Up Unused Outputs (${decidedUnusedJobs.length})…</button>` : ""}<label class="qp-mc-toggle" title="Show or hide files that have already been replaced"><input type="checkbox" id="qp-mc-include-decided" class="switch-chk" ${multiCodecIncludeDecided ? "checked" : ""} /><span>Include decided</span></label></div>` : ""}
         </div>
-      ` : ""}
+      `;
+      })() : ""}
 
       ${(() => { const telJob = resolveTelemetryTargetJob(q.id, allQueued); return telJob ? `<div id="qp-telemetry-wrap">${buildQueueTelemetryHtml(telJob, getJobLiveProgress(telJob.id, activeProg), liveSpeedHistory)}</div>` : `<div id="qp-telemetry-wrap" class="hidden"></div>`; })()}
 
@@ -7422,6 +7513,7 @@ export function startApp() {
         const info = jobVideoInfo(first);
         const srcMetaParts = [info.codec, info.res !== "—" ? info.res : "", fmtBytes(first.input_bytes)].filter(Boolean);
         const rowsHtml = group.jobs.map((job) => {
+          const hasPendingSibling = group.jobs.some((candidate) => candidate.id !== job.id && ["queued", "ready", "probing", "encoding", "verifying", "publishing"].includes(candidate.status));
           const rec = job.recipe || q.recipe;
           const recipeBase = rec.family === "remux"
             ? `Remux · ${(rec.container || "mp4").toUpperCase()}`
@@ -7440,6 +7532,8 @@ export function startApp() {
             ? ""
             : isThisReplaced
               ? `<button type="button" class="btn btn-sm btn-replace-done" disabled title="This version replaced the original">Replaced</button>`
+              : canReplace && hasPendingSibling
+                ? `<button type="button" class="btn btn-sm btn-secondary" disabled title="Finish or stop queued variants before replacing the source">Replace after variants finish</button>`
               : canReplace
                 ? `<button type="button" class="btn btn-sm ${isLarger ? "btn-replace-warn" : group.decided ? "btn-secondary" : "btn-replace-active"}" data-mc-act="replace" data-mc-job="${escapeHtml(job.id)}" title="${isLarger ? "Output is larger than the original file — click to confirm replacing original" : group.decided ? "Replace with this version instead" : "Replace original file with this output (moves original to Trash)"}">${group.decided ? "Use This" : "Replace"}</button>`
                 : "";
@@ -7457,6 +7551,8 @@ export function startApp() {
             </div>
           `;
         }).join("");
+        const unusedInGroup = group.decided ? group.jobs.filter(jobHasDeletableOutput) : [];
+        const unusedBytes = unusedInGroup.reduce((acc, j) => acc + deletableOutputBytes(j), 0);
         return `
           <div class="mc-group-box">
             <div class="mc-group-head">
@@ -7464,7 +7560,10 @@ export function startApp() {
                 <span class="mc-group-title truncate" title="${escapeHtml(first.source_path)}">${escapeHtml(jobFileName(first))}</span>
                 <span class="mc-group-meta tabular-nums">${escapeHtml(srcMetaParts.join(" · "))}</span>
               </div>
-              ${group.decided ? `<span class="badge badge-ok">Decided</span>` : ""}
+              <div class="inline-row" style="gap:6px;align-items:center;">
+                ${unusedInGroup.length > 0 ? `<button type="button" class="btn btn-sm btn-danger-outline" data-mc-clean-group="${escapeHtml(group.sourcePath)}" title="Delete ${unusedInGroup.length} unused sibling output(s) (${escapeHtml(fmtBytes(unusedBytes))}) while keeping your decided replacement">Clean Up ${unusedInGroup.length} Unused (${escapeHtml(fmtBytes(unusedBytes))})…</button>` : ""}
+                ${group.decided ? `<span class="badge badge-ok">Decided</span>` : ""}
+              </div>
             </div>
             ${rowsHtml}
           </div>
@@ -7558,11 +7657,27 @@ export function startApp() {
       multiCodecIncludeDecided = true;
       renderTabQueueView(q, tabJobs);
     });
+    queryHtml(el, "#qp-mc-clean-all-unused")?.addEventListener("click", () => {
+      const unusedAll = allMultiCodecGroups
+        .filter((g) => g.decided)
+        .flatMap((g) => g.jobs.filter(jobHasDeletableOutput));
+      confirmAndDeleteJobOutputs(unusedAll, "Clean Up All Unused Outputs");
+    });
     const mcListEl = queryHtml(el, "#qp-mc-list");
     if (mcListEl) {
       const byId = new Map<string, JobRecord>(allQueued.map((j) => [j.id, j]));
       mcListEl.addEventListener("click", (ev) => {
         const target = asElement(ev.target);
+        const cleanGroupBtn = target?.closest<HTMLButtonElement>("[data-mc-clean-group]");
+        if (cleanGroupBtn) {
+          ev.stopPropagation();
+          const srcKey = cleanGroupBtn.getAttribute("data-mc-clean-group") || "";
+          const grp = allMultiCodecGroups.find((g) => g.sourcePath === srcKey);
+          if (grp) {
+            confirmAndDeleteJobOutputs(grp.jobs.filter(jobHasDeletableOutput), "Clean Up Unused Outputs");
+          }
+          return;
+        }
         const actBtn = target?.closest<HTMLButtonElement>("[data-mc-act]");
         if (actBtn) {
           ev.stopPropagation();
@@ -7766,15 +7881,10 @@ export function startApp() {
       }
     });
     queryHtml(el, "#qp-remove-checked")?.addEventListener("click", async () => {
-      const ids = checkedRemovable.map((j) => j.id);
-      if (qpBatchBusy || !ids.length) return;
+      if (qpBatchBusy || !checkedRemovable.length) return;
       qpBatchBusy = true;
       try {
-        await invoke("dequeue_jobs", { jobIds: ids });
-        ids.forEach((id) => queueCheckedIds.delete(id));
-        showToast(`Removed ${ids.length} item(s) from Queue (still in Video List).`, "info");
-      } catch (error) {
-        showToast(String(error), "warn");
+        await confirmAndDequeueJobs(checkedRemovable);
       } finally {
         qpBatchBusy = false;
       }
@@ -7786,14 +7896,11 @@ export function startApp() {
     });
     queryHtml(el, "#qp-clear-finished")?.addEventListener("click", async () => {
       qpMoreMenuOpen = false;
-      if (qpBatchBusy || !finishedIds.length) return;
+      const finishedJobs = allQueued.filter((j) => finishedIds.includes(j.id));
+      if (qpBatchBusy || !finishedJobs.length) return;
       qpBatchBusy = true;
       try {
-        await invoke("dequeue_jobs", { jobIds: finishedIds });
-        finishedIds.forEach((id) => queueCheckedIds.delete(id));
-        showToast(`Cleared ${finishedIds.length} finished item(s) from Queue.`, "info");
-      } catch (error) {
-        showToast(String(error), "warn");
+        await confirmAndDequeueJobs(finishedJobs);
       } finally {
         qpBatchBusy = false;
       }
@@ -7979,9 +8086,12 @@ export function startApp() {
           }, 0);
           return;
         }
+        if (action === "delete-output") {
+          confirmAndDeleteJobOutputs([job], job.staged_path ? "Delete Partial Output" : "Delete Encoded Output");
+          return;
+        }
         if (action === "remove") {
-          queueCheckedIds.delete(id);
-          await invoke("dequeue_jobs", { jobIds: [id] }).catch((error) => showToast(String(error), "warn"));
+          await confirmAndDequeueJobs([job]);
           return;
         }
         if (action === "open-staged") {
@@ -11467,7 +11577,7 @@ export function startApp() {
         }
       };
 
-      openModalEl("Review Originals & Savings", wrap, [
+      openModalEl("Manage Files — Originals & Outputs", wrap, [
         { label: "Keep remaining & Close", cls: "btn", disabled: isRunning, onClick: closeModal },
         {
           label: `Switch ${selectedRevertable.length} → Keep Original (${fmtBytes(totalRevertOutBytes)})`,
@@ -12749,19 +12859,63 @@ export function startApp() {
       bumpJobPoster(p.job_id);
     }
   });
+  function syncGroupedPosterWarm(): void {
+    if (!chromeState.posterWarm) return;
+    chromeState.posterWarm = {
+      ...chromeState.posterWarm,
+      error_jobs: Array.from(posterWarmErrors.entries()),
+      done_job_ids: Array.from(posterWarmDoneJobs),
+    };
+  }
   window.addEventListener("ms-retry-poster", (ev) => {
     const jobId = (ev as CustomEvent<{ jobId?: string }>).detail?.jobId;
     if (!jobId) return;
     posterErrorByJob.delete(jobId);
-    void getJobPosterForJob(jobId).then(() => bumpJobPoster(jobId)).catch(() => {});
+    posterWarmErrors.delete(jobId);
+    posterWarmDoneJobs.delete(jobId);
+    syncGroupedPosterWarm();
+    void getJobPosterForJob(jobId)
+      .then(() => {
+        posterWarmDoneJobs.add(jobId);
+        bumpJobPoster(jobId);
+        syncGroupedPosterWarm();
+      })
+      .catch((err) => {
+        posterWarmErrors.set(jobId, String(err));
+        syncGroupedPosterWarm();
+      });
   });
   event.listen<{ queue_id: string; done: number; total: number; current_file: string; active: boolean; job_files: [string, string][]; completed_job_id?: string | null; error_job_id?: string | null; error_message?: string | null }>("poster_warm_progress", (e) => {
     const p = e.payload;
     if (!p) return;
-    if (p.completed_job_id) posterWarmErrors.delete(p.completed_job_id);
-    if (p.error_job_id && p.error_message) posterWarmErrors.set(p.error_job_id, p.error_message);
-    chromeState.posterWarm = p.active && p.done < p.total ? { ...p, error_jobs: Array.from(posterWarmErrors.entries()) } : null;
-    activePosterWarm = p.active && p.done < p.total ? p : null;
+    if (p.job_files.length && lastPosterWarmState?.queue_id !== p.queue_id) {
+      posterWarmErrors.clear();
+      posterWarmDoneJobs.clear();
+    }
+    if (p.completed_job_id) {
+      posterWarmErrors.delete(p.completed_job_id);
+      posterWarmDoneJobs.add(p.completed_job_id);
+    }
+    if (p.error_job_id && p.error_message) {
+      posterWarmErrors.set(p.error_job_id, p.error_message);
+      posterWarmDoneJobs.delete(p.error_job_id);
+    }
+    const jobFiles = p.job_files.length ? p.job_files : lastPosterWarmState?.job_files ?? [];
+    if (!p.active && p.done >= p.total) {
+      for (const [jobId] of jobFiles) {
+        if (!posterWarmErrors.has(jobId)) posterWarmDoneJobs.add(jobId);
+      }
+    }
+    if (jobFiles.length) {
+      lastPosterWarmState = {
+        ...p,
+        job_files: jobFiles,
+        error_jobs: Array.from(posterWarmErrors.entries()),
+        done_job_ids: Array.from(posterWarmDoneJobs),
+      };
+      chromeState.posterWarm = lastPosterWarmState;
+    }
+    activePosterWarm = p.active && p.done < p.total ? { ...p, job_files: jobFiles } : null;
     syncFooterTasks();
     const q = activeQueue();
     if (!q || q.id !== p.queue_id) return;

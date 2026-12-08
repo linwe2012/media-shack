@@ -215,7 +215,7 @@ pub fn run() {
 
             app.manage(AppState {
                 scheduler,
-                comparison_decoder: media_shack_core::mpv_decoder::MpvFrameDecoder::new(),
+                comparison_decoder: media_shack_core::mpv_decoder::MpvFramePairDecoder::new(),
                 comparison_decoder_users: Mutex::new(0),
                 task_manager,
                 active_scans: Arc::new(Mutex::new(HashMap::new())),
@@ -329,6 +329,7 @@ pub fn run() {
             commands::trash_selected_originals,
             commands::replace_original_with_completed_output,
             commands::revert_jobs_to_original,
+            commands::delete_job_outputs,
             commands::request_sample_preview,
             commands::get_comparison_frame,
             commands::start_live_preview,

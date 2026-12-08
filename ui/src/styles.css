@@ -10556,6 +10556,34 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   color: var(--err);
 }
 
+.bg-state-pill.is-error {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
+
+.bg-state-pill.is-done {
+  background: color-mix(in srgb, var(--success, #2f9e66) 14%, transparent);
+  color: var(--success, #2f9e66);
+}
+
+.bg-preview-job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
+}
+
+.bg-preview-job-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 0;
+  font-size: 11px;
+}
+
 
 
 

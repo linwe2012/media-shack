@@ -58,9 +58,10 @@ use media_shack_core::platform::{
 use media_shack_core::preview::compute_frame_delta_jpeg;
 use media_shack_core::queue_ops::{
     batch_resolve_staged_publish_in_scheduler, build_staged_output_info,
-    check_queue_preflight_in_db, dequeue_jobs_in_db, enqueue_jobs_in_db,
-    execute_single_job_resolution, replace_original_with_completed_output_in_db,
-    retry_job_with_preset_in_scheduler, retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
+    check_queue_preflight_in_db, delete_job_outputs_in_scheduler, dequeue_jobs_in_db,
+    dequeue_jobs_with_cleanup_in_db, enqueue_jobs_in_db, execute_single_job_resolution,
+    replace_original_with_completed_output_in_db, retry_job_with_preset_in_scheduler,
+    retry_jobs_in_scheduler, retry_jobs_tolerant_in_scheduler,
     revert_jobs_to_original_in_scheduler, start_all_ready_queues_in_scheduler,
     trash_selected_originals_in_scheduler, update_pending_job_in_scheduler, BatchResolveResult,
     PendingJobPatch, StartQueueResponse,
@@ -167,11 +168,27 @@ pub type BatchJobOutcomes = Vec<(String, Result<String, String>)>;
 pub struct DecodedComparisonFrames {
     pub info: Option<LivePreviewInfo>,
     pub matched_ts_secs: Option<f64>,
+    pub orig_bgra: Option<Arc<RgbaImage>>,
+    pub enc_bgra: Option<Arc<RgbaImage>>,
     pub orig_image: Option<Arc<RenderImage>>,
     pub enc_image: Option<Arc<RenderImage>>,
     pub delta_image: Option<Arc<RenderImage>>,
     pub mae_pct: Option<f64>,
     pub psnr_db: Option<f64>,
+}
+
+impl DecodedComparisonFrames {
+    /// Recomputes the delta visualization image in memory from cached BGRA frames
+    /// without re-decoding video (instant response for gain or RGB/Heatmap switches).
+    pub fn recompute_delta(&mut self, gain: f64, viz_mode: crate::mpv_player::DeltaVizMode) {
+        if let (Some(orig), Some(enc)) = (self.orig_bgra.as_ref(), self.enc_bgra.as_ref()) {
+            let (d_img, mae, psnr) =
+                crate::mpv_player::compute_frame_delta_bgra(orig, enc, gain, viz_mode);
+            self.delta_image = Some(d_img);
+            self.mae_pct = Some(mae);
+            self.psnr_db = Some(psnr);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -187,20 +204,75 @@ pub struct JobComparisonAvailability {
     pub reason: Option<String>,
 }
 
-/// Decodes JPEG/PNG bytes into a GPUI BGRA `RenderImage`.
-pub fn decode_image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+/// Decodes JPEG/PNG bytes into a BGRA `RgbaImage` matching GPUI `RenderImage` pixel order.
+pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Option<RgbaImage> {
     let img = image::load_from_memory(bytes).ok()?;
     let mut rgba: RgbaImage = img.to_rgba8();
     for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
+    Some(rgba)
+}
+
+/// Decodes JPEG/PNG bytes into a GPUI BGRA `RenderImage`.
+pub fn decode_image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let bgra = decode_image_bytes_to_bgra(bytes)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
+}
+
+fn decode_data_url_to_bgra(data_url: &str) -> Option<RgbaImage> {
+    let b64 = data_url.split_once("base64,")?.1;
+    let bytes = decode_base64_str(b64).ok()?;
+    decode_image_bytes_to_bgra(&bytes)
 }
 
 fn decode_data_url_to_render_image(data_url: &str) -> Option<Arc<RenderImage>> {
-    let b64 = data_url.split_once("base64,")?.1;
-    let bytes = decode_base64_str(b64).ok()?;
-    decode_image_bytes_to_render_image(&bytes)
+    let bgra = decode_data_url_to_bgra(data_url)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
+}
+
+fn build_frames_from_live_bundle(
+    b: LiveComparisonBundle,
+    include_delta: bool,
+    delta_gain: f64,
+    viz_mode: crate::mpv_player::DeltaVizMode,
+) -> DecodedComparisonFrames {
+    let orig_bgra = b.orig_data_url.as_deref().and_then(decode_data_url_to_bgra).map(Arc::new);
+    let enc_bgra = b.enc_data_url.as_deref().and_then(decode_data_url_to_bgra).map(Arc::new);
+    let orig_image = orig_bgra
+        .as_ref()
+        .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
+    let enc_image = enc_bgra
+        .as_ref()
+        .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone()));
+    let (delta_image, mae_pct, psnr_db) = if include_delta {
+        if let (Some(orig), Some(enc)) = (orig_bgra.as_ref(), enc_bgra.as_ref()) {
+            let (d_img, mae, psnr) =
+                crate::mpv_player::compute_frame_delta_bgra(orig, enc, delta_gain, viz_mode);
+            (Some(d_img), Some(mae), Some(psnr))
+        } else {
+            (
+                b.delta_data_url
+                    .as_deref()
+                    .and_then(decode_data_url_to_render_image),
+                b.mae_pct,
+                b.psnr_db,
+            )
+        }
+    } else {
+        (None, b.mae_pct, b.psnr_db)
+    };
+    DecodedComparisonFrames {
+        info: b.info,
+        matched_ts_secs: b.matched_ts_secs,
+        orig_bgra,
+        enc_bgra,
+        orig_image,
+        enc_image,
+        delta_image,
+        mae_pct,
+        psnr_db,
+    }
 }
 
 fn decode_base64_str(input: &str) -> Result<Vec<u8>, ()> {
@@ -546,6 +618,25 @@ impl Backend {
         revert_jobs_to_original_in_scheduler(&self.scheduler, job_ids)
     }
 
+    pub fn delete_job_outputs(
+        &self,
+        job_ids: &[String],
+        move_to_trash: bool,
+    ) -> Result<BatchJobOutcomes, String> {
+        delete_job_outputs_in_scheduler(&self.scheduler, job_ids, move_to_trash)
+    }
+
+    pub fn dequeue_jobs_with_cleanup(
+        &self,
+        job_ids: &[String],
+        delete_outputs: Option<bool>,
+    ) -> Result<usize, String> {
+        let _guard = self.scheduler.cleanup_lock.lock();
+        let removed = dequeue_jobs_with_cleanup_in_db(&self.scheduler.db, job_ids, delete_outputs)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(removed)
+    }
+
     pub fn get_cleanup_candidates(&self, queue_id: &str) -> Result<Vec<CleanupCandidate>, String> {
         build_cleanup_candidates(&self.scheduler.db, queue_id)
     }
@@ -723,10 +814,78 @@ impl Backend {
             .unwrap_or(0.0)
     }
 
+    pub fn release_compare_decoders(&self) {
+        self.frame_grabber.release();
+    }
+
+    pub fn set_compare_pair_playing(&self, playing: bool) {
+        self.frame_grabber.set_pair_playing(playing);
+    }
+
+    pub fn poll_compare_pair_playback(
+        &self,
+        full_resolution: bool,
+        include_delta: bool,
+        delta_gain: f64,
+        viz_mode: crate::mpv_player::DeltaVizMode,
+        force_render: bool,
+    ) -> Result<Option<(DecodedComparisonFrames, f64, f64, bool)>, String> {
+        let max_w = if full_resolution { 1280 } else { 640 };
+        let poll = self.frame_grabber.poll_pair_playback(max_w, force_render)?;
+        if !poll.ready {
+            return Ok(None);
+        }
+        let (Some(orig_raw), Some(enc_raw)) = (poll.orig_bgra, poll.enc_bgra) else {
+            return Ok(None);
+        };
+        let orig_arc = Arc::new(orig_raw);
+        let enc_arc = Arc::new(enc_raw);
+        let (delta_image, mae_pct, psnr_db) = if include_delta {
+            let (d_img, mae, psnr) = crate::mpv_player::compute_frame_delta_bgra(
+                &orig_arc,
+                &enc_arc,
+                delta_gain,
+                viz_mode,
+            );
+            (Some(d_img), Some(mae), Some(psnr))
+        } else {
+            (None, None, None)
+        };
+        let frames = DecodedComparisonFrames {
+            info: None,
+            matched_ts_secs: Some(poll.time_pos),
+            orig_image: Some(crate::mpv_player::render_image_from_bgra((*orig_arc).clone())),
+            enc_image: Some(crate::mpv_player::render_image_from_bgra((*enc_arc).clone())),
+            orig_bgra: Some(orig_arc),
+            enc_bgra: Some(enc_arc),
+            delta_image,
+            mae_pct,
+            psnr_db,
+        };
+        Ok(Some((frames, poll.time_pos, poll.duration, poll.eof)))
+    }
+
     pub fn start_live_preview(&self, job_id: &str) -> Result<LivePreviewInfo, String> {
         let cur_time = self.live_encode_elapsed_secs(job_id);
-        if self.frame_grabber.ensure_ready().is_ok() {
-            // Stop any legacy ffmpeg live session if one existed before.
+        let (partial_opt, _, _) = self
+            .scheduler
+            .previews
+            .active_encode_preview_sources(job_id);
+        let is_mkv_staging = partial_opt
+            .as_ref()
+            .map(|(_, container)| *container == ContainerFormat::Mkv)
+            .unwrap_or_else(|| {
+                self.scheduler
+                    .db
+                    .get_job(job_id)
+                    .ok()
+                    .flatten()
+                    .map(|j| j.recipe.container == ContainerFormat::Mkv)
+                    .unwrap_or(false)
+            });
+        // Use libmpv_direct for MKV staging files; route active MP4 encodes to
+        // PreviewManager's FIFO packet-buffer live preview path so MP4 works live too.
+        if is_mkv_staging && self.frame_grabber.ensure_ready().is_ok() {
             self.scheduler.previews.stop_live_preview();
             let sid = self
                 .gpui_live_session_seq
@@ -753,6 +912,11 @@ impl Backend {
                 limitation: None,
             });
         }
+        // Clear any stale gpui_live_state before starting the FIFO/ffmpeg live preview path.
+        if let Ok(mut g) = self.gpui_live_state.lock() {
+            *g = None;
+        }
+        self.frame_grabber.release();
         let (ffmpeg_opt, _) = self.tool_paths();
         let ffmpeg_path = ffmpeg_opt.ok_or_else(|| "ffmpeg not configured".to_string())?;
         self.scheduler
@@ -809,6 +973,7 @@ impl Backend {
         target_override: Option<Option<f64>>,
         include_delta: bool,
         delta_gain: f64,
+        viz_mode: crate::mpv_player::DeltaVizMode,
     ) -> DecodedComparisonFrames {
         let (partial_opt, orig_src_opt, buf_enc_ts) = self
             .scheduler
@@ -816,7 +981,7 @@ impl Backend {
             .active_encode_preview_sources(&state.job_id);
         let cur_enc_ts = self.live_encode_elapsed_secs(&state.job_id).max(buf_enc_ts);
 
-        let Some((partial_path, container)) = partial_opt else {
+        let Some((partial_path, _container)) = partial_opt else {
             return DecodedComparisonFrames {
                 info: Some(LivePreviewInfo {
                     job_id: state.job_id,
@@ -831,6 +996,8 @@ impl Backend {
                     limitation: None,
                 }),
                 matched_ts_secs: None,
+                orig_bgra: None,
+                enc_bgra: None,
                 orig_image: None,
                 enc_image: None,
                 delta_image: None,
@@ -840,42 +1007,17 @@ impl Backend {
         };
 
         let effective_seek = target_override.unwrap_or(state.seek_target_secs);
-        if container != ContainerFormat::Mkv {
-            return DecodedComparisonFrames {
-                info: Some(LivePreviewInfo {
-                    job_id: state.job_id,
-                    active: true,
-                    mode: "libmpv_mp4_wait".to_string(),
-                    media_time_secs: cur_enc_ts,
-                    encoded_secs: cur_enc_ts,
-                    seek_target_secs: effective_seek,
-                    waiting_first_frame: true,
-                    frame_seq: state.frame_seq,
-                    worker_pid: None,
-                    limitation: Some(
-                        "Live frame preview during encoding on Windows supports MKV staging files; finalized MP4 becomes viewable at completion."
-                            .to_string(),
-                    ),
-                }),
-                matched_ts_secs: None,
-                orig_image: None,
-                enc_image: None,
-                delta_image: None,
-                mae_pct: None,
-                psnr_db: None,
-            };
-        }
-
         let seek_ts = effective_seek
             .map(|t| t.clamp(0.0, cur_enc_ts.max(0.0)))
             .unwrap_or_else(|| (cur_enc_ts - 1.5).max(0.0));
 
         let enc_decoded = if partial_path.is_file() {
             self.frame_grabber
-                .decode_frame_at(&partial_path, seek_ts, 640)
+                .decode_live_enc_oneshot(&partial_path, seek_ts, 640)
                 .or_else(|_| {
                     if effective_seek.is_none() && state.frame_seq == 0 && seek_ts > 0.5 {
-                        self.frame_grabber.decode_frame_at(&partial_path, 0.0, 640)
+                        self.frame_grabber
+                            .decode_live_enc_oneshot(&partial_path, 0.0, 640)
                     } else {
                         Err("Waiting for first decodable frame".to_string())
                     }
@@ -889,13 +1031,21 @@ impl Backend {
             let orig_bgra_opt = orig_src_opt
                 .as_ref()
                 .filter(|p| p.is_file())
-                .and_then(|sp| self.frame_grabber.decode_frame_at(sp, matched_ts, 640).ok())
-                .map(|(img, _)| img);
+                .and_then(|sp| {
+                    self.frame_grabber
+                        .decode_orig_keep_open(sp, matched_ts, 640)
+                        .ok()
+                })
+                .map(|(img, _)| Arc::new(img));
+            let enc_arc = Arc::new(enc_bgra);
 
             let (delta_image, mae_pct, psnr_db) = match (include_delta, orig_bgra_opt.as_ref()) {
                 (true, Some(orig_bgra)) => {
                     let (d_img, mae, psnr) = crate::mpv_player::compute_frame_delta_bgra(
-                        orig_bgra, &enc_bgra, delta_gain,
+                        orig_bgra,
+                        &enc_arc,
+                        delta_gain,
+                        viz_mode,
                     );
                     (Some(d_img), Some(mae), Some(psnr))
                 }
@@ -926,8 +1076,12 @@ impl Backend {
                     limitation: None,
                 }),
                 matched_ts_secs: Some(matched_ts),
-                orig_image: orig_bgra_opt.map(crate::mpv_player::render_image_from_bgra),
-                enc_image: Some(crate::mpv_player::render_image_from_bgra(enc_bgra)),
+                orig_image: orig_bgra_opt
+                    .as_ref()
+                    .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone())),
+                enc_image: Some(crate::mpv_player::render_image_from_bgra((*enc_arc).clone())),
+                orig_bgra: orig_bgra_opt,
+                enc_bgra: Some(enc_arc),
                 delta_image,
                 mae_pct,
                 psnr_db,
@@ -947,6 +1101,8 @@ impl Backend {
                     limitation: None,
                 }),
                 matched_ts_secs: None,
+                orig_bgra: None,
+                enc_bgra: None,
                 orig_image: None,
                 enc_image: None,
                 delta_image: None,
@@ -956,6 +1112,7 @@ impl Backend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn seek_live_preview_for_session(
         &self,
         job_id: &str,
@@ -964,6 +1121,7 @@ impl Backend {
         ts_secs: Option<f64>,
         include_delta: bool,
         delta_gain: f64,
+        viz_mode: crate::mpv_player::DeltaVizMode,
     ) -> Result<DecodedComparisonFrames, String> {
         let gpui_state = self.gpui_live_state.lock().ok().and_then(|mut g| {
             if let Some(ref mut st) = *g {
@@ -980,6 +1138,7 @@ impl Backend {
                 Some(ts_secs.map(|t| t.max(0.0))),
                 include_delta,
                 delta_gain,
+                viz_mode,
             ));
         }
 
@@ -994,58 +1153,31 @@ impl Backend {
             include_delta,
             delta_gain,
         )?;
-        Ok(DecodedComparisonFrames {
-            info: b.info,
-            matched_ts_secs: b.matched_ts_secs,
-            orig_image: b
-                .orig_data_url
-                .as_deref()
-                .and_then(decode_data_url_to_render_image),
-            enc_image: b
-                .enc_data_url
-                .as_deref()
-                .and_then(decode_data_url_to_render_image),
-            delta_image: b
-                .delta_data_url
-                .as_deref()
-                .and_then(decode_data_url_to_render_image),
-            mae_pct: b.mae_pct,
-            psnr_db: b.psnr_db,
-        })
+        Ok(build_frames_from_live_bundle(b, include_delta, delta_gain, viz_mode))
     }
 
     pub fn get_live_comparison_bundle(
         &self,
         include_delta: bool,
         delta_gain: f64,
+        viz_mode: crate::mpv_player::DeltaVizMode,
     ) -> DecodedComparisonFrames {
         let gpui_state = self.gpui_live_state.lock().ok().and_then(|g| g.clone());
         if let Some(st) = gpui_state {
-            return self.capture_live_frame_via_libmpv(st, None, include_delta, delta_gain);
+            return self.capture_live_frame_via_libmpv(
+                st,
+                None,
+                include_delta,
+                delta_gain,
+                viz_mode,
+            );
         }
 
         let b = self
             .scheduler
             .previews
             .get_live_comparison_bundle(include_delta, delta_gain);
-        DecodedComparisonFrames {
-            info: b.info,
-            matched_ts_secs: b.matched_ts_secs,
-            orig_image: b
-                .orig_data_url
-                .as_deref()
-                .and_then(decode_data_url_to_render_image),
-            enc_image: b
-                .enc_data_url
-                .as_deref()
-                .and_then(decode_data_url_to_render_image),
-            delta_image: b
-                .delta_data_url
-                .as_deref()
-                .and_then(decode_data_url_to_render_image),
-            mae_pct: b.mae_pct,
-            psnr_db: b.psnr_db,
-        }
+        build_frames_from_live_bundle(b, include_delta, delta_gain, viz_mode)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1058,17 +1190,28 @@ impl Backend {
         full_resolution: bool,
         include_delta: bool,
         delta_gain: f64,
+        viz_mode: crate::mpv_player::DeltaVizMode,
     ) -> Result<DecodedComparisonFrames, String> {
         let max_w = if full_resolution { 1280 } else { 640 };
-        if let (Ok((orig_bgra, matched_orig)), Ok((enc_bgra, _))) = (
-            self.frame_grabber
-                .decode_frame_at(Path::new(source_path), orig_ts, max_w),
-            self.frame_grabber
-                .decode_frame_at(Path::new(encoded_path), enc_ts, max_w),
-        ) {
+        if let Ok((orig_bgra, matched_orig, enc_bgra, _matched_enc)) = self
+            .frame_grabber
+            .decode_pair_keep_open(
+                Path::new(source_path),
+                Path::new(encoded_path),
+                orig_ts,
+                enc_ts,
+                max_w,
+            )
+        {
+            let orig_arc = Arc::new(orig_bgra);
+            let enc_arc = Arc::new(enc_bgra);
             let (delta_image, mae_pct, psnr_db) = if include_delta {
-                let (d_img, mae, psnr) =
-                    crate::mpv_player::compute_frame_delta_bgra(&orig_bgra, &enc_bgra, delta_gain);
+                let (d_img, mae, psnr) = crate::mpv_player::compute_frame_delta_bgra(
+                    &orig_arc,
+                    &enc_arc,
+                    delta_gain,
+                    viz_mode,
+                );
                 (Some(d_img), Some(mae), Some(psnr))
             } else {
                 (None, None, None)
@@ -1076,8 +1219,10 @@ impl Backend {
             return Ok(DecodedComparisonFrames {
                 info: None,
                 matched_ts_secs: Some(matched_orig),
-                orig_image: Some(crate::mpv_player::render_image_from_bgra(orig_bgra)),
-                enc_image: Some(crate::mpv_player::render_image_from_bgra(enc_bgra)),
+                orig_image: Some(crate::mpv_player::render_image_from_bgra((*orig_arc).clone())),
+                enc_image: Some(crate::mpv_player::render_image_from_bgra((*enc_arc).clone())),
+                orig_bgra: Some(orig_arc),
+                enc_bgra: Some(enc_arc),
                 delta_image,
                 mae_pct,
                 psnr_db,
@@ -1098,14 +1243,22 @@ impl Backend {
             enc_ts,
             full_resolution,
         )?;
+        let orig_bgra = decode_image_bytes_to_bgra(&orig_bytes).map(Arc::new);
+        let enc_bgra = decode_image_bytes_to_bgra(&enc_bytes).map(Arc::new);
         let (delta_image, mae_pct, psnr_db) = if include_delta {
-            match compute_frame_delta_jpeg(&orig_bytes, &enc_bytes, delta_gain) {
-                Ok((dj, mae, psnr)) => (
-                    decode_image_bytes_to_render_image(&dj),
-                    Some(mae),
-                    Some(psnr),
-                ),
-                Err(_) => (None, None, None),
+            if let (Some(orig), Some(enc)) = (orig_bgra.as_ref(), enc_bgra.as_ref()) {
+                let (d_img, mae, psnr) =
+                    crate::mpv_player::compute_frame_delta_bgra(orig, enc, delta_gain, viz_mode);
+                (Some(d_img), Some(mae), Some(psnr))
+            } else {
+                match compute_frame_delta_jpeg(&orig_bytes, &enc_bytes, delta_gain) {
+                    Ok((dj, mae, psnr)) => (
+                        decode_image_bytes_to_render_image(&dj),
+                        Some(mae),
+                        Some(psnr),
+                    ),
+                    Err(_) => (None, None, None),
+                }
             }
         } else {
             (None, None, None)
@@ -1113,8 +1266,14 @@ impl Backend {
         Ok(DecodedComparisonFrames {
             info: None,
             matched_ts_secs: Some(orig_ts),
-            orig_image: decode_image_bytes_to_render_image(&orig_bytes),
-            enc_image: decode_image_bytes_to_render_image(&enc_bytes),
+            orig_image: orig_bgra
+                .as_ref()
+                .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone())),
+            enc_image: enc_bgra
+                .as_ref()
+                .map(|img| crate::mpv_player::render_image_from_bgra((**img).clone())),
+            orig_bgra,
+            enc_bgra,
             delta_image,
             mae_pct,
             psnr_db,
@@ -3777,5 +3936,99 @@ mod tests {
 
         backend.release_instance_lock();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encoded_vs_original_comparison_reports_nonzero_delta_without_stale_buffer() {
+        let Ok((ffmpeg, _ffprobe)) = media_shack_core::tools::find_tool_pair(None, None, None)
+        else {
+            return;
+        };
+        let grabber = media_shack_core::mpv_decoder::MpvFramePairDecoder::new();
+        if grabber.available().is_err() {
+            return;
+        }
+        let tmp = TestTempDir::new();
+        let orig = tmp.path().join("orig.mp4");
+        let enc = tmp.path().join("enc.mkv");
+        let gen_orig = std::process::Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=24:duration=1",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+                orig.to_str().unwrap(),
+            ])
+            .output()
+            .expect("generate orig");
+        assert!(gen_orig.status.success());
+
+        let gen_enc = std::process::Command::new(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-y",
+                "-i",
+                orig.to_str().unwrap(),
+                "-c:v",
+                "libx264",
+                "-crf",
+                "42",
+                "-pix_fmt",
+                "yuv420p",
+                enc.to_str().unwrap(),
+            ])
+            .output()
+            .expect("generate heavily compressed enc");
+        assert!(gen_enc.status.success());
+
+        let (same_orig, _, same_enc, _) = grabber
+            .decode_pair_keep_open(&orig, &orig, 0.25, 0.25, 320)
+            .expect("decode identical source pair via persistent libmpv");
+        let (_, identical_mae_pct, identical_psnr_db) = crate::mpv_player::compute_frame_delta_bgra(
+            &same_orig,
+            &same_enc,
+            8.0,
+            crate::mpv_player::DeltaVizMode::Heatmap,
+        );
+        assert_eq!(identical_mae_pct, 0.0, "identical decoded frames must have zero delta");
+        assert!(identical_psnr_db >= 99.9, "identical decoded frames must have perfect PSNR");
+
+        let (orig_bgra, _t1, enc_bgra, _t2) = grabber
+            .decode_pair_keep_open(&orig, &enc, 0.25, 0.25, 320)
+            .expect("decode comparison pair via dual libmpv");
+        let (_delta_img, mae_pct, psnr_db) = crate::mpv_player::compute_frame_delta_bgra(
+            &orig_bgra,
+            &enc_bgra,
+            8.0,
+            crate::mpv_player::DeltaVizMode::Heatmap,
+        );
+        assert!(
+            mae_pct > 0.0,
+            "Lossy re-encode must produce non-zero MAE (got {mae_pct:.4}% — stale pixel buffer regression!)"
+        );
+        assert!(
+            psnr_db < 99.9,
+            "Lossy re-encode must produce finite PSNR < 99.9 dB (got {psnr_db:.2} dB)"
+        );
+
+        let (last_orig, _, last_enc, _) = grabber
+            .decode_pair_keep_open(&orig, &enc, 0.96, 0.96, 320)
+            .expect("persistent decoder must seek to the last source/output frames");
+        let (_, last_mae_pct, _) = crate::mpv_player::compute_frame_delta_bgra(
+            &last_orig,
+            &last_enc,
+            8.0,
+            crate::mpv_player::DeltaVizMode::Heatmap,
+        );
+        assert!(last_mae_pct > 0.0, "last-frame seek must return fresh differing pixels");
+        grabber.release();
     }
 }

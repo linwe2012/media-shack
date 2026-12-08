@@ -2,6 +2,7 @@ use super::app_shell::{format_bytes_pub, format_duration_pub, MediaShackApp};
 use crate::backend_ext::DecodedComparisonFrames;
 use crate::db::JobRowSummary;
 use crate::models::{JobRecord, JobStatus, SamplePreviewState};
+use crate::mpv_player::{composite_wipe_bgra, DeltaVizMode};
 use crate::ui::components::{lucide_icon, metric_pill, modal_backdrop, modal_btn};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -13,12 +14,13 @@ use std::time::Duration;
 pub enum CompareExpandedPane {
     #[default]
     Split,
+    Wipe,
     Original,
     Encoded,
     Delta,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PreviewCompareState {
     pub job_id: Option<String>,
     pub source_path: Option<String>,
@@ -26,8 +28,12 @@ pub struct PreviewCompareState {
     pub original_available: bool,
     pub live_mode: bool,
     pub live_paused_for_seek: bool,
+    pub playing: bool,
+    pub play_gen: u64,
     pub expanded_pane: CompareExpandedPane,
+    pub wipe_ratio: f64,
     pub show_delta: bool,
+    pub viz_mode: DeltaVizMode,
     pub full_res: bool,
     pub delta_gain: f64,
     pub timestamp_secs: f64,
@@ -39,6 +45,36 @@ pub struct PreviewCompareState {
     pub poll_gen: u64,
     pub live_session_id: u64,
     pub seek_gen: u64,
+}
+
+impl Default for PreviewCompareState {
+    fn default() -> Self {
+        Self {
+            job_id: None,
+            source_path: None,
+            encoded_path: None,
+            original_available: false,
+            live_mode: false,
+            live_paused_for_seek: false,
+            playing: false,
+            play_gen: 0,
+            expanded_pane: CompareExpandedPane::Split,
+            wipe_ratio: 0.5,
+            show_delta: true,
+            viz_mode: DeltaVizMode::Rgb,
+            full_res: false,
+            delta_gain: 4.0,
+            timestamp_secs: 0.0,
+            max_duration_secs: 1.0,
+            sample_state: None,
+            frames: None,
+            loading: false,
+            error: None,
+            poll_gen: 0,
+            live_session_id: 0,
+            seek_gen: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +89,7 @@ pub struct InlinePreviewCompareState {
     pub reason: Option<String>,
     pub show_video_player: bool,
     pub delta_gain: f64,
+    pub viz_mode: DeltaVizMode,
     pub timestamp_secs: f64,
     pub max_duration_secs: f64,
     pub frames: Option<DecodedComparisonFrames>,
@@ -73,8 +110,9 @@ impl Default for InlinePreviewCompareState {
             original_available: false,
             can_compare: false,
             reason: None,
-            show_video_player: false,
+            show_video_player: true,
             delta_gain: 4.0,
+            viz_mode: DeltaVizMode::Rgb,
             timestamp_secs: 0.0,
             max_duration_secs: 1.0,
             frames: None,
@@ -94,6 +132,9 @@ impl MediaShackApp {
             if sid != 0 {
                 self.backend.stop_live_preview_if_session(sid);
             }
+            if !self.preview_compare_open {
+                self.backend.release_compare_decoders();
+            }
             self.inline_compare.gen = self.inline_compare.gen.wrapping_add(1);
             self.inline_compare.job_id = None;
             self.inline_compare.job_status = None;
@@ -112,6 +153,9 @@ impl MediaShackApp {
         let prev_sid = self.inline_compare.live_session_id;
         if prev_sid != 0 {
             self.backend.stop_live_preview_if_session(prev_sid);
+        }
+        if !self.preview_compare_open {
+            self.backend.release_compare_decoders();
         }
 
         let next_gen = self.inline_compare.gen.wrapping_add(1);
@@ -146,9 +190,10 @@ impl MediaShackApp {
         } else {
             0.0
         };
-        let keep_gain = self.inline_compare.delta_gain.clamp(4.0, 16.0);
-        // Never auto-open or start extracting live/delta frames just by selecting a row;
-        // wait until the user explicitly opens "Original · Encoded · Delta" or "Live Delta Window".
+        let keep_gain = self.inline_compare.delta_gain.clamp(4.0, 32.0);
+        let keep_viz = self.inline_compare.viz_mode;
+        // Never auto-open libmpv comparison instances or extract frames just by selecting a row;
+        // wait until the user explicitly opens "Compare" or "Live Delta Window".
         let default_video_player = true;
 
         self.inline_compare = InlinePreviewCompareState {
@@ -162,6 +207,7 @@ impl MediaShackApp {
             reason,
             show_video_player: default_video_player,
             delta_gain: keep_gain,
+            viz_mode: keep_viz,
             timestamp_secs: init_ts,
             max_duration_secs: dur_secs.max(1.0),
             frames: None,
@@ -184,6 +230,7 @@ impl MediaShackApp {
         }
         let ts = self.inline_compare.timestamp_secs;
         let gain = self.inline_compare.delta_gain;
+        let viz_mode = self.inline_compare.viz_mode;
         let gen = self.inline_compare.gen.wrapping_add(1);
         self.inline_compare.gen = gen;
         self.inline_compare.loading = true;
@@ -193,7 +240,9 @@ impl MediaShackApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.get_sample_comparison_pair(&src, &enc, ts, ts, false, true, gain)
+                    backend.get_sample_comparison_pair(
+                        &src, &enc, ts, ts, false, true, gain, viz_mode,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -234,7 +283,7 @@ impl MediaShackApp {
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
-            let (should_stop, modal_open, delta_gain) = this
+            let (should_stop, modal_open, delta_gain, viz_mode) = this
                 .update(cx, |app, _| {
                     (
                         !app.inline_compare.is_encoding
@@ -246,9 +295,10 @@ impl MediaShackApp {
                             || app.inline_compare.live_session_id != session_id,
                         app.preview_compare_open,
                         app.inline_compare.delta_gain,
+                        app.inline_compare.viz_mode,
                     )
                 })
-                .unwrap_or((true, false, 4.0));
+                .unwrap_or((true, false, 4.0, DeltaVizMode::Rgb));
             if should_stop {
                 backend.stop_live_preview_if_session(session_id);
                 break;
@@ -259,7 +309,9 @@ impl MediaShackApp {
             let backend_bg = backend.clone();
             let bundle = cx
                 .background_executor()
-                .spawn(async move { backend_bg.get_live_comparison_bundle(true, delta_gain) })
+                .spawn(async move {
+                    backend_bg.get_live_comparison_bundle(true, delta_gain, viz_mode)
+                })
                 .await;
             let keep = this
                 .update(cx, |app, cx| {
@@ -441,6 +493,9 @@ impl MediaShackApp {
                                     this.inline_compare.live_session_id = 0;
                                     this.backend.stop_live_preview_if_session(sid);
                                 }
+                                if !this.preview_compare_open {
+                                    this.backend.release_compare_decoders();
+                                }
                                 cx.notify();
                             }))
                             .child("Video"),
@@ -545,6 +600,9 @@ impl MediaShackApp {
                                     this.inline_compare.live_session_id = 0;
                                     this.backend.stop_live_preview_if_session(sid);
                                 }
+                                if !this.preview_compare_open {
+                                    this.backend.release_compare_decoders();
+                                }
                                 cx.notify();
                             }))
                             .child("Video"),
@@ -577,6 +635,7 @@ impl MediaShackApp {
                     format_duration_pub(Some(ic.max_duration_secs))
                 ),
             };
+            let is_heatmap = ic.viz_mode == DeltaVizMode::Heatmap;
 
             card = card
                 .child(
@@ -584,7 +643,7 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(4.0))
                         .child(
                             div()
                                 .text_size(px(10.5))
@@ -593,47 +652,94 @@ impl MediaShackApp {
                                 .child(stats_line),
                         )
                         .child(
-                            div().flex().items_center().gap(px(3.0)).children(
-                                [(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")]
-                                    .into_iter()
-                                    .map(|(g, lbl)| {
-                                        let active = (ic.delta_gain - g).abs() < 0.1;
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "inline-delta-gain-{}",
-                                                g as u32
-                                            )))
-                                            .px(px(5.0))
-                                            .py(px(1.5))
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .text_size(px(10.0))
-                                            .bg(if active {
-                                                Palette::accent_soft()
-                                            } else {
-                                                Palette::surface_elevated()
-                                            })
-                                            .border_1()
-                                            .border_color(if active {
-                                                Palette::accent_border()
-                                            } else {
-                                                Palette::border()
-                                            })
-                                            .text_color(if active {
-                                                Palette::accent_text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.inline_compare.delta_gain = g;
-                                                if !this.inline_compare.is_encoding {
-                                                    this.fetch_inline_delta_frames(cx);
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(lbl)
-                                    }),
-                            ),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .id("inline-delta-viz-toggle")
+                                        .px(px(5.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .bg(if is_heatmap {
+                                            Palette::accent_soft()
+                                        } else {
+                                            Palette::surface_elevated()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_heatmap {
+                                            Palette::accent_border()
+                                        } else {
+                                            Palette::border()
+                                        })
+                                        .text_color(if is_heatmap {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::muted()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = match this.inline_compare.viz_mode {
+                                                DeltaVizMode::Rgb => DeltaVizMode::Heatmap,
+                                                DeltaVizMode::Heatmap => DeltaVizMode::Rgb,
+                                            };
+                                            this.inline_compare.viz_mode = next;
+                                            let gain = this.inline_compare.delta_gain;
+                                            if let Some(ref mut f) = this.inline_compare.frames {
+                                                f.recompute_delta(gain, next);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if is_heatmap { "Heat" } else { "RGB" }),
+                                )
+                                .children(
+                                    [(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×"), (32.0, "32×")]
+                                        .into_iter()
+                                        .map(|(g, lbl)| {
+                                            let active = (ic.delta_gain - g).abs() < 0.1;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "inline-delta-gain-{}",
+                                                    g as u32
+                                                )))
+                                                .px(px(4.5))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .cursor_pointer()
+                                                .text_size(px(10.0))
+                                                .bg(if active {
+                                                    Palette::accent_soft()
+                                                } else {
+                                                    Palette::surface_elevated()
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    Palette::accent_border()
+                                                } else {
+                                                    Palette::border()
+                                                })
+                                                .text_color(if active {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::muted()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.inline_compare.delta_gain = g;
+                                                    let viz = this.inline_compare.viz_mode;
+                                                    if let Some(ref mut f) =
+                                                        this.inline_compare.frames
+                                                    {
+                                                        f.recompute_delta(g, viz);
+                                                    } else if !this.inline_compare.is_encoding {
+                                                        this.fetch_inline_delta_frames(cx);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(lbl)
+                                        }),
+                                ),
                         ),
                 )
                 .when(!ic.is_encoding, |d| {
@@ -777,7 +883,11 @@ impl MediaShackApp {
                 ))
                 .child(inline_delta_pane(
                     "inline-pane-delta",
-                    &format!("Delta ({}× Diff)", ic.delta_gain as u32),
+                    &format!(
+                        "Delta ({}× {})",
+                        ic.delta_gain as u32,
+                        if is_heatmap { "Heatmap" } else { "RGB" }
+                    ),
                     frames.and_then(|f| f.delta_image.clone()),
                     ic.loading,
                     cx.listener(move |this, _, _, cx| {
@@ -842,6 +952,7 @@ impl MediaShackApp {
             cx.notify();
             return;
         };
+        self.stop_compare_playback();
         let avail = self.backend.get_job_comparison_availability(job_id).ok();
         let (is_encoding, original_available, encoded_path, dur_secs, avail_reason) =
             if let Some(a) = avail {
@@ -890,6 +1001,8 @@ impl MediaShackApp {
         } else {
             0.0
         };
+        let keep_viz = self.compare_state.viz_mode;
+        let keep_gain = self.compare_state.delta_gain.clamp(4.0, 32.0);
         let mut cs = PreviewCompareState {
             job_id: Some(job.id.clone()),
             source_path: Some(job.source_path.clone()),
@@ -897,10 +1010,14 @@ impl MediaShackApp {
             original_available,
             live_mode: is_encoding,
             live_paused_for_seek: false,
+            playing: false,
+            play_gen: self.compare_state.play_gen.wrapping_add(1),
             expanded_pane: CompareExpandedPane::Split,
+            wipe_ratio: 0.5,
             show_delta: true,
+            viz_mode: keep_viz,
             full_res: false,
-            delta_gain: 4.0,
+            delta_gain: keep_gain,
             timestamp_secs: init_ts,
             max_duration_secs: dur_secs.max(1.0),
             sample_state: self.backend.get_sample_preview_state(),
@@ -938,6 +1055,101 @@ impl MediaShackApp {
             self.request_or_refresh_sample(&job, cx);
         }
         cx.notify();
+    }
+
+    fn stop_compare_playback(&mut self) {
+        if self.compare_state.playing {
+            self.compare_state.playing = false;
+            self.compare_state.play_gen = self.compare_state.play_gen.wrapping_add(1);
+            self.backend.set_compare_pair_playing(false);
+        }
+    }
+
+    fn start_compare_playback(&mut self, cx: &mut Context<Self>) {
+        if self.compare_state.live_mode
+            || self.compare_state.encoded_path.is_none()
+            || !self.compare_state.original_available
+        {
+            return;
+        }
+        let play_gen = self.compare_state.play_gen.wrapping_add(1);
+        self.compare_state.play_gen = play_gen;
+        self.compare_state.playing = true;
+        self.compare_state.error = None;
+        self.backend.set_compare_pair_playing(true);
+
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(75))
+                .await;
+            let (keep_going, full_res, show_delta, delta_gain, viz_mode) = this
+                .update(cx, |app, _| {
+                    (
+                        app.preview_compare_open
+                            && app.compare_state.playing
+                            && !app.compare_state.live_mode
+                            && app.compare_state.play_gen == play_gen,
+                        app.compare_state.full_res,
+                        app.compare_state.show_delta,
+                        app.compare_state.delta_gain,
+                        app.compare_state.viz_mode,
+                    )
+                })
+                .unwrap_or((false, false, true, 4.0, DeltaVizMode::Rgb));
+            if !keep_going {
+                backend.set_compare_pair_playing(false);
+                break;
+            }
+            let backend_bg = backend.clone();
+            let poll_res = cx
+                .background_executor()
+                .spawn(async move {
+                    backend_bg.poll_compare_pair_playback(
+                        full_res, show_delta, delta_gain, viz_mode, false,
+                    )
+                })
+                .await;
+            let continue_loop = this
+                .update(cx, |app, cx| {
+                    if !app.preview_compare_open
+                        || !app.compare_state.playing
+                        || app.compare_state.play_gen != play_gen
+                    {
+                        return false;
+                    }
+                    match poll_res {
+                        Ok(Some((frames, ts, dur, eof))) => {
+                            app.compare_state.frames = Some(frames);
+                            app.compare_state.timestamp_secs = ts;
+                            if dur > 0.0 {
+                                app.compare_state.max_duration_secs = dur;
+                            }
+                            if eof {
+                                app.compare_state.playing = false;
+                                app.backend.set_compare_pair_playing(false);
+                                cx.notify();
+                                return false;
+                            }
+                            cx.notify();
+                            true
+                        }
+                        Ok(None) => true,
+                        Err(e) => {
+                            app.compare_state.playing = false;
+                            app.compare_state.error = Some(e);
+                            app.backend.set_compare_pair_playing(false);
+                            cx.notify();
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if !continue_loop {
+                break;
+            }
+        })
+        .detach();
     }
 
     fn request_or_refresh_sample(&mut self, job: &JobRecord, cx: &mut Context<Self>) {
@@ -1005,6 +1217,7 @@ impl MediaShackApp {
     }
 
     pub(super) fn close_preview_compare_modal(&mut self, cx: &mut Context<Self>) {
+        self.stop_compare_playback();
         self.preview_compare_open = false;
         self.compare_state.poll_gen = self.compare_state.poll_gen.wrapping_add(1);
         self.compare_state.seek_gen = self.compare_state.seek_gen.wrapping_add(1);
@@ -1015,6 +1228,9 @@ impl MediaShackApp {
         } else {
             self.backend.stop_live_preview();
         }
+        // Immediately destroy dual libmpv instances when the modal closes so
+        // no libmpv decoders stay open in the background.
+        self.backend.release_compare_decoders();
         cx.notify();
     }
 
@@ -1033,7 +1249,7 @@ impl MediaShackApp {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            let (should_stop, paused_seek, include_delta, delta_gain) = this
+            let (should_stop, paused_seek, include_delta, delta_gain, viz_mode) = this
                 .update(cx, |app, _| {
                     (
                         !app.preview_compare_open
@@ -1043,9 +1259,10 @@ impl MediaShackApp {
                         app.compare_state.live_paused_for_seek,
                         app.compare_state.show_delta,
                         app.compare_state.delta_gain,
+                        app.compare_state.viz_mode,
                     )
                 })
-                .unwrap_or((true, false, false, 4.0));
+                .unwrap_or((true, false, false, 4.0, DeltaVizMode::Rgb));
             if should_stop {
                 backend.stop_live_preview_if_session(session_id);
                 break;
@@ -1056,9 +1273,9 @@ impl MediaShackApp {
             let backend_bg = backend.clone();
             let bundle = cx
                 .background_executor()
-                .spawn(
-                    async move { backend_bg.get_live_comparison_bundle(include_delta, delta_gain) },
-                )
+                .spawn(async move {
+                    backend_bg.get_live_comparison_bundle(include_delta, delta_gain, viz_mode)
+                })
                 .await;
             let keep = this
                 .update(cx, |app, cx| {
@@ -1084,6 +1301,9 @@ impl MediaShackApp {
                         }
                     }
                     if !app.compare_state.live_paused_for_seek {
+                        if let Some(ts) = bundle.matched_ts_secs {
+                            app.compare_state.timestamp_secs = ts;
+                        }
                         app.compare_state.frames = Some(bundle);
                         cx.notify();
                     }
@@ -1115,6 +1335,7 @@ impl MediaShackApp {
         self.compare_state.seek_gen = seek_gen;
         let include_delta = self.compare_state.show_delta;
         let delta_gain = self.compare_state.delta_gain;
+        let viz_mode = self.compare_state.viz_mode;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1127,6 +1348,7 @@ impl MediaShackApp {
                         target_ts,
                         include_delta,
                         delta_gain,
+                        viz_mode,
                     )
                 })
                 .await;
@@ -1156,6 +1378,7 @@ impl MediaShackApp {
     }
 
     pub(super) fn fetch_sample_comparison_frames(&mut self, cx: &mut Context<Self>) {
+        self.stop_compare_playback();
         let Some(src) = self.compare_state.source_path.clone() else {
             return;
         };
@@ -1166,6 +1389,7 @@ impl MediaShackApp {
         let full_res = self.compare_state.full_res;
         let delta = self.compare_state.show_delta;
         let gain = self.compare_state.delta_gain;
+        let viz_mode = self.compare_state.viz_mode;
         let poll_gen = self.compare_state.poll_gen;
         let seek_gen = self.compare_state.seek_gen.wrapping_add(1);
         self.compare_state.seek_gen = seek_gen;
@@ -1176,7 +1400,9 @@ impl MediaShackApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.get_sample_comparison_pair(&src, &enc, ts, ts, full_res, delta, gain)
+                    backend.get_sample_comparison_pair(
+                        &src, &enc, ts, ts, full_res, delta, gain, viz_mode,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -1201,6 +1427,17 @@ impl MediaShackApp {
         let cs = &self.compare_state;
         let sample_opt = cs.sample_state.as_ref();
         let frames = cs.frames.as_ref();
+        let is_heatmap = cs.viz_mode == DeltaVizMode::Heatmap;
+        let can_play_pair =
+            !cs.live_mode && cs.encoded_path.is_some() && cs.original_available;
+        let wipe_image = if cs.expanded_pane == CompareExpandedPane::Wipe {
+            frames.and_then(|f| match (f.orig_bgra.as_ref(), f.enc_bgra.as_ref()) {
+                (Some(orig), Some(enc)) => Some(composite_wipe_bgra(orig, enc, cs.wipe_ratio)),
+                _ => None,
+            })
+        } else {
+            None
+        };
 
         modal_backdrop(
             "preview-cmp-backdrop",
@@ -1208,9 +1445,9 @@ impl MediaShackApp {
                 this.close_preview_compare_modal(cx);
             }),
             div()
-                .w(px(960.0))
-                .max_w(px(1100.0))
-                .max_h(px(720.0))
+                .w(px(1020.0))
+                .max_w(px(1160.0))
+                .max_h(px(740.0))
                 .p(px(16.0))
                 .flex()
                 .flex_col()
@@ -1226,6 +1463,7 @@ impl MediaShackApp {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .flex()
@@ -1270,40 +1508,74 @@ impl MediaShackApp {
                                     cx.listener(|this, _, _, cx| {
                                         this.compare_state.show_delta =
                                             !this.compare_state.show_delta;
-                                        if !this.compare_state.live_mode {
-                                            this.fetch_sample_comparison_frames(cx);
+                                        if this.compare_state.show_delta {
+                                            let gain = this.compare_state.delta_gain;
+                                            let viz = this.compare_state.viz_mode;
+                                            if let Some(ref mut f) = this.compare_state.frames {
+                                                f.recompute_delta(gain, viz);
+                                            } else if !this.compare_state.live_mode {
+                                                this.fetch_sample_comparison_frames(cx);
+                                            }
                                         }
                                         cx.notify();
                                     }),
                                 ))
                                 .when(cs.show_delta, |d| {
-                                    d.children(
-                                        [(4.0_f64, "4×"), (8.0, "8×"), (16.0, "16×")]
-                                            .into_iter()
-                                            .map(|(g, lbl)| {
-                                                let active = (cs.delta_gain - g).abs() < 0.1;
-                                                modal_btn(
-                                                    SharedString::from(format!(
-                                                        "cmp-gain-{}",
-                                                        g as u32
-                                                    )),
-                                                    lbl,
-                                                    active,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.compare_state.delta_gain = g;
-                                                        if !this.compare_state.live_mode {
-                                                            this.fetch_sample_comparison_frames(cx);
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                            }),
+                                    d.child(modal_btn(
+                                        "cmp-toggle-viz",
+                                        if is_heatmap { "Heatmap" } else { "RGB Diff" },
+                                        is_heatmap,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = match this.compare_state.viz_mode {
+                                                DeltaVizMode::Rgb => DeltaVizMode::Heatmap,
+                                                DeltaVizMode::Heatmap => DeltaVizMode::Rgb,
+                                            };
+                                            this.compare_state.viz_mode = next;
+                                            let gain = this.compare_state.delta_gain;
+                                            if let Some(ref mut f) = this.compare_state.frames {
+                                                f.recompute_delta(gain, next);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .children(
+                                        [
+                                            (4.0_f64, "4×"),
+                                            (8.0, "8×"),
+                                            (16.0, "16×"),
+                                            (32.0, "32×"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(g, lbl)| {
+                                            let active = (cs.delta_gain - g).abs() < 0.1;
+                                            modal_btn(
+                                                SharedString::from(format!(
+                                                    "cmp-gain-{}",
+                                                    g as u32
+                                                )),
+                                                lbl,
+                                                active,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.compare_state.delta_gain = g;
+                                                    let viz = this.compare_state.viz_mode;
+                                                    if let Some(ref mut f) =
+                                                        this.compare_state.frames
+                                                    {
+                                                        f.recompute_delta(g, viz);
+                                                    } else if !this.compare_state.live_mode {
+                                                        this.fetch_sample_comparison_frames(cx);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        }),
                                     )
                                 })
                                 .child(modal_btn(
                                     "cmp-toggle-expand",
                                     match cs.expanded_pane {
                                         CompareExpandedPane::Split => "Layout: Split",
+                                        CompareExpandedPane::Wipe => "Layout: Wipe",
                                         CompareExpandedPane::Original => "Expand: Original",
                                         CompareExpandedPane::Encoded => "Expand: Encoded",
                                         CompareExpandedPane::Delta => "Expand: Delta",
@@ -1313,6 +1585,9 @@ impl MediaShackApp {
                                         this.compare_state.expanded_pane =
                                             match this.compare_state.expanded_pane {
                                                 CompareExpandedPane::Split => {
+                                                    CompareExpandedPane::Wipe
+                                                }
+                                                CompareExpandedPane::Wipe => {
                                                     CompareExpandedPane::Original
                                                 }
                                                 CompareExpandedPane::Original => {
@@ -1426,6 +1701,13 @@ impl MediaShackApp {
                         .flex_1()
                         .min_h(px(340.0))
                         .gap(px(10.0))
+                        .when(cs.expanded_pane == CompareExpandedPane::Wipe, |d| {
+                            d.child(frame_pane(
+                                "Split Wipe (Original ◀ | ▶ Encoded)",
+                                wipe_image,
+                                cs.loading,
+                            ))
+                        })
                         .when(
                             matches!(
                                 cs.expanded_pane,
@@ -1460,13 +1742,64 @@ impl MediaShackApp {
                                 ),
                             |d| {
                                 d.child(frame_pane(
-                                    "Amplified Visual Delta",
+                                    if is_heatmap {
+                                        "Delta Heatmap"
+                                    } else {
+                                        "Amplified Visual Delta"
+                                    },
                                     frames.and_then(|f| f.delta_image.clone()),
                                     cs.loading,
                                 ))
                             },
                         ),
                 )
+                .when(cs.expanded_pane == CompareExpandedPane::Wipe, |d| {
+                    let active_wipe_seg = ((cs.wipe_ratio.clamp(0.05, 0.95)) * 20.0).floor() as usize;
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child(format!("Wipe {:.0}%", cs.wipe_ratio * 100.0)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .h(px(12.0))
+                                    .px(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(Palette::canvas())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .children((0..20usize).map(|seg| {
+                                        let ratio = ((seg as f64 + 0.5) / 20.0).clamp(0.05, 0.95);
+                                        let filled = seg <= active_wipe_seg;
+                                        div()
+                                            .id(SharedString::from(format!("cmp-wipe-{seg}")))
+                                            .flex_1()
+                                            .h(px(6.0))
+                                            .rounded(px(2.0))
+                                            .cursor_pointer()
+                                            .bg(if filled {
+                                                Palette::accent()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.compare_state.wipe_ratio = ratio;
+                                                cx.notify();
+                                            }))
+                                    })),
+                            ),
+                    )
+                })
                 // Timeline scrubber bar (20 clickable segments)
                 .child({
                     let max_d = cs.max_duration_secs.max(1.0);
@@ -1522,6 +1855,8 @@ impl MediaShackApp {
                             format_duration_pub(Some(cs.max_duration_secs)),
                             if cs.live_mode && cs.live_paused_for_seek {
                                 " · Paused (Manual Seek)"
+                            } else if cs.playing {
+                                " · Playing (Synced)"
                             } else {
                                 ""
                             }
@@ -1531,6 +1866,21 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
+                                .when(can_play_pair, |d| {
+                                    d.child(modal_btn(
+                                        "cmp-play-pause",
+                                        if cs.playing { "Pause" } else { "Play" },
+                                        cs.playing,
+                                        cx.listener(|this, _, _, cx| {
+                                            if this.compare_state.playing {
+                                                this.stop_compare_playback();
+                                            } else {
+                                                this.start_compare_playback(cx);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
                                 .when(cs.live_mode && cs.live_paused_for_seek, |d| {
                                     d.child(modal_btn(
                                         "cmp-resume-live",

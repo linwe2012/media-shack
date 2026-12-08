@@ -80,10 +80,21 @@ impl DecoderCore {
                 #[cfg(target_os = "macos")]
                 paths.extend([
                     dir.join("../Frameworks/libmpv.2.dylib"),
+                    dir.join("../Resources/binaries/libmpv/libmpv.2.dylib"),
+                    dir.join("../Resources/binaries/libmpv/libmpv.dylib"),
+                    dir.join("../Resources/libmpv.2.dylib"),
+                    dir.join("../Resources/libmpv.dylib"),
                     dir.join("libmpv.2.dylib"),
                 ]);
                 #[cfg(target_os = "windows")]
-                paths.extend([dir.join("libmpv-2.dll"), dir.join("mpv-2.dll")]);
+                paths.extend([
+                    dir.join("libmpv-2.dll"),
+                    dir.join("mpv-2.dll"),
+                    dir.join("resources/binaries/libmpv/libmpv-2.dll"),
+                    dir.join("resources/binaries/libmpv/mpv-2.dll"),
+                    dir.join("resources/libmpv-2.dll"),
+                    dir.join("resources/mpv-2.dll"),
+                ]);
                 #[cfg(all(unix, not(target_os = "macos")))]
                 paths.extend([dir.join("../lib/libmpv.so.2"), dir.join("libmpv.so.2")]);
             }
@@ -528,6 +539,92 @@ impl Default for MpvFrameDecoder {
         Self::new()
     }
 }
+
+/// Paired decoder contexts keep the source and output loaded in their own
+/// libmpv instances. Repeated delta samples never alternate files in one player.
+pub struct MpvFramePairDecoder {
+    source: MpvFrameDecoder,
+    output: MpvFrameDecoder,
+}
+
+impl Default for MpvFramePairDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MpvFramePairDecoder {
+    pub fn new() -> Self {
+        Self {
+            source: MpvFrameDecoder::new(),
+            output: MpvFrameDecoder::new(),
+        }
+    }
+
+    pub fn available(&self) -> Result<(), String> {
+        self.source.available()?;
+        self.output.available()
+    }
+
+    pub fn decode_pair_at(
+        &self,
+        source_path: &Path,
+        output_path: &Path,
+        source_secs: f64,
+        output_secs: f64,
+        max_width: u32,
+    ) -> Result<(RgbaImage, f64, RgbaImage, f64), String> {
+        self.decode_pair_mode(source_path, output_path, source_secs, output_secs, max_width, false)
+    }
+
+    pub fn decode_pair_keep_open(
+        &self,
+        source_path: &Path,
+        output_path: &Path,
+        source_secs: f64,
+        output_secs: f64,
+        max_width: u32,
+    ) -> Result<(RgbaImage, f64, RgbaImage, f64), String> {
+        self.decode_pair_mode(source_path, output_path, source_secs, output_secs, max_width, true)
+    }
+
+    fn decode_pair_mode(
+        &self,
+        source_path: &Path,
+        output_path: &Path,
+        source_secs: f64,
+        output_secs: f64,
+        max_width: u32,
+        keep_open: bool,
+    ) -> Result<(RgbaImage, f64, RgbaImage, f64), String> {
+        std::thread::scope(|scope| {
+            let source = scope.spawn(|| {
+                if keep_open {
+                    self.source
+                        .decode_frame_at_keep_open(source_path, source_secs, max_width)
+                } else {
+                    self.source.decode_frame_at(source_path, source_secs, max_width)
+                }
+            });
+            let output = if keep_open {
+                self.output
+                    .decode_frame_at_keep_open(output_path, output_secs, max_width)
+            } else {
+                self.output.decode_frame_at(output_path, output_secs, max_width)
+            };
+            let source = source
+                .join()
+                .map_err(|_| "source libmpv decoder panicked".to_string())??;
+            let output = output?;
+            Ok((source.0, source.1, output.0, output.1))
+        })
+    }
+
+    pub fn release(&self) {
+        self.source.release();
+        self.output.release();
+    }
+}
 impl MpvFrameDecoder {
     pub fn new() -> Self {
         Self(Mutex::new(None))
@@ -547,6 +644,21 @@ impl MpvFrameDecoder {
             .as_mut()
             .ok_or("libmpv decoder unavailable")?
             .decode_internal(path, secs, max_width, false, false)
+    }
+    pub fn decode_frame_at_keep_open(
+        &self,
+        path: &Path,
+        secs: f64,
+        max_width: u32,
+    ) -> Result<(RgbaImage, f64), String> {
+        let mut guard = self.0.lock().map_err(|_| "mpv decoder lock poisoned")?;
+        if guard.is_none() {
+            *guard = Some(DecoderCore::open()?);
+        }
+        guard
+            .as_mut()
+            .ok_or("libmpv decoder unavailable")?
+            .decode_internal(path, secs, max_width, true, false)
     }
     /// Decodes a single BGRA frame (native GPUI `RenderImage` pixel order) while keeping the
     /// file loaded for fast subsequent seeks until `release()` is called.

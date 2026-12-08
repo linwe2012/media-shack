@@ -2699,6 +2699,50 @@ impl Database {
         Ok(())
     }
 
+    /// Normalize a queue's potentially tied positions using scheduler tie order,
+    /// then make one slot immediately after `job_id` for a retry variant.
+    pub fn normalize_and_shift_positions_after_job(
+        &self,
+        queue_id: &str,
+        job_id: &str,
+    ) -> Result<i64, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let ordered: Vec<(String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, position, created_at FROM jobs WHERE queue_id = ?1
+                     ORDER BY position ASC, created_at ASC, id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![queue_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+            rows
+        };
+        let after_index = ordered
+            .iter()
+            .position(|(id, _, _)| id == job_id)
+            .ok_or_else(|| "Job not found while updating queue order.".to_string())?;
+        for (index, (id, _, _)) in ordered.iter().enumerate() {
+            tx.execute(
+                "UPDATE jobs SET position = ?1 WHERE id = ?2 AND queue_id = ?3",
+                params![index as i64, id, queue_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "UPDATE jobs SET position = position + 1 WHERE queue_id = ?1 AND position > ?2",
+            params![queue_id, after_index as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(after_index as i64)
+    }
+
     pub fn record_attempt_start(
         &self,
         attempt_id: &str,

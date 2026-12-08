@@ -187,3 +187,11 @@ For each requested change report **Implemented**, **Already present** or **Open*
 | | | | | | | Screenshot or job message, output path, player info, hashes or CLI exit status |
 
 Include the shortest reproduction and exact visible error for failures. For an apparent stall, give two timestamped observations and whether the window accepted another action. Preserve the remaining evidence after an unexpected file mutation and continue independent cases using fresh copies. A source-code trace or a component reproduction can explain a failure. Record a desktop pass only after observing that edition on that build.
+
+### 0.4.0 queue and comparison checks
+
+| Edition | Fixture and action | Observed |
+| --- | --- | --- |
+| Tauri on Apple Silicon | Open the six-frame Explore storyboard for a five-second H.264 clip, then reopen it. | All six frames appeared. The FFmpeg invocation log contained six frame extractions across both opens. |
+| GPUI on Apple Silicon | Compare generated identical and lossy video frames, seek near the end, then release both decoder contexts. | Identical frames had zero mean absolute error. The lossy encode had a nonzero difference, including after seeking. |
+| Shared queue core | Queue two replacement candidates for one source, then exercise replacement with sibling records. | The focused queue tests passed for distinct destinations, source identity and sibling record updates. |

@@ -128,12 +128,15 @@ jobs:
           cp /tmp/ffbin/ffprobe "src-tauri/binaries/ffprobe-${{ matrix.rust_target }}"
           chmod +x "src-tauri/binaries/ffmpeg-${{ matrix.rust_target }}" "src-tauri/binaries/ffprobe-${{ matrix.rust_target }}"
 
-      - name: Install libmpv (macOS GPUI)
-        if: matrix.build_gpui && runner.os == 'macOS'
-        run: brew install mpv
+      - name: Install libmpv (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install mpv
+          mkdir -p src-tauri/binaries/libmpv
+          ./scripts/bundle-libmpv-macos.sh src-tauri/binaries/libmpv
 
-      - name: Download libmpv (Windows GPUI)
-        if: matrix.build_gpui && runner.os == 'Windows'
+      - name: Download libmpv (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -157,6 +160,8 @@ jobs:
             throw "Failed to extract libmpv-2.dll from $($asset.name)"
           }
           Write-Host "Extracted libmpv-2.dll ($([math]::Round((Get-Item "$outDir\libmpv-2.dll").Length / 1MB, 1)) MB)"
+          New-Item -ItemType Directory -Force -Path "src-tauri/binaries/libmpv" | Out-Null
+          Copy-Item "$outDir\libmpv-2.dll" "src-tauri/binaries/libmpv/libmpv-2.dll" -Force
 
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
@@ -208,6 +213,7 @@ jobs:
           $stage = "$env:RUNNER_TEMP/portable-stage"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force -Path "$stage/binaries" | Out-Null
+          Copy-Item "src-tauri/binaries/libmpv/libmpv-2.dll" "$stage/libmpv-2.dll" -Force
           New-Item -ItemType Directory -Force -Path "$stage/workers" | Out-Null
 
           Copy-Item "$relDir/media-shack.exe" "$stage/media-shack.exe" -Force

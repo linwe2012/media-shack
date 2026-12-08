@@ -3,6 +3,9 @@
     "externalBin": [
       "binaries/ffmpeg",
       "binaries/ffprobe"
+    ],
+    "resources": [
+      "binaries/libmpv"
     ]
   }
 }

@@ -350,7 +350,7 @@
                   {#if openMenuRowId === row.id}
                     <div class="qp-row-menu is-fixed" role="menu" use:positionMenu>
                       {#each row.overflowActions as action (action.id)}
-                        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
+                        <button type="button" role="menuitem" class="qp-row-menu-item" class:is-danger={action.id === 'remove' || action.id === 'delete-output'} title={action.title} onclick={(event) => { event.stopPropagation(); closeMenu(); triggerRowAction(row.id, action.id); }}>{action.label}</button>
                       {/each}
                     </div>
                   {/if}

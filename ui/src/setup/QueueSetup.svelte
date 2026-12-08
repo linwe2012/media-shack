@@ -622,7 +622,7 @@
     </div>
 
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;margin-top:2px;">
-      <button type="button" id="btn-side-review-originals" onclick={() => run(() => setup?.reviewOriginals())} class="btn btn-sm btn-secondary" style="flex:1;" disabled={!setup?.completedCount} title={!setup?.completedCount ? 'Complete at least one encode to review or delete originals' : 'Compare encoded outputs and manage original files'}>{setup?.keptCompletedCount ? `Choose / Delete Originals (${setup.keptCompletedCount})…` : `Review Originals (${setup?.completedCount ?? 0})…`}</button>
+      <button type="button" id="btn-side-review-originals" onclick={() => run(() => setup?.reviewOriginals())} class="btn btn-sm btn-secondary" style="flex:1;" disabled={!setup?.completedCount} title={!setup?.completedCount ? 'Complete at least one encode to manage original and encoded output files' : 'Manage original files and encoded outputs'}>{`Manage Files (${setup?.keptCompletedCount || setup?.completedCount || 0})…`}</button>
       <button type="button" id="btn-side-resolve-staged" onclick={() => setup?.compareStaged()} class="btn btn-sm btn-primary" class:hidden={!setup?.stagedCount} style="flex:1;">{`Compare Staged (${setup?.stagedCount ?? 0})…`}</button>
     </div>
   </div>

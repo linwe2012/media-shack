@@ -420,31 +420,13 @@ fn parse_actionable_subfilter_key(s: &str) -> &'static str {
     }
 }
 
-/// Group queue entries for the same source video together for UI display,
-/// placing each video's group at the position of its first entry while
-/// preserving each group's internal order.
-fn group_queue_jobs_by_source(jobs: Vec<JobRecord>) -> Vec<JobRecord> {
-    let mut order: Vec<String> = Vec::with_capacity(jobs.len());
-    let mut buckets: HashMap<String, Vec<JobRecord>> = HashMap::with_capacity(jobs.len());
-    for job in jobs {
-        let trimmed = job.source_path.trim();
-        let key = if trimmed.is_empty() {
-            format!("__job__:{}", job.id)
-        } else {
-            trimmed.to_string()
-        };
-        if !buckets.contains_key(&key) {
-            order.push(key.clone());
-        }
-        buckets.entry(key).or_default().push(job);
-    }
-    let mut grouped = Vec::with_capacity(order.len());
-    for key in order {
-        if let Some(items) = buckets.remove(&key) {
-            grouped.extend(items);
-        }
-    }
-    grouped
+fn sort_queue_for_execution(jobs: &mut [JobRecord]) {
+    jobs.sort_by(|a, b| {
+        a.position
+            .cmp(&b.position)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 impl MediaShackApp {
@@ -701,13 +683,8 @@ impl MediaShackApp {
                     .filter(|j| is_queued_job_record(j))
                     .cloned()
                     .collect();
-                v.sort_by(|a, b| {
-                    a.position
-                        .cmp(&b.position)
-                        .then_with(|| a.created_at.cmp(&b.created_at))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                group_queue_jobs_by_source(v)
+                sort_queue_for_execution(&mut v);
+                v
             })
             .unwrap_or_default();
 
@@ -2587,7 +2564,7 @@ impl MediaShackApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.open_batch_resolve_modal(Vec::new(), cx);
                                         }))
-                                        .child("Review Originals…"),
+                                        .child("Manage Files…"),
                                 ),
                         )
                     }),
@@ -4246,7 +4223,27 @@ impl MediaShackApp {
                     ));
                 }
             }
-            overflow_items.push(("remove".to_string(), "Remove from Queue".to_string(), true));
+            let has_deletable_output = job.cleanup_outcome != CleanupOutcome::Trashed
+                && !job.destination_path.is_empty()
+                && job.destination_path != job.source_path;
+            if has_deletable_output {
+                overflow_items.push((
+                    "delete-output-trash".to_string(),
+                    "Delete Output (Move to Trash)".to_string(),
+                    true,
+                ));
+                overflow_items.push((
+                    "delete-output-perm".to_string(),
+                    "Delete Output Permanently".to_string(),
+                    true,
+                ));
+                overflow_items.push((
+                    "remove-trash".to_string(),
+                    "Remove & Move Output to Trash".to_string(),
+                    true,
+                ));
+            }
+            overflow_items.push(("remove".to_string(), "Remove from Queue (Keep File)".to_string(), true));
         } else {
             if job.status == JobStatus::Failed && !recoverable && !job.recipe.tolerant_decode {
                 overflow_items.push((
@@ -4270,6 +4267,13 @@ impl MediaShackApp {
                         false,
                     ));
                 }
+            }
+            if job.staged_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                overflow_items.push((
+                    "delete-output-trash".to_string(),
+                    "Delete Partial Output (Trash)".to_string(),
+                    true,
+                ));
             }
             if can_compare_staged {
                 overflow_items.push(("compare".to_string(), "Compare Staged".to_string(), false));
@@ -5695,6 +5699,38 @@ impl MediaShackApp {
             "compare" => {
                 self.open_preview_compare_for_job(&job.id, cx);
             }
+            "delete-output-trash" | "delete-output-perm" => {
+                let move_to_trash = action == "delete-output-trash";
+                match self
+                    .backend
+                    .delete_job_outputs(std::slice::from_ref(&job.id), move_to_trash)
+                {
+                    Ok(outcomes) => {
+                        if let Some((_, Err(err))) = outcomes.into_iter().next() {
+                            self.set_error(err);
+                        } else {
+                            self.set_status(if move_to_trash {
+                                "Moved encoded output to Trash."
+                            } else {
+                                "Permanently deleted encoded output."
+                            });
+                        }
+                        self.reload_active_queue_data(cx);
+                    }
+                    Err(e) => self.set_error(e),
+                }
+            }
+            "remove-trash" => match self
+                .backend
+                .dequeue_jobs_with_cleanup(std::slice::from_ref(&job.id), Some(true))
+            {
+                Ok(_) => {
+                    self.queue_checked_ids.remove(&job.id);
+                    self.set_status("Removed from Queue and moved unused output to Trash.");
+                    self.reload_active_queue_data(cx);
+                }
+                Err(e) => self.set_error(e),
+            },
             "remove" => match self.backend.dequeue_jobs(std::slice::from_ref(&job.id)) {
                 Ok(_) => {
                     self.queue_checked_ids.remove(&job.id);
@@ -5847,6 +5883,18 @@ impl MediaShackApp {
 
             let mut format_rows: Vec<AnyElement> = Vec::with_capacity(jobs.len());
             for (f_idx, job) in jobs.iter().enumerate() {
+                let has_pending_sibling = jobs.iter().any(|candidate| {
+                    candidate.id != job.id
+                        && matches!(
+                            candidate.status,
+                            JobStatus::Queued
+                                | JobStatus::Ready
+                                | JobStatus::Probing
+                                | JobStatus::Encoding
+                                | JobStatus::Verifying
+                                | JobStatus::Publishing
+                        )
+                });
                 let recipe_lbl = recipe_summary(job);
                 let run_rank = run_order.get(job.id.as_str()).copied().unwrap_or(0);
                 let dest_name = std::path::Path::new(&job.destination_path)
@@ -6027,6 +6075,23 @@ impl MediaShackApp {
                                                 .text_color(Palette::muted())
                                                 .child("Replaced"),
                                         )
+                                    } else if can_replace && has_pending_sibling {
+                                        d.child(
+                                            div()
+                                                .w(px(150.0))
+                                                .flex()
+                                                .justify_center()
+                                                .px(px(8.0))
+                                                .py(px(3.5))
+                                                .rounded(px(6.0))
+                                                .bg(Palette::surface_elevated())
+                                                .border_1()
+                                                .border_color(Palette::border())
+                                                .opacity(0.58)
+                                                .text_size(px(11.0))
+                                                .text_color(Palette::muted())
+                                                .child("Finish variants first"),
+                                        )
                                     } else if can_replace {
                                         d.child(
                                             div()
@@ -6143,16 +6208,77 @@ impl MediaShackApp {
                                     ),
                             )
                             .when(decided, |d| {
+                                let unused_ids: Vec<String> = jobs
+                                    .iter()
+                                    .filter(|j| {
+                                        j.status == JobStatus::Completed
+                                            && j.cleanup_outcome != CleanupOutcome::Trashed
+                                            && !j.destination_path.is_empty()
+                                            && j.destination_path != j.source_path
+                                    })
+                                    .map(|j| j.id.clone())
+                                    .collect();
+                                let unused_count = unused_ids.len();
                                 d.child(
                                     div()
-                                        .px(px(7.0))
-                                        .py(px(1.5))
-                                        .rounded(px(999.0))
-                                        .bg(Palette::ok().opacity(0.16))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::ok())
-                                        .child("Decided"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when(unused_count > 0, |row| {
+                                            let clean_ids = unused_ids.clone();
+                                            row.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "mc-clean-unused-{g_idx}"
+                                                    )))
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .border_1()
+                                                    .border_color(Palette::danger().opacity(0.45))
+                                                    .bg(Palette::danger().opacity(0.08))
+                                                    .hover(|s| s.bg(Palette::danger().opacity(0.16)))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::danger())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            match this
+                                                                .backend
+                                                                .delete_job_outputs(&clean_ids, true)
+                                                            {
+                                                                Ok(outcomes) => {
+                                                                    let ok = outcomes
+                                                                        .iter()
+                                                                        .filter(|(_, r)| r.is_ok())
+                                                                        .count();
+                                                                    this.set_status(format!(
+                                                                        "Moved {ok} unused sibling output(s) to Trash."
+                                                                    ));
+                                                                    this.reload_active_queue_data(cx);
+                                                                }
+                                                                Err(e) => this.set_error(e),
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(format!(
+                                                        "Clean Up {unused_count} Unused (Trash)"
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(1.5))
+                                                .rounded(px(999.0))
+                                                .bg(Palette::ok().opacity(0.16))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Palette::ok())
+                                                .child("Decided"),
+                                        ),
                                 )
                             }),
                     )
@@ -6178,7 +6304,7 @@ impl MediaShackApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        fmt_ratio, group_queue_jobs_by_source, is_noticeably_larger_job,
+        fmt_ratio, sort_queue_for_execution, is_noticeably_larger_job,
         parse_actionable_subfilter_key, parse_filter_key, QueuePageColWidths, QueuePageVisibleCols,
     };
     use crate::models::{JobProgressEvent, JobRecord, JobStatus};
@@ -6288,18 +6414,20 @@ mod tests {
     }
 
     #[test]
-    fn group_queue_jobs_by_source_clusters_same_video_preserving_order() {
+    fn queue_keeps_interleaved_sources_in_execution_order() {
         let mk = |id: &str, src: &str, pos: i64| -> JobRecord {
             JobRecord {
-                schema_version: 1,
                 id: id.to_string(),
                 queue_id: "q1".to_string(),
+                batch_id: "b1".to_string(),
                 position: pos,
                 source_path: src.to_string(),
                 source_rel_path: src.to_string(),
+                source_root: None,
                 source_fingerprint: None,
                 destination_path: format!("{src}.{id}.mp4"),
-                output_mode: crate::models::OutputMode::NewFile,
+                dest_volume_id: None,
+                output_mode: crate::models::OutputMode::TemplateFolder,
                 replace_behavior: crate::models::ReplaceBehavior::AutoDeleteOriginal,
                 staged_path: None,
                 staged_bytes: None,
@@ -6331,18 +6459,19 @@ mod tests {
                 completed_at: None,
             }
         };
-        let input = vec![
-            mk("a1", "/v/a.mp4", 1),
+        let mut input = vec![
             mk("b1", "/v/b.mp4", 2),
+            mk("a1", "/v/a.mp4", 1),
             mk("a2", "/v/a.mp4", 3),
             mk("c1", "/v/c.mp4", 4),
             mk("b2", "/v/b.mp4", 5),
             mk("a3", "/v/a.mp4", 6),
         ];
-        let grouped_ids: Vec<String> = group_queue_jobs_by_source(input)
+        sort_queue_for_execution(&mut input);
+        let ordered_ids: Vec<String> = input
             .into_iter()
             .map(|j| j.id)
             .collect();
-        assert_eq!(grouped_ids, vec!["a1", "a2", "a3", "b1", "b2", "c1"]);
+        assert_eq!(ordered_ids, vec!["a1", "b1", "a2", "c1", "b2", "a3"]);
     }
 }

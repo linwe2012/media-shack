@@ -356,7 +356,7 @@ pub fn reload_ffprobe_data(
 
 pub struct AppState {
     pub scheduler: Arc<Scheduler>,
-    pub comparison_decoder: media_shack_core::mpv_decoder::MpvFrameDecoder,
+    pub comparison_decoder: media_shack_core::mpv_decoder::MpvFramePairDecoder,
     pub comparison_decoder_users: Mutex<usize>,
     pub task_manager: Arc<crate::tasks::TaskManager>,
     pub active_scans: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -1783,12 +1783,21 @@ pub fn enqueue_jobs(
     Ok(resp)
 }
 
-/// Remove items from the Encode Queue back to their tab's Video List (`JobStatus::Listed`)
-/// without deleting the source video or completed output on disk.
+/// Remove items from the Encode Queue back to their tab's Video List (`JobStatus::Listed`),
+/// optionally moving unused encoded outputs / canceled partials to Trash (`Some(true)`)
+/// or deleting them permanently (`Some(false)`).
 #[tauri::command]
-pub fn dequeue_jobs(state: State<'_, AppState>, job_ids: Vec<String>) -> Result<usize, String> {
+pub fn dequeue_jobs(
+    state: State<'_, AppState>,
+    job_ids: Vec<String>,
+    delete_outputs: Option<bool>,
+) -> Result<usize, String> {
     let _guard = state.scheduler.cleanup_lock.lock();
-    let removed = crate::queue_ops::dequeue_jobs_in_db(&state.scheduler.db, &job_ids)?;
+    let removed = crate::queue_ops::dequeue_jobs_with_cleanup_in_db(
+        &state.scheduler.db,
+        &job_ids,
+        delete_outputs,
+    )?;
     state.scheduler.emit_snapshot_changed();
     Ok(removed)
 }
@@ -2342,14 +2351,13 @@ pub fn get_persistent_live_comparison_bundle(
     let (partial_path, _) =
         partial.ok_or_else(|| "Waiting for the encoder to create its output file".to_string())?;
     let target = timestamp_secs.unwrap_or_else(|| (current_time - 0.25).max(0.0));
-    let (encoded, matched_ts) =
-        state
-            .comparison_decoder
-            .decode_frame_at(&partial_path, target, 640)?;
-    let (original, _) =
-        state
-            .comparison_decoder
-            .decode_frame_at(Path::new(&job.source_path), matched_ts, 640)?;
+    let (original, _, encoded, matched_ts) = state.comparison_decoder.decode_pair_at(
+        Path::new(&job.source_path),
+        &partial_path,
+        target,
+        target,
+        640,
+    )?;
     let encoded_jpeg = rgba_frame_to_jpeg(encoded)?;
     let original_jpeg = rgba_frame_to_jpeg(original)?;
     let (delta_data_url, mae_pct, psnr_db) = if let Some(gain) = delta_gain {
@@ -2486,7 +2494,7 @@ fn rgba_frame_to_jpeg(frame: image::RgbaImage) -> Result<Vec<u8>, String> {
 }
 
 fn decode_pair_with_mpv(
-    decoder: &media_shack_core::mpv_decoder::MpvFrameDecoder,
+    decoder: &media_shack_core::mpv_decoder::MpvFramePairDecoder,
     source: &Path,
     encoded: &Path,
     orig_ts: f64,
@@ -2496,10 +2504,10 @@ fn decode_pair_with_mpv(
     delta_gain: f64,
 ) -> Result<FrameComparisonPair, String> {
     let max_width = if full_resolution { 1280 } else { 640 };
-    let orig = decoder.decode_frame_at(source, orig_ts, max_width)?;
-    let enc = decoder.decode_frame_at(encoded, enc_ts, max_width)?;
-    let orig_jpeg = rgba_frame_to_jpeg(orig.0)?;
-    let enc_jpeg = rgba_frame_to_jpeg(enc.0)?;
+    let (orig, _, enc, _) =
+        decoder.decode_pair_keep_open(source, encoded, orig_ts, enc_ts, max_width)?;
+    let orig_jpeg = rgba_frame_to_jpeg(orig)?;
+    let enc_jpeg = rgba_frame_to_jpeg(enc)?;
     let (delta_data_url, mae_pct, psnr_db) = if include_delta {
         let (delta, mae, psnr) =
             crate::preview::compute_frame_delta_jpeg(&orig_jpeg, &enc_jpeg, delta_gain)?;
@@ -4779,6 +4787,20 @@ pub async fn revert_jobs_to_original(
     })
     .await
     .map_err(|e| format!("revert_jobs_to_original task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_job_outputs(
+    state: State<'_, AppState>,
+    job_ids: Vec<String>,
+    move_to_trash: bool,
+) -> Result<Vec<(String, Result<String, String>)>, String> {
+    let sched = state.scheduler.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::queue_ops::delete_job_outputs_in_scheduler(&sched, &job_ids, move_to_trash)
+    })
+    .await
+    .map_err(|e| format!("delete_job_outputs task failed: {e}"))?
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

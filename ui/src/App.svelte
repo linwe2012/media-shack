@@ -34,7 +34,7 @@
   );
   const bgActiveCount = $derived(
     (chromeState.probeProgress ? 1 : 0)
-    + (chromeState.posterWarm ? 1 : 0)
+    + (chromeState.posterWarm?.active ? 1 : 0)
     + (chromeState.previewTask ? 1 : 0)
     + chromeState.footerTasks.length
     + (chromeState.footer.bgLoadingText ? 1 : 0)
@@ -65,7 +65,7 @@
   );
   const bgSummaryLabel = $derived.by(() => {
     if (bgActiveCount > 0) {
-      if (bgActiveCount === 1 && chromeState.posterWarm) {
+      if (bgActiveCount === 1 && chromeState.posterWarm?.active) {
         return `Previews ${chromeState.posterWarm.done}/${chromeState.posterWarm.total}`;
       }
       if (bgActiveCount === 1 && chromeState.probeProgress) {
@@ -1112,7 +1112,7 @@
               <div class="bg-tasks-body">
                 <div class="bg-tasks-section">
                   <div class="bg-tasks-sec-head">Active &amp; Queued</div>
-                  {#if bgActiveCount === 0 && bgManagedTasks.length === 0}
+                  {#if bgActiveCount === 0 && bgManagedTasks.length === 0 && !chromeState.posterWarm}
                     <div class="bg-tasks-empty muted">All background tasks are idle.</div>
                   {:else}
                     <div class="bg-tasks-active-list">
@@ -1123,11 +1123,35 @@
                             <span class="bg-task-item-name truncate">Preview Thumbnails · {chromeState.posterWarm.current_file || `${chromeState.posterWarm.done}/${chromeState.posterWarm.total}`}</span>
                             <span class="bg-task-item-actions tabular-nums">
                               <span class="muted">{chromeState.posterWarm.done}/{chromeState.posterWarm.total}</span>
-                              <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ previews_paused: !tasksView.policy.previews_paused })}>{tasksView.policy.previews_paused ? 'Resume' : 'Pause'}</button>
-                              <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-stop-category', { detail: { category: 'previews' } }))}>Stop</button>
+                              {#if chromeState.posterWarm.active}
+                                <button type="button" class="btn btn-sm btn-ghost" onclick={() => updateBgPolicy({ previews_paused: !tasksView.policy.previews_paused })}>{tasksView.policy.previews_paused ? 'Resume' : 'Pause'}</button>
+                                <button type="button" class="btn btn-sm btn-danger-outline" onclick={() => window.dispatchEvent(new CustomEvent('ms-bg-stop-category', { detail: { category: 'previews' } }))}>Stop</button>
+                              {:else}
+                                <span class="bg-state-pill">Complete</span>
+                              {/if}
                             </span>
                           </div>
-                          <div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${pwPct}%`}></div></div>
+                          {#if chromeState.posterWarm.active}<div class="status-encode-item-bar"><div class="status-encode-item-fill" style:width={`${pwPct}%`}></div></div>{/if}
+                          <div class="bg-preview-job-list" aria-label="All preview jobs">
+                            {#each chromeState.posterWarm.job_files as [jobId, fileName] (jobId)}
+                              {@const failure = chromeState.posterWarm.error_jobs?.find(([id]) => id === jobId)?.[1]}
+                              {@const isDone = chromeState.posterWarm.done_job_ids?.includes(jobId) ?? false}
+                              {@const isCurrent = !failure && !isDone && chromeState.posterWarm.current_file === fileName}
+                              <div class="bg-preview-job-row" title={failure || fileName}>
+                                <span class="bg-task-item-name truncate">{fileName}</span>
+                                {#if failure}
+                                  <span class="bg-state-pill is-error" title={failure}>Failed</span>
+                                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => window.dispatchEvent(new CustomEvent('ms-retry-poster', { detail: { jobId } }))}>Retry</button>
+                                {:else if isDone}
+                                  <span class="bg-state-pill is-done">Ready</span>
+                                {:else if isCurrent}
+                                  <span class="bg-state-pill is-running">Working</span>
+                                {:else}
+                                  <span class="bg-state-pill">Queued</span>
+                                {/if}
+                              </div>
+                            {/each}
+                          </div>
                         </div>
                       {/if}
                       {#if chromeState.previewTask}

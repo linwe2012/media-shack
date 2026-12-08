@@ -777,6 +777,17 @@ pub fn enqueue_jobs_in_db(
 
 /// Returns queued items to Listed without deleting files on disk.
 pub fn dequeue_jobs_in_db(db: &Database, job_ids: &[String]) -> Result<usize, String> {
+    dequeue_jobs_with_cleanup_in_db(db, job_ids, None)
+}
+
+/// Returns queued items to Listed, optionally deleting unused encoded outputs or canceled
+/// partial files on disk (`Some(true)` = move to Trash, `Some(false)` = delete permanently,
+/// `None` = keep files on disk).
+pub fn dequeue_jobs_with_cleanup_in_db(
+    db: &Database,
+    job_ids: &[String],
+    delete_outputs: Option<bool>,
+) -> Result<usize, String> {
     let now = Utc::now().timestamp();
     let mut touched_queues = HashSet::new();
     let mut removed = 0usize;
@@ -803,6 +814,25 @@ pub fn dequeue_jobs_in_db(db: &Database, job_ids: &[String]) -> Result<usize, St
         if is_preflight_issue {
             continue;
         }
+        if let Some(move_to_trash) = delete_outputs {
+            let has_separate_completed = job.status == JobStatus::Completed
+                && job.cleanup_outcome != CleanupOutcome::Trashed
+                && !job.destination_path.is_empty()
+                && job.destination_path != job.source_path;
+            let has_preserved_partial = job
+                .staged_path
+                .as_deref()
+                .map(|p| !p.trim().is_empty())
+                .unwrap_or(false);
+            if has_separate_completed || has_preserved_partial {
+                delete_single_job_output_in_db(db, jid, move_to_trash)?;
+                if let Some(refreshed) = db.get_job(jid)? {
+                    job = refreshed;
+                }
+            }
+        }
+        job.staged_path = None;
+        job.staged_bytes = None;
         job.status = JobStatus::Listed;
         job.status_reason = None;
         job.error_stage = None;
@@ -1505,8 +1535,10 @@ pub fn retry_job_with_preset_in_scheduler(
     updated.created_at = now;
     updated.updated_at = now;
     updated.completed_at = None;
-    sched.db.shift_job_positions_after(&job.queue_id, job.position)?;
-    updated.position = job.position + 1;
+    let normalized_position = sched
+        .db
+        .normalize_and_shift_positions_after_job(&job.queue_id, &job.id)?;
+    updated.position = normalized_position + 1;
 
     apply_config_and_recipe_to_job(
         &q,
@@ -1525,6 +1557,20 @@ pub fn retry_job_with_preset_in_scheduler(
     }
 
     sched.db.upsert_job(&updated)?;
+
+    // Keep multiple variants for the same source in comparison mode so retrying with
+    // a preset in ReplaceOriginal mode cannot overwrite the source before siblings finish.
+    let mut queue_jobs = sched.db.list_jobs_for_queue(&job.queue_id)?;
+    let variant_changes = keep_pending_variants_for_comparison(&q, &mut queue_jobs, &mut reserved);
+    for changed_job in queue_jobs {
+        if !variant_changes.contains(&changed_job.id) {
+            continue;
+        }
+        if changed_job.id == updated.id {
+            updated = changed_job.clone();
+        }
+        sched.db.upsert_job(&changed_job)?;
+    }
 
     if updated.status == JobStatus::Ready {
         let mut touched = HashSet::new();
@@ -2672,6 +2718,207 @@ pub fn revert_single_job_in_db(db: &Database, job_id: &str) -> Result<String, St
     Ok("Kept original & removed encoded output".to_string())
 }
 
+/// Safely deletes a job's unused encoded output file (or canceled partial staging file),
+/// either moving it to OS Trash (`move_to_trash = true`) or permanently deleting it
+/// (`move_to_trash = false`), while preserving the original/replaced source file.
+pub fn delete_single_job_output_in_db(
+    db: &Database,
+    job_id: &str,
+    move_to_trash: bool,
+) -> Result<String, String> {
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| "Job record not found.".to_string())?;
+    if matches!(
+        job.status,
+        JobStatus::Probing | JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing
+    ) {
+        return Err("Cannot delete output while job is actively processing.".to_string());
+    }
+
+    // Case 1: Preserved partial file from a stopped/canceled encode.
+    if let Some(staged_str) = job.staged_path.clone().filter(|s| !s.trim().is_empty()) {
+        let staged_p = Path::new(&staged_str);
+        if staged_p.is_file() {
+            if move_to_trash {
+                let fp = capture_file_identity(staged_p).map_err(|e| {
+                    format!("Failed inspecting partial output {}: {e}", staged_p.display())
+                })?;
+                move_to_recoverable_trash_verified(staged_p, &fp)?;
+            } else {
+                std::fs::remove_file(staged_p).map_err(|e| {
+                    format!("Failed deleting partial output {}: {e}", staged_p.display())
+                })?;
+            }
+            if let Some(parent) = staged_p.parent() {
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.contains("ffq-staging"))
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
+        job.staged_path = None;
+        job.staged_bytes = None;
+        job.status_reason = Some(
+            if move_to_trash {
+                "Stopped · partial output moved to Trash"
+            } else {
+                "Stopped · partial output deleted"
+            }
+            .to_string(),
+        );
+        job.updated_at = Utc::now().timestamp();
+        db.upsert_job(&job)?;
+        return Ok(if move_to_trash {
+            "Moved partial output to Trash".to_string()
+        } else {
+            "Deleted partial output permanently".to_string()
+        });
+    }
+
+    // Case 2: Completed job with a separate encoded output file on disk.
+    if job.status != JobStatus::Completed {
+        return Err("No separate encoded output file to delete for this job.".to_string());
+    }
+    if job.cleanup_outcome == CleanupOutcome::Trashed {
+        return Err("This output already replaced the original file.".to_string());
+    }
+    let src_p = Path::new(&job.source_path);
+    let dst_p = Path::new(&job.destination_path);
+    if !src_p.is_file() {
+        return Err(
+            "Original/current source file is missing on disk; keeping encoded file safely."
+                .to_string(),
+        );
+    }
+    if src_p == dst_p {
+        return Err("Output path matches source path; refusing to delete.".to_string());
+    }
+    if let (Ok(sc), Ok(dc)) = (src_p.canonicalize(), dst_p.canonicalize()) {
+        if sc == dc {
+            return Err(
+                "Output and source resolve to the same file; refusing to delete.".to_string(),
+            );
+        }
+    }
+
+    let recorded_src = job.source_fingerprint.as_ref().ok_or_else(|| {
+        "Missing recorded source fingerprint; refusing to remove encoded output without proof."
+            .to_string()
+    })?;
+    let current_src = if recorded_src.full_blake3.is_some() {
+        capture_file_identity_with_blake3(src_p)
+    } else {
+        capture_file_identity(src_p)
+    }
+    .map_err(|e| {
+        format!("Failed verifying source identity ({e}); keeping encoded output safely.")
+    })?;
+    if current_src.file_id != recorded_src.file_id
+        || current_src.volume_id != recorded_src.volume_id
+        || current_src.size_bytes != recorded_src.size_bytes
+        || current_src.mtime_ns != recorded_src.mtime_ns
+        || current_src.head_hash != recorded_src.head_hash
+        || (recorded_src.full_blake3.is_some()
+            && current_src.full_blake3 != recorded_src.full_blake3)
+    {
+        return Err(
+            "Source file changed since import/replacement; keeping encoded output safely."
+                .to_string(),
+        );
+    }
+
+    if dst_p.is_file() {
+        let recorded_out = job.output_fingerprint.as_ref().ok_or_else(|| {
+            "Missing recorded output fingerprint; refusing to remove destination file without proof."
+                .to_string()
+        })?;
+        let current_out = if recorded_out.full_blake3.is_some() {
+            capture_file_identity_with_blake3(dst_p)
+        } else {
+            capture_file_identity(dst_p)
+        }
+        .map_err(|e| {
+            format!("Failed verifying encoded output identity ({e}); refusing to remove destination file.")
+        })?;
+        if current_src.file_id == current_out.file_id
+            && current_src.volume_id == current_out.volume_id
+        {
+            return Err(
+                "Source and encoded file share the same file identity; keeping file safely."
+                    .to_string(),
+            );
+        }
+        if job.output_bytes.is_some() && Some(current_out.size_bytes) != job.output_bytes {
+            return Err(
+                "Destination file size changed since publication; refusing to delete unrelated file."
+                    .to_string(),
+            );
+        }
+        if current_out.file_id != recorded_out.file_id
+            || current_out.volume_id != recorded_out.volume_id
+            || current_out.size_bytes != recorded_out.size_bytes
+            || current_out.mtime_ns != recorded_out.mtime_ns
+            || current_out.head_hash != recorded_out.head_hash
+            || (recorded_out.full_blake3.is_some()
+                && current_out.full_blake3 != recorded_out.full_blake3)
+        {
+            return Err(
+                "Destination file identity or content changed since publication; refusing to delete unrelated file."
+                    .to_string(),
+            );
+        }
+        if move_to_trash {
+            move_to_recoverable_trash_verified(dst_p, &current_out)?;
+        } else {
+            std::fs::remove_file(dst_p)
+                .map_err(|e| format!("Failed removing encoded output {}: {e}", dst_p.display()))?;
+        }
+    }
+
+    job.status = JobStatus::BelowSavingsTarget;
+    job.cleanup_outcome = CleanupOutcome::Declined;
+    job.cleanup_error = None;
+    job.output_bytes = None;
+    job.output_fingerprint = None;
+    job.status_reason = Some(
+        if move_to_trash {
+            "Encoded output moved to Trash"
+        } else {
+            "Encoded output permanently deleted"
+        }
+        .to_string(),
+    );
+    job.updated_at = Utc::now().timestamp();
+    db.upsert_job(&job)?;
+    Ok(if move_to_trash {
+        "Moved encoded output to Trash".to_string()
+    } else {
+        "Permanently deleted encoded output".to_string()
+    })
+}
+
+/// Deletes unused encoded outputs (or canceled partial outputs) for the given jobs.
+pub fn delete_job_outputs_in_scheduler(
+    sched: &Scheduler,
+    job_ids: &[String],
+    move_to_trash: bool,
+) -> Result<BatchJobOutcomes, String> {
+    let _guard = sched.cleanup_lock.lock();
+    let mut results = Vec::with_capacity(job_ids.len());
+
+    for jid in job_ids {
+        let res = delete_single_job_output_in_db(&sched.db, jid, move_to_trash);
+        results.push((jid.clone(), res));
+    }
+    sched.emit_snapshot_changed();
+    Ok(results)
+}
+
 /// Reverts completed jobs back to their original source files by removing the encoded output safely.
 pub fn revert_jobs_to_original_in_scheduler(
     sched: &Scheduler,
@@ -3347,10 +3594,10 @@ mod tests {
         let mut larger_job = seed_job(&db, &dir, &q.id, "clip1.mp4", JobStatus::BelowSavingsTarget);
         larger_job.output_bytes = Some(99_999);
         db.upsert_job(&larger_job).unwrap();
-        let trailing_job = seed_job(&db, &dir, &q.id, "clip2.mp4", JobStatus::Encoding);
+        let mut trailing_job = seed_job(&db, &dir, &q.id, "clip2.mp4", JobStatus::Encoding);
+        trailing_job.created_at = larger_job.created_at + 1;
         db.upsert_job(&trailing_job).unwrap();
         let orig_pos1 = larger_job.position;
-        let orig_pos2 = trailing_job.position;
 
         let retried1 = retry_job_with_preset_in_scheduler(
             &sched,
@@ -3371,7 +3618,7 @@ mod tests {
         let orig_after = db.get_job(&larger_job.id).unwrap().unwrap();
         assert_eq!(orig_after.output_bytes, Some(99_999));
         let trailing_after = db.get_job(&trailing_job.id).unwrap().unwrap();
-        assert_eq!(trailing_after.position, orig_pos2 + 1);
+        assert_eq!(trailing_after.position, retried1.position + 1);
 
         // 2) Active Encoding job cancels safely & inserts a fresh attempt directly underneath
         let retried2 = retry_job_with_preset_in_scheduler(

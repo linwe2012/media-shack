@@ -761,12 +761,57 @@ for p in parts:
   started_at="$(date '+%Y-%m-%d %H:%M:%S')"
   write_state_files "$req_id" "running id=$req_id" "$queue_mode"
 
+  # Automatically coalesce any duplicate queued sequential requests with the exact same (CWD, CMD)
+  # so multiple agents queueing identical checks/tests/builds don't run redundantly.
+  local coalesced_ids=()
+  if [[ "$queue_mode" == "sequential" ]]; then
+    local norm_cmd cand_file cand_base cand_raw cand_id cand_cwd cand_cmd cand_line cand_trimmed cand_bin cand_resolved_cwd cand_norm_cmd
+    norm_cmd="$(printf '%s' "$req_cmd" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+    while IFS= read -r cand_file; do
+      [[ -n "$cand_file" && -f "$cand_file" ]] || continue
+      cand_base="$(basename "$cand_file" .req)"
+      cand_raw="$(cat "$cand_file" 2>/dev/null || true)"
+      cand_id=""
+      cand_cwd=""
+      cand_cmd=""
+      while IFS= read -r cand_line || [[ -n "$cand_line" ]]; do
+        cand_trimmed="$(trim "$cand_line")"
+        [[ -z "$cand_trimmed" || "$cand_trimmed" == \#* ]] && continue
+        case "$cand_trimmed" in
+          ID=*) cand_id="$(trim "${cand_trimmed#ID=}")" ;;
+          CWD=*) cand_cwd="$(trim "${cand_trimmed#CWD=}")" ;;
+          CMD=*) cand_cmd="$(trim "${cand_trimmed#CMD=}")" ;;
+          AUTO_RESTART=*|PRE_BUILD_UI=*) ;;
+          *) [[ -z "$cand_cmd" ]] && cand_cmd="$cand_trimmed" ;;
+        esac
+      done <<< "$cand_raw"
+      [[ -z "$cand_cmd" ]] && continue
+      cand_norm_cmd="$(printf '%s' "$cand_cmd" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+      [[ "$cand_norm_cmd" != "$norm_cmd" ]] && continue
+      if [[ -z "$cand_cwd" ]]; then
+        cand_bin="${cand_norm_cmd%% *}"
+        if [[ "$cand_bin" == "cargo" ]]; then cand_cwd="src-tauri"; else cand_cwd="."; fi
+      fi
+      cand_resolved_cwd="$(resolve_cwd "$cand_cwd" 2>/dev/null || true)"
+      [[ "$cand_resolved_cwd" != "$resolved_cwd" ]] && continue
+      [[ -z "$cand_id" ]] && cand_id="$cand_base"
+      cand_id="$(sanitize_id "$cand_id")"
+      if rm -f "$cand_file" 2>/dev/null; then
+        coalesced_ids+=("$cand_id")
+        printf 'running id=%s coalesced_into=%s\n' "$cand_id" "$req_id" > "$RESPONSES_DIR/${cand_id}.state"
+      fi
+    done < <(ls -1tr "$REQUESTS_DIR"/*.req 2>/dev/null || true)
+  fi
+
   local per_log="$RESPONSES_DIR/${req_id}.log"
 
   if [[ "$queue_mode" == "sequential" ]]; then
     echo ""
     echo "============================================================"
     echo "[$started_at] [seq:$req_id] ($req_cwd) $ ${argv[*]}"
+    if (( ${#coalesced_ids[@]} > 0 )); then
+      echo "  ↳ Coalesced ${#coalesced_ids[@]} duplicate queued request(s): ${coalesced_ids[*]}"
+    fi
     echo "============================================================"
   elif [[ "$queue_mode" == "background" ]]; then
     echo "[$started_at] [background:$req_id] ($req_cwd) $ ${argv[*]}"
@@ -789,6 +834,12 @@ for p in parts:
     } > "$per_log"
     if [[ "$queue_mode" == "sequential" ]]; then
       cp "$per_log" "$RESPONSE_FILE"
+      local cid
+      for cid in "${coalesced_ids[@]+"${coalesced_ids[@]}"}"; do
+        [[ -n "$cid" ]] || continue
+        cp "$per_log" "$RESPONSES_DIR/${cid}.log"
+        printf 'done id=%s exit=0 coalesced_into=%s\n' "$cid" "$req_id" > "$RESPONSES_DIR/${cid}.state"
+      done
     fi
     write_state_files "$req_id" "done id=$req_id exit=0" "$queue_mode"
     return 0
@@ -908,6 +959,12 @@ for p in parts:
   mv "$tmp_out" "$per_log"
   if [[ "$queue_mode" == "sequential" ]]; then
     cp "$per_log" "$RESPONSE_FILE"
+    local cid
+    for cid in "${coalesced_ids[@]+"${coalesced_ids[@]}"}"; do
+      [[ -n "$cid" ]] || continue
+      cp "$per_log" "$RESPONSES_DIR/${cid}.log"
+      printf 'done id=%s exit=%s coalesced_into=%s\n' "$cid" "$status" "$req_id" > "$RESPONSES_DIR/${cid}.state"
+    done
   fi
   write_state_files "$req_id" "done id=$req_id exit=$status" "$queue_mode"
   echo "[$finished_at] [$queue_mode:$req_id] Finished with exit code $status."
@@ -1009,6 +1066,7 @@ printf 'idle\n' > "$STATE_FILE"
   printf 'READONLY_DIAGNOSTICS=1\n'
   printf 'BACKGROUND_QUEUE=1\n'
   printf 'AUTO_RESTART_SUPPORTED=1\n'
+  printf 'REQUEST_COALESCING=1\n'
   printf 'MAX_READONLY_JOBS=%s\n' "$MAX_READONLY_JOBS"
   printf 'MAX_BG_JOBS=%s\n' "$MAX_BG_JOBS"
 } > "$CAPABILITIES_FILE"
